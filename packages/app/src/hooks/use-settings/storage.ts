@@ -9,6 +9,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import type { DesktopSettings } from "@/desktop/settings/desktop-settings";
 import type { AppLanguage } from "@/i18n/locales";
 import type { SidebarNavPreference } from "@/sidebar-nav/model";
+import { DEFAULT_SIDEBAR_NAV_SHARE, parseSidebarNavShare } from "@/sidebar-nav/share";
 import {
   DEFAULT_USAGE_PREFERENCES,
   UsagePreferencesSchema,
@@ -121,6 +122,8 @@ export interface AppSettings {
   syncWorkspaceOrder: boolean;
   /** Sync sidebar Header and Footer navigation item order across devices. */
   syncSidebarNavOrder: boolean;
+  /** Largest share of the desktop sidebar's height the top nav block takes before it scrolls. */
+  sidebarNavShare: number;
   /** How usage reads and which windows the sidebar summary shows. */
   usage: UsagePreferences;
   autoExpandReasoning: boolean;
@@ -183,6 +186,7 @@ export const DEFAULT_CLIENT_SETTINGS: AppSettings = {
   sidebarFooterItems: [],
   syncWorkspaceOrder: true,
   syncSidebarNavOrder: true,
+  sidebarNavShare: DEFAULT_SIDEBAR_NAV_SHARE,
   usage: DEFAULT_USAGE_PREFERENCES,
   autoExpandReasoning: false,
   chatDisplay: "collapseTurns",
@@ -286,6 +290,11 @@ const StoredAppSettingsSchema = z
     sidebarFooterItems: z.array(z.object({ key: z.string(), visible: z.boolean() })).catch([]),
     syncWorkspaceOrder: z.boolean().catch(true),
     syncSidebarNavOrder: z.boolean().catch(true),
+    sidebarNavShare: z
+      .unknown()
+      .transform(parseSidebarNavShare)
+      .pipe(z.number())
+      .catch(DEFAULT_SIDEBAR_NAV_SHARE),
     usage: UsagePreferencesSchema,
     autoExpandReasoning: z.boolean().catch(false),
     chatDisplay: z.enum(["full", "collapseToolCalls", "collapseTurns"]).optional().catch("full"),
