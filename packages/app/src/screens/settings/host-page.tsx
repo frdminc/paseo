@@ -66,6 +66,11 @@ import { HostPaseoToolsRow } from "./paseo-tools-card";
 import { RestartRecoveryRow } from "./restart-recovery-card";
 import { IdleRuntimeCleanupRow } from "./idle-runtime-cleanup-card";
 import { restartDaemonFromSettings, updateDaemonFromSettings } from "./daemon-lifecycle";
+import {
+  TERMINAL_AGENTS_TITLE,
+  TERMINAL_AGENT_HOOKS_HINT,
+  TERMINAL_AGENT_HOOKS_TITLE,
+} from "./terminal-agents-copy";
 
 const ThemedRestart = withUnistyles(RotateCw);
 const ThemedUpdate = withUnistyles(ArrowUpToLine);
@@ -241,7 +246,7 @@ export function HostDevicesPage({ serverId }: { serverId: string }) {
   return <WaysToConnect serverId={serverId} />;
 }
 
-export function HostToolsPage({ serverId }: { serverId: string }) {
+export function HostToolsConfigSection({ serverId }: { serverId: string }) {
   const { t } = useTranslation();
   const host = useHostProfile(serverId);
   const isConnected = useHostRuntimeIsConnected(serverId);
@@ -250,27 +255,37 @@ export function HostToolsPage({ serverId }: { serverId: string }) {
     return <HostNotFound />;
   }
 
+  return isConnected ? (
+    <>
+      <SettingsSection title={t("settings.host.tools.instructionsTitle")}>
+        <SettingsCard>
+          <AppendSystemPromptRow serverId={serverId} />
+        </SettingsCard>
+      </SettingsSection>
+      <SettingsSection title={t("settings.host.tools.toolsTitle")}>
+        <SettingsCard testID="host-page-inject-mcp-card">
+          <HostPaseoToolsRow serverId={serverId} />
+          <BrowserToolsRow serverId={serverId} />
+        </SettingsCard>
+      </SettingsSection>
+    </>
+  ) : (
+    <View style={[settingsStyles.card, styles.emptyCard]}>
+      <Text style={styles.emptyText}>{t("settings.host.agents.unavailable")}</Text>
+    </View>
+  );
+}
+
+export function HostToolsPage({ serverId }: { serverId: string }) {
+  const host = useHostProfile(serverId);
+
+  if (!host) {
+    return <HostNotFound />;
+  }
+
   return (
     <View>
-      {isConnected ? (
-        <>
-          <SettingsSection title={t("settings.host.tools.instructionsTitle")}>
-            <SettingsCard>
-              <AppendSystemPromptRow serverId={serverId} />
-            </SettingsCard>
-          </SettingsSection>
-          <SettingsSection title={t("settings.host.tools.toolsTitle")}>
-            <SettingsCard testID="host-page-inject-mcp-card">
-              <HostPaseoToolsRow serverId={serverId} />
-              <BrowserToolsRow serverId={serverId} />
-            </SettingsCard>
-          </SettingsSection>
-        </>
-      ) : (
-        <View style={[settingsStyles.card, styles.emptyCard]}>
-          <Text style={styles.emptyText}>{t("settings.host.agents.unavailable")}</Text>
-        </View>
-      )}
+      <HostToolsConfigSection serverId={serverId} />
       <AgentSkillsSection serverId={serverId} />
     </View>
   );
@@ -309,8 +324,27 @@ export function HostAgentProfilesPage({
   );
 }
 
-export function HostWorkspacesPage({ serverId }: { serverId: string }) {
+export function HostWorkspacesArchiveSection({ serverId }: { serverId: string }) {
   const { t } = useTranslation();
+  const host = useHostProfile(serverId);
+  const isConnected = useHostRuntimeIsConnected(serverId);
+
+  if (!host) {
+    return <HostNotFound />;
+  }
+
+  return isConnected ? (
+    <SettingsSection title={t("settings.hostSections.workspaces")}>
+      <AutoArchiveMergedWorkspacesCard serverId={serverId} />
+    </SettingsSection>
+  ) : (
+    <View style={[settingsStyles.card, styles.emptyCard]}>
+      <Text style={styles.emptyText}>{t("settings.host.workspaces.unavailable")}</Text>
+    </View>
+  );
+}
+
+export function HostWorkspacesPage({ serverId }: { serverId: string }) {
   const host = useHostProfile(serverId);
   const isConnected = useHostRuntimeIsConnected(serverId);
 
@@ -321,18 +355,8 @@ export function HostWorkspacesPage({ serverId }: { serverId: string }) {
   return (
     <View>
       <HostConnectionError serverId={serverId} />
-      {isConnected ? (
-        <>
-          <SettingsSection title={t("settings.hostSections.workspaces")}>
-            <AutoArchiveMergedWorkspacesCard serverId={serverId} />
-          </SettingsSection>
-          <MetadataGenerationPage serverId={serverId} />
-        </>
-      ) : (
-        <View style={[settingsStyles.card, styles.emptyCard]}>
-          <Text style={styles.emptyText}>{t("settings.host.workspaces.unavailable")}</Text>
-        </View>
-      )}
+      <HostWorkspacesArchiveSection serverId={serverId} />
+      {isConnected ? <MetadataGenerationPage serverId={serverId} /> : null}
     </View>
   );
 }
@@ -413,6 +437,44 @@ export function HostDaemonPage({ serverId }: { serverId: string }) {
       <SettingsSection title={t("settings.host.daemon.dangerZone")}>
         <RestartDaemonCard host={host} />
       </SettingsSection>
+    </View>
+  );
+}
+
+export type HostDaemonSearchGroup = "runtime" | "danger";
+
+export function HostDaemonSearchPage({
+  serverId,
+  group,
+}: {
+  serverId: string;
+  group: HostDaemonSearchGroup;
+}) {
+  const { t } = useTranslation();
+  const host = useHostProfile(serverId);
+  const isLocalDaemon = useIsLocalDaemon(serverId);
+
+  if (!host) {
+    return <HostNotFound />;
+  }
+
+  if (group === "danger") {
+    return (
+      <View>
+        <SettingsSection title={t("settings.host.daemon.dangerZone")}>
+          <RestartDaemonCard host={host} />
+        </SettingsSection>
+      </View>
+    );
+  }
+
+  return (
+    <View>
+      <HostStatusBadges serverId={serverId} />
+      <HostConnectionError serverId={serverId} />
+      {isLocalDaemon ? <LocalDaemonSection /> : null}
+      {!isLocalDaemon ? <UpdateDaemonCard key={host.serverId} host={host} /> : null}
+      <HostAgentRuntimeSection serverId={serverId} />
     </View>
   );
 }
@@ -825,11 +887,8 @@ function EnableTerminalAgentHooksCard({ serverId }: { serverId: string }) {
     <View style={settingsStyles.card} testID="host-page-terminal-agent-hooks-card">
       <View style={settingsStyles.row}>
         <View style={settingsStyles.rowContent}>
-          <Text style={settingsStyles.rowTitle}>Enable terminal agent hooks</Text>
-          <Text style={settingsStyles.rowHint}>
-            Get notifications and status from terminal agents. This installs hooks in your agent
-            config files.
-          </Text>
+          <Text style={settingsStyles.rowTitle}>{TERMINAL_AGENT_HOOKS_TITLE}</Text>
+          <Text style={settingsStyles.rowHint}>{TERMINAL_AGENT_HOOKS_HINT}</Text>
         </View>
         <Switch
           value={config?.enableTerminalAgentHooks === true}
@@ -1287,6 +1346,30 @@ function TerminalProfilesSection({ serverId }: { serverId: string }) {
   );
 }
 
+export function HostTerminalAgentsSection({ serverId }: { serverId: string }) {
+  const host = useHostProfile(serverId);
+
+  if (!host) {
+    return <HostNotFound />;
+  }
+
+  return (
+    <SettingsSection title={TERMINAL_AGENTS_TITLE}>
+      <EnableTerminalAgentHooksCard serverId={serverId} />
+    </SettingsSection>
+  );
+}
+
+export function HostTerminalProfilesSection({ serverId }: { serverId: string }) {
+  const host = useHostProfile(serverId);
+
+  if (!host) {
+    return <HostNotFound />;
+  }
+
+  return <TerminalProfilesSection serverId={serverId} />;
+}
+
 export function HostTerminalsPage({ serverId }: { serverId: string }) {
   const host = useHostProfile(serverId);
 
@@ -1296,10 +1379,8 @@ export function HostTerminalsPage({ serverId }: { serverId: string }) {
 
   return (
     <View>
-      <SettingsSection title="Terminal agents">
-        <EnableTerminalAgentHooksCard serverId={serverId} />
-      </SettingsSection>
-      <TerminalProfilesSection serverId={serverId} />
+      <HostTerminalAgentsSection serverId={serverId} />
+      <HostTerminalProfilesSection serverId={serverId} />
     </View>
   );
 }
