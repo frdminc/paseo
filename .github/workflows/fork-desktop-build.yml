@@ -73,10 +73,7 @@ jobs:
               "sha": command("git", "rev-parse", "HEAD"),
               "tree": command("git", "rev-parse", "HEAD^{tree}"),
               "base": "57bdc689cc2db3b310e3588cf535137114a317d4",
-              "selectedPatches": [
-                  "cacbf1e145731786726c0d7d623a6abc4fb788c0",
-                  "c50c53583e935b0c9ab883f90ab197dfdf05bc46",
-              ],
+              "forkBuild": 5,
               "workflowSha256": digest(".github/workflows/fork-desktop-build.yml"),
               "packageLockSha256": digest("package-lock.json"),
               "sourceVersion": json.loads(pathlib.Path("package.json").read_text())["version"],

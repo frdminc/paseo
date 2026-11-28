@@ -58,6 +58,10 @@ import {
   wrapSessionMessage,
 } from "./messages.js";
 import { NetworkTunnelService } from "./network-tunnel/index.js";
+import {
+  NETWORK_TUNNEL_HEADER_BYTES,
+  NETWORK_TUNNEL_MAX_DATA_PAYLOAD_BYTES,
+} from "@getpaseo/protocol/network-tunnel";
 import { asUint8Array, decodeBinaryFrame } from "@getpaseo/protocol/binary-frames/index";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
 import { MAX_WEBSOCKET_MESSAGE_BYTES } from "@getpaseo/protocol/websocket-message-limit";
@@ -2814,6 +2818,16 @@ export class VoiceAssistantWebSocketServer {
         "Principal is not authorized to open network tunnels",
       );
       return;
+    }
+
+    // Raise the pre-hello cap for admitted direct tunnel sockets to the exact
+    // maximum legal tunnel frame size (header + max data payload) before handing
+    // off to TunnelSession.
+    if (this.directSockets.has(ws)) {
+      setDirectWebSocketMaxPayload(
+        ws,
+        NETWORK_TUNNEL_HEADER_BYTES + NETWORK_TUNNEL_MAX_DATA_PAYLOAD_BYTES,
+      );
     }
 
     // Mark handed off synchronously before attaching TunnelSession so subsequent

@@ -163,6 +163,10 @@ import {
   TERMINAL_AGENT_HOOKS_TITLE,
 } from "@/screens/settings/terminal-agents-copy";
 import {
+  AUTO_ARCHIVE_MERGED_WORKSPACES_HINT,
+  AUTO_ARCHIVE_MERGED_WORKSPACES_TITLE,
+} from "@/screens/settings/workspaces-copy";
+import {
   selectSettingsHost,
   useSettingsHostSelection,
   useSettingsSidebarScroll,
@@ -210,6 +214,8 @@ const SIDEBAR_SECTION_ITEMS: SidebarSectionItem[] = [
       {
         translationPrefixes: [
           "settings.sections.hosts",
+          "settings.clientHosts.title",
+          "settings.clientHosts.info",
           "settings.addHost",
           "settings.enableBuiltInDaemon",
         ],
@@ -370,7 +376,7 @@ const HOST_SECTION_ITEMS: HostSectionItem[] = [
         translationPrefixes: [
           "settings.host.tools",
           "settings.host.orchestration.systemPrompt",
-          "settings.host.paseoTools",
+          "settings.host.orchestration.enableTools",
         ],
         getSearchText: () => `${BROWSER_TOOLS_TITLE} ${BROWSER_TOOLS_WARNING}`,
       },
@@ -397,7 +403,7 @@ const HOST_SECTION_ITEMS: HostSectionItem[] = [
         titleKey: "settings.hostSections.workspaces",
         translationPrefixes: ["settings.host.workspaces"],
         getSearchText: () =>
-          "Archive merged PR workspaces Automatically archive clean Paseo workspaces after their pull request is merged",
+          `${AUTO_ARCHIVE_MERGED_WORKSPACES_TITLE} ${AUTO_ARCHIVE_MERGED_WORKSPACES_HINT}`,
       },
       {
         id: "workspaces.metadata",
@@ -432,7 +438,7 @@ const HOST_SECTION_ITEMS: HostSectionItem[] = [
       },
       {
         id: "terminals.profiles",
-        titleKey: "settings.host.terminalProfiles.title",
+        titleKey: "settings.host.terminalProfiles.sectionTitle",
         translationPrefixes: ["settings.host.terminalProfiles"],
       },
     ],
@@ -441,13 +447,19 @@ const HOST_SECTION_ITEMS: HostSectionItem[] = [
     id: "plugins",
     labelKey: "settings.hostSections.plugins",
     icon: Blocks,
-    searchGroups: [{ translationPrefixes: ["settings.plugins"] }],
+    searchGroups: [
+      {
+        // The plugin gallery has its own search and navigation surface.
+        resultMode: "sidebar-only",
+        translationPrefixes: ["settings.plugins"],
+      },
+    ],
   },
   {
     id: "devices",
     labelKey: "devices.title",
     icon: Smartphone,
-    searchGroups: [{ translationPrefixes: ["devices", "settings.pairDevice"] }],
+    searchGroups: [{ translationPrefixes: ["devices", "settings.host.pairDevices"] }],
   },
   {
     id: "daemon",
@@ -458,10 +470,11 @@ const HOST_SECTION_ITEMS: HostSectionItem[] = [
         id: "daemon.runtime",
         titleKey: "settings.hostSections.daemon",
         translationPrefixes: [
+          "settings.host.daemon.runtimeTitle",
           "settings.host.daemon.update",
           "settings.host.agents.resumeOnStartup.title",
           "settings.host.agents.idleRuntimeCleanup.title",
-          "settings.desktop.daemon",
+          "desktop.daemon",
         ],
       },
       {
@@ -470,7 +483,9 @@ const HOST_SECTION_ITEMS: HostSectionItem[] = [
         translationPrefixes: [
           "settings.host.daemon.dangerZone",
           "settings.host.daemon.restart.title",
-          "settings.host.daemon.restart.description",
+          "settings.host.daemon.restart.hint",
+          "settings.host.daemon.restart.closeTerminals",
+          "settings.host.daemon.restart.closeTerminalsHint",
         ],
       },
     ],
@@ -529,7 +544,9 @@ function AgentProfilesSearchResultCard({
     description = t("settings.host.agentProfiles.unavailable");
   } else if (!isSupported) {
     description = t("settings.host.agentProfiles.unsupported");
-  } else if (profiles && profiles.length > 0) {
+  } else if (profiles === null) {
+    description = t("common.loading");
+  } else if (profiles.length > 0) {
     description = profiles.map((profile) => profile.name).join(", ");
   } else {
     description = t("settings.host.agentProfiles.emptyState");
@@ -549,6 +566,23 @@ function AgentProfilesSearchResultCard({
       </View>
     </SettingsSection>
   );
+}
+
+function HostMetadataSearchResult({ serverId }: { serverId: string }) {
+  const { t } = useTranslation();
+  const isConnected = useHostRuntimeIsConnected(serverId);
+  if (!isConnected) {
+    return (
+      <SettingsSection title={t("settings.metadataGeneration.title")}>
+        <View style={settingsStyles.card}>
+          <View style={settingsStyles.row}>
+            <Text style={settingsStyles.rowHint}>{t("settings.host.workspaces.unavailable")}</Text>
+          </View>
+        </View>
+      </SettingsSection>
+    );
+  }
+  return <MetadataGenerationPage serverId={serverId} />;
 }
 
 const STATIC_SEARCH_COMPONENTS: Partial<Record<string, ComponentType>> = {
@@ -578,7 +612,7 @@ function renderHostSearchEntry(
     return <HostWorkspacesArchiveSection serverId={serverId} />;
   }
   if (entry.id === "workspaces.metadata") {
-    return <MetadataGenerationPage serverId={serverId} />;
+    return <HostMetadataSearchResult serverId={serverId} />;
   }
   if (entry.id === "terminals.agents") return <HostTerminalAgentsSection serverId={serverId} />;
   if (entry.id === "terminals.profiles") {
@@ -802,9 +836,15 @@ interface AboutSectionProps {
   appVersionText: string;
   isDesktopApp: boolean;
   diagnostics: DiagnosticsSectionProps;
+  includeExtras?: boolean;
 }
 
-function AboutSection({ appVersionText, isDesktopApp, diagnostics }: AboutSectionProps) {
+function AboutSection({
+  appVersionText,
+  isDesktopApp,
+  diagnostics,
+  includeExtras = true,
+}: AboutSectionProps) {
   const { t } = useTranslation();
   return (
     <>
@@ -821,10 +861,14 @@ function AboutSection({ appVersionText, isDesktopApp, diagnostics }: AboutSectio
           {isDesktopApp ? <DesktopAppUpdateRow /> : null}
         </View>
       </SettingsSection>
-      <DiagnosticsSection {...diagnostics} />
-      <View style={styles.aboutCommunity}>
-        <CommunityLinks />
-      </View>
+      {includeExtras ? (
+        <>
+          <DiagnosticsSection {...diagnostics} />
+          <View style={styles.aboutCommunity}>
+            <CommunityLinks />
+          </View>
+        </>
+      ) : null}
     </>
   );
 }
@@ -1917,7 +1961,7 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
   })();
 
   const isDesktopSearchActive = !isCompactLayout && settingsSearchInput.trim().length > 0;
-  const effectiveDetailTitle = isDesktopSearchActive ? t("settings.title") : detailTitle;
+  const effectiveDetailTitle = isDesktopSearchActive ? t("settings.searchResults") : detailTitle;
 
   const pluginGalleryServerId =
     !isDesktopSearchActive && view.kind === "host" && view.section === "plugins"
@@ -1993,6 +2037,7 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
               appVersionText={appVersionText}
               isDesktopApp={isDesktopApp}
               diagnostics={aboutDiagnostics}
+              includeExtras={false}
             />
           );
         case "about.diagnostics":
@@ -2160,7 +2205,7 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
             layout="mobile"
             searchInput={settingsSearchInput}
             searchResults={settingsSearchResults}
-            onSearchInputChange={setSettingsSearchInput}
+            onSearchInputChange={handleDesktopSearchInputChange}
           />
         </ScrollView>
       </View>

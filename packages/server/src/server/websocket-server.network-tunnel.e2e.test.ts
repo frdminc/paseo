@@ -514,7 +514,9 @@ describe("WebSocketServer network tunnel E2E", () => {
       expect(httpResponse).toContain("HTTP/1.1 200 OK");
       expect(httpResponse).toContain("hello from remote daemon target");
 
-      // Stream 2: streaming TCP + half-close
+      // Stream 2: streaming TCP + half-close (including a full 64 KiB tunnel data frame,
+      // which totals 16 + 65,536 = 65,552 bytes on the wire and exceeds the 64 KiB pre-hello cap)
+      const fullPayload = Buffer.alloc(64 * 1024, 0x61);
       await tunnel.sendFrame({
         type: "open",
         streamId: 2,
@@ -525,16 +527,16 @@ describe("WebSocketServer network tunnel E2E", () => {
       await tunnel.sendFrame({
         type: "data",
         streamId: 2,
-        data: new TextEncoder().encode("part1-"),
+        data: fullPayload,
       });
       await tunnel.sendFrame({
         type: "data",
         streamId: 2,
-        data: new TextEncoder().encode("part2"),
+        data: new TextEncoder().encode("-tail"),
       });
       await tunnel.sendFrame({ type: "half_close", streamId: 2 });
       const tcpResponse = (await tunnel.collectStreamBytesUntilHalfClose(2)).toString("utf8");
-      expect(tcpResponse).toBe("ACK:part1-part2");
+      expect(tcpResponse).toBe(`ACK:${fullPayload.toString("utf8")}-tail`);
 
       // Stream 3 & 4: cloud metadata endpoints must be rejected
       await tunnel.sendFrame({ type: "open", streamId: 3, host: "169.254.169.254", port: 80 });

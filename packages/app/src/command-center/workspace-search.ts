@@ -98,9 +98,10 @@ function compareCandidates(left: Candidate, right: Candidate): number {
 }
 
 /**
- * Change-request hits first, host-only matches last; then match class, the workspace's own text
- * ahead of an agent, and recency. Positional sub-tiers inside a match class are deliberately
- * omitted so workspaces do not flip mid-word as a prefix finishes a word or title.
+ * Change-request hits first, agent-ID matches next (prefix ahead of substring), host-only matches
+ * last; then match class, the workspace's own text ahead of an agent, and recency. Positional
+ * sub-tiers inside a match class are deliberately omitted so workspaces do not flip mid-word as a
+ * prefix finishes a word or title.
  */
 function compareScoredWorkspaces(left: ScoredWorkspace, right: ScoredWorkspace): number {
   if (left.changeRequestHit !== right.changeRequestHit) {
@@ -149,11 +150,16 @@ interface AgentIdMatch {
 
 /** The workspace's agent whose ID matches best, titled or not. A tie keeps the newer one. */
 function agentIdMatch(workspace: CommandCenterWorkspaceResult, query: string): AgentIdMatch | null {
+  if (query.length < MIN_AGENT_ID_PREFIX || !AGENT_ID_QUERY.test(query)) return null;
   let best: AgentIdMatch | null = null;
-  for (const agent of [...workspace.agents, ...workspace.untitledAgents]) {
-    const rank = agentIdMatchRank(query, agent.id);
-    if (rank !== null && (!best || rank < best.rank)) best = { agent, rank };
-  }
+  const check = (agents: readonly CommandCenterWorkspaceAgent[]) => {
+    for (const agent of agents) {
+      const rank = agentIdMatchRank(query, agent.id);
+      if (rank !== null && (!best || rank < best.rank)) best = { agent, rank };
+    }
+  };
+  check(workspace.agents);
+  check(workspace.untitledAgents);
   return best;
 }
 

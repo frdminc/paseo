@@ -106,6 +106,10 @@ function isUnderPrefix(key: string, prefix: string): boolean {
   return key === prefix || key.startsWith(`${prefix}.`);
 }
 
+export function getMatchingTranslationKeys(prefix: string): string[] {
+  return TRANSLATION_KEYS.filter((key) => isUnderPrefix(key, prefix));
+}
+
 /**
  * Builds searchable text from the same translation resource used by the UI.
  * Groups declare ownership of translation subtrees; individual labels do not

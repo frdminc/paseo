@@ -1,12 +1,17 @@
+import fs from "node:fs";
+import path from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { en } from "@/i18n/resources/en";
 import { getKeyboardShortcutSearchText } from "@/keyboard/keyboard-shortcuts";
 import { BROWSER_TOOLS_TITLE } from "@/screens/settings/browser-tools-config";
 import {
   buildSettingsSearchIndex,
+  getMatchingTranslationKeys,
   getSettingsSearchText,
   getSettingsSearchTextIndex,
 } from "@/screens/settings/settings-search-index";
+import { SETTINGS_CONTENT_TRANSLATION_KEYS } from "@/screens/settings/settings-search-source.generated";
 import type { SettingsSearchSectionSource } from "@/screens/settings/settings-search-index";
 
 const SETTINGS_SEARCH_INDEX = buildSettingsSearchIndex([
@@ -144,5 +149,78 @@ describe("settings search index", () => {
 
     expect(second).toBe(first);
     expect(otherLocale).not.toBe(first);
+  });
+
+  it("declares only existing English keys and prefixes in settings-screen section lists", () => {
+    const screenPath = path.resolve(import.meta.dirname, "../settings-screen.tsx");
+    const source = ts.createSourceFile(
+      screenPath,
+      fs.readFileSync(screenPath, "utf8"),
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TSX,
+    );
+
+    const exactKeys: string[] = [];
+    const prefixes: string[] = [];
+    let pluginsSidebarOnly = false;
+
+    function visitSectionArray(node: ts.Node): void {
+      if (ts.isPropertyAssignment(node) && ts.isIdentifier(node.name)) {
+        const propName = node.name.text;
+        if (
+          (propName === "labelKey" || propName === "titleKey") &&
+          ts.isStringLiteral(node.initializer)
+        ) {
+          exactKeys.push(node.initializer.text);
+        } else if (
+          propName === "translationPrefixes" &&
+          ts.isArrayLiteralExpression(node.initializer)
+        ) {
+          for (const elem of node.initializer.elements) {
+            if (ts.isStringLiteral(elem)) prefixes.push(elem.text);
+          }
+        } else if (
+          propName === "resultMode" &&
+          ts.isStringLiteral(node.initializer) &&
+          node.initializer.text === "sidebar-only"
+        ) {
+          pluginsSidebarOnly = true;
+        }
+      }
+      ts.forEachChild(node, visitSectionArray);
+    }
+
+    source.forEachChild((stmt) => {
+      if (!ts.isVariableStatement(stmt)) return;
+      for (const decl of stmt.declarationList.declarations) {
+        if (
+          ts.isIdentifier(decl.name) &&
+          (decl.name.text === "SIDEBAR_SECTION_ITEMS" || decl.name.text === "HOST_SECTION_ITEMS") &&
+          decl.initializer
+        ) {
+          visitSectionArray(decl.initializer);
+        }
+      }
+    });
+
+    expect(exactKeys.length).toBeGreaterThan(10);
+    expect(prefixes.length).toBeGreaterThan(10);
+    expect(pluginsSidebarOnly).toBe(true);
+
+    for (const key of exactKeys) {
+      expect(getMatchingTranslationKeys(key), `exact key ${key}`).toContain(key);
+    }
+    for (const prefix of prefixes) {
+      expect(getMatchingTranslationKeys(prefix).length, `prefix ${prefix}`).toBeGreaterThan(0);
+    }
+    for (const [section, keys] of Object.entries(SETTINGS_CONTENT_TRANSLATION_KEYS)) {
+      for (const key of keys) {
+        expect(
+          getMatchingTranslationKeys(key).length,
+          `generated key ${section}:${key}`,
+        ).toBeGreaterThan(0);
+      }
+    }
   });
 });

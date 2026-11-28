@@ -71,6 +71,10 @@ import {
   TERMINAL_AGENT_HOOKS_HINT,
   TERMINAL_AGENT_HOOKS_TITLE,
 } from "./terminal-agents-copy";
+import {
+  AUTO_ARCHIVE_MERGED_WORKSPACES_HINT,
+  AUTO_ARCHIVE_MERGED_WORKSPACES_TITLE,
+} from "./workspaces-copy";
 
 const ThemedRestart = withUnistyles(RotateCw);
 const ThemedUpdate = withUnistyles(ArrowUpToLine);
@@ -848,15 +852,13 @@ function AutoArchiveMergedWorkspacesCard({ serverId }: { serverId: string }) {
     <View style={settingsStyles.card} testID="host-page-auto-archive-merged-workspaces-card">
       <View style={settingsStyles.row}>
         <View style={settingsStyles.rowContent}>
-          <Text style={settingsStyles.rowTitle}>Archive merged PR workspaces</Text>
-          <Text style={settingsStyles.rowHint}>
-            Automatically archive clean Paseo workspaces after their pull request is merged
-          </Text>
+          <Text style={settingsStyles.rowTitle}>{AUTO_ARCHIVE_MERGED_WORKSPACES_TITLE}</Text>
+          <Text style={settingsStyles.rowHint}>{AUTO_ARCHIVE_MERGED_WORKSPACES_HINT}</Text>
         </View>
         <Switch
           value={config?.autoArchiveAfterMerge === true}
           onValueChange={handleValueChange}
-          accessibilityLabel="Archive merged PR workspaces"
+          accessibilityLabel={AUTO_ARCHIVE_MERGED_WORKSPACES_TITLE}
           testID="host-page-auto-archive-merged-workspaces-switch"
         />
       </View>
