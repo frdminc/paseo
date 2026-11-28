@@ -165,7 +165,20 @@ describe("settings search index", () => {
     const prefixes: string[] = [];
     let pluginsSidebarOnly = false;
 
-    function visitSectionArray(node: ts.Node): void {
+    function isPluginsSectionObject(node: ts.Node): boolean {
+      if (!ts.isObjectLiteralExpression(node)) return false;
+      return node.properties.some(
+        (prop) =>
+          ts.isPropertyAssignment(prop) &&
+          ts.isIdentifier(prop.name) &&
+          prop.name.text === "id" &&
+          ts.isStringLiteral(prop.initializer) &&
+          prop.initializer.text === "plugins",
+      );
+    }
+
+    function visitSectionArray(node: ts.Node, inPluginsSection = false): void {
+      const currentInPlugins = inPluginsSection || isPluginsSectionObject(node);
       if (ts.isPropertyAssignment(node) && ts.isIdentifier(node.name)) {
         const propName = node.name.text;
         if (
@@ -181,6 +194,7 @@ describe("settings search index", () => {
             if (ts.isStringLiteral(elem)) prefixes.push(elem.text);
           }
         } else if (
+          currentInPlugins &&
           propName === "resultMode" &&
           ts.isStringLiteral(node.initializer) &&
           node.initializer.text === "sidebar-only"
@@ -188,7 +202,7 @@ describe("settings search index", () => {
           pluginsSidebarOnly = true;
         }
       }
-      ts.forEachChild(node, visitSectionArray);
+      ts.forEachChild(node, (child) => visitSectionArray(child, currentInPlugins));
     }
 
     source.forEachChild((stmt) => {

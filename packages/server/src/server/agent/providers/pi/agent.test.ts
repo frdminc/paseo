@@ -1218,7 +1218,7 @@ describe("PiRpcAgentSession", () => {
       parentId: null,
       text: denialText,
     });
-    expect(events).toContainEqual(
+    expect(events.events).toContainEqual(
       expect.objectContaining({
         type: "timeline",
         item: {
@@ -1237,7 +1237,7 @@ describe("PiRpcAgentSession", () => {
       result: { content: [{ type: "text", text: "cancelled" }] },
       isError: true,
     });
-    expect(events).toContainEqual(
+    expect(events.events).toContainEqual(
       expect.objectContaining({
         type: "timeline",
         item: expect.objectContaining({

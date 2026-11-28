@@ -184,6 +184,10 @@ jobs:
           npm run test:unit --workspace=@getpaseo/server -- \
             src/server/agent-history-search.test.ts \
             src/server/agent/providers/codex-app-server-agent.test.ts \
+            src/server/agent/providers/pi/agent.test.ts \
+            --maxWorkers=1
+          npm exec --workspace=@getpaseo/server -- vitest run \
+            src/server/websocket-server.network-tunnel.e2e.test.ts \
             --maxWorkers=1
           npm run test --workspace=@getpaseo/app -- \
             src/sidebar-nav/share.test.ts src/components/resize-handle-share.test.ts \
