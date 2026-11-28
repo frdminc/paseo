@@ -34,7 +34,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(uname -s)" = Darwin
           test "$(uname -m)" = arm64
-          git merge-base --is-ancestor d3f4161cb60f5eda671e9f7ab6063aed351d8948 HEAD
+          git merge-base --is-ancestor 57bdc689cc2db3b310e3588cf535137114a317d4 HEAD
           git merge-base --is-ancestor 68cfad2c8a482bc9fc8901d8bdd9d9395cc56f8e HEAD
           mkdir -p evidence
 
@@ -72,7 +72,7 @@ jobs:
               "ref": os.environ["GITHUB_REF"],
               "sha": command("git", "rev-parse", "HEAD"),
               "tree": command("git", "rev-parse", "HEAD^{tree}"),
-              "base": "d3f4161cb60f5eda671e9f7ab6063aed351d8948",
+              "base": "57bdc689cc2db3b310e3588cf535137114a317d4",
               "selectedPatches": [
                   "cacbf1e145731786726c0d7d623a6abc4fb788c0",
                   "c50c53583e935b0c9ab883f90ab197dfdf05bc46",
