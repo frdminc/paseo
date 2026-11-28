@@ -215,7 +215,7 @@ test("local status uses the credential and reports the server id of a password-p
     expect(await f.ok(["daemon", "status", "--home", home])).toMatchObject({
       connectedDaemon: "reachable",
       serverId: authenticated.serverId,
-      forkBuild: "djbclark fork 4",
+      forkBuild: "djbclark fork 5",
       features: expect.objectContaining({
         acpElicitationForms: true,
       }),
