@@ -2320,12 +2320,13 @@ class AcpRuntime {
       !active.cancelling &&
       !this.closing &&
       !this.processFailed &&
-      !this.activeRetirement &&
+      !this.deferredRetirement &&
       active.wirePromptsInFlight === 0 &&
       active.replyState !== "open" &&
       !active.postPromptThought &&
       this.queuedNotifications === 0 &&
       this.permissions.size === 0 &&
+      this.elicitations.size === 0 &&
       this.pendingCompactions.size === 0
     );
   }
