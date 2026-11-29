@@ -479,12 +479,9 @@ async function steerDeferredTurn(
 ): Promise<PromptDispatchResult> {
   const { agentManager, agentId, prompt } = params;
   if (canEnterDeferredTurn(params)) {
-    const result = await agentManager.steerAgentRun(
-      agentId,
-      prompt,
-      params.runOptions,
-      { admit: params.admit },
-    );
+    const result = await agentManager.steerAgentRun(agentId, prompt, params.runOptions, {
+      admit: params.admit,
+    });
     if (result.status === "accepted") {
       params.onDispatch?.("steered");
       return { disposition: "steered" };
