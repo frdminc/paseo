@@ -239,6 +239,15 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     Boolean(dependencies.isRunning?.(recipientId));
   const isHeld = (recipientId: string): boolean => inboxes.get(recipientId)?.phase === "held";
 
+  /** The mode group that leaves next. Later groups stay queued for the turn ends that follow. */
+  const headGroup = (messages: Admitted[]): Admitted[] =>
+    modeGroups(messages.filter(isQueued))[0] ?? [];
+
+  /** A guarded steer cannot change the mode, so a group that asks for one waits for idle. */
+  const canSteerDeferred = (recipientId: string, group: Admitted[]): boolean =>
+    !group.some((message) => message.sessionMode) &&
+    Boolean(dependencies.canSteerDeferredTurn?.(recipientId));
+
   /** Tells whether a Stop has reached the recipient since this call. */
   function watchForStop(inbox: Inbox): () => boolean {
     const seen = inbox.stops;
@@ -440,12 +449,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     if (inbox.phase !== "waiting") return;
     const running = (): boolean => inbox.phase === "waiting" && isRunning(recipientId);
     if (running()) await offerOutOfBand(recipientId, ahead, stopped, running);
-    // Later mode groups stay queued for the turn ends that follow.
+    const group = headGroup(ahead);
     if (
       inbox.phase === "waiting" &&
-      (!isRunning(recipientId) || dependencies.canSteerDeferredTurn?.(recipientId))
+      (!isRunning(recipientId) || canSteerDeferred(recipientId, group))
     )
-      await deliver(recipientId, modeGroups(ahead.filter(isQueued))[0] ?? [], true, stopped);
+      await deliver(recipientId, group, true, stopped);
   }
 
   /**
@@ -480,7 +489,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     const running = isRunning(recipientId);
     if (running) inbox.cancelTimer = schedule(QUIET_MS, () => attempt(recipientId));
     const nothingToOffer = !dependencies.tryRunOutOfBand || !inbox.messages.some(isOfferable);
-    if (running && nothingToOffer && !dependencies.canSteerDeferredTurn?.(recipientId)) return;
+    if (running && nothingToOffer && !canSteerDeferred(recipientId, headGroup(inbox.messages)))
+      return;
     nudge(recipientId, inbox);
   }
 
