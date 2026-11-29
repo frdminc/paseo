@@ -3614,6 +3614,7 @@ describe("deferTurnOnRunningTools", () => {
     let promptCount = 0;
     let cancelCount = 0;
     let holdFirstPrompt: (() => void) | null = null;
+    let finishFollowUp: (() => void) | null = null;
     const { connector, instances } = connectorHarness({
       handleMessage(_instance, message) {
         if ("method" in message && message.method === "session/cancel") {
@@ -3643,7 +3644,7 @@ describe("deferTurnOnRunningTools", () => {
           sessionId: "connector-session",
           update: textChunk("Steered ACK"),
         });
-        instance.respond(request, { stopReason: "end_turn" });
+        finishFollowUp = () => instance.respond(request, { stopReason: "end_turn" });
         return true;
       },
     });
@@ -3657,7 +3658,7 @@ describe("deferTurnOnRunningTools", () => {
     });
     const connection = await registration.connect({
       versions: [1],
-      capabilities: ["prompt.message", "prompt.steer"],
+      capabilities: ["prompt.message", "prompt.steer", "prompt.steer_if_deferred"],
     });
     expect(connection.capabilities).toContain("prompt.steer");
     const events: ProviderEvent[] = [];
@@ -3702,7 +3703,11 @@ describe("deferTurnOnRunningTools", () => {
 
       // Resolve the wire prompt so the turn enters deferred mode.
       holdFirstPrompt!();
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.deferred_prompt" && event.turnId === "acp:turn-1" && event.ready,
+      );
 
       // Steering while deferred succeeds in-turn without sending session/cancel.
       await connection.send({
@@ -3710,7 +3715,7 @@ describe("deferTurnOnRunningTools", () => {
         sessionId: "session-1",
         prompt: {
           clientMessageId: "steer-1",
-          delivery: "steer",
+          delivery: "steer_if_deferred",
           input: { type: "message", content: [{ type: "text", text: "status?" }] },
         },
       });
@@ -3730,7 +3735,39 @@ describe("deferTurnOnRunningTools", () => {
           event.item.text === "Steered ACK",
       );
       expect(cancelCount).toBe(0);
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "steer-while-model-active",
+          delivery: "steer_if_deferred",
+          input: { type: "message", content: [{ type: "text", text: "too soon" }] },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.prompt_result" &&
+          event.clientMessageId === "steer-while-model-active" &&
+          event.result.type === "failed",
+      );
+      expect(promptCount).toBe(2);
+      expect(events).toContainEqual({
+        type: "session.deferred_prompt",
+        sessionId: "session-1",
+        turnId: "acp:turn-1",
+        ready: false,
+      });
+      const beforeFollowUpEnd = events.length;
+      finishFollowUp!();
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.deferred_prompt" &&
+          event.turnId === "acp:turn-1" &&
+          event.ready &&
+          events.indexOf(event) >= beforeFollowUpEnd,
+      );
       expect(
         events.some(
           (event) =>
