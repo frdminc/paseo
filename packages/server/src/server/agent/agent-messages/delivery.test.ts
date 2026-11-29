@@ -1,7 +1,14 @@
 import { AgentTurnBusyError, AgentTurnChangedError } from "../agent-prompt.js";
-import { expect, test } from "vitest";
+import { AgentNotFoundError } from "../agent-loading.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createAgentMessageDelivery, parseAgentMessages } from "./index.js";
+import { MAX_REPLAY_ATTEMPTS, REPLAY_RETRY_MS } from "./delivery.js";
+import { MessageReceipts } from "../../message-receipts/index.js";
 import type { AgentPromptInput } from "../agent-sdk-types.js";
+import { PendingInboxStore } from "./pending-inbox-store.js";
 
 function createClock() {
   let now = 0;
@@ -2305,4 +2312,789 @@ test("a queued non-agent slash command dispatches raw and alone in FIFO order", 
   await third.dispatched;
   expect(sent).toEqual(["First note", "/review", "Third note"]);
   await delivery.close();
+});
+
+describe("durable pending inboxes", () => {
+  let directory: string;
+  const source = { kind: "agent-message" as const, agentId: "child", title: "Child" };
+  const message = { recipientId: "parent", source, messageId: "first", prompt: "report" };
+  const signal = new AbortController().signal;
+
+  beforeEach(() => {
+    directory = mkdtempSync(join(tmpdir(), "paseo-delivery-"));
+  });
+  afterEach(() => {
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  function createDelivery(
+    overrides: Partial<Parameters<typeof createAgentMessageDelivery>[0]> = {},
+  ) {
+    const clock = createClock();
+    const warn = vi.fn();
+    const store = new PendingInboxStore(directory, warn);
+    const dispatch = vi.fn<Parameters<typeof createAgentMessageDelivery>[0]["dispatch"]>(
+      async () => "steered",
+    );
+    const delivery = createAgentMessageDelivery({
+      pendingInboxStore: store,
+      schedule: clock.schedule,
+      dispatch,
+      onError: vi.fn(),
+      ...overrides,
+    });
+    return { clock, delivery, store, dispatch, warn };
+  }
+
+  test("persists admissions synchronously and replays prompt blocks, source and order after a crash", async () => {
+    const original = createDelivery();
+    const prompt: AgentPromptInput = [
+      { type: "text", text: "with an image" },
+      { type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
+    ];
+    original.delivery.enqueue({ ...message, prompt, sessionMode: "plan" });
+    original.delivery.enqueue({ ...message, messageId: "second", prompt: "follow-up" });
+    expect(original.dispatch).not.toHaveBeenCalled();
+
+    const persisted = original.store.load();
+    expect(persisted).toEqual([
+      {
+        recipientId: "parent",
+        messageId: "first",
+        source,
+        prompt,
+        sessionMode: "plan",
+        activeTurnBehavior: "queue",
+        held: false,
+        admittedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+      },
+      {
+        ...message,
+        messageId: "second",
+        prompt: "follow-up",
+        activeTurnBehavior: "queue",
+        held: false,
+        admittedAt: expect.any(String),
+      },
+    ]);
+
+    const restarted = createDelivery({ startPaused: true });
+    restarted.clock.advance(20_000);
+    expect(restarted.dispatch).not.toHaveBeenCalled();
+    restarted.delivery.resumePending();
+    await restarted.delivery.waitForDispatch("parent", signal);
+    expect(restarted.dispatch).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        recipientId: "parent",
+        messageIds: ["first", "second"],
+        prompt: expect.arrayContaining([prompt[1]]),
+        sessionMode: "plan",
+        idleOnly: true,
+      }),
+    );
+    expect(restarted.store.load()).toEqual([]);
+    await restarted.delivery.close();
+  });
+
+  test("restarts held messages without dispatching them until they ride a provider-admitted prompt", async () => {
+    let stop!: (agentId: string) => void;
+    const original = createDelivery({
+      onStop: (listener) => {
+        stop = listener;
+        return () => {};
+      },
+    });
+    original.delivery.enqueue(message);
+    stop("parent");
+    expect(original.store.load()).toEqual([
+      expect.objectContaining({ messageId: "first", held: true }),
+    ]);
+    await original.delivery.close();
+    expect(original.dispatch).not.toHaveBeenCalled();
+
+    const restarted = createDelivery();
+    restarted.clock.advance(20_000);
+    expect(restarted.delivery.hasPending("parent")).toBe(false);
+    expect(restarted.dispatch).not.toHaveBeenCalled();
+    let admit!: () => void;
+    const started = new Promise<void>((resolve) => {
+      admit = resolve;
+    });
+    const send = vi.fn(async () => ({ disposition: "turn_started" as const, started }));
+    await restarted.delivery.sendDirect({ recipientId: "parent", prompt: "resume work" }, send);
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        prompt: expect.stringContaining("report"),
+      }),
+    );
+    expect(restarted.store.load()).toHaveLength(1);
+    admit();
+    await restarted.delivery.close();
+    expect(restarted.store.load()).toEqual([]);
+  });
+
+  test("sendDirect carries restored held riders while the restored queue is still paused", async () => {
+    let stop!: (agentId: string) => void;
+    const original = createDelivery({
+      onStop: (listener) => {
+        stop = listener;
+        return () => {};
+      },
+    });
+    original.delivery.enqueue(message);
+    stop("parent");
+    await original.delivery.close();
+
+    const restarted = createDelivery({ startPaused: true });
+    const send = vi.fn(async () => ({
+      disposition: "turn_started" as const,
+      started: Promise.resolve(),
+    }));
+    await restarted.delivery.sendDirect({ recipientId: "parent", prompt: "resume work" }, send);
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ prompt: expect.stringContaining("report") }),
+    );
+    await restarted.delivery.close();
+    expect(restarted.store.load()).toEqual([]);
+    expect(restarted.dispatch).not.toHaveBeenCalled();
+  });
+
+  test("replays a held queue reopened by an out-of-band command", async () => {
+    let stop!: (agentId: string) => void;
+    const tryRunOutOfBand = vi.fn<
+      NonNullable<Parameters<typeof createAgentMessageDelivery>[0]["tryRunOutOfBand"]>
+    >(async (request, onAccepted) => {
+      if (request.messageIds[0] !== "command") return false;
+      onAccepted();
+      return true;
+    });
+    const original = createDelivery({
+      isRunning: () => true,
+      onStop(listener) {
+        stop = listener;
+        return () => {};
+      },
+      tryRunOutOfBand,
+    });
+    original.delivery.enqueue(message);
+    stop("parent");
+    const command = original.delivery.enqueue({
+      ...message,
+      messageId: "command",
+      activeTurnBehavior: "steer",
+      prompt: "/command",
+    });
+    await expect(command.dispatched).resolves.toBe("out_of_band");
+    expect(original.store.load()).toEqual([
+      expect.objectContaining({ messageId: "first", held: true, releasedAfterStop: true }),
+    ]);
+
+    const restarted = createDelivery();
+    await restarted.delivery.waitForDispatch("parent", signal);
+    expect(restarted.dispatch).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        messageIds: ["first"],
+      }),
+    );
+    expect(restarted.store.load()).toEqual([]);
+    await restarted.delivery.close();
+  });
+
+  test("a dispatch callback can enqueue without putting accepted batch members back on disk", async () => {
+    const original = createDelivery();
+    const first = original.delivery.enqueue({
+      ...message,
+      onDispatch: () => {
+        original.delivery.enqueue({ ...message, messageId: "third" });
+      },
+    });
+    const second = original.delivery.enqueue({ ...message, messageId: "second" });
+    original.clock.advance(2000);
+    await Promise.all([first.dispatched, second.dispatched]);
+    expect(original.store.load().map(({ messageId }) => messageId)).toEqual(["third"]);
+    await original.delivery.close();
+  });
+
+  test("shutdown preserves failed and busy recipients and removes only successful deliveries", async () => {
+    const onError = vi.fn();
+    const dispatch = vi.fn<Parameters<typeof createAgentMessageDelivery>[0]["dispatch"]>(
+      async ({ recipientId }) => {
+        if (recipientId === "parent") throw new Error("provider unavailable");
+        return "steered";
+      },
+    );
+    const original = createDelivery({ dispatch, onError, isRunning: (id) => id === "busy" });
+    original.delivery.enqueue({ ...message, sessionMode: "first-mode" });
+    original.delivery.enqueue({ ...message, messageId: "later", sessionMode: "second-mode" });
+    original.delivery.enqueue({ ...message, recipientId: "busy", messageId: "busy" });
+    original.delivery.enqueue({ ...message, recipientId: "available", messageId: "delivered" });
+    await original.delivery.close();
+    expect(dispatch.mock.calls.map(([request]) => request.recipientId)).toEqual([
+      "parent",
+      "available",
+    ]);
+    expect(onError).toHaveBeenCalledOnce();
+    expect(original.store.load().map(({ messageId }) => messageId)).toEqual([
+      "first",
+      "later",
+      "busy",
+    ]);
+
+    const restarted = createDelivery();
+    await restarted.delivery.waitForDispatch("busy", signal);
+    restarted.clock.advance(2000);
+    await restarted.delivery.waitForDispatch("parent", signal);
+    // Order holds within a recipient. Independent recipients have no order between them.
+    const replayed = restarted.dispatch.mock.calls.map(([request]) => request);
+    const idsFor = (id: string) =>
+      replayed.filter((request) => request.recipientId === id).flatMap((r) => r.messageIds);
+    expect(idsFor("parent")).toEqual(["first", "later"]);
+    expect(idsFor("busy")).toEqual(["busy"]);
+    expect(replayed).toHaveLength(3);
+    expect(restarted.store.load()).toEqual([]);
+    await restarted.delivery.close();
+  });
+
+  test("withdrawal is durable and restored orphans are dropped before replay", async () => {
+    const original = createDelivery();
+    original.delivery.enqueue(message);
+    original.delivery.enqueue({ ...message, recipientId: "deleted", messageId: "orphan" });
+    original.delivery.enqueue({ ...message, recipientId: "available", messageId: "survivor" });
+    expect(original.delivery.withdrawPending("parent", () => true)).toBe(1);
+    expect(original.store.load().map(({ messageId }) => messageId)).toEqual(["orphan", "survivor"]);
+
+    const restarted = createDelivery({ startPaused: true });
+    restarted.delivery.resumePending((recipientId) => recipientId !== "deleted");
+    await restarted.delivery.waitForDispatch("available", signal);
+    expect(restarted.dispatch.mock.calls.flatMap(([request]) => request.messageIds)).toEqual([
+      "survivor",
+    ]);
+    expect(restarted.store.load()).toEqual([]);
+    await restarted.delivery.close();
+  });
+
+  test("a failed persistence write cannot acknowledge or dispatch a new admission", async () => {
+    const original = createDelivery();
+    const save = vi.spyOn(original.store, "save").mockImplementationOnce(() => {
+      throw new Error("disk full");
+    });
+    expect(() => original.delivery.enqueue(message)).toThrow("disk full");
+    expect(original.delivery.hasPending("parent")).toBe(false);
+    original.clock.advance(20_000);
+    expect(original.dispatch).not.toHaveBeenCalled();
+    save.mockRestore();
+    await original.delivery.close();
+  });
+
+  test("a terminal provider failure during normal operation is removed from the inbox", async () => {
+    const dispatch = vi.fn(async () => {
+      throw new Error("provider unavailable");
+    });
+    const original = createDelivery({ dispatch });
+    const receipt = original.delivery.enqueue(message);
+    original.clock.advance(2000);
+    await expect(receipt.dispatched).rejects.toThrow("provider unavailable");
+    expect(original.store.load()).toEqual([]);
+    await original.delivery.close();
+  });
+});
+
+describe("durable inbox recovery boundaries", () => {
+  let directory: string;
+  const source = { kind: "agent-message" as const, agentId: "child", title: "Child" };
+  const message = { recipientId: "parent", source, messageId: "first", prompt: "report" };
+  const signal = new AbortController().signal;
+  const never = () => new Promise<never>(() => {});
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  type Options = Parameters<typeof createAgentMessageDelivery>[0];
+  type Delivery = ReturnType<typeof createAgentMessageDelivery>;
+  type Joined = Parameters<Parameters<Delivery["sendDirect"]>[1]>[0];
+
+  beforeEach(() => {
+    directory = mkdtempSync(join(tmpdir(), "paseo-recovery-"));
+  });
+  afterEach(() => {
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  function boot(overrides: Partial<Options> = {}) {
+    const clock = createClock();
+    const warn = vi.fn();
+    const store = new PendingInboxStore(directory, warn);
+    const dispatch = vi.fn<Options["dispatch"]>(async (request) => {
+      if (!request.admit()) throw new Error("not admitted");
+      return "steered";
+    });
+    const onError = vi.fn();
+    const delivery = createAgentMessageDelivery({
+      pendingInboxStore: store,
+      schedule: clock.schedule,
+      dispatch,
+      onError,
+      ...overrides,
+    });
+    return { clock, delivery, store, dispatch, warn, onError };
+  }
+
+  test("a crash before the provider handoff replays the message", async () => {
+    const loading = vi.fn<Options["dispatch"]>(never);
+    const original = boot({ dispatch: loading });
+    original.delivery.enqueue(message);
+    original.clock.advance(2000);
+    await settle();
+    expect(loading).toHaveBeenCalledOnce();
+    expect(original.store.load()[0]?.status).toBeUndefined();
+
+    const restarted = boot();
+    await restarted.delivery.waitForDispatch("parent", signal);
+    expect(restarted.dispatch).toHaveBeenCalledOnce();
+    expect(restarted.store.load()).toEqual([]);
+  });
+
+  test("a crash after the provider handoff quarantines instead of executing twice", async () => {
+    const original = boot({
+      dispatch: async (request) => {
+        request.admit();
+        return never();
+      },
+    });
+    original.delivery.enqueue(message);
+    original.clock.advance(2000);
+    await settle();
+    expect(original.store.load()).toEqual([
+      expect.objectContaining({ status: "dispatching", dispatchId: expect.any(String) }),
+    ]);
+
+    const restarted = boot();
+    restarted.clock.advance(60_000);
+    await settle();
+    expect(restarted.dispatch).not.toHaveBeenCalled();
+    expect(restarted.store.load()).toEqual([]);
+    expect(restarted.store.loadQuarantine()).toEqual([
+      expect.objectContaining({ messageId: "first", status: "dispatching" }),
+    ]);
+    expect(restarted.warn).toHaveBeenCalledWith(
+      expect.anything(),
+      "Quarantined agent messages with an unknown delivery outcome",
+    );
+  });
+
+  test("riders handed over with a direct prompt are not replayed after a crash", async () => {
+    const original = boot();
+    original.delivery.enqueue(message);
+    void original.delivery.sendDirect({ recipientId: "parent", prompt: "go" }, async (joined) => {
+      expect(original.store.load()[0]?.status).toBeUndefined();
+      expect(joined.admit?.()).toBe(true);
+      return never();
+    });
+    await settle();
+    expect(original.store.load()[0]?.status).toBe("dispatching");
+
+    const restarted = boot();
+    restarted.clock.advance(60_000);
+    await settle();
+    expect(restarted.dispatch).not.toHaveBeenCalled();
+  });
+
+  test("riders whose start times out after the handoff are never sent again", async () => {
+    let timeOut!: (error: Error) => void;
+    const start = new Promise<void>((_resolve, reject) => {
+      timeOut = reject;
+    });
+    const original = boot({ awaitStart: () => start });
+    const receipt = original.delivery.enqueue(message);
+    const send = vi.fn(async (joined: Joined) => {
+      expect(joined.admit?.()).toBe(true);
+      return { disposition: "turn_started" as const, started: never() };
+    });
+    await original.delivery.sendDirect({ recipientId: "parent", prompt: "go" }, send);
+    expect(original.store.load()[0]?.status).toBe("dispatching");
+
+    const save = vi.spyOn(original.store, "save");
+    timeOut(new Error("provider run did not start within 60 seconds"));
+    await settle();
+    original.clock.advance(60_000);
+    await settle();
+    expect(original.dispatch).not.toHaveBeenCalled();
+    expect(original.onError).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      expect.objectContaining({ messageIds: ["first"] }),
+    );
+    // No write returned the row to the queue.
+    expect(save.mock.calls.flatMap(([rows]) => rows)).toEqual([]);
+    expect(original.store.load()).toEqual([]);
+    await expect(receipt.dispatched).rejects.toThrow("did not start");
+
+    const restarted = boot();
+    restarted.clock.advance(60_000);
+    await settle();
+    expect(restarted.dispatch).not.toHaveBeenCalled();
+  });
+
+  test("riders of a direct send that fails after the handoff are never sent again", async () => {
+    const original = boot();
+    const receipt = original.delivery.enqueue(message);
+    const save = vi.spyOn(original.store, "save");
+    const failure = new Error("steer failed on the network");
+    await expect(
+      original.delivery.sendDirect({ recipientId: "parent", prompt: "go" }, async (joined) => {
+        expect(joined.admit?.()).toBe(true);
+        save.mockClear();
+        throw failure;
+      }),
+    ).rejects.toBe(failure);
+    original.clock.advance(60_000);
+    await settle();
+    expect(original.dispatch).not.toHaveBeenCalled();
+    expect(save.mock.calls.flatMap(([rows]) => rows)).toEqual([]);
+    expect(original.store.load()).toEqual([]);
+    await expect(receipt.dispatched).rejects.toBe(failure);
+
+    const restarted = boot();
+    restarted.clock.advance(60_000);
+    await settle();
+    expect(restarted.dispatch).not.toHaveBeenCalled();
+  });
+
+  test("riders return to the queue when the provider explicitly rejects turn start after admit", async () => {
+    let running = true;
+    const original = boot({ isRunning: () => running });
+    const receipt = original.delivery.enqueue(message);
+    let rejectStart!: (error: Error) => void;
+    const started = new Promise<void>((_resolve, reject) => {
+      rejectStart = reject;
+    });
+    await original.delivery.sendDirect({ recipientId: "parent", prompt: "go" }, async (joined) => {
+      expect(joined.admit?.()).toBe(true);
+      return { disposition: "turn_started" as const, started };
+    });
+    expect(original.store.load()[0]?.status).toBe("dispatching");
+
+    rejectStart(new Error("Provider is overloaded"));
+    await settle();
+    expect(original.store.load()).toHaveLength(1);
+    expect(original.store.load()[0]?.status).toBeUndefined();
+
+    running = false;
+    original.clock.advance(2000);
+    await settle();
+    expect(original.dispatch).toHaveBeenCalledTimes(1);
+    await expect(receipt.dispatched).resolves.toBe("steered");
+  });
+
+  test("riders return to the queue when direct steer fails with AgentTurnChangedError after admit", async () => {
+    let running = true;
+    const original = boot({ isRunning: () => running });
+    const receipt = original.delivery.enqueue(message);
+    const turnChanged = new AgentTurnChangedError("Active turn changed before steering");
+    await expect(
+      original.delivery.sendDirect({ recipientId: "parent", prompt: "go" }, async (joined) => {
+        expect(joined.admit?.()).toBe(true);
+        throw turnChanged;
+      }),
+    ).rejects.toBe(turnChanged);
+    expect(original.store.load()).toHaveLength(1);
+    expect(original.store.load()[0]?.status).toBeUndefined();
+
+    running = false;
+    original.clock.advance(2000);
+    await settle();
+    expect(original.dispatch).toHaveBeenCalledTimes(1);
+    await expect(receipt.dispatched).resolves.toBe("steered");
+  });
+
+  test("a restored message that can never be handed over frees its request key", async () => {
+    const seed = boot({ startPaused: true });
+    seed.delivery.enqueue({ ...message, receiptKey: "missing" });
+    seed.delivery.enqueue({
+      ...message,
+      recipientId: "other",
+      messageId: "second",
+      receiptKey: "withdrawn",
+    });
+    const discardReceipt = vi.fn(async () => {});
+    const restarted = boot({
+      startPaused: true,
+      discardReceipt,
+      dispatch: async () => {
+        throw new AgentNotFoundError("parent");
+      },
+    });
+    expect(restarted.delivery.withdrawPending("other", () => true)).toBe(1);
+    expect(discardReceipt).toHaveBeenCalledExactlyOnceWith("withdrawn");
+
+    restarted.delivery.resumePending();
+    await settle();
+    expect(discardReceipt.mock.calls).toEqual([["withdrawn"], ["missing"]]);
+    expect(restarted.store.load()).toEqual([]);
+  });
+
+  test("a failed removal write after acceptance cannot execute the message again", async () => {
+    let failing = false;
+    const original = boot({
+      dispatch: async (request) => {
+        request.admit();
+        failing = true;
+        return "steered";
+      },
+    });
+    const save = original.store.save.bind(original.store);
+    vi.spyOn(original.store, "save").mockImplementation((rows) => {
+      if (failing) throw new Error("disk full");
+      save(rows);
+    });
+    const receipt = original.delivery.enqueue(message);
+    original.clock.advance(2000);
+    await receipt.dispatched;
+    expect(original.store.load()[0]?.status).toBe("dispatching");
+
+    // The live queue writes again once the disk recovers.
+    failing = false;
+    original.clock.advance(2000);
+    expect(original.store.load()).toEqual([]);
+  });
+
+  test("a handoff that cannot be saved sends nothing and is tried again", async () => {
+    const received: string[] = [];
+    const original = boot({
+      dispatch: async (request) => {
+        if (!request.admit()) throw new Error("not admitted");
+        received.push(...request.messageIds);
+        return "steered";
+      },
+    });
+    const receipt = original.delivery.enqueue(message);
+    const save = vi.spyOn(original.store, "save").mockImplementation(() => {
+      throw new Error("disk full");
+    });
+    original.clock.advance(2000);
+    await settle();
+    expect(received).toEqual([]);
+    save.mockRestore();
+    original.clock.advance(2000);
+    await receipt.dispatched;
+    expect(received).toEqual(["first"]);
+  });
+
+  test("a failed Stop hold write cannot reopen the message as runnable", async () => {
+    let stop!: (agentId: string) => void;
+    const original = boot({
+      onStop(listener) {
+        stop = listener;
+        return () => {};
+      },
+    });
+    original.delivery.enqueue({ ...message, activeTurnBehavior: "interrupt" });
+    const save = vi.spyOn(original.store, "save").mockImplementation(() => {
+      throw new Error("disk full");
+    });
+    stop("parent");
+    // The daemon ends here: the snapshot that still calls the message urgent must not run it.
+    const crashed = boot();
+    await settle();
+    expect(crashed.dispatch).not.toHaveBeenCalled();
+    expect(crashed.store.load()).toEqual([]);
+    expect(crashed.warn).toHaveBeenCalledWith(
+      expect.anything(),
+      "A pending agent message snapshot was set aside after a failed Stop write",
+    );
+
+    // The first daemon recovers its disk instead, and close() saves the hold.
+    save.mockRestore();
+    await original.delivery.close();
+    const reopened = boot();
+    await settle();
+    expect(reopened.dispatch).not.toHaveBeenCalled();
+    expect(reopened.store.load()).toEqual([
+      expect.objectContaining({ messageId: "first", held: true }),
+    ]);
+    expect(reopened.warn).not.toHaveBeenCalled();
+  });
+
+  test("an out-of-band probe that declines during close cannot interrupt the recipient", async () => {
+    let decline!: () => void;
+    const probe = new Promise<boolean>((resolve) => {
+      decline = () => resolve(false);
+    });
+    const original = boot({ isRunning: () => true, tryRunOutOfBand: () => probe });
+    original.delivery.enqueue({ ...message, activeTurnBehavior: "interrupt" });
+    await settle();
+    const closing = original.delivery.close();
+    decline();
+    await closing;
+    expect(original.dispatch).not.toHaveBeenCalled();
+    expect(original.store.load()).toEqual([expect.objectContaining({ messageId: "first" })]);
+    expect(original.store.load()[0]?.status).toBeUndefined();
+  });
+
+  test("a dispatch still loading when close begins is not handed over", async () => {
+    let loaded!: () => void;
+    const loading = new Promise<void>((resolve) => {
+      loaded = resolve;
+    });
+    const received: string[] = [];
+    const original = boot({
+      isRunning: () => false,
+      dispatch: async (request) => {
+        await loading;
+        if (!request.admit()) throw new Error("not admitted");
+        received.push(`${request.idleOnly}`);
+        return "steered";
+      },
+    });
+    original.delivery.enqueue({ ...message, activeTurnBehavior: "interrupt" });
+    await settle();
+    const closing = original.delivery.close();
+    loaded();
+    await closing;
+    // Only the idle-only shutdown drain may start the recipient.
+    expect(received).toEqual(["true"]);
+  });
+
+  test("a restored message survives a transient provider failure", async () => {
+    boot({ startPaused: true }).delivery.enqueue(message);
+    let attempts = 0;
+    const dispatch = vi.fn<Options["dispatch"]>(async (request) => {
+      if (attempts++ === 0) throw new Error("provider catalog is still loading");
+      request.admit();
+      return "steered";
+    });
+    const restarted = boot({ dispatch });
+    await settle();
+    expect(restarted.store.load()).toHaveLength(1);
+    restarted.clock.advance(REPLAY_RETRY_MS - 1);
+    await settle();
+    expect(dispatch).toHaveBeenCalledOnce();
+    restarted.clock.advance(1);
+    await restarted.delivery.waitForDispatch("parent", signal);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(restarted.store.load()).toEqual([]);
+  });
+
+  test("a restored message is quarantined once its replay attempts run out", async () => {
+    boot({ startPaused: true }).delivery.enqueue({ ...message, receiptKey: "key" });
+    const dispatch = vi.fn<Options["dispatch"]>(async () => {
+      throw new Error("provider is down");
+    });
+    const discardReceipt = vi.fn(async () => {});
+    const restarted = boot({ dispatch, discardReceipt });
+    for (let attempt = 0; attempt < MAX_REPLAY_ATTEMPTS; attempt++) {
+      await settle();
+      restarted.clock.advance(REPLAY_RETRY_MS * 2 ** attempt);
+    }
+    await settle();
+    expect(dispatch).toHaveBeenCalledTimes(MAX_REPLAY_ATTEMPTS);
+    expect(restarted.store.load()).toEqual([]);
+    expect(restarted.store.loadQuarantine()).toHaveLength(1);
+    expect(discardReceipt).toHaveBeenCalledExactlyOnceWith("key");
+    expect(restarted.warn).toHaveBeenCalledWith(
+      expect.anything(),
+      "Dropping restored agent messages",
+    );
+  });
+
+  test("a restored delivery completes the original request receipt", async () => {
+    const receiptDirectory = join(directory, "receipts");
+    const original = boot({ startPaused: true });
+    const request = { agentId: "parent", messageId: "first", request: { prompt: "report" } };
+    const receipts = new MessageReceipts(receiptDirectory);
+    void receipts.send({
+      ...request,
+      send: async (beforeDispatch) => {
+        await beforeDispatch();
+        original.delivery.enqueue({
+          ...message,
+          receiptKey: receipts.keyFor("parent", "first"),
+        });
+        await never();
+      },
+    });
+    await vi.waitFor(() => expect(original.store.load()).toHaveLength(1));
+
+    const afterRestart = new MessageReceipts(receiptDirectory);
+    const restarted = boot({ completeReceipt: (key) => afterRestart.complete(key) });
+    await restarted.delivery.waitForDispatch("parent", signal);
+    await restarted.delivery.close();
+    const send = vi.fn(async () => {});
+    await afterRestart.send({ ...request, send });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  test("a refused admission leaves the request key free to send again", async () => {
+    const original = boot();
+    const receipts = new MessageReceipts(join(directory, "receipts"));
+    const request = { agentId: "parent", messageId: "first", request: { prompt: "report" } };
+    vi.spyOn(original.store, "save").mockImplementationOnce(() => {
+      throw new Error("disk full");
+    });
+    const send = async (beforeDispatch: () => Promise<void>, discard: () => Promise<void>) => {
+      await beforeDispatch();
+      try {
+        original.delivery.enqueue(message);
+      } catch (error) {
+        await discard();
+        throw error;
+      }
+    };
+    await expect(receipts.send({ ...request, send })).rejects.toThrow("disk full");
+    await receipts.send({ ...request, send });
+    expect(original.store.load()).toHaveLength(1);
+  });
+
+  test("a pending dedupe key is not admitted twice, before or after a restart", async () => {
+    const original = boot({ startPaused: true });
+    const notice = { ...message, dedupeKeys: ["finish:one"] };
+    original.delivery.enqueue(notice);
+    const restarted = boot({ startPaused: true });
+    const again = restarted.delivery.enqueue({ ...notice, messageId: "second" });
+    expect(again.messageId).toBe("first");
+    expect(restarted.store.load()).toHaveLength(1);
+    restarted.delivery.resumePending();
+    await again.dispatched;
+    expect(restarted.dispatch).toHaveBeenCalledOnce();
+  });
+
+  test("rejects each budget before changing the queue or the snapshot", () => {
+    const store = new PendingInboxStore(directory, vi.fn(), {
+      messageBytes: 600,
+      rowsPerRecipient: 2,
+      rows: 3,
+      snapshotBytes: 1100,
+    });
+    const delivery = createAgentMessageDelivery({
+      pendingInboxStore: store,
+      startPaused: true,
+      dispatch: async () => "steered",
+      onError: vi.fn(),
+    });
+    const add = (recipientId: string, messageId: string, prompt = "x") =>
+      delivery.enqueue({ recipientId, messageId, prompt });
+    expect(() => add("a", "huge", "x".repeat(600))).toThrow("too large to queue");
+    expect(() =>
+      delivery.enqueue({
+        recipientId: "a",
+        prompt: [{ type: "image", data: "x".repeat(600), mimeType: "image/png" }],
+      }),
+    ).toThrow("too large to queue");
+    expect(delivery.hasPending("a")).toBe(false);
+    add("a", "1");
+    add("a", "2");
+    expect(() => add("a", "3")).toThrow("already has 2 pending messages");
+    add("b", "4");
+    expect(() => add("c", "5")).toThrow("already holds 3 messages");
+    delivery.withdrawPending("a", () => true);
+    expect(store.load()).toHaveLength(3);
+    const small = new PendingInboxStore(join(directory, "small"), vi.fn(), { snapshotBytes: 500 });
+    const bounded = createAgentMessageDelivery({
+      pendingInboxStore: small,
+      startPaused: true,
+      dispatch: async () => "steered",
+      onError: vi.fn(),
+    });
+    bounded.enqueue({ recipientId: "a", prompt: "x".repeat(200) });
+    expect(() => bounded.enqueue({ recipientId: "b", prompt: "x".repeat(200) })).toThrow(
+      "would take",
+    );
+    expect(small.load()).toHaveLength(1);
+  });
 });

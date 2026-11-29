@@ -1981,6 +1981,7 @@ export async function createPaseoDaemon(
             await finishSubscriptions.start();
             await changeRequestWatches.start();
             await listeners.apply(config.listen);
+            await wsServer.restorePendingAgentMessages();
             wsServer.beginAcceptingConnections();
             const relaySecurityLogger = logger.child({ module: "relay-security" });
             relayRuntime = createRelayRuntime({

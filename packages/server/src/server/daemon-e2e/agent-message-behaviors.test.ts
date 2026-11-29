@@ -1,10 +1,14 @@
+import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { createPaseoApi } from "@getpaseo/client";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
+import pino from "pino";
 import { expect, test } from "vitest";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
+import { PendingInboxStore } from "../agent/agent-messages/pending-inbox-store.js";
 import { OpenCodeBridge } from "../agent/providers/opencode/bridge.js";
 import { OpenCodeV2AgentClient } from "../agent/providers/opencode/v2/agent.js";
 import { V2Harness } from "../agent/providers/opencode/test-utils/v2-harness.js";
@@ -72,7 +76,8 @@ async function createWorkingRecipient(options: { olderClient?: boolean } = {}) {
     const sender = await client.createAgent({ provider: "claude", cwd: root });
     await client.sendMessage(recipient.id, "Long work");
     await client.waitForAgentUpsert(recipient.id, (agent) => agent.status === "running");
-    return { client, runtime, recipient, sender, close };
+    const { paseoHome } = daemon;
+    return { client, runtime, recipient, sender, paseoHome, close };
   } catch (error) {
     await close();
     throw error;
@@ -111,6 +116,40 @@ test("an agent's steer joins the running turn at once", async () => {
     );
     await expect.poll(() => runtime.prompts.length).toBe(2);
     expect(runtime.prompts[1]).toContain("Use the other API");
+  } finally {
+    await close();
+  }
+});
+
+test("queued messages that steer the running turn are on disk as handed over before it receives them", async () => {
+  const { client, runtime, recipient, sender, paseoHome, close } = await createWorkingRecipient();
+  try {
+    const inbox = new PendingInboxStore(path.join(paseoHome, "agent-messages"), () => {});
+    // What a crash at each handoff would leave behind.
+    const atHandoff: string[][] = [];
+    runtime.prompt = async (input) => {
+      atHandoff.push(inbox.load().map((row) => row.status ?? "queued"));
+      runtime.prompts.push(input.text);
+    };
+    const fromAgent = { sourceAgentId: sender.id };
+
+    // A queued batch released by an agent's steer.
+    await client.sendAgentMessage(recipient.id, "Waiting report", fromAgent);
+    await client.sendAgentMessage(recipient.id, "Use the other API", {
+      ...fromAgent,
+      activeTurnBehavior: "steer",
+    });
+    await expect.poll(() => runtime.prompts.length).toBe(2);
+    await expect.poll(() => inbox.load()).toEqual([]);
+
+    // A queued message riding a person's steer.
+    await client.sendAgentMessage(recipient.id, "Second report", fromAgent);
+    await client.sendAgentMessage(recipient.id, "Also add tests", { activeTurnBehavior: "steer" });
+    await expect.poll(() => runtime.prompts.length).toBe(3);
+    await expect.poll(() => inbox.load()).toEqual([]);
+
+    expect(runtime.prompts[2]).toContain("Second report");
+    expect(atHandoff).toEqual([["dispatching", "dispatching"], ["dispatching"]]);
   } finally {
     await close();
   }
@@ -202,5 +241,63 @@ test("paseo.agents.ref().send with activeTurnBehavior queue works while running 
     expect(runtime.prompts[2]).toBe("Immediate while idle");
   } finally {
     await close();
+  }
+});
+
+test("a daemon boot replays restored messages to active agents and prunes archived and missing ones", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "inbox-boot-"));
+  const logs: Array<{ msg?: string; agentId?: string }> = [];
+  const boot = async () => {
+    const daemon = await createTestPaseoDaemon({
+      paseoHomeRoot: path.join(root, "daemon"),
+      staticDir: path.join(root, "static"),
+      cleanup: false,
+      logger: pino({ level: "warn" }, { write: (line: string) => logs.push(JSON.parse(line)) }),
+    });
+    const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+    await client.connect();
+    const close = async () => {
+      await client.close();
+      await daemon.close();
+    };
+    return { daemon, client, close };
+  };
+  let running = await boot();
+  try {
+    const live = await running.client.createAgent({ provider: "claude", cwd: root });
+    const retired = await running.client.createAgent({ provider: "claude", cwd: root });
+    await running.client.archiveAgent(retired.id);
+    const inbox = new PendingInboxStore(
+      path.join(running.daemon.paseoHome, "agent-messages"),
+      () => {},
+    );
+    await running.close();
+    const missing = randomUUID();
+    inbox.save(
+      [live.id, retired.id, missing].map((recipientId) => ({
+        recipientId,
+        messageId: `for-${recipientId}`,
+        prompt: `restored for ${recipientId}`,
+        activeTurnBehavior: "queue" as const,
+        held: false,
+        admittedAt: new Date().toISOString(),
+      })),
+    );
+
+    running = await boot();
+    await expect.poll(() => inbox.load(), { timeout: 10_000 }).toEqual([]);
+    await running.client.waitForFinish(live.id, 10_000);
+    const timeline = await running.client.fetchAgentTimeline(live.id, {
+      direction: "tail",
+      limit: 50,
+    });
+    expect(JSON.stringify(timeline.entries)).toContain(`restored for ${live.id}`);
+    const dropped = logs
+      .filter((entry) => entry.msg === "Dropping pending messages for unavailable agent")
+      .map((entry) => entry.agentId);
+    expect(dropped.sort()).toEqual([retired.id, missing].sort());
+  } finally {
+    await running.close();
+    await rm(root, { recursive: true, force: true });
   }
 });

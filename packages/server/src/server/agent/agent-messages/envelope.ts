@@ -8,26 +8,31 @@ import type {
 } from "../agent-sdk-types.js";
 
 const agentIdSchema = z.string().min(1);
-const sourceSchema = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("change-request-update"),
-    url: z.url({ protocol: /^https?$/ }),
-  }),
-  z.object({
-    kind: z.literal("agent-message"),
-    agentId: agentIdSchema,
-    serverId: z.string().min(1).optional(),
-    title: z.string().min(1).optional(),
-  }),
-  z.object({
-    kind: z.literal("agent-notification"),
-    agentId: agentIdSchema,
-    serverId: z.string().min(1).optional(),
-    title: z.string().min(1).optional(),
-    // "message" reports a child that ended its turn but has not finished its work.
-    event: z.enum(["message", "finished", "errored", "permission-required", "closed"]),
-  }),
+const changeRequestSourceSchema = z.object({
+  kind: z.literal("change-request-update"),
+  url: z.url({ protocol: /^https?$/ }),
+});
+const agentMessageSourceSchema = z.object({
+  kind: z.literal("agent-message"),
+  agentId: agentIdSchema,
+  serverId: z.string().min(1).optional(),
+  title: z.string().min(1).optional(),
+});
+const agentNotificationSourceSchema = z.object({
+  kind: z.literal("agent-notification"),
+  agentId: agentIdSchema,
+  serverId: z.string().min(1).optional(),
+  title: z.string().min(1).optional(),
+  // "message" reports a child that ended its turn but has not finished its work.
+  event: z.enum(["message", "finished", "errored", "permission-required", "closed"]),
+});
+/** Senders a delivery names. A schedule fire is marked by the schedule module alone. */
+export const promptSourceSchema = z.discriminatedUnion("kind", [
+  changeRequestSourceSchema,
+  agentMessageSourceSchema,
+  agentNotificationSourceSchema,
 ]);
+const sourceSchema = promptSourceSchema;
 export type AgentPromptSource = z.infer<typeof sourceSchema>;
 
 interface AgentMessage {

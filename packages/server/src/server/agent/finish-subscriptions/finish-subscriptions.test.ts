@@ -3,10 +3,12 @@ import { HostObservationError } from "../host-operations/index.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
 import { afterEach, describe, expect, test } from "vitest";
 import { formatAgentMessage, parseAgentMessage } from "../agent-messages/envelope.js";
 import type { WaitForFinishResult } from "@getpaseo/client/internal/daemon-client";
-import type { AgentMessageDelivery } from "../agent-messages/index.js";
+import { createAgentMessageDelivery, type AgentMessageDelivery } from "../agent-messages/index.js";
+import { PendingInboxStore } from "../agent-messages/pending-inbox-store.js";
 import { buildStoredAgentPayload } from "../agent-projections.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import {
@@ -62,6 +64,9 @@ class Observation implements FinishObservation {
   }
 }
 class Delivery implements AgentMessageDelivery {
+  findPending(): ReturnType<AgentMessageDelivery["findPending"]> {
+    return undefined;
+  }
   prompts: string[] = [];
   /** Prompts as the recipient's provider receives them, inside their envelope. */
   enqueued: string[] = [];
@@ -197,6 +202,55 @@ test("restart coalesces predecessor and queued candidate into one settled notifi
   restarted.delivery.acknowledgments[0]!.resolve("steered");
   await expect.poll(async () => (await restarted.store.list()).length).toBe(0);
   expect(restarted.delivery.prompts).toHaveLength(1);
+});
+
+test("a finished follow-up stays removed when another registration delays its commit", async () => {
+  const state = await scenario();
+  const slow = deferred<void>();
+  const put = state.store.put;
+  state.store.put = async (record) => {
+    if (record.childAgentId === "other") await slow.promise;
+    await put(record);
+  };
+  const removed = deferred<void>();
+  const remove = state.store.remove;
+  state.store.remove = async (id) => {
+    await remove(id);
+    removed.resolve();
+  };
+  const followUp = await state.service.register(
+    { ...intent, dispatchMessageId: "queued-prompt" },
+    true,
+  );
+  const other = state.service.register({ ...intent, childAgentId: "other" });
+  followUp.accept();
+  // The child finishes as soon as anything observes it.
+  const finished = (async () => {
+    await until(() => state.observation.waitsFor("child").length === 1);
+    state.observation.waitsFor("child")[0]!.result.resolve(outcome());
+    await until(() => state.delivery.prompts.length === 1);
+    state.delivery.acknowledgments[0]!.resolve("steered");
+  })();
+  // An observer that did not wait for the commit removes its record inside this window.
+  await Promise.race([removed.promise, pause(500)]);
+  slow.resolve();
+  await Promise.all([other, finished, removed.promise]);
+  await state.service.close();
+  expect((await state.store.list()).map((record) => record.childAgentId)).toEqual(["other"]);
+});
+
+test("a superseded registration that is accepted late is not written again", async () => {
+  const state = await scenario();
+  const queued = await state.service.register(
+    { ...intent, dispatchMessageId: "queued-prompt" },
+    true,
+  );
+  await state.service.register(intent);
+  queued.accept();
+  await state.service.close();
+  const records = await state.store.list();
+  expect(records).toHaveLength(1);
+  expect(records[0]).not.toHaveProperty("dispatchMessageId");
 });
 
 test("rejected queued follow-up preserves the predecessor and its buffered finish", async () => {
@@ -776,5 +830,103 @@ describe("a child that ends its turn while it is still working", () => {
     expect(state.delivery.prompts[1]).toContain("errored");
     state.delivery.acknowledgments[1]!.resolve("steered");
     await expect.poll(async () => (await state.store.list()).length).toBe(0);
+  });
+});
+
+describe("finish subscriptions with a durable inbox", () => {
+  const finished = { status: "idle", final: null, lastMessage: "done", error: null };
+
+  async function boot(home: string, paused = true) {
+    const dispatched: string[][] = [];
+    const delivery = createAgentMessageDelivery({
+      pendingInboxStore: new PendingInboxStore(home, () => {}),
+      startPaused: paused,
+      dispatch: async (request) => {
+        request.admit();
+        dispatched.push([...request.messageIds]);
+        return "turn_started";
+      },
+      onError: () => {},
+    });
+    const store = createJsonFinishSubscriptionStore(home);
+    const opened: string[] = [];
+    const service = createFinishSubscriptions({
+      store,
+      messages: () => delivery,
+      open: async (subscription) => {
+        opened.push(subscription.childAgentId);
+        let reported = false;
+        return {
+          next: () => {
+            if (reported) return new Promise<never>(() => {});
+            reported = true;
+            return Promise.resolve(finished as unknown as FinishObservationResult);
+          },
+          close: async () => {},
+        };
+      },
+      pendingWork: () => [],
+      callerIsActive: async () => true,
+      serverId: "origin",
+      logger: createTestLogger(),
+      retryDelayMs: 1,
+    });
+    return { delivery, store, service, opened, dispatched };
+  }
+
+  const inbox = (home: string) => new PendingInboxStore(home, () => {}).load();
+  const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 50));
+
+  test("a restart does not queue a finish notice that is already pending", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-inbox-"));
+    homes.push(home);
+    const original = await boot(home);
+    await original.service.start();
+    await original.service.register({ callerAgentId: "caller", childAgentId: "child" });
+    await expect.poll(() => inbox(home).length).toBe(1);
+    const [queued] = inbox(home);
+    await original.service.close();
+
+    const restarted = await boot(home);
+    await restarted.service.start();
+    await expect.poll(() => restarted.opened.length).toBe(1);
+    await settle();
+    expect(inbox(home).map((row) => row.messageId)).toEqual([queued!.messageId]);
+    restarted.delivery.resumePending();
+    await expect.poll(async () => (await restarted.store.list()).length).toBe(0);
+    expect(restarted.dispatched).toEqual([[queued!.messageId]]);
+    expect(inbox(home)).toEqual([]);
+    await restarted.service.close();
+    await restarted.delivery.close();
+  });
+
+  test("a watch on a queued prompt activates only when the prompt is dispatched", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-gate-"));
+    homes.push(home);
+    const original = await boot(home);
+    await original.service.start();
+    await original.service.register(
+      { callerAgentId: "caller", childAgentId: "child", dispatchMessageId: "prompt" },
+      true,
+    );
+    original.delivery.enqueue({ recipientId: "child", messageId: "prompt", prompt: "work" });
+    await original.service.close();
+
+    const restarted = await boot(home);
+    await restarted.service.start();
+    await settle();
+    expect(restarted.opened).toEqual([]);
+    expect(inbox(home).map((row) => row.messageId)).toEqual(["prompt"]);
+    expect(restarted.service.hasPendingForCaller("caller")).toBe(true);
+
+    restarted.delivery.resumePending();
+    await expect.poll(() => restarted.opened).toEqual(["child"]);
+    // The notice for the caller is queued and delivered, which ends the subscription.
+    await expect
+      .poll(async () => (await restarted.store.list()).length, { timeout: 10_000 })
+      .toBe(0);
+    expect(restarted.dispatched[0]).toEqual(["prompt"]);
+    await restarted.service.close();
+    await restarted.delivery.close();
   });
 });
