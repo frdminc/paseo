@@ -438,7 +438,8 @@ export async function sendPreparedPromptToAgent(
     throw error;
   }
 
-  if (params.idleOnly && params.agentManager.hasInFlightRun(params.agentId)) {
+  const isRunning = () => params.agentManager.hasInFlightRun(params.agentId);
+  if (params.idleOnly && isRunning() && !canEnterDeferredTurn(params)) {
     throw new AgentTurnBusyError(`Agent ${params.agentId} is running`);
   }
   if (params.sessionMode) {
@@ -446,6 +447,7 @@ export async function sendPreparedPromptToAgent(
   }
 
   await params.beforeDispatch?.();
+  if (params.idleOnly && isRunning()) return await steerDeferredTurn(params);
   if (!params.idleOnly && params.admit?.() === false) {
     throw new Error("Queued agent message was withdrawn");
   }
@@ -458,6 +460,35 @@ export async function sendPreparedPromptToAgent(
     clearPendingPermissions: params.clearPendingPermissions,
     runOptions: params.runOptions,
   });
+}
+
+/**
+ * A mode change waits for idle: a provider can refuse it while any prompt is active, and the queue
+ * treats that refusal as final.
+ */
+function canEnterDeferredTurn(
+  params: Omit<SendPromptToAgentParams, "source" | "messageId">,
+): boolean {
+  return !params.sessionMode && params.agentManager.canSteerDeferredTurn(params.agentId);
+}
+
+async function steerDeferredTurn(
+  params: Omit<SendPromptToAgentParams, "source" | "messageId">,
+): Promise<PromptDispatchResult> {
+  const { agentManager, agentId, prompt } = params;
+  if (canEnterDeferredTurn(params)) {
+    const result = await agentManager.steerAgentRun(
+      agentId,
+      prompt,
+      toSubmissionOptions(params.runOptions, params.uploadedImages),
+      { admit: params.admit },
+    );
+    if (result.status === "accepted") {
+      params.onDispatch?.("steered");
+      return { disposition: "steered" };
+    }
+  }
+  throw new AgentTurnBusyError(`Agent ${agentId} is running`);
 }
 
 export async function startCreatedAgentInitialPrompt(

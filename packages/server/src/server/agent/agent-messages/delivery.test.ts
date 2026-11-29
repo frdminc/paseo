@@ -389,6 +389,128 @@ test("a turn starting during dispatch preparation keeps receipts queued and join
   await delivery.close();
 });
 
+test("a deferred turn that resumes before admission leaves its message queued", async () => {
+  const clock = createClock();
+  let passive = true;
+  let attempts = 0;
+  const delivery = createAgentMessageDelivery({
+    schedule: clock.schedule,
+    isRunning: () => true,
+    canSteerDeferredTurn: () => passive,
+    dispatch: async (request) => {
+      expect(request.idleOnly).toBe(true);
+      expect(request.admit()).toBe(true);
+      if (++attempts === 1) {
+        passive = false;
+        throw new AgentTurnBusyError("model resumed before admission");
+      }
+      return "steered";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  const receipt = delivery.enqueue({ recipientId: "parent", prompt: "wake up" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  clock.advance(2000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(attempts).toBe(1);
+  expect(delivery.hasPending("parent")).toBe(true);
+
+  passive = true;
+  clock.advance(2000);
+  await expect(receipt.dispatched).resolves.toBe("steered");
+  expect(attempts).toBe(2);
+  await delivery.close();
+});
+
+test("a mode change waits behind a passive deferred turn without dispatch attempts", async () => {
+  const clock = createClock();
+  let running = true;
+  const sent: Array<{ ids: readonly string[]; sessionMode?: string }> = [];
+  const delivery = createAgentMessageDelivery({
+    schedule: clock.schedule,
+    isRunning: () => running,
+    canSteerDeferredTurn: () => running,
+    dispatch: async (request) => {
+      sent.push({ ids: request.messageIds, sessionMode: request.sessionMode });
+      return "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const receipt = delivery.enqueue({
+    recipientId: "parent",
+    messageId: "review",
+    prompt: "review",
+    sessionMode: "plan",
+  });
+  // A later message without a mode keeps its place behind the one that asks for a mode.
+  const later = delivery.enqueue({ recipientId: "parent", messageId: "later", prompt: "later" });
+  for (let poll = 0; poll < 3; poll++) {
+    await settle();
+    clock.advance(2000);
+  }
+  await settle();
+  expect(sent).toEqual([]);
+  expect(delivery.hasPending("parent")).toBe(true);
+
+  running = false;
+  clock.advance(2000);
+  await Promise.all([receipt.dispatched, later.dispatched]);
+  expect(sent).toEqual([{ ids: ["review", "later"], sessionMode: "plan" }]);
+  await delivery.close();
+});
+
+test("Stop during a passive wait keeps a preparing message from either turn", async () => {
+  const clock = createClock();
+  let running = true;
+  let stop = (_recipientId: string) => {};
+  const preparing = Promise.withResolvers<void>();
+  const admitted: boolean[] = [];
+  const delivery = createAgentMessageDelivery({
+    schedule: clock.schedule,
+    isRunning: () => running,
+    canSteerDeferredTurn: () => running,
+    onStop: (listener) => {
+      stop = listener;
+      return () => {};
+    },
+    dispatch: async (request) => {
+      await preparing.promise;
+      admitted.push(request.admit());
+      if (!admitted.at(-1)) throw new Error("Queued agent message was withdrawn");
+      return "steered";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  let outcome = "pending";
+  void delivery.enqueue({ recipientId: "parent", prompt: "wake up" }).dispatched.then(
+    (disposition) => (outcome = disposition),
+    () => (outcome = "rejected"),
+  );
+  await settle();
+  clock.advance(2000);
+  await settle();
+
+  // The Stop lands while the dispatch is in flight, then the stopped turn settles.
+  stop("parent");
+  running = false;
+  preparing.resolve();
+  await settle();
+  clock.advance(60_000);
+  await settle();
+  expect(admitted).toEqual([false]);
+  expect(outcome).toBe("pending");
+  expect(delivery.hasPending("parent")).toBe(false);
+  await delivery.close();
+});
+
 test("an interrupt takes the messages queued before it along in one replacing dispatch", async () => {
   const clock = createClock();
   const sent: Array<{ ids: readonly string[]; behavior: string; idleOnly: boolean }> = [];
