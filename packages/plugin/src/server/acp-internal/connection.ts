@@ -131,6 +131,10 @@ export async function createAcpProviderConnection(
   if (options.acpOptions?.deferTurnOnRunningTools) {
     supportedCapabilities.push("prompt.steer", "prompt.steer_if_deferred");
   }
+  // A call left running after its turn ends with the process, so the session can veto cleanup.
+  if (options.acpOptions?.deferTurnOnRunningTools?.remainsPendingAfterTurn) {
+    supportedCapabilities.push("session.can_stop_runtime");
+  }
   const capabilities = negotiateProviderCapabilities(request.capabilities, supportedCapabilities);
   const listeners = new Set<(event: ProviderEvent) => void>();
   const sessions = new Map<string, AcpBoundarySession>();
@@ -341,6 +345,16 @@ async function dispatch(
         input.response,
       );
       return;
+    case "session.can_stop_runtime": {
+      const session = requireSession(state, input.sessionId);
+      state.emit({
+        type: "session.can_stop_runtime",
+        requestId: input.requestId,
+        sessionId: input.sessionId,
+        canStop: await session.runtime.canStopRuntime(),
+      });
+      return;
+    }
     case "session.configure": {
       const session = requireSession(state, input.sessionId);
       await mutateSession(session, () => session.runtime.configure(input.changes));
@@ -1284,6 +1298,17 @@ class AcpRuntime {
     if (this.activePrompt?.deferred) this.scheduleDeferredSettle();
   }
 
+  /** Whether closing the process now loses no prompt and no call the agent has yet to end. */
+  async canStopRuntime(): Promise<boolean> {
+    await this.drainNotifications();
+    if (this.activePrompt) return false;
+    for (const id of this.liveOpenTools.keys()) {
+      const snapshot = this.toolCalls.get(id)?.presentation;
+      if (snapshot && this.toolRemainsPendingAfterTurn(snapshot)) return false;
+    }
+    return true;
+  }
+
   async configure(
     changes: Extract<ProviderInput, { type: "session.configure" }>["changes"],
   ): Promise<void> {
@@ -1923,7 +1948,7 @@ class AcpRuntime {
   }
 
   private terminalizeTransientItems(
-    turnId: string,
+    turnId: string | null,
     state: "completed" | "failed" | "canceled",
     options?: { preserveQualifyingOpenTools?: boolean; suppressTrailingToolEcho?: boolean },
   ): void {
@@ -2129,6 +2154,12 @@ class AcpRuntime {
         failureMessage ? { type: "fail", error: { message: failureMessage } } : { type: "cancel" },
       );
     }
+    // With no prompt active, no turn terminal is left to close what is still running.
+    if (!this.activePrompt) {
+      this.terminalizeTransientItems(null, failureMessage ? "failed" : "canceled", {
+        suppressTrailingToolEcho: !failureMessage,
+      });
+    }
     this.commandWaiter?.();
     this.commandWaiter = null;
   }
@@ -2321,7 +2352,7 @@ class AcpRuntime {
     return defer?.remainsPendingAfterTurn?.(snapshot) ?? false;
   }
 
-  private isPendingFromEarlierTurn(snapshot: AcpToolCallSnapshot, turnId: string): boolean {
+  private isPendingFromEarlierTurn(snapshot: AcpToolCallSnapshot, turnId: string | null): boolean {
     return (
       this.liveOpenTools.has(snapshot.id) &&
       this.liveOpenTools.get(snapshot.id) !== turnId &&
