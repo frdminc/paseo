@@ -844,6 +844,8 @@ export class VoiceAssistantWebSocketServer {
           { replayState: false },
         ),
       onStop: (notify) => agentManager.onStop(notify),
+      completeReceipt: (key) => this.messageReceipts.complete(key),
+      discardReceipt: (key) => this.messageReceipts.discard(key),
       dispatch: async (batch) => {
         const dispatch = await sendPreparedPromptToAgent({
           agentManager,
