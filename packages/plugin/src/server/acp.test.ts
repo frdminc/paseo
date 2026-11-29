@@ -5752,6 +5752,7 @@ describe("deferTurnOnRunningTools", () => {
       label: "Deferred Post End Turn Race",
       connector,
       acpOptions: {
+        elicitationForms: true,
         deferTurnOnRunningTools: {
           settleDelayMs: 1_000,
           quietLimitMs: 1_500,

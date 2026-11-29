@@ -387,13 +387,14 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         current = { ...current, decided: true, notice };
       }
       const { notice } = current;
+      const done = notice ? endsSubscription(notice.reason) : false;
       if (notice && !current.sent) {
         await deliver(watch.records, record, { notice, done }, permissions, signal);
         signal.throwIfAborted();
         current.sent = true;
       }
       // A removal failure retries only the commit, never the already accepted callback.
-      if (notice && endsSubscription(notice.reason)) return end(true);
+      if (done) return end(true);
       current = undefined;
       retries = 0;
       warned = false;
