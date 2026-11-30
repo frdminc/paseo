@@ -651,6 +651,8 @@ Paseo 根据每个调用的 ACP `kind` 生成标准工具卡片：`execute` 显�
 
 `toolCall` 会在调用的每次更新时运行，参数是到目前为止合并后的调用。按照 ACP 的定义，发送了 `content` 的更新会替换之前的内容。如果 Agent 只在较早的更新中发送某个值，请从 `context.previous` 读取，它是 Paseo 上一次展示的调用。[Hermes 终端转换器](https://github.com/getpaseo/paseo/blob/main/plugins/hermes-provider/server/terminal-command.ts)就是这样保留 Hermes 第一次更新中的命令。
 
+如果 Agent 会把提示词文本中发送方并无此意图的内容当作语法解释，请使用 `prompt`。它会改写每个 `session/prompt` 请求的内容块，并通过 `context.commands` 接收会话到目前为止公布的命令。时间线保留原始文本，但重放历史的 Agent 返回的是改写后的文本，因此改写结果应保持可读。[Antigravity 提示词清理器](https://github.com/getpaseo/paseo/blob/main/plugins/antigravity-provider/server/sanitize-prompt.ts)会用行内代码包裹投递的 Agent 消息中提到的命令。
+
 如果 Agent 只为当前选中的模型列出 `thought_level` 选项，请设置 `acpOptions.perModelThinkingOptions`。目录发现会依次选中每个模型，并为它记录 Agent 列出的思考选项。没有 `thought_level` 选项的模型不会显示思考选择器。
 
 ## 测试与发布 {#test-and-publish}

@@ -180,6 +180,10 @@ jobs:
           npm run test --workspace=@getpaseo/plugin -- src/server/acp.test.ts \
             --maxWorkers=1 --reporter=default --reporter=junit \
             --outputFile.junit=${{ github.workspace }}/evidence/plugin-acp-junit.xml
+          npm exec -- vitest run \
+            plugins/antigravity-provider/server/sanitize-prompt.test.ts \
+            plugins/antigravity-provider/server/provider.test.ts \
+            --maxWorkers=1
           npm run test --workspace=@getpaseo/protocol -- src/messages.wire-compat.test.ts src/deep-link.test.ts
           npm run test:unit --workspace=@getpaseo/server -- \
             src/server/agent-history-search.test.ts \
