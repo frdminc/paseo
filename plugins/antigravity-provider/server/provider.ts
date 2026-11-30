@@ -7,6 +7,7 @@ import type {
   ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
+import { neutralizeEnvelopedCommands } from "./sanitize-prompt.js";
 import { mapToolCall } from "./tool-calls.js";
 
 const legacySession = z.object({
@@ -35,6 +36,14 @@ const antigravity: AcpTransformer = {
     return { ...command, kind: builtInCommands.has(command.name) ? "command" : "skill" };
   },
   toolCall: mapToolCall,
+  prompt(blocks, { commands }) {
+    const names = [...builtInCommands, ...commands.map((command) => command.name)];
+    return blocks.map((block) =>
+      block.type === "text"
+        ? { ...block, text: neutralizeEnvelopedCommands(block.text, names) }
+        : block,
+    );
+  },
   sessionOpen({ persistence, systemPrompt, agentMetadata }) {
     // COMPAT(antigravityStreamJson): added in v0.16.2, remove after 2027-11-19.
     const saved = legacySession.safeParse(persistence);
