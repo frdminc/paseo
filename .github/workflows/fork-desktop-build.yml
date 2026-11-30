@@ -2,7 +2,7 @@ name: Fork Desktop Build
 
 on:
   push:
-    branches: ["local/main-desktop-v0181-fork6-20261129"]
+    branches: ["local/main-desktop-v0181-fork7-20261130"]
 
 permissions:
   contents: read
@@ -30,7 +30,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = push
-          test "$GITHUB_REF" = refs/heads/local/main-desktop-v0181-fork6-20261129
+          test "$GITHUB_REF" = refs/heads/local/main-desktop-v0181-fork7-20261130
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(uname -s)" = Darwin
           test "$(uname -m)" = arm64
@@ -73,7 +73,7 @@ jobs:
               "sha": command("git", "rev-parse", "HEAD"),
               "tree": command("git", "rev-parse", "HEAD^{tree}"),
               "base": "57bdc689cc2db3b310e3588cf535137114a317d4",
-              "forkBuild": 6,
+              "forkBuild": 7,
               "workflowSha256": digest(".github/workflows/fork-desktop-build.yml"),
               "packageLockSha256": digest("package-lock.json"),
               "sourceVersion": json.loads(pathlib.Path("package.json").read_text())["version"],
@@ -185,6 +185,7 @@ jobs:
             src/server/agent-history-search.test.ts \
             src/server/agent/providers/codex-app-server-agent.test.ts \
             src/server/agent/providers/pi/agent.test.ts \
+            src/server/agent/providers/pi/history-mapper.test.ts \
             src/server/agent/agent-messages/delivery.test.ts \
             src/server/agent/agent-messages/pending-inbox-store.test.ts \
             src/server/agent/plugin-provider.test.ts \

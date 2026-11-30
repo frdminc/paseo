@@ -6,9 +6,9 @@ describe("fork build marker", () => {
     expect(formatForkBuild({ name: "djbclark", build: 2 })).toBe("djbclark fork 2");
   });
 
-  it("is build 6", () => {
-    expect(FORK_BUILD.build).toBe(6);
-    expect(formatForkBuild(FORK_BUILD)).toBe("djbclark fork 6");
+  it("is build 7", () => {
+    expect(FORK_BUILD.build).toBe(7);
+    expect(formatForkBuild(FORK_BUILD)).toBe("djbclark fork 7");
   });
 
   it("follows the version text on the About line", () => {
