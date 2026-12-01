@@ -1,3 +1,4 @@
+import { applySharedOrder } from "@getpaseo/protocol/ordering";
 import type { PluginSidebarGroup } from "@/plugins/sidebar-groups";
 import type { PluginSidebarSection } from "@/plugins/types";
 
@@ -79,12 +80,18 @@ export function pluginSidebarNavKey(
   return `plugin:${group.pluginId}:${group.contributionId}`;
 }
 
+const PLUGIN_SIDEBAR_KEY_PATTERN = /^plugin:[^:]+:.+$/;
+
 function isBuiltinSidebarItemId<Section extends SidebarSection>(
   section: Section,
   key: string,
 ): key is BuiltinSidebarItemId<Section> {
   const ids: readonly string[] = BUILTIN_SIDEBAR_ITEM_IDS[section];
   return ids.includes(key);
+}
+
+export function isSidebarNavSectionKey(section: SidebarSection, key: string): boolean {
+  return isBuiltinSidebarItemId(section, key) || PLUGIN_SIDEBAR_KEY_PATTERN.test(key);
 }
 
 export function resolveSidebarNavItems<Section extends SidebarSection>(input: {
@@ -191,4 +198,54 @@ export function moveSidebarNavItem(input: {
   const [moved] = items.splice(from, 1);
   items.splice(to, 0, moved);
   return toPreferences(items, input.previous);
+}
+
+export function sidebarNavPreferencesEqual(
+  left: readonly SidebarNavPreference[],
+  right: readonly SidebarNavPreference[],
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every(
+      (pref, index) => pref.key === right[index]?.key && pref.visible === right[index]?.visible,
+    )
+  );
+}
+
+/**
+ * Reorder a sidebar section from a host-synced key list while preserving each item's
+ * per-device visibility and retaining both local-only and not-yet-loaded plugin items.
+ */
+export function applySharedSidebarNavOrder(input: {
+  section: SidebarSection;
+  pluginGroups: readonly PluginSidebarGroup[];
+  previous: readonly SidebarNavPreference[];
+  order: readonly string[];
+}): SidebarNavPreference[] {
+  const validSharedOrder = [...new Set(input.order)].filter((key) =>
+    isSidebarNavSectionKey(input.section, key),
+  );
+  if (validSharedOrder.length === 0) return [...input.previous];
+
+  const currentItems = resolveSidebarNavItems({
+    section: input.section,
+    pluginGroups: input.pluginGroups,
+    preferences: input.previous,
+  });
+  const baseline = toPreferences(currentItems, input.previous);
+  const visibilityByKey = new Map(baseline.map((pref) => [pref.key, pref.visible]));
+  const completeKeys = baseline.map((pref) => pref.key);
+  const presentKeys = new Set(completeKeys);
+  for (const key of validSharedOrder) {
+    if (!presentKeys.has(key)) {
+      presentKeys.add(key);
+      completeKeys.push(key);
+    }
+  }
+
+  const orderedKeys = applySharedOrder(completeKeys, validSharedOrder);
+  return orderedKeys.map((key) => ({
+    key,
+    visible: visibilityByKey.get(key) ?? true,
+  }));
 }

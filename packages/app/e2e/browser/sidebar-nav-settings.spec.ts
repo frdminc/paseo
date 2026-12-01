@@ -1,7 +1,15 @@
 import { expect, test } from "../support/fixtures";
-import type { Page } from "@playwright/test";
+import type { BrowserContext, Page } from "@playwright/test";
 import { openAddProjectFlow, addProjectFlow } from "../support/helpers/add-project-flow";
 import { installUsageReportsFixture } from "../support/helpers/usage-reports";
+import { expectAppRoute } from "../support/helpers/route-assertions";
+import {
+  closeCompactSettings,
+  goBackInSettings,
+  openSettingsSection,
+} from "../support/helpers/settings";
+import { openIndependentCompactClient } from "../support/helpers/shared-order";
+import { buildSettingsRoute } from "@/utils/host-routes";
 import {
   claudeAndCodexReports,
   expectPinnedUsage,
@@ -266,4 +274,85 @@ test.describe("Sidebar footer rows in Appearance settings", () => {
       await expectFooterSettingsKeys(page, [syncKey, "usage", brokenKey]);
     });
   });
+});
+
+test("syncs sidebar item order across clients while preserving per-device visibility and sync toggles", async ({
+  browser,
+  page,
+}) => {
+  test.setTimeout(120_000);
+  await gotoAppShell(page);
+  await expectSidebarOrder(page, ["new-workspace", "history", "search", "schedules"]);
+
+  const secondClient = await openIndependentCompactClient({ browser, page });
+  const compact: Page = secondClient.page;
+  const contextToClose: BrowserContext = secondClient.context;
+  try {
+    await openCompactSidebar(compact);
+    await expectCompactSidebarOpen(compact);
+    await expectSidebarOrder(compact, ["new-workspace", "history", "search", "schedules"]);
+
+    // Hide History only on client 2 via compact Settings so visibility stays per-device.
+    await compact.locator('[data-testid="sidebar-settings"]:visible').first().click();
+    await expectAppRoute(compact, buildSettingsRoute());
+    await openSettingsSection(compact, "sidebar");
+    await expect(compact.getByTestId("sidebar-nav-section-header")).toBeVisible({
+      timeout: 30_000,
+    });
+    await setSidebarNavItemVisible(compact, "history", false);
+    await goBackInSettings(compact);
+    await closeCompactSettings(compact);
+    await openCompactSidebar(compact);
+    await expectCompactSidebarOpen(compact);
+    await expectSidebarItemHidden(compact, "history");
+    await expectSidebarOrder(compact, ["new-workspace", "search", "schedules"]);
+
+    // Reorder Schedules above History on client 1 -> client 2 gets Schedules above Search, keeping History hidden.
+    await openSidebarNavSettings(page);
+    await moveSidebarNavItemUp(page, "schedules");
+    await moveSidebarNavItemUp(page, "schedules");
+    await leaveSettings(page);
+    await expectSidebarOrder(page, ["new-workspace", "schedules", "history", "search"]);
+    await expectSidebarItemHidden(compact, "history");
+    await expectSidebarOrder(compact, ["new-workspace", "schedules", "search"]);
+
+    // Turn off Sidebar navigation sync on client 1 -> subsequent move stays local to client 1.
+    await openSidebarNavSettings(page);
+    const navSyncToggle = page.getByTestId("sidebar-order-sync-navigation-toggle");
+    const workspacesSyncToggle = page.getByTestId("sidebar-order-sync-workspaces-toggle");
+    await expect(navSyncToggle).toHaveAttribute("aria-checked", "true");
+    await expect(workspacesSyncToggle).toHaveAttribute("aria-checked", "true");
+
+    await navSyncToggle.click();
+    await expect(navSyncToggle).toHaveAttribute("aria-checked", "false");
+    await moveSidebarNavItemUp(page, "search");
+    await moveSidebarNavItemUp(page, "search");
+    await leaveSettings(page);
+    await expectSidebarOrder(page, ["new-workspace", "search", "schedules", "history"]);
+    // Client 2 stays in the previously synced order.
+    await expectSidebarOrder(compact, ["new-workspace", "schedules", "search"]);
+
+    // Turn off Workspaces and tabs sync on client 1 and verify persistence + Settings search.
+    await openSidebarNavSettings(page);
+    await workspacesSyncToggle.click();
+    await expect(workspacesSyncToggle).toHaveAttribute("aria-checked", "false");
+    await page.reload();
+    await expect(page.getByTestId("sidebar-order-sync-workspaces-toggle")).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    await expect(page.getByTestId("sidebar-order-sync-navigation-toggle")).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+
+    const search = page.getByTestId("settings-search");
+    await expect(search).toBeVisible();
+    await search.fill("Order sync");
+    await expect(
+      page.getByTestId("settings-search-results").getByText("Sidebar navigation", { exact: true }),
+    ).toBeVisible();
+  } finally {
+    await contextToClose.close();
+  }
 });

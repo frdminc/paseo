@@ -109,7 +109,16 @@ export const SETTINGS_CONTENT_TRANSLATION_KEYS = {
     "settings.notifications.plugins.title",
     "settings.notifications.title",
   ],
-  SidebarNavSection: ["settings.appearance.sidebar.moveDown", "settings.appearance.sidebar.moveUp"],
+  SidebarNavSection: [
+    "settings.appearance.sidebar.moveDown",
+    "settings.appearance.sidebar.moveUp",
+    "settings.appearance.sidebar.sync.description",
+    "settings.appearance.sidebar.sync.navigationHint",
+    "settings.appearance.sidebar.sync.navigationTitle",
+    "settings.appearance.sidebar.sync.title",
+    "settings.appearance.sidebar.sync.workspacesHint",
+    "settings.appearance.sidebar.sync.workspacesTitle",
+  ],
   TerminalSection: [
     "settings.general.terminalScrollback.accessibilityLabel",
     "settings.general.terminalScrollback.description",

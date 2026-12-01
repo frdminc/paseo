@@ -83,6 +83,7 @@ const DeviceSchema = z.object({
 const PrincipalSchema = z.object({
   principalId: z.string(),
   records: z.array(OrderRecordSchema),
+  sidebarRecords: z.array(OrderRecordSchema).optional(),
   evictedEpochFloor: z.number().int().nonnegative().optional(),
 });
 const StateSchema = z.object({
@@ -180,7 +181,7 @@ export class OrderingService {
     try {
       const value: unknown = JSON.parse(raw);
       // COMPAT(sharedOrderingStorage): added in v0.11.x, remove after 2027-04-17 once persisted arrays have upgraded.
-      this.state = Array.isArray(value)
+      const parsed = Array.isArray(value)
         ? {
             principals: [
               { principalId: "owner", records: z.array(OrderRecordSchema).parse(value) },
@@ -188,6 +189,14 @@ export class OrderingService {
             devices: [],
           }
         : StateSchema.parse(value);
+      for (const principal of parsed.principals) {
+        const sidebar = principal.records.filter((r) => r.scope.kind === "sidebar");
+        if (sidebar.length > 0) {
+          principal.records = principal.records.filter((r) => r.scope.kind !== "sidebar");
+          principal.sidebarRecords = [...(principal.sidebarRecords ?? []), ...sidebar];
+        }
+      }
+      this.state = parsed;
     } catch (error) {
       const backupPath = `${this.input.filePath}.corrupt-${Date.now()}`;
       try {
@@ -320,7 +329,10 @@ export class OrderingService {
           order,
         });
         const next = structuredClone(this.state);
-        const records = this.ensureRecords(next, input.principalId);
+        const records =
+          input.scope.kind === "sidebar"
+            ? this.ensureSidebarRecords(next, input.principalId)
+            : this.ensureRecords(next, input.principalId);
         const index = records.findIndex(
           (r) => orderScopeKey(r.scope) === orderScopeKey(input.scope),
         );
@@ -520,6 +532,7 @@ export class OrderingService {
       for (const principal of next.principals) {
         principal.records = principal.records.flatMap((record) => {
           const scope = record.scope;
+          if (scope.kind === "sidebar") return [record];
           if (scope.kind === "tabs")
             return snapshot.workspaceIds.has(scope.workspaceId) ? [record] : [];
           if (scope.kind === "workspaces" && !snapshot.projectIds.has(scope.projectId)) return [];
@@ -548,8 +561,15 @@ export class OrderingService {
       }
     });
   }
+  private recordsInState(state: State, principalId: string): OrderRecord[] {
+    const principal = state.principals.find((p) => p.principalId === principalId);
+    if (!principal) return [];
+    return principal.sidebarRecords?.length
+      ? [...principal.records, ...principal.sidebarRecords]
+      : principal.records;
+  }
   private records(principalId: string): OrderRecord[] {
-    return this.state.principals.find((p) => p.principalId === principalId)?.records ?? [];
+    return this.recordsInState(this.state, principalId);
   }
   private ensurePrincipal(state: State, principalId: string): State["principals"][number] {
     let principal = state.principals.find((p) => p.principalId === principalId);
@@ -561,6 +581,11 @@ export class OrderingService {
   }
   private ensureRecords(state: State, principalId: string): OrderRecord[] {
     return this.ensurePrincipal(state, principalId).records;
+  }
+  private ensureSidebarRecords(state: State, principalId: string): OrderRecord[] {
+    const principal = this.ensurePrincipal(state, principalId);
+    principal.sidebarRecords ??= [];
+    return principal.sidebarRecords;
   }
   private deviceKey(device: OrderDevice): string {
     return JSON.stringify([device.principalId, device.clientId]);
@@ -706,8 +731,7 @@ export class OrderingService {
     const previous = this.state;
     this.state = next;
     for (const subscription of this.listeners) {
-      const before =
-        previous.principals.find((p) => p.principalId === subscription.principalId)?.records ?? [];
+      const before = this.recordsInState(previous, subscription.principalId);
       const after = this.records(subscription.principalId);
       for (const record of after) {
         const old = before.find((r) => orderScopeKey(r.scope) === orderScopeKey(record.scope));

@@ -41,9 +41,12 @@ export async function openIndependentCompactClient({
       origins: storage.origins.map((origin) => ({
         origin: origin.origin,
         localStorage: origin.localStorage.filter((entry) =>
-          ["@paseo:e2e", "@paseo:daemon-registry", "@paseo:create-agent-preferences"].includes(
-            entry.name,
-          ),
+          [
+            "@paseo:e2e",
+            "@paseo:daemon-registry",
+            "@paseo:create-agent-preferences",
+            "@paseo:onboarding",
+          ].includes(entry.name),
         ),
       })),
     },

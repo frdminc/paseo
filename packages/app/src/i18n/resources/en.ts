@@ -5,6 +5,7 @@ export const en = {
     permissionLost: "This host is now read-only. Pending order changes were cancelled.",
     removed: "Unavailable items were removed from the pending order.",
     unsupported: "Update this host to sync workspace and tab order across devices.",
+    unsupportedSidebar: "Update this host to sync sidebar navigation order across devices.",
     failed: "Order is still pending. Reconnect or move an item to retry.",
     conflict:
       "Order is still pending after conflicting changes. Reconnect or move an item to retry.",
@@ -2984,6 +2985,17 @@ export const en = {
           title: "Footer",
           description:
             "Choose which rows appear at the bottom of the sidebar and in what order. Add project and the icon row always show",
+        },
+        sync: {
+          title: "Order sync",
+          description:
+            "Choose which manual ordering changes sync across devices connected to the same host",
+          workspacesTitle: "Workspaces and tabs",
+          workspacesHint:
+            "Sync pinned workspaces, manual workspace order, and workspace tab order across devices",
+          navigationTitle: "Sidebar navigation",
+          navigationHint:
+            "Sync Header and Footer item order across devices while keeping visibility per device",
         },
         moveUp: "Move up",
         moveDown: "Move down",

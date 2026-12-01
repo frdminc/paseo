@@ -1,10 +1,13 @@
 import { z } from "zod";
 
 const IdSchema = z.string().min(1).max(4096);
+export const SidebarOrderSectionSchema = z.enum(["header", "footer"]);
+export type SidebarOrderSection = z.infer<typeof SidebarOrderSectionSchema>;
 export const OrderScopeSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("workspaces"), projectId: IdSchema }),
   z.object({ kind: z.literal("tabs"), workspaceId: IdSchema }),
   z.object({ kind: z.literal("pinned") }),
+  z.object({ kind: z.literal("sidebar"), section: SidebarOrderSectionSchema }),
 ]);
 export const OrderRecordSchema = z.object({
   scope: OrderScopeSchema,
@@ -22,6 +25,8 @@ export function orderScopeKey(scope: OrderScope): string {
       return JSON.stringify([scope.kind, scope.workspaceId]);
     case "pinned":
       return JSON.stringify([scope.kind]);
+    case "sidebar":
+      return JSON.stringify([scope.kind, scope.section]);
   }
 }
 

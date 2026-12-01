@@ -4116,6 +4116,8 @@ export const ServerInfoStatusPayloadSchema = z
         sharedOrdering: z.boolean().optional(),
         // COMPAT(sharedOrderingTargets): added in v0.11.x, remove optional parsing after 2027-04-17.
         sharedOrderingTargets: z.boolean().optional(),
+        // COMPAT(sharedOrderingSidebar): added after v0.18.2, remove optional parsing after 2027-06-01.
+        sharedOrderingSidebar: z.boolean().optional(),
         terminalCollection: z.boolean().optional(),
         // COMPAT(workspaceBaseBranch): added after v0.11.2, remove gate after 2027-10-14.
         workspaceBaseBranch: z.boolean().optional(),
@@ -8718,6 +8720,7 @@ export const WSHelloMessageSchema = z.object({
       [CLIENT_CAPS.timelineReplacementInvalidation]: z.boolean().optional(),
       [CLIENT_CAPS.timelineNotifications]: z.boolean().optional(),
       [CLIENT_CAPS.backgroundAgents]: z.boolean().optional(),
+      [CLIENT_CAPS.sharedOrderingSidebar]: z.boolean().optional(),
       [CLIENT_CAPS.browserHost]: BrowserAutomationHostCapabilitySchema.optional(),
     })
     .passthrough()

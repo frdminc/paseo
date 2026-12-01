@@ -13,6 +13,9 @@ export default defineConfig({
   },
   fullyParallel: false,
   workers: Number(process.env.E2E_WORKERS ?? (process.env.CI ? "2" : "1")),
+  // Workspace packages are already compiled. Keep Playwright from concurrently
+  // transpiling them into an unlocked shared cache (#9733).
+  build: { external: ["**/packages/*/dist/**"] },
   retries: process.env.CI ? 1 : 0,
   reporter: [["list"]],
   use: {
