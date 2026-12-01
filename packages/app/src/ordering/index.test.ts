@@ -1,5 +1,5 @@
 import type { ServerInfoStatusPayload, SessionOutboundMessage } from "@getpaseo/protocol/messages";
-import type { OrderRecord } from "@getpaseo/protocol/ordering";
+import { applySharedOrder, type OrderRecord } from "@getpaseo/protocol/ordering";
 import {
   collectAllPanes,
   collectAllTabs,
@@ -960,3 +960,276 @@ test.each(["working_diff", "pull_request"] as const)(
     expect(currentIds()).toEqual(duplicateDragged);
   },
 );
+
+test("dragging an item past an unpersisted open tab on a saved order retains the anchor on both clients", async () => {
+  const client = new FakeClient();
+  client.records = [
+    {
+      scope: { kind: "tabs", workspaceId: "a" },
+      revision: 1,
+      order: ["agent_a", "agent_b", "agent_c"],
+    },
+  ];
+  useSessionStore.getState().initializeSession(host, null);
+  populate();
+  useSessionStore.getState().setHasHydratedWorkspaces(host, true);
+  const workspaceKey = `${host}:a`;
+  const store = useWorkspaceLayoutStore.getState();
+  const ids = ["a", "b", "c", "d"].map(
+    (agentId) =>
+      store.openTab({ workspaceKey, target: { kind: "agent", agentId }, intent: "new" })!,
+  );
+  await sharedOrdering.connect({ serverId: host, client, supported: true, directoryReady: true });
+  const paneId = collectAllPanes(
+    useWorkspaceLayoutStore.getState().layoutByWorkspace[workspaceKey]!.root,
+  )[0]!.id;
+  store.reorderTabsInPane({
+    workspaceKey,
+    paneId,
+    tabIds: [ids[0]!, ids[1]!, ids[3]!, ids[2]!],
+    movedTabId: ids[2]!,
+  });
+  await expect
+    .poll(() => client.calls)
+    .toEqual([
+      {
+        scope: { kind: "tabs", workspaceId: "a" },
+        expectedRevision: 1,
+        order: ["agent_a", "agent_b", "agent_d", "agent_c"],
+      },
+    ]);
+  expect(
+    applySharedOrder(["agent_a", "agent_b", "agent_c", "agent_d"], client.calls[0]!.order),
+  ).toEqual(["agent_a", "agent_b", "agent_d", "agent_c"]);
+});
+
+test("dragging after a mid-bar unpersisted tab or between two unpersisted tabs converges on the second client", async () => {
+  const client = new FakeClient();
+  client.records = [
+    {
+      scope: { kind: "tabs", workspaceId: "a" },
+      revision: 1,
+      order: ["agent_a", "agent_b", "agent_c"],
+    },
+  ];
+  useSessionStore.getState().initializeSession(host, null);
+  populate();
+  useSessionStore.getState().setHasHydratedWorkspaces(host, true);
+  const workspaceKey = `${host}:a`;
+  const store = useWorkspaceLayoutStore.getState();
+  const idA = store.openTab({
+    workspaceKey,
+    target: { kind: "agent", agentId: "a" },
+    intent: "new",
+  })!;
+  const idD = store.openTab({
+    workspaceKey,
+    target: { kind: "agent", agentId: "d" },
+    intent: "new",
+  })!;
+  const idB = store.openTab({
+    workspaceKey,
+    target: { kind: "agent", agentId: "b" },
+    intent: "new",
+  })!;
+  const idC = store.openTab({
+    workspaceKey,
+    target: { kind: "agent", agentId: "c" },
+    intent: "new",
+  })!;
+  await sharedOrdering.connect({ serverId: host, client, supported: true, directoryReady: true });
+  const paneId = collectAllPanes(
+    useWorkspaceLayoutStore.getState().layoutByWorkspace[workspaceKey]!.root,
+  )[0]!.id;
+  store.reorderTabsInPane({
+    workspaceKey,
+    paneId,
+    tabIds: [idD, idA, idB, idC],
+    movedTabId: idA,
+  });
+  await expect
+    .poll(() => client.calls)
+    .toEqual([
+      {
+        scope: { kind: "tabs", workspaceId: "a" },
+        expectedRevision: 1,
+        order: ["agent_d", "agent_a", "agent_b", "agent_c"],
+      },
+    ]);
+  expect(
+    applySharedOrder(["agent_a", "agent_d", "agent_b", "agent_c"], client.calls[0]!.order),
+  ).toEqual(["agent_d", "agent_a", "agent_b", "agent_c"]);
+
+  // Reset saved order to only [A, B, C] to exercise dragging between unpersisted D and E.
+  sharedOrdering.disconnect(host);
+  useWorkspaceLayoutStore.setState({ layoutByWorkspace: {}, sheetsByWorkspace: {} });
+  const client2 = new FakeClient();
+  client2.records = [
+    {
+      scope: { kind: "tabs", workspaceId: "a" },
+      revision: 1,
+      order: ["agent_a", "agent_b", "agent_c"],
+    },
+  ];
+  const ids2 = ["a", "b", "c", "d", "e"].map(
+    (agentId) =>
+      store.openTab({ workspaceKey, target: { kind: "agent", agentId }, intent: "new" })!,
+  );
+  await sharedOrdering.connect({
+    serverId: host,
+    client: client2,
+    supported: true,
+    directoryReady: true,
+  });
+  const paneId2 = collectAllPanes(
+    useWorkspaceLayoutStore.getState().layoutByWorkspace[workspaceKey]!.root,
+  )[0]!.id;
+  store.reorderTabsInPane({
+    workspaceKey,
+    paneId: paneId2,
+    tabIds: [ids2[0]!, ids2[1]!, ids2[3]!, ids2[2]!, ids2[4]!],
+    movedTabId: ids2[2]!,
+  });
+  await expect
+    .poll(() => client2.calls)
+    .toEqual([
+      {
+        scope: { kind: "tabs", workspaceId: "a" },
+        expectedRevision: 1,
+        order: ["agent_a", "agent_b", "agent_d", "agent_c"],
+      },
+    ]);
+  expect(
+    applySharedOrder(
+      ["agent_a", "agent_b", "agent_c", "agent_d", "agent_e"],
+      client2.calls[0]!.order,
+    ),
+  ).toEqual(["agent_a", "agent_b", "agent_d", "agent_c", "agent_e"]);
+});
+
+test("workspaces and pinned moves seed only crossed unpersisted items", async () => {
+  const seedSession = () => {
+    const store = useSessionStore.getState();
+    store.initializeSession(host, null);
+    store.setProjects(host, [
+      normalizeProjectDescriptor({
+        projectId: "p",
+        projectKey: "project-key",
+        projectDisplayName: "Project",
+        projectRootPath: "/repo",
+        projectKind: "git",
+      }),
+    ]);
+    const timestamps: Record<string, string> = {
+      w1: "2026-01-04",
+      w2: "2026-01-03",
+      a: "2026-01-02",
+      b: "2026-01-01",
+    };
+    store.setWorkspaces(
+      host,
+      new Map(
+        ["w1", "w2", "a", "b"].map((id) => [
+          id,
+          normalizeWorkspaceDescriptor({
+            id,
+            projectId: "p",
+            projectDisplayName: "Project",
+            projectRootPath: "/repo",
+            workspaceDirectory: `/repo/${id}`,
+            projectKind: "git",
+            workspaceKind: "local_checkout",
+            name: id,
+            status: "done",
+            statusEnteredAt: null,
+            activityAt: null,
+            archivingAt: null,
+            diffStat: null,
+            scripts: [],
+            createdAt: timestamps[id]!,
+            pinnedAt: timestamps[id]!,
+          }),
+        ]),
+      ),
+    );
+    store.setHasHydratedWorkspaces(host, true);
+  };
+
+  seedSession();
+  const client1 = new FakeClient();
+  client1.records = [
+    { scope: { kind: "workspaces", projectId: "p" }, revision: 1, order: ["a", "b"] },
+    { scope: { kind: "pinned" }, revision: 1, order: ["a", "b"] },
+  ];
+  await sharedOrdering.connect({
+    serverId: host,
+    client: client1,
+    supported: true,
+    directoryReady: true,
+  });
+
+  const orderStore = useSidebarOrderStore.getState();
+  expect(orderStore.getWorkspaceOrder("project-key")).toEqual([
+    `${host}:w1`,
+    `${host}:w2`,
+    `${host}:a`,
+    `${host}:b`,
+  ]);
+  expect(orderStore.getPinnedWorkspaceOrder()).toEqual([
+    `${host}:w1`,
+    `${host}:w2`,
+    `${host}:a`,
+    `${host}:b`,
+  ]);
+
+  // Drag "a" past "b": neither unpersisted "w1" nor "w2" was crossed, so neither is seeded.
+  orderStore.setWorkspaceOrder(
+    "project-key",
+    [`${host}:w1`, `${host}:w2`, `${host}:b`, `${host}:a`],
+    { userInitiated: true, movedKey: `${host}:a` },
+  );
+  orderStore.setPinnedWorkspaceOrder({
+    keys: [`${host}:w1`, `${host}:w2`, `${host}:b`, `${host}:a`],
+    gesture: { userInitiated: true, movedKey: `${host}:a` },
+  });
+  await expect.poll(() => client1.calls).toHaveLength(2);
+  expect(client1.calls).toEqual([
+    { scope: { kind: "workspaces", projectId: "p" }, expectedRevision: 1, order: ["b", "a"] },
+    { scope: { kind: "pinned" }, expectedRevision: 1, order: ["b", "a"] },
+  ]);
+
+  // Reset and drag "a" before unpersisted "w2": only crossed "w2" is seeded; untouched "w1" stays local.
+  sharedOrdering.disconnect(host);
+  useSidebarOrderStore.setState({ pinnedWorkspaceOrder: [], workspaceOrderByProject: {} });
+  seedSession();
+  const client2 = new FakeClient();
+  client2.records = [
+    { scope: { kind: "workspaces", projectId: "p" }, revision: 1, order: ["a", "b"] },
+    { scope: { kind: "pinned" }, revision: 1, order: ["a", "b"] },
+  ];
+  await sharedOrdering.connect({
+    serverId: host,
+    client: client2,
+    supported: true,
+    directoryReady: true,
+  });
+  useSidebarOrderStore
+    .getState()
+    .setWorkspaceOrder("project-key", [`${host}:w1`, `${host}:a`, `${host}:w2`, `${host}:b`], {
+      userInitiated: true,
+      movedKey: `${host}:a`,
+    });
+  useSidebarOrderStore.getState().setPinnedWorkspaceOrder({
+    keys: [`${host}:w1`, `${host}:a`, `${host}:w2`, `${host}:b`],
+    gesture: { userInitiated: true, movedKey: `${host}:a` },
+  });
+  await expect.poll(() => client2.calls).toHaveLength(2);
+  expect(client2.calls).toEqual([
+    {
+      scope: { kind: "workspaces", projectId: "p" },
+      expectedRevision: 1,
+      order: ["a", "w2", "b"],
+    },
+    { scope: { kind: "pinned" }, expectedRevision: 1, order: ["a", "w2", "b"] },
+  ]);
+});

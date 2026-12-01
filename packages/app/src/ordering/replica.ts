@@ -27,6 +27,7 @@ export interface PendingOrder {
 export interface OrderReplicaInput {
   port: OrderingPort;
   membership: (scope: OrderScope) => OrderMembership;
+  targets?: (scope: OrderScope) => ReadonlySet<string> | undefined;
   apply: (records: readonly OrderRecord[]) => void;
   failed: (error: unknown) => void;
 }
@@ -115,6 +116,9 @@ export class OrderReplica {
           anchor,
           alternatives: anchors.slice(1),
           initialOrder: move.initialOrder.filter((id) => members.has(id)),
+          ...(move.crossed !== undefined
+            ? { crossed: move.crossed.filter((id) => members.has(id)) }
+            : {}),
         },
       ];
     });
@@ -136,12 +140,13 @@ export class OrderReplica {
     // Only a gesture can seed an uninitialized scope. A CAS loser replays moves on the winner.
     const initial = (current?.revision ?? 0) === 0 ? moves[0]!.initialOrder : current!.order;
     const base = membership === "all" ? initial : initial.filter((id) => membership.has(id));
+    const available = membership === "all" ? this.input.targets?.(pending.scope) : membership;
     return {
       moves,
       request: {
         scope: pending.scope,
         expectedRevision: current?.revision ?? 0,
-        order: moves.reduce(applyOrderMove, base),
+        order: moves.reduce((acc, move) => applyOrderMove(acc, move, available), base),
       },
     };
   }

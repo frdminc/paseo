@@ -7,8 +7,8 @@ import {
   type SetOrderInput,
   type SetOrderResult,
 } from "./replica";
-import { createOrderMove, applyOrderMove } from "./move";
-import type { OrderRecord } from "@getpaseo/protocol/ordering";
+import { applyOrderMove, createOrderMove } from "./move";
+import { applySharedOrder, type OrderRecord } from "@getpaseo/protocol/ordering";
 const scope = { kind: "tabs", workspaceId: "w" } as const;
 class FakeOrdering implements OrderingPort {
   readonly calls: SetOrderInput[] = [];
@@ -18,7 +18,7 @@ class FakeOrdering implements OrderingPort {
     return new Promise<SetOrderResult>((resolve) => this.replies.push(resolve));
   }
 }
-function setup() {
+function setup(options?: { targets?: () => ReadonlySet<string> | undefined }) {
   const port = new FakeOrdering();
   let membership: OrderMembership = "all";
   const applied: (readonly OrderRecord[])[] = [];
@@ -26,6 +26,7 @@ function setup() {
   const replica = new OrderReplica({
     port,
     membership: () => membership,
+    targets: options?.targets,
     apply: (records) => applied.push(records),
     failed: (error) => errors.push(error),
   });
@@ -175,6 +176,51 @@ test("a concurrent initializer discards its seed and replays only its move on th
   expect(port.calls[1]).toEqual({ scope, expectedRevision: 1, order: ["c", "a", "d", "b"] });
 });
 
+test("a losing initializer seeds only crossed unpersisted peers and leaves untouched tail items local", async () => {
+  const { port, replica } = setup({ targets: () => new Set(["a", "b", "c", "d"]) });
+  replica.reorder({
+    scope,
+    move: createOrderMove({
+      moved: "b",
+      before: ["a", "b", "c", "d"],
+      order: ["b", "a", "c", "d"],
+    }),
+  });
+  replica.snapshot([]);
+  expect(port.calls[0]).toEqual({
+    scope,
+    expectedRevision: 0,
+    order: ["b", "a", "c", "d"],
+  });
+  port.replies[0]!({
+    accepted: false,
+    record: { scope, revision: 1, order: ["b", "a"] },
+  });
+  await Promise.resolve();
+  expect(port.calls[1]).toEqual({ scope, expectedRevision: 1, order: ["b", "a"] });
+
+  const next = setup({ targets: () => new Set(["a", "b", "c", "d", "e"]) });
+  next.replica.reorder({
+    scope,
+    move: createOrderMove({
+      moved: "c",
+      before: ["a", "b", "c", "d", "e"],
+      order: ["a", "b", "d", "c", "e"],
+    }),
+  });
+  next.replica.snapshot([]);
+  next.port.replies[0]!({
+    accepted: false,
+    record: { scope, revision: 1, order: ["b", "a", "c"] },
+  });
+  await Promise.resolve();
+  expect(next.port.calls[1]).toEqual({
+    scope,
+    expectedRevision: 1,
+    order: ["b", "a", "d", "c"],
+  });
+});
+
 test("unknown membership never drops intents; authoritative removal cancels only impossible moves and anchors", () => {
   const { port, replica, errors, setMembership } = setup();
   setMembership("pending");
@@ -189,4 +235,85 @@ test("unknown membership never drops intents; authoritative removal cancels only
   expect(port.calls).toEqual([{ scope, expectedRevision: 9, order: ["c", "b", "d"] }]);
   expect(errors).toHaveLength(1);
   expect(errors[0]).toBeInstanceOf(OrderItemsRemovedError);
+});
+
+test("applyOrderMove includes an unpersisted available primary anchor instead of dropping relative placement", () => {
+  const move = createOrderMove({ moved: "C", order: ["A", "B", "D", "C"] });
+  expect(applyOrderMove(["A", "B", "C"], move, new Set(["A", "B", "C", "D"]))).toEqual([
+    "A",
+    "B",
+    "D",
+    "C",
+  ]);
+  expect(applyOrderMove(["A", "B", "C"], move, new Set(["A", "B", "C"]))).toEqual(["A", "B", "C"]);
+});
+
+test("applyOrderMove preserves unpersisted neighbors when dragging after or between newly opened tabs", () => {
+  const available = new Set(["A", "B", "C", "D", "E"]);
+
+  // Saved [A, B, C]; both clients open D after A -> [A, D, B, C]; drag A after D -> [D, A, B, C].
+  const dragAfterUnpersisted = createOrderMove({
+    moved: "A",
+    before: ["A", "D", "B", "C"],
+    order: ["D", "A", "B", "C"],
+  });
+  const savedAfterFirst = applyOrderMove(
+    ["A", "B", "C"],
+    dragAfterUnpersisted,
+    new Set(["A", "B", "C", "D"]),
+  );
+  expect(savedAfterFirst).toEqual(["D", "A", "B", "C"]);
+  expect(applySharedOrder(["A", "D", "B", "C"], savedAfterFirst)).toEqual(["D", "A", "B", "C"]);
+
+  // Saved [A, B, C]; both clients open D, E at end -> [A, B, C, D, E]; drag C between D and E.
+  // With before provided, only crossed D is seeded while untouched E remains local.
+  const dragBetweenWithBefore = createOrderMove({
+    moved: "C",
+    before: ["A", "B", "C", "D", "E"],
+    order: ["A", "B", "D", "C", "E"],
+  });
+  const savedAfterCrossed = applyOrderMove(["A", "B", "C"], dragBetweenWithBefore, available);
+  expect(savedAfterCrossed).toEqual(["A", "B", "D", "C"]);
+  expect(applySharedOrder(["A", "B", "C", "D", "E"], savedAfterCrossed)).toEqual([
+    "A",
+    "B",
+    "D",
+    "C",
+    "E",
+  ]);
+
+  // Fallback without before seeds only the adjacent unpersisted span around the moved key.
+  const dragBetweenFallback = createOrderMove({
+    moved: "C",
+    order: ["A", "B", "D", "C", "E"],
+  });
+  const savedAfterFallback = applyOrderMove(["A", "B", "C"], dragBetweenFallback, available);
+  expect(savedAfterFallback).toEqual(["A", "B", "D", "C", "E"]);
+  expect(applySharedOrder(["A", "B", "C", "D", "E"], savedAfterFallback)).toEqual([
+    "A",
+    "B",
+    "D",
+    "C",
+    "E",
+  ]);
+
+  // Extra stale keys in before still compute exact crossed peers from common membership.
+  const staleBeforeMove = createOrderMove({
+    moved: "C",
+    before: ["stale", "A", "B", "C", "D", "E"],
+    order: ["A", "B", "D", "C", "E"],
+  });
+  expect(staleBeforeMove.crossed).toEqual(["D"]);
+  expect(applyOrderMove(["A", "B", "C"], staleBeforeMove, available)).toEqual(["A", "B", "D", "C"]);
+});
+
+test("applyOrderMove scopes seeded unpersisted peers to the dragged pane", () => {
+  const move = createOrderMove({ moved: "agent_a", order: ["agent_e", "agent_a"] });
+  expect(
+    applyOrderMove(
+      ["agent_a", "agent_b"],
+      move,
+      new Set(["agent_a", "agent_b", "agent_d", "agent_e"]),
+    ),
+  ).toEqual(["agent_e", "agent_a", "agent_b"]);
 });

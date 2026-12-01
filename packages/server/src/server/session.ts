@@ -1521,6 +1521,7 @@ export class Session {
     void this.delivery
       .detach(source)
       .catch((err) => this.sessionLogger.error({ err }, "Failed to release source subscriptions"));
+    this.orderingSession?.detach(source);
     this.clientSources.delete(source);
     this.refreshObservationProducers();
   }
