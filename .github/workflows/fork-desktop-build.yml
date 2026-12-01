@@ -2,7 +2,7 @@ name: Fork Desktop Build
 
 on:
   push:
-    branches: ["local/main-desktop-v0181-fork5-20261128"]
+    branches: ["local/main-desktop-v0182-fork8-20261201"]
 
 permissions:
   contents: read
@@ -30,11 +30,11 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = push
-          test "$GITHUB_REF" = refs/heads/local/main-desktop-v0181-fork5-20261128
+          test "$GITHUB_REF" = refs/heads/local/main-desktop-v0182-fork8-20261201
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(uname -s)" = Darwin
           test "$(uname -m)" = arm64
-          git merge-base --is-ancestor 57bdc689cc2db3b310e3588cf535137114a317d4 HEAD
+          git merge-base --is-ancestor 7762ce06398a365a31befd507da9319d0175b6b6 HEAD
           git merge-base --is-ancestor 68cfad2c8a482bc9fc8901d8bdd9d9395cc56f8e HEAD
           mkdir -p evidence
 
@@ -72,8 +72,8 @@ jobs:
               "ref": os.environ["GITHUB_REF"],
               "sha": command("git", "rev-parse", "HEAD"),
               "tree": command("git", "rev-parse", "HEAD^{tree}"),
-              "base": "57bdc689cc2db3b310e3588cf535137114a317d4",
-              "forkBuild": 5,
+              "base": "7762ce06398a365a31befd507da9319d0175b6b6",
+              "forkBuild": 8,
               "workflowSha256": digest(".github/workflows/fork-desktop-build.yml"),
               "packageLockSha256": digest("package-lock.json"),
               "sourceVersion": json.loads(pathlib.Path("package.json").read_text())["version"],
@@ -180,19 +180,29 @@ jobs:
           npm run test --workspace=@getpaseo/plugin -- src/server/acp.test.ts \
             --maxWorkers=1 --reporter=default --reporter=junit \
             --outputFile.junit=${{ github.workspace }}/evidence/plugin-acp-junit.xml
+          npm exec -- vitest run \
+            plugins/antigravity-provider/server/sanitize-prompt.test.ts \
+            plugins/antigravity-provider/server/provider.test.ts \
+            --maxWorkers=1
           npm run test --workspace=@getpaseo/protocol -- src/messages.wire-compat.test.ts src/deep-link.test.ts
           npm run test:unit --workspace=@getpaseo/server -- \
             src/server/agent-history-search.test.ts \
             src/server/agent/providers/codex-app-server-agent.test.ts \
             src/server/agent/providers/pi/agent.test.ts \
+            src/server/agent/providers/pi/history-mapper.test.ts \
+            src/server/agent/agent-messages/delivery.test.ts \
+            src/server/agent/agent-messages/pending-inbox-store.test.ts \
+            src/server/agent/plugin-provider.test.ts \
+            src/server/ordering/index.test.ts \
             --maxWorkers=1
           npm exec --workspace=@getpaseo/server -- vitest run \
             src/server/websocket-server.network-tunnel.e2e.test.ts \
+            src/server/ordering/index.e2e.test.ts \
             --maxWorkers=1
           npm run test --workspace=@getpaseo/app -- \
             src/sidebar-nav/share.test.ts src/components/resize-handle-share.test.ts \
             src/command-center/workspace-search.test.ts src/utils/fork-build.test.ts \
-            src/ordering/layout.test.ts src/ordering/replica.test.ts \
+            src/ordering/layout.test.ts src/ordering/replica.test.ts src/ordering/index.test.ts \
             src/screens/settings/settings-search-index.test.ts \
             src/screens/workspace/workspace-deck-retention.test.ts \
             src/components/status-ring/geometry.test.ts \

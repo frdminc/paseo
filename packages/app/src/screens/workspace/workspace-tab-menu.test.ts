@@ -370,7 +370,6 @@ describe("buildWorkspaceTabMenuEntries", () => {
       onCopyResumeCommand: vi.fn(),
       onCopyAgentId: vi.fn(),
       onCopyTerminalId: vi.fn(),
-      onCopyFilePath: vi.fn(),
       onCopyTabLink,
       canCopyTabLink: (tab: WorkspaceTabDescriptor) => tab.target.kind !== "draft",
       onReloadAgent: vi.fn(),
