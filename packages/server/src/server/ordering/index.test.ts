@@ -1,8 +1,9 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, test } from "vitest";
-import { OrderingService } from "./index.js";
+import { afterEach, expect, test, vi } from "vitest";
+import { InactiveOrderScopeError, OrderingService } from "./index.js";
+import { createOrderingRuntime } from "./runtime.js";
 
 const homes: string[] = [];
 afterEach(async () => {
@@ -244,4 +245,980 @@ test("closing the last targets cannot be undone by a stale ordering write", asyn
     order: ["file_x"],
   });
   expect(replay.record.order).toEqual([]);
+});
+
+test("shared clientId sources preserve open targets across CAS retries until detached", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const { ordering } = await service();
+    const page1 = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    const page2 = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    const scope = { kind: "tabs", workspaceId: "w" } as const;
+    await ordering.setTargets({
+      device: page1,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["file_open", "agent_a"] }],
+    });
+    await ordering.set({
+      principalId: "owner",
+      device: page1,
+      scope,
+      expectedRevision: 0,
+      order: ["file_open", "agent_a"],
+    });
+    expect(
+      await ordering.setTargets({
+        device: page2,
+        expectedRevision: 0,
+        workspaces: [{ workspaceId: "w", targets: ["agent_a"] }],
+      }),
+    ).toEqual({ accepted: false, revision: 1 });
+    expect(
+      await ordering.setTargets({
+        device: page2,
+        expectedRevision: 1,
+        workspaces: [{ workspaceId: "w", targets: ["agent_a", "browser_2"] }],
+      }),
+    ).toEqual({ accepted: true, revision: 2 });
+    expect(ordering.list("owner")).toEqual([
+      { scope, revision: 1, order: ["file_open", "agent_a"] },
+    ]);
+    ordering.releaseSource(page1);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await ordering.flush();
+    await ordering.setTargets({
+      device: page2,
+      expectedRevision: 2,
+      workspaces: [{ workspaceId: "w", targets: ["agent_a"] }],
+    });
+    expect(ordering.list("owner")).toEqual([{ scope, revision: 2, order: ["agent_a"] }]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("releaseSource preserves disconnected targets through reconnect grace, prunes expired siblings, and retains last-source offline state", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const { ordering, home } = await service();
+    const page1 = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    const page2 = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    const scope = { kind: "tabs", workspaceId: "w" } as const;
+    await ordering.setTargets({
+      device: page1,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["file_only_1", "agent_shared"] }],
+    });
+    await ordering.set({
+      principalId: "owner",
+      device: page1,
+      scope,
+      expectedRevision: 0,
+      order: ["file_only_1", "agent_shared"],
+    });
+    await ordering.setTargets({
+      device: page2,
+      expectedRevision: 1,
+      workspaces: [{ workspaceId: "w", targets: ["agent_shared"] }],
+    });
+
+    ordering.releaseSource(page1);
+    await vi.advanceTimersByTimeAsync(29_999);
+    await ordering.flush();
+    expect(ordering.list("owner")).toEqual([
+      { scope, revision: 1, order: ["file_only_1", "agent_shared"] },
+    ]);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await ordering.flush();
+    expect(ordering.list("owner")).toEqual([{ scope, revision: 2, order: ["agent_shared"] }]);
+
+    const reloaded = new OrderingService({
+      filePath: join(home, "order.json"),
+      validate: async () => {},
+    });
+    await reloaded.initialize();
+    expect(reloaded.list("owner")).toEqual([{ scope, revision: 2, order: ["agent_shared"] }]);
+
+    // Detaching the last remaining live source retains its persisted inventory offline.
+    ordering.releaseSource(page2);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await ordering.flush();
+    expect(ordering.list("owner")).toEqual([{ scope, revision: 2, order: ["agent_shared"] }]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("brief socket drop preserves exclusive tab positions across sibling publishes and reconnect, and joint disconnect stays offline", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const { ordering } = await service();
+    const page1 = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    const page2 = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    const scope = { kind: "tabs", workspaceId: "w" } as const;
+    await ordering.setTargets({
+      device: page1,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["file_only_1", "agent_shared"] }],
+    });
+    await ordering.set({
+      principalId: "owner",
+      device: page1,
+      scope,
+      expectedRevision: 0,
+      order: ["file_only_1", "agent_shared"],
+    });
+    await ordering.setTargets({
+      device: page2,
+      expectedRevision: 1,
+      workspaces: [{ workspaceId: "w", targets: ["agent_shared"] }],
+    });
+
+    ordering.releaseSource(page1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(
+      await ordering.setTargets({
+        device: page2,
+        expectedRevision: 2,
+        workspaces: [{ workspaceId: "w", targets: ["agent_shared", "browser_2"] }],
+      }),
+    ).toEqual({ accepted: true, revision: 3 });
+    expect(ordering.list("owner")).toEqual([
+      { scope, revision: 1, order: ["file_only_1", "agent_shared"] },
+    ]);
+
+    const page1Reconnected = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    expect(
+      await ordering.setTargets({
+        device: page1Reconnected,
+        expectedRevision: 3,
+        workspaces: [{ workspaceId: "w", targets: ["file_only_1", "agent_shared"] }],
+      }),
+    ).toEqual({ accepted: true, revision: 4 });
+
+    await vi.advanceTimersByTimeAsync(25_000);
+    await ordering.flush();
+    expect(ordering.list("owner")).toEqual([
+      { scope, revision: 1, order: ["file_only_1", "agent_shared"] },
+    ]);
+
+    // If all sibling sources disconnect inside one grace window (even if an unpublished source
+    // leases before the timers expire), offline inventory stays intact.
+    ordering.releaseSource(page1Reconnected);
+    await vi.advanceTimersByTimeAsync(1_000);
+    ordering.releaseSource(page2);
+    const page3Unpublished = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    await vi.advanceTimersByTimeAsync(29_000);
+    await ordering.flush();
+    expect(ordering.list("owner")).toEqual([
+      { scope, revision: 1, order: ["file_only_1", "agent_shared"] },
+    ]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await ordering.flush();
+    expect(ordering.list("owner")).toEqual([
+      { scope, revision: 1, order: ["file_only_1", "agent_shared"] },
+    ]);
+    ordering.releaseSource(page3Unpublished);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("prepareForShutdown cancels pending detach grace timers and preserves the offline union across late pre-close writes", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    let writeCount = 0;
+    const home = await mkdtemp(join(tmpdir(), "paseo-order-shutdown-"));
+    homes.push(home);
+    const { writeJsonFileAtomic } = await import("../atomic-file.js");
+    const filePath = join(home, "order.json");
+    const ordering = new OrderingService({
+      filePath,
+      validate: async () => {},
+      write: async (path, value) => {
+        writeCount++;
+        await writeJsonFileAtomic(path, value);
+      },
+    });
+    await ordering.initialize();
+    const page1 = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    const page2 = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    const page3 = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    const scope = { kind: "tabs", workspaceId: "w" } as const;
+    await ordering.setTargets({
+      device: page1,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["file_only_1", "agent_shared"] }],
+    });
+    await ordering.setTargets({
+      device: page3,
+      expectedRevision: 1,
+      workspaces: [{ workspaceId: "w", targets: ["file_only_3", "agent_shared"] }],
+    });
+    await ordering.set({
+      principalId: "owner",
+      device: page1,
+      scope,
+      expectedRevision: 0,
+      order: ["file_only_1", "file_only_3", "agent_shared"],
+    });
+    await ordering.setTargets({
+      device: page2,
+      expectedRevision: 2,
+      workspaces: [{ workspaceId: "w", targets: ["agent_shared"] }],
+    });
+
+    const writesBeforeShutdown = writeCount;
+    ordering.releaseSource(page1);
+    await vi.advanceTimersByTimeAsync(1000);
+    ordering.prepareForShutdown();
+    ordering.releaseSource(page3);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await ordering.flush();
+    expect(writeCount).toBe(writesBeforeShutdown);
+    expect(ordering.list("owner")).toEqual([
+      { scope, revision: 1, order: ["file_only_1", "file_only_3", "agent_shared"] },
+    ]);
+
+    expect(
+      await ordering.setTargets({
+        device: page2,
+        expectedRevision: 3,
+        workspaces: [{ workspaceId: "w", targets: ["agent_shared", "browser_late"] }],
+      }),
+    ).toEqual({ accepted: true, revision: 4 });
+    ordering.releaseSource(page2);
+    await ordering.flush();
+    expect(ordering.list("owner")).toEqual([
+      { scope, revision: 1, order: ["file_only_1", "file_only_3", "agent_shared"] },
+    ]);
+
+    const reloaded = new OrderingService({ filePath, validate: async () => {} });
+    await reloaded.initialize();
+    expect(reloaded.list("owner")).toEqual([
+      { scope, revision: 1, order: ["file_only_1", "file_only_3", "agent_shared"] },
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("releaseSource during an in-flight setTargets commit does not resurrect the detached source", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    let blockWrite = false;
+    let notifyWriteStarted: () => void = () => {};
+    let releaseWrite: () => void = () => {};
+    const { ordering } = await service(async () => {
+      if (!blockWrite) return;
+      blockWrite = false;
+      notifyWriteStarted();
+      await new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+    });
+    const page1 = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    const page2 = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    const scope = { kind: "tabs", workspaceId: "w" } as const;
+    await ordering.setTargets({
+      device: page1,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["file_closed", "agent_a"] }],
+    });
+    await ordering.set({
+      principalId: "owner",
+      device: page1,
+      scope,
+      expectedRevision: 0,
+      order: ["file_closed", "agent_a"],
+    });
+    await ordering.setTargets({
+      device: page2,
+      expectedRevision: 1,
+      workspaces: [{ workspaceId: "w", targets: ["agent_a"] }],
+    });
+    const writeStarted = new Promise<void>((resolve) => {
+      notifyWriteStarted = resolve;
+    });
+    blockWrite = true;
+    const inflight = ordering.setTargets({
+      device: page1,
+      expectedRevision: 2,
+      workspaces: [{ workspaceId: "w", targets: ["file_closed", "agent_a", "file_temp"] }],
+    });
+    await writeStarted;
+    ordering.releaseSource(page1);
+    releaseWrite();
+    expect(await inflight).toEqual({ accepted: true, revision: 3 });
+    blockWrite = false;
+    await ordering.set({
+      principalId: "owner",
+      device: page2,
+      scope,
+      expectedRevision: 1,
+      order: ["file_temp", "file_closed", "agent_a"],
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(
+      await ordering.setTargets({
+        device: page2,
+        expectedRevision: 3,
+        workspaces: [{ workspaceId: "w", targets: ["agent_a", "browser_2"] }],
+      }),
+    ).toEqual({ accepted: true, revision: 4 });
+    expect(ordering.list("owner")).toEqual([
+      { scope, revision: 2, order: ["file_temp", "file_closed", "agent_a"] },
+    ]);
+
+    await vi.advanceTimersByTimeAsync(25_000);
+    await ordering.flush();
+    expect(ordering.list("owner")).toEqual([{ scope, revision: 3, order: ["agent_a"] }]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("releaseSource while first in-flight setTargets validates preserves initial targets across reconnect grace", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    let blockValidate = false;
+    let notifyValidateStarted: () => void = () => {};
+    let releaseValidate: () => void = () => {};
+    const home = await mkdtemp(join(tmpdir(), "paseo-order-first-inflight-"));
+    homes.push(home);
+    const ordering = new OrderingService({
+      filePath: join(home, "order.json"),
+      validate: async () => {
+        if (!blockValidate) return;
+        blockValidate = false;
+        notifyValidateStarted();
+        await new Promise<void>((resolve) => {
+          releaseValidate = resolve;
+        });
+      },
+    });
+    await ordering.initialize();
+    const page2 = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    await ordering.setTargets({
+      device: page2,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["agent_a"] }],
+    });
+
+    const page1 = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    const scope = { kind: "tabs", workspaceId: "w" } as const;
+    const validateStarted = new Promise<void>((resolve) => {
+      notifyValidateStarted = resolve;
+    });
+    blockValidate = true;
+    const inflight = ordering.setTargets({
+      device: page1,
+      expectedRevision: 1,
+      workspaces: [{ workspaceId: "w", targets: ["file_first", "agent_a"] }],
+    });
+    await validateStarted;
+    ordering.releaseSource(page1);
+    releaseValidate();
+    expect(await inflight).toEqual({ accepted: true, revision: 2 });
+
+    await ordering.set({
+      principalId: "owner",
+      device: page2,
+      scope,
+      expectedRevision: 0,
+      order: ["file_first", "agent_a"],
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(
+      await ordering.setTargets({
+        device: page2,
+        expectedRevision: 2,
+        workspaces: [{ workspaceId: "w", targets: ["agent_a", "browser_2"] }],
+      }),
+    ).toEqual({ accepted: true, revision: 3 });
+    expect(ordering.list("owner")).toEqual([
+      { scope, revision: 1, order: ["file_first", "agent_a"] },
+    ]);
+
+    await vi.advanceTimersByTimeAsync(25_000);
+    await ordering.flush();
+    expect(ordering.list("owner")).toEqual([{ scope, revision: 2, order: ["agent_a"] }]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("releaseSource of a sibling source during another source's in-flight setTargets commit is not overwritten", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    let blockWrite = false;
+    let notifyWriteStarted: () => void = () => {};
+    let releaseWrite: () => void = () => {};
+    const { ordering } = await service(async () => {
+      if (!blockWrite) return;
+      blockWrite = false;
+      notifyWriteStarted();
+      await new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+    });
+    const page1 = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    const page2 = ordering.lease({ principalId: "owner", clientId: "shared-profile" });
+    const scope = { kind: "tabs", workspaceId: "w" } as const;
+    await ordering.setTargets({
+      device: page1,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["file_open", "agent_a"] }],
+    });
+    await ordering.set({
+      principalId: "owner",
+      device: page1,
+      scope,
+      expectedRevision: 0,
+      order: ["file_open", "agent_a"],
+    });
+    const writeStarted = new Promise<void>((resolve) => {
+      notifyWriteStarted = resolve;
+    });
+    blockWrite = true;
+    const inflight = ordering.setTargets({
+      device: page2,
+      expectedRevision: 1,
+      workspaces: [{ workspaceId: "w", targets: ["agent_a", "browser_2"] }],
+    });
+    await writeStarted;
+    ordering.releaseSource(page1);
+    releaseWrite();
+    expect(await inflight).toEqual({ accepted: true, revision: 2 });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await ordering.flush();
+    // After the grace period expires without reconnect, the queued recompute prunes page1's exclusive target.
+    expect(ordering.list("owner")).toEqual([{ scope, revision: 2, order: ["agent_a"] }]);
+    await ordering.setTargets({
+      device: page2,
+      expectedRevision: 2,
+      workspaces: [{ workspaceId: "w", targets: ["agent_a"] }],
+    });
+    expect(ordering.list("owner")).toEqual([{ scope, revision: 2, order: ["agent_a"] }]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("setTargets skips archived or unknown workspaces and dedupes repeated workspaceIds", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-order-"));
+  homes.push(home);
+  const ordering = new OrderingService({
+    filePath: join(home, "order.json"),
+    validate: async ({ scope }) => {
+      if (scope.kind === "tabs" && scope.workspaceId === "archived") {
+        throw new InactiveOrderScopeError("Workspace is not active");
+      }
+    },
+  });
+  await ordering.initialize();
+  const device = ordering.lease({ principalId: "owner", clientId: "desktop" });
+  await expect(
+    ordering.setTargets({
+      device,
+      expectedRevision: 0,
+      workspaces: [
+        { workspaceId: "archived", targets: ["file_old"] },
+        { workspaceId: "active", targets: ["file_a"] },
+        { workspaceId: "active", targets: ["file_a", "browser_1"] },
+      ],
+    }),
+  ).resolves.toEqual({ accepted: true, revision: 1 });
+  expect(
+    await ordering.set({
+      principalId: "owner",
+      device,
+      scope: { kind: "tabs", workspaceId: "active" },
+      expectedRevision: 0,
+      order: ["browser_1", "file_a"],
+    }),
+  ).toEqual({
+    accepted: true,
+    record: {
+      scope: { kind: "tabs", workspaceId: "active" },
+      revision: 1,
+      order: ["browser_1", "file_a"],
+    },
+  });
+});
+
+test("initialize moves corrupt ordering files aside and starts empty", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-order-corrupt-"));
+  homes.push(home);
+  const filePath = join(home, "ui-order.json");
+  await writeFile(filePath, "{not valid json", "utf8");
+  const error = vi.fn();
+  const ordering = new OrderingService({
+    filePath,
+    validate: async () => {},
+    logger: { error },
+  });
+  await ordering.initialize();
+  expect(ordering.list("owner")).toEqual([]);
+  expect(error).toHaveBeenCalledTimes(1);
+  const files = await readdir(home);
+  expect(files.some((name) => name.startsWith("ui-order.json.corrupt-"))).toBe(true);
+});
+
+test("initialize preserves corrupt ordering files when quarantine rename fails and handles ENOENT", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-order-corrupt-fail-"));
+  homes.push(home);
+  const filePath = join(home, "ui-order.json");
+  await writeFile(filePath, "{not valid json", "utf8");
+  const error = vi.fn();
+  const failing = new OrderingService({
+    filePath,
+    validate: async () => {},
+    rename: async () => {
+      throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    },
+    logger: { error },
+  });
+  await expect(failing.initialize()).rejects.toThrow("EACCES");
+  expect(error).toHaveBeenCalledTimes(1);
+  expect(error.mock.calls[0]![1]).toBe("Failed to quarantine corrupt ordering state file");
+  expect(await readFile(filePath, "utf8")).toBe("{not valid json");
+
+  const missingError = vi.fn();
+  const vanishing = new OrderingService({
+    filePath,
+    validate: async () => {},
+    rename: async () => {
+      throw Object.assign(new Error("ENOENT: no such file"), { code: "ENOENT" });
+    },
+    logger: { error: missingError },
+  });
+  await expect(vanishing.initialize()).resolves.toBeUndefined();
+  expect(vanishing.list("owner")).toEqual([]);
+  expect(missingError).toHaveBeenCalledTimes(1);
+  expect(missingError.mock.calls[0]![1]).toBe(
+    "Corrupt ordering state file moved aside; starting empty",
+  );
+});
+
+test("setTargets enforces 4096 limits on single and merged inventories without breaking large legacy loads", async () => {
+  const { ordering, home } = await service();
+  const filePath = join(home, "order.json");
+  const source1 = ordering.lease({ principalId: "owner", clientId: "shared" });
+  const source2 = ordering.lease({ principalId: "owner", clientId: "shared" });
+  await ordering.setTargets({
+    device: source1,
+    expectedRevision: 0,
+    workspaces: [{ workspaceId: "w", targets: ["agent_keep"] }],
+  });
+  await ordering.set({
+    principalId: "owner",
+    device: source1,
+    scope: { kind: "tabs", workspaceId: "w" },
+    expectedRevision: 0,
+    order: ["agent_keep"],
+  });
+
+  await expect(
+    ordering.setTargets({
+      device: source1,
+      expectedRevision: 1,
+      workspaces: Array.from({ length: 4097 }, (_, i) => ({
+        workspaceId: `w-${i}`,
+        targets: [],
+      })),
+    }),
+  ).rejects.toThrow("maximum size");
+  await expect(
+    ordering.setTargets({
+      device: source1,
+      expectedRevision: 1,
+      workspaces: [{ workspaceId: "w", targets: Array.from({ length: 4097 }, (_, i) => `t-${i}`) }],
+    }),
+  ).rejects.toThrow("maximum size");
+
+  const batch1 = Array.from({ length: 3000 }, (_, i) => `t1-${i}`);
+  const batch2 = Array.from({ length: 3000 }, (_, i) => `t2-${i}`);
+  await expect(
+    ordering.setTargets({
+      device: source1,
+      expectedRevision: 1,
+      workspaces: [{ workspaceId: "w", targets: batch1 }],
+    }),
+  ).resolves.toEqual({ accepted: true, revision: 2 });
+  await expect(
+    ordering.setTargets({
+      device: source2,
+      expectedRevision: 2,
+      workspaces: [{ workspaceId: "w", targets: batch2 }],
+    }),
+  ).rejects.toThrow("maximum size");
+  expect(ordering.deviceRevision({ principalId: "owner", clientId: "shared" })).toBe(2);
+
+  // Legacy/oversized persisted device targets must still load cleanly without quarantining records.
+  await writeFile(
+    filePath,
+    JSON.stringify({
+      principals: [
+        {
+          principalId: "owner",
+          records: [{ scope: workspaceScope, revision: 3, order: ["b", "a"] }],
+        },
+      ],
+      devices: [
+        {
+          principalId: "owner",
+          clientId: "shared",
+          epoch: 0,
+          revision: 4,
+          workspaces: [
+            {
+              workspaceId: "w",
+              targets: Array.from({ length: 5000 }, (_, i) => `legacy-${i}`),
+            },
+          ],
+        },
+      ],
+    }),
+    "utf8",
+  );
+  const reloaded = new OrderingService({ filePath, validate: async () => {} });
+  await reloaded.initialize();
+  expect(reloaded.list("owner")).toEqual([
+    { scope: workspaceScope, revision: 3, order: ["b", "a"] },
+  ]);
+});
+
+test("forgetDevice ignores unregistered clients, evicts per principal, and fences stale epoch-0 leases after reload", async () => {
+  const { ordering, home } = await service();
+  const filePath = join(home, "order.json");
+  await expect(ordering.forgetDevice({ principalId: "owner", clientId: "" })).rejects.toThrow(
+    "Invalid device clientId",
+  );
+  await ordering.forgetDevice({ principalId: "owner", clientId: "never-seen" });
+  expect(
+    await readFile(filePath, "utf8").then(
+      () => true,
+      () => false,
+    ),
+  ).toBe(false);
+
+  const bystander = ordering.lease({
+    principalId: "owner",
+    clientId: "bystander-unregistered",
+  });
+  const reverseBefore = ordering.lease({
+    principalId: "owner",
+    clientId: "bystander-reverse",
+  });
+  const staleLease = ordering.lease({ principalId: "owner", clientId: "client-0" });
+  await ordering.setTargets({
+    device: staleLease,
+    expectedRevision: 0,
+    workspaces: [{ workspaceId: "w", targets: ["file_a"] }],
+  });
+  await ordering.forgetDevice({ principalId: "owner", clientId: "client-0" });
+
+  for (let i = 1; i <= 40; i++) {
+    const lease = ordering.lease({ principalId: "owner", clientId: `client-${i}` });
+    await ordering.setTargets({
+      device: lease,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["file_a"] }],
+    });
+    await ordering.forgetDevice({ principalId: "owner", clientId: `client-${i}` });
+  }
+  for (let i = 0; i < 40; i++) {
+    const lease = ordering.lease({ principalId: "other", clientId: `other-${i}` });
+    await ordering.setTargets({
+      device: lease,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["file_a"] }],
+    });
+    await ordering.forgetDevice({ principalId: "other", clientId: `other-${i}` });
+  }
+
+  // Two live unforgotten sibling leases spanning a floor rise both succeed in either publish order.
+  const bystander2 = ordering.lease({
+    principalId: "owner",
+    clientId: "bystander-unregistered",
+  });
+  expect(bystander.epoch).toBe(0);
+  expect(bystander2.epoch).toBeGreaterThanOrEqual(1);
+  await expect(
+    ordering.setTargets({
+      device: bystander,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["file_a"] }],
+    }),
+  ).resolves.toEqual({ accepted: true, revision: 1 });
+  await expect(
+    ordering.setTargets({
+      device: bystander2,
+      expectedRevision: 1,
+      workspaces: [{ workspaceId: "w", targets: ["file_a", "file_b"] }],
+    }),
+  ).resolves.toEqual({ accepted: true, revision: 2 });
+  await expect(
+    ordering.set({
+      principalId: "owner",
+      device: bystander,
+      scope: { kind: "tabs", workspaceId: "w" },
+      expectedRevision: 0,
+      order: ["file_b", "file_a"],
+    }),
+  ).resolves.toEqual({
+    accepted: true,
+    record: {
+      scope: { kind: "tabs", workspaceId: "w" },
+      revision: 1,
+      order: ["file_b", "file_a"],
+    },
+  });
+  const queuedTargets = ordering.setTargets({
+    device: bystander,
+    expectedRevision: 2,
+    workspaces: [{ workspaceId: "w", targets: ["file_a", "file_c"] }],
+  });
+  const queuedOrder = ordering.set({
+    principalId: "owner",
+    device: bystander,
+    scope: { kind: "tabs", workspaceId: "w" },
+    expectedRevision: 1,
+    order: ["file_c", "file_a"],
+  });
+  ordering.releaseSource(bystander);
+  await expect(queuedTargets).resolves.toEqual({ accepted: true, revision: 3 });
+  await expect(queuedOrder).resolves.toEqual({
+    accepted: true,
+    record: {
+      scope: { kind: "tabs", workspaceId: "w" },
+      revision: 2,
+      order: ["file_c", "file_a"],
+    },
+  });
+
+  const forgetPromise = ordering.forgetDevice({
+    principalId: "owner",
+    clientId: "bystander-unregistered",
+  });
+  const queuedAfterForget = ordering.setTargets({
+    device: bystander2,
+    expectedRevision: 3,
+    workspaces: [{ workspaceId: "w", targets: ["file_a"] }],
+  });
+  ordering.releaseSource(bystander2);
+  await forgetPromise;
+  await expect(queuedAfterForget).rejects.toThrow("forgotten");
+  await expect(
+    ordering.setTargets({
+      device: bystander,
+      expectedRevision: 3,
+      workspaces: [{ workspaceId: "w", targets: ["file_a"] }],
+    }),
+  ).rejects.toThrow("forgotten");
+  await expect(
+    ordering.setTargets({
+      device: bystander2,
+      expectedRevision: 3,
+      workspaces: [{ workspaceId: "w", targets: ["file_a"] }],
+    }),
+  ).rejects.toThrow("forgotten");
+
+  const reverseAfter = ordering.lease({
+    principalId: "owner",
+    clientId: "bystander-reverse",
+  });
+  expect(reverseBefore.epoch).toBe(0);
+  expect(reverseAfter.epoch).toBeGreaterThan(reverseBefore.epoch);
+  await expect(
+    ordering.setTargets({
+      device: reverseAfter,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["file_a"] }],
+    }),
+  ).resolves.toEqual({ accepted: true, revision: 1 });
+  await expect(
+    ordering.setTargets({
+      device: reverseBefore,
+      expectedRevision: 1,
+      workspaces: [{ workspaceId: "w", targets: ["file_b", "file_a"] }],
+    }),
+  ).resolves.toEqual({ accepted: true, revision: 2 });
+  await ordering.forgetDevice({
+    principalId: "owner",
+    clientId: "bystander-reverse",
+  });
+  await expect(
+    ordering.setTargets({
+      device: reverseBefore,
+      expectedRevision: 2,
+      workspaces: [{ workspaceId: "w", targets: ["file_a"] }],
+    }),
+  ).rejects.toThrow("forgotten");
+  await expect(
+    ordering.setTargets({
+      device: reverseAfter,
+      expectedRevision: 2,
+      workspaces: [{ workspaceId: "w", targets: ["file_a"] }],
+    }),
+  ).rejects.toThrow("forgotten");
+
+  const persisted = JSON.parse(await readFile(filePath, "utf8")) as {
+    principals: Array<{ principalId: string; evictedEpochFloor?: number }>;
+    devices: Array<{ principalId: string; clientId: string }>;
+  };
+  expect(persisted.devices.filter((d) => d.principalId === "owner").length).toBe(32);
+  expect(persisted.devices.filter((d) => d.principalId === "other").length).toBe(32);
+  expect(
+    persisted.principals.find((p) => p.principalId === "owner")?.evictedEpochFloor,
+  ).toBeGreaterThanOrEqual(1);
+
+  const reloaded = new OrderingService({ filePath, validate: async () => {} });
+  await reloaded.initialize();
+  await expect(
+    reloaded.setTargets({
+      device: staleLease,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["file_a"] }],
+    }),
+  ).rejects.toThrow("forgotten");
+  await expect(
+    reloaded.set({
+      principalId: "owner",
+      device: staleLease,
+      scope: { kind: "tabs", workspaceId: "w" },
+      expectedRevision: 0,
+      order: ["file_a"],
+    }),
+  ).rejects.toThrow("forgotten");
+
+  const freshLease = reloaded.lease({ principalId: "owner", clientId: "client-0" });
+  expect(freshLease.epoch).toBeGreaterThanOrEqual(1);
+  await expect(
+    reloaded.setTargets({
+      device: freshLease,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["file_a"] }],
+    }),
+  ).resolves.toEqual({ accepted: true, revision: 1 });
+});
+
+test("createOrderingRuntime coalesces registry mutations into async prune without blocking notifyMutation", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-order-runtime-"));
+  homes.push(home);
+  await mkdir(join(home, "projects"), { recursive: true });
+  let workspaceListener:
+    | ((mutation: {
+        kind: "upsert" | "archive" | "remove";
+        workspaceId: string;
+        workspace: null;
+      }) => void | Promise<void>)
+    | undefined;
+  let active = ["w1", "w2", "w3"];
+  let listCalls = 0;
+  let blockListAll = false;
+  let notifyListStarted: () => void = () => {};
+  let releaseListAll: () => void = () => {};
+  const runtime = await createOrderingRuntime({
+    paseoHome: home,
+    projects: {
+      initialize: async () => {},
+      existsOnDisk: async () => true,
+      list: async () => [
+        { projectId: "p", path: home, updatedAt: "2026-01-01", archivedAt: undefined },
+      ],
+      get: async () => ({
+        projectId: "p",
+        path: home,
+        updatedAt: "2026-01-01",
+        archivedAt: undefined,
+      }),
+      upsert: async () => {},
+      update: async () => null,
+      archive: async () => {},
+      remove: async () => {},
+      subscribeToMutations: () => () => {},
+    },
+    workspaces: {
+      initialize: async () => {},
+      existsOnDisk: async () => true,
+      listAll: async () => {
+        listCalls++;
+        if (blockListAll) {
+          notifyListStarted();
+          await new Promise<void>((resolve) => {
+            releaseListAll = resolve;
+          });
+        }
+        return active.map((id) => ({
+          workspaceId: id,
+          projectId: "p",
+          directoryPath: home,
+          updatedAt: "2026-01-01",
+        }));
+      },
+      listActive: async () => [],
+      get: async () => null,
+      update: async () => null,
+      upsert: async () => {},
+      archive: async () => true,
+      remove: async () => {},
+      commitWorkspaceLabelMutation: async () => {
+        throw new Error("unused");
+      },
+      subscribeToMutations: (listener) => {
+        workspaceListener = listener as typeof workspaceListener;
+        return () => {};
+      },
+    } as never,
+    logger: { error: vi.fn() } as never,
+  });
+  try {
+    await runtime.service.set({
+      principalId: "owner",
+      scope: { kind: "workspaces", projectId: "p" },
+      expectedRevision: 0,
+      order: ["w1", "w2", "w3"],
+    });
+    const baselineCalls = listCalls;
+    active = ["w3"];
+    const r1 = workspaceListener!({ kind: "archive", workspaceId: "w1", workspace: null });
+    const r2 = workspaceListener!({ kind: "archive", workspaceId: "w2", workspace: null });
+    expect(r1).toBeUndefined();
+    expect(r2).toBeUndefined();
+    await expect.poll(() => runtime.service.list("owner")[0]?.order).toEqual(["w3"]);
+    expect(listCalls - baselineCalls).toBe(1);
+
+    // dispose() awaits any in-flight async prune and its ui-order.json write before resolving.
+    active = ["w3", "w1"];
+    await runtime.service.set({
+      principalId: "owner",
+      scope: { kind: "workspaces", projectId: "p" },
+      expectedRevision: 2,
+      order: ["w3", "w1"],
+    });
+    const listStarted = new Promise<void>((resolve) => {
+      notifyListStarted = resolve;
+    });
+    blockListAll = true;
+    active = ["w3"];
+    workspaceListener!({ kind: "archive", workspaceId: "w1", workspace: null });
+    await listStarted;
+    let disposeSettled = false;
+    const disposing = (async () => {
+      await runtime.dispose();
+      disposeSettled = true;
+    })();
+    await Promise.resolve();
+    expect(disposeSettled).toBe(false);
+    releaseListAll();
+    await disposing;
+    expect(disposeSettled).toBe(true);
+    expect(runtime.service.list("owner")[0]?.order).toEqual(["w3"]);
+  } finally {
+    releaseListAll();
+    await runtime.dispose();
+  }
 });

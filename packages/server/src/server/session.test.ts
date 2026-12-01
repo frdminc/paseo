@@ -6366,6 +6366,91 @@ test("ordering preferences isolate real sessions by admission principal and deny
   }
 });
 
+test("ordering preferences release per-source target leases when clearAgentTimelineSubscription runs", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const home = mkdtempSync(join(tmpdir(), "paseo-order-detach-"));
+  const ordering = new OrderingService({
+    filePath: join(home, "order.json"),
+    validate: async () => {},
+  });
+  await ordering.initialize();
+  const ownerMessages: SessionOutboundMessage[] = [];
+  const owner = createSessionForTest({
+    clientId: "shared-profile",
+    ordering: { service: ordering, principalId: "owner" },
+    messages: ownerMessages,
+  });
+  const source1 = {};
+  const source2 = {};
+  try {
+    await owner.handleMessage(
+      {
+        type: "ui.order.targets.set.request",
+        requestId: "t1",
+        expectedRevision: 0,
+        workspaces: [{ workspaceId: "w", targets: ["file_source1", "file_shared"] }],
+      },
+      source1,
+    );
+    await owner.handleMessage(
+      {
+        type: "ui.order.set.request",
+        requestId: "o1",
+        scope: { kind: "tabs", workspaceId: "w" },
+        expectedRevision: 0,
+        order: ["file_source1", "file_shared"],
+      },
+      source1,
+    );
+    await owner.handleMessage(
+      {
+        type: "ui.order.targets.set.request",
+        requestId: "t2",
+        expectedRevision: 1,
+        workspaces: [{ workspaceId: "w", targets: ["file_shared"] }],
+      },
+      source2,
+    );
+    expect(ordering.list("owner")[0]!.order).toEqual(["file_source1", "file_shared"]);
+
+    owner.clearAgentTimelineSubscription(source1);
+
+    await owner.handleMessage(
+      {
+        type: "ui.order.targets.set.request",
+        requestId: "t3",
+        expectedRevision: 2,
+        workspaces: [{ workspaceId: "w", targets: ["file_shared"] }],
+      },
+      source2,
+    );
+    expect(ordering.list("owner")[0]!.order).toEqual(["file_source1", "file_shared"]);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    await ordering.flush();
+    expect(ordering.list("owner")[0]!.order).toEqual(["file_shared"]);
+
+    await owner.handleMessage({
+      type: "ui.order.devices.forget.request",
+      requestId: "invalid-forget",
+      clientId: "",
+    });
+    expect(ownerMessages).toContainEqual(
+      expect.objectContaining({
+        type: "rpc_error",
+        payload: expect.objectContaining({
+          requestId: "invalid-forget",
+          code: "order_update_failed",
+        }),
+      }),
+    );
+  } finally {
+    vi.useRealTimers();
+    await owner.cleanup();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("a failing direct source observes fire-and-forget file replies without unhandled rejections", async () => {
   const root = mkdtempSync(join(tmpdir(), "session-send-failure-"));
   writeFileSync(join(root, "readme.txt"), "source reply");

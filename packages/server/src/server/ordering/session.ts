@@ -36,6 +36,12 @@ export class OrderingSession {
       }),
     );
   }
+  detach(source: object): void {
+    const lease = this.leases.get(source);
+    if (!lease) return;
+    this.leases.delete(source);
+    this.input.service.releaseSource(lease);
+  }
   private lease() {
     const source = this.input.delivery.currentSource;
     if (!source) throw new Error("Ordering has no requesting source");
@@ -56,6 +62,12 @@ export class OrderingSession {
         });
       case "ui.order.devices.forget.request":
         return this.mutate(message, async () => {
+          if (
+            message.clientId !== undefined &&
+            (message.clientId.length === 0 || message.clientId.length > 4096)
+          ) {
+            throw new Error("Invalid device clientId");
+          }
           await this.input.service.forgetDevice({
             principalId: this.input.principalId,
             clientId: message.clientId ?? this.input.clientId,

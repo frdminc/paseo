@@ -1,11 +1,11 @@
 import { join } from "node:path";
 import type { Logger } from "pino";
 import type { ProjectRegistry, WorkspaceRegistry } from "../workspace-registry.js";
-import { OrderingService, type OrderSetInput } from "./index.js";
+import { InactiveOrderScopeError, OrderingService, type OrderSetInput } from "./index.js";
 
 export interface OrderingRuntime {
   service: OrderingService;
-  dispose(): void;
+  dispose(): Promise<void>;
 }
 
 export interface CreateOrderingRuntimeInput {
@@ -21,22 +21,72 @@ export async function createOrderingRuntime(
   const service = new OrderingService({
     filePath: join(input.paseoHome, "projects", "ui-order.json"),
     validate,
+    logger: input.logger,
   });
   await service.initialize();
   await prune();
+  let disposed = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let running: Promise<void> | null = null;
+  let dirty = false;
+
+  const schedulePrune = (): void => {
+    if (disposed) return;
+    dirty = true;
+    if (timer || running) return;
+    timer = setTimeout(() => {
+      timer = null;
+      void flushPrune();
+    }, 0);
+  };
+
+  async function flushPrune(): Promise<void> {
+    if (disposed || running || !dirty) return;
+    running = (async () => {
+      while (dirty) {
+        dirty = false;
+        if (disposed) break;
+        try {
+          await prune();
+        } catch (error) {
+          reportPruneFailure(error);
+        }
+      }
+    })();
+    try {
+      await running;
+    } finally {
+      running = null;
+      if (!disposed && dirty && !timer) {
+        timer = setTimeout(() => {
+          timer = null;
+          void flushPrune();
+        }, 0);
+      }
+    }
+  }
+
   const releases = [
     input.workspaces.subscribeToMutations((mutation) => {
-      if (mutation.kind !== "upsert" || !mutation.workspace?.pinnedAt)
-        return prune().catch(reportPruneFailure);
+      if (mutation.kind !== "upsert" || !mutation.workspace?.pinnedAt) schedulePrune();
     }),
     input.projects.subscribeToMutations((mutation) => {
-      if (mutation.kind !== "upsert") return prune().catch(reportPruneFailure);
+      if (mutation.kind !== "upsert") schedulePrune();
     }),
   ];
   return {
     service,
-    dispose: () => {
+    dispose: async () => {
+      disposed = true;
+      dirty = false;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       for (const release of releases) release();
+      service.prepareForShutdown();
+      await running;
+      await service.flush();
     },
   };
 
@@ -48,7 +98,8 @@ export async function createOrderingRuntime(
   async function validate({ scope, order }: OrderSetInput): Promise<void> {
     if (scope.kind === "tabs") {
       const workspace = await input.workspaces.get(scope.workspaceId);
-      if (!workspace || workspace.archivedAt) throw new Error("Workspace is not active");
+      if (!workspace || workspace.archivedAt)
+        throw new InactiveOrderScopeError("Workspace is not active");
       return;
     }
     if (scope.kind === "workspaces") {

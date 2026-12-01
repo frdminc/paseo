@@ -3,18 +3,26 @@ export type OrderIntent =
   | { kind: "tabs"; workspaceKey: string; paneId: string; movedTabId: string };
 
 const listeners = new Set<(intent: OrderIntent) => void>();
+const beforeListeners = new Set<(intent: OrderIntent) => void>();
 let gestureDepth = 0;
 export function isOrderGesture(): boolean {
   return gestureDepth > 0;
 }
-export function observeOrderIntents(listener: (intent: OrderIntent) => void): () => void {
+export function observeOrderIntents(
+  listener: (intent: OrderIntent) => void,
+  options?: { before?: (intent: OrderIntent) => void },
+): () => void {
   listeners.add(listener);
+  const before = options?.before;
+  if (before) beforeListeners.add(before);
   return () => {
     listeners.delete(listener);
+    if (before) beforeListeners.delete(before);
   };
 }
 /** Directory reconciliation and remote application never enter the gesture boundary. */
 export function performOrderGesture(intent: OrderIntent, action: () => void): void {
+  for (const listener of beforeListeners) listener(intent);
   gestureDepth++;
   try {
     action();

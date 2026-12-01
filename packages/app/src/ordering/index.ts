@@ -44,10 +44,57 @@ export interface ConnectOrderingInput {
   supported: boolean;
   directoryReady: boolean;
 }
+function completeSidebarBefore(
+  kind: "pinned" | "workspaces",
+  serverId: string,
+  projectId: string,
+  session: NonNullable<ReturnType<typeof useSessionStore.getState>["sessions"][string]>,
+  before: readonly string[],
+  after: readonly string[],
+): string[] {
+  const afterSet = new Set(after);
+  const filteredBefore = before.filter((id) => afterSet.has(id));
+  const present = new Set(filteredBefore);
+  if (kind === "pinned") {
+    const defaultIds = [...session.workspaces.values()]
+      .filter((w) => Boolean(w.pinnedAt))
+      .sort((left, right) => right.pinnedAt!.localeCompare(left.pinnedAt!))
+      .map((w) => w.id)
+      .filter((id) => afterSet.has(id) && !present.has(id));
+    return [...filteredBefore, ...defaultIds];
+  }
+  const project = buildWorkspaceStructureProjects({
+    sessions: [
+      {
+        serverId,
+        projects: session.projects.values(),
+        workspaces: session.workspaces.values(),
+      },
+    ],
+    workspaceSort: "manual",
+  }).find((candidate) =>
+    candidate.hosts.some((host) => host.serverId === serverId && host.projectId === projectId),
+  );
+  const prefix = `${serverId}:`;
+  const defaultIds = (project?.workspaceKeys ?? [])
+    .filter((key) => key.startsWith(prefix))
+    .map((key) => key.slice(prefix.length))
+    .filter((id) => afterSet.has(id) && !present.has(id));
+  return [...defaultIds, ...filteredBefore];
+}
+
 class SharedOrderingController {
   private readonly replicas = new Map<string, OrderReplica>();
+  private readonly beforeTabsByIntent = new WeakMap<
+    Extract<OrderIntent, { kind: "tabs" }>,
+    string[]
+  >();
   constructor() {
-    observeOrderIntents((intent) => this.publish(intent));
+    observeOrderIntents((intent) => this.publish(intent), {
+      before: (intent) => {
+        if (intent.kind === "tabs") this.captureBeforeTabs(intent);
+      },
+    });
   }
   private readonly hosts = new Map<string, HostOrdering>();
   private applying = false;
@@ -268,6 +315,10 @@ class SharedOrderingController {
     if (replica) return replica;
     replica = new OrderReplica({
       membership: (scope) => this.membership(serverId, scope),
+      targets: (scope) =>
+        scope.kind === "tabs"
+          ? new Set(this.workspaceTargets(serverId, scope.workspaceId))
+          : undefined,
       port: {
         setOrder: async (input) => {
           const host = this.hosts.get(serverId);
@@ -315,22 +366,24 @@ class SharedOrderingController {
     );
   }
 
+  private workspaceTargets(serverId: string, workspaceId: string): string[] {
+    const store = useWorkspaceLayoutStore.getState();
+    const workspaceKey = `${serverId}:${workspaceId}`;
+    const layout = store.layoutByWorkspace[workspaceKey];
+    const sheets = store.sheetsByWorkspace[workspaceKey] ?? [];
+    const tabs = [
+      ...(layout ? collectAllTabs(layout.root) : []),
+      ...sheets.map((sheet) => sheet.tab),
+    ];
+    return [...new Set(tabs.map(tabKey).filter((key) => !key.startsWith("local:")))].sort();
+  }
+
   private inventory(serverId: string) {
     const session = useSessionStore.getState().sessions[serverId];
-    const store = useWorkspaceLayoutStore.getState();
     if (!useWorkspaceLayoutStore.persist.hasHydrated() || !session?.hasHydratedWorkspaces)
       return null;
     return [...session.workspaces.values()].flatMap((workspace) => {
-      const workspaceKey = `${serverId}:${workspace.id}`;
-      const layout = store.layoutByWorkspace[workspaceKey];
-      const sheets = store.sheetsByWorkspace[workspaceKey] ?? [];
-      const tabs = [
-        ...(layout ? collectAllTabs(layout.root) : []),
-        ...sheets.map((sheet) => sheet.tab),
-      ];
-      const targets = [
-        ...new Set(tabs.map(tabKey).filter((key) => !key.startsWith("local:"))),
-      ].sort();
+      const targets = this.workspaceTargets(serverId, workspace.id);
       return targets.length ? [{ workspaceId: workspace.id, targets }] : [];
     });
   }
@@ -386,7 +439,21 @@ class SharedOrderingController {
     return this.syncInventory(serverId, host);
   }
 
+  private captureBeforeTabs(intent: Extract<OrderIntent, { kind: "tabs" }>): void {
+    const layout = useWorkspaceLayoutStore.getState().layoutByWorkspace[intent.workspaceKey];
+    if (!layout) return;
+    const pane = collectAllPanes(layout.root).find((p) => p.id === intent.paneId);
+    if (!pane) return;
+    const tabs = collectAllTabs({ kind: "pane", pane });
+    this.beforeTabsByIntent.set(
+      intent,
+      paneTabKeys(tabs).filter((key) => !key.startsWith("local:")),
+    );
+  }
+
   private publishTabs(intent: Extract<OrderIntent, { kind: "tabs" }>): void {
+    const before = this.beforeTabsByIntent.get(intent);
+    this.beforeTabsByIntent.delete(intent);
     const sessions = useSessionStore.getState().sessions;
     for (const [serverId, session] of Object.entries(sessions)) {
       const workspace = [...session.workspaces.values()].find(
@@ -415,6 +482,7 @@ class SharedOrderingController {
         scope: { kind: "tabs", workspaceId: workspace.id },
         move: createOrderMove({
           moved,
+          before,
           order: keys.filter((key) => !key.startsWith("local:")),
         }),
       });
@@ -457,9 +525,17 @@ class SharedOrderingController {
           : { kind: "workspaces", projectId: moved.projectId };
       if (!this.hosts.has(serverId) || this.hosts.get(serverId)!.deviceRevision === null)
         reportOrderError({ kind: "failed" });
+      const completeBefore = completeSidebarBefore(
+        intent.kind,
+        serverId,
+        moved.projectId,
+        session,
+        before,
+        after,
+      );
       this.replica(serverId).reorder({
         scope,
-        move: createOrderMove({ moved: moved.id, order: after }),
+        move: createOrderMove({ moved: moved.id, before: completeBefore, order: after }),
       });
       return;
     }

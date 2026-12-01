@@ -90,7 +90,7 @@ test("two clients share workspace and tab order, stale writes lose, reconnect re
       .poll(async () => (await reconnected.listOrders()).records)
       .toEqual([{ scope, revision: 3, order: [second.workspace!.id] }]);
     await reconnected.removeProject(workspace.projectId);
-    expect((await reconnected.listOrders()).records).toEqual([]);
+    await expect.poll(async () => (await reconnected.listOrders()).records).toEqual([]);
   } finally {
     await Promise.all(clients.map((client) => client.close()));
     await daemon.close();
@@ -122,11 +122,13 @@ test("unpinning and archiving prune shared pinned order", async () => {
       order: [first.workspace!.id, second.workspace!.id],
     });
     await client.setWorkspacePinned(first.workspace!.id, false);
-    expect((await client.listOrders()).records).toEqual([
-      { scope, revision: 2, order: [second.workspace!.id] },
-    ]);
+    await expect
+      .poll(async () => (await client.listOrders()).records)
+      .toEqual([{ scope, revision: 2, order: [second.workspace!.id] }]);
     await client.archiveWorkspace(second.workspace!.id);
-    expect((await client.listOrders()).records).toEqual([{ scope, revision: 3, order: [] }]);
+    await expect
+      .poll(async () => (await client.listOrders()).records)
+      .toEqual([{ scope, revision: 3, order: [] }]);
     await client.removeProject(first.workspace!.projectId);
   } finally {
     await client.close();

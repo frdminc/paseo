@@ -514,20 +514,38 @@ not a credential. Clients sharing a principal can collide on a `clientId` and ov
 its inventory. Do not use it for access control or describe forgetting preferences as
 revoking login.
 
-Disconnect never deletes an inventory, and there is no TTL. `ui.order.devices.forget`
-forgets a device inside the requesting principal with the existing ordering write
-permission. Its durable epoch fences previously admitted physical sources, including
-late target and order writes. A new connection with that `clientId` can register again.
-No device-management UI or pairing authority is implied by this operation.
+Disconnect never deletes an inventory, and there is no TTL. Multiple live connections sharing
+one principal and `clientId` hold in-memory per-source target leases for the current daemon
+run: detaching one source during normal operation holds its targets in the live union for a
+30-second reconnect grace period (covering brief socket drops and post-reconnect workspace refresh)
+before dropping it and, if another published source remains connected, recomputing the persisted
+device inventory and pruning targets held only by the expired source; daemon shutdown freezes live
+and grace-held sources and cancels pending grace timers so socket teardown and late pre-close
+publishes preserve the offline union while awaiting pending ordering writes; and after a daemon
+restart — or once every source for that `clientId` has detached past the grace period — the first
+publishing source replaces the retained device snapshot and prunes targets held only by other
+siblings from saved tab orders (a later sibling republish re-registers those targets in the
+inventory without restoring pruned tab positions).
+`ui.order.devices.forget` forgets a device inside the requesting principal with the existing
+ordering write permission and avoids writing disk tombstones for unregistered `clientId`s.
+Its durable epoch fences previously admitted physical sources, including late target and
+order writes; when old empty tombstones age out past the per-principal limit, the principal
+retains their maximum epoch as a durable floor so stale pre-forget leases remain fenced
+across restarts while live unforgotten sources stay valid. A new connection with that
+`clientId` can register again. No device-management UI or pairing authority is implied by
+this operation.
 
 Only the first explicit gesture can initialize a scope at revision zero. Its seed is the
 complete dragged pane order for tabs, or the moved host's visible workspace order within
 the project or Pinned section. Shared project workspace records populate the Manual cache;
 Created/Last prompt remain host-sorted. Sort preferences, project headers, and cross-host
 interleaving stay local. Snapshots, cache hydration, and other panes never seed a scope.
-Initialization uses the same
-revision CAS as later writes: the losing initializer discards its seed and replays only
-its precise move on the winner's record. Later gestures never replace the whole order.
+App gestures capture pre-move order so initialization and rebases share one rule: on an
+already-initialized scope or when a losing initializer rebases onto the winner,
+`applyOrderMove` materializes only the available unpersisted items crossed by that gesture
+(or the contiguous unpersisted span around the moved item for synthetic callers without
+pre-move order) in their relative positions and replays only its move without seeding
+untouched items or replacing the whole order.
 
 The app waits for this connection's authoritative workspace refresh before replaying pending
 moves. Cache hydration is not membership authority. An unpinned or archived moved item is
@@ -536,10 +554,15 @@ stay queued. Read subscriptions require `workspace.read`; inventory and gesture 
 the server-advertised `workspace.manage` permission.
 
 Inventory replacement and sorting use independent revisions in the same serialized
-owner. Cleaning a closed target checks the union of the principal's inventories inside
-that commit, so an offline device keeps its targets alive. Scope pruning reads the live
-registry inside the ordering queue. The wire's 4096-key scope limit still fails explicitly
-when that many targets remain held; history is never truncated to fit it.
+owner. On startup, corrupt `ui-order.json` files are moved aside to
+`ui-order.json.corrupt-<timestamp>` before starting empty; if quarantining fails, startup
+fails rather than allowing a later commit to overwrite the damaged file. Cleaning a closed
+target checks the union of the principal's inventories inside that commit, so an offline
+device keeps its targets alive. Async registry mutations coalesce scope pruning inside the
+ordering queue, and shutdown awaits any in-flight prune and pending writes before finishing.
+Each order scope fails explicitly past 4096 items, and each merged device inventory write fails
+explicitly past 4096 workspaces or 4096 targets per workspace, rather than truncating history to
+fit.
 
 ### Workspace label catalog
 

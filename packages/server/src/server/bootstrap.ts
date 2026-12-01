@@ -2063,7 +2063,7 @@ export async function createPaseoDaemon(
     unsubscribeObservedUsage();
     await hubRelationships.stop();
     workspaceReconciliation.dispose();
-    orderingRuntime.dispose();
+    await orderingRuntime.dispose();
     scriptHealthMonitor.stop();
     unsubscribeIdleRuntimeCleanup();
     await idleRuntimeCleanup.close();
@@ -2128,6 +2128,7 @@ export async function createPaseoDaemon(
     if (wsServer) {
       await wsServer.close();
     }
+    await orderingService.flush();
     forgeResolver.dispose();
     await serviceProxy.stopStandalone();
     await loopbackAgentEndpoint?.stop();
