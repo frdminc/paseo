@@ -13,6 +13,14 @@ import { lastAssistantMessageText } from "./assistant-message.js";
 import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
 import { describeHookAgent, publishAgentStream } from "../plugins/lifecycle/index.js";
 import { applyRecordPatch } from "../record-patch.js";
+import type { TitleSource } from "@getpaseo/protocol/messages";
+import {
+  isTitleLocked,
+  resolveTitleChange,
+  TitleLockedError,
+  withTitleFields,
+  type TitleWrite,
+} from "../title-history.js";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
 import { basename, resolve } from "node:path";
@@ -846,8 +854,24 @@ interface WriteLabelsResult {
   live: boolean;
 }
 
+/** A rename and label patch. A rename without `titleSource` is automation's. */
+export interface AgentRenameAndLabels {
+  title?: string;
+  titleSource?: TitleSource;
+  allowOverwriteUserTitle?: boolean;
+  labels?: Record<string, string>;
+}
+
+function toTitleWrite(updates: AgentRenameAndLabels): TitleWrite {
+  return {
+    source: updates.titleSource ?? "automation",
+    allowOverwriteUserTitle: updates.allowOverwriteUserTitle,
+  };
+}
+
 interface AgentMetadataPatch {
   title?: string;
+  titleWrite?: TitleWrite;
   labels?: AgentLabelPatch;
   metadata?: Record<string, JsonValue | null>;
 }
@@ -3947,7 +3971,23 @@ export class AgentManager {
     }
   }
 
-  async setTitle(agentId: string, title: string): Promise<void> {
+  /** Throws TitleLockedError when `write` may not replace the agent's stored title. */
+  async assertTitleWritable(
+    agentId: string,
+    write: TitleWrite = { source: "automation" },
+  ): Promise<void> {
+    const stored = await this.registry?.get(agentId);
+    if (stored?.title && isTitleLocked(stored, write)) {
+      throw new TitleLockedError(stored.title);
+    }
+  }
+
+  /** Throws TitleLockedError, changing nothing, when `write` may not replace the user's title. */
+  async setTitle(
+    agentId: string,
+    title: string,
+    write: TitleWrite = { source: "automation" },
+  ): Promise<void> {
     const agent = this.requireAgent(agentId);
     const normalizedTitle = title.trim();
     if (!normalizedTitle) {
@@ -3960,8 +4000,10 @@ export class AgentManager {
     ) {
       return;
     }
+    // Refuse before touching the agent; the storage write checks again.
+    await this.assertTitleWritable(agent.id, write);
     this.touchUpdatedAt(agent);
-    await this.persistSnapshot(agent, { title: normalizedTitle });
+    await this.persistSnapshot(agent, { title: normalizedTitle, titleWrite: write });
     this.emitState(agent, { persist: false });
   }
 
@@ -4011,21 +4053,20 @@ export class AgentManager {
     agentId: string,
     patch: AgentMetadataPatch,
   ): Promise<StoredAgentRecord> {
-    const registry = this.requireRegistry();
-    const record = await registry.get(agentId);
-    if (!record) {
-      throw new Error(`Agent not found: ${agentId}`);
-    }
-
-    const nextRecord = {
-      ...record,
-      ...(patch.title ? { title: patch.title } : {}),
-      ...(patch.labels ? { labels: applyRecordPatch(record.labels, patch.labels) } : {}),
-      ...(patch.metadata ? { metadata: applyRecordPatch(record.metadata, patch.metadata) } : {}),
-      updatedAt: this.nextStoredUpdatedAt(record),
-    };
-    await registry.upsert(nextRecord);
-    return nextRecord;
+    return this.requireRegistry().update(agentId, (record) => {
+      const titled = patch.title
+        ? withTitleFields(
+            record,
+            resolveTitleChange(record, patch.title, patch.titleWrite ?? { source: "automation" }),
+          )
+        : record;
+      return {
+        ...titled,
+        ...(patch.labels ? { labels: applyRecordPatch(record.labels, patch.labels) } : {}),
+        ...(patch.metadata ? { metadata: applyRecordPatch(record.metadata, patch.metadata) } : {}),
+        updatedAt: this.nextStoredUpdatedAt(record),
+      };
+    });
   }
 
   async detachAgent(agentId: string): Promise<{
@@ -4274,13 +4315,7 @@ export class AgentManager {
     await this.unarchiveSnapshot(matched.id);
   }
 
-  async updateAgentMetadata(
-    agentId: string,
-    updates: {
-      title?: string;
-      labels?: Record<string, string>;
-    },
-  ): Promise<void> {
+  async updateAgentMetadata(agentId: string, updates: AgentRenameAndLabels): Promise<void> {
     await this.runLifecycleMutation(agentId, () =>
       this.updateAgentMetadataUnlocked(agentId, updates),
     );
@@ -4288,15 +4323,13 @@ export class AgentManager {
 
   private async updateAgentMetadataUnlocked(
     agentId: string,
-    updates: {
-      title?: string;
-      labels?: Record<string, string>;
-    },
+    updates: AgentRenameAndLabels,
   ): Promise<void> {
     const liveAgent = this.getAgent(agentId);
     if (liveAgent) {
       if (updates.title) {
-        await this.setTitle(agentId, updates.title);
+        // First, so a locked title rejects the labels too.
+        await this.setTitle(agentId, updates.title, toTitleWrite(updates));
       }
       if (updates.labels) {
         await this.writeLabels(agentId, updates.labels);
@@ -4304,7 +4337,11 @@ export class AgentManager {
       return;
     }
 
-    await this.writeStoredMetadata(agentId, updates);
+    await this.writeStoredMetadata(agentId, {
+      title: updates.title,
+      titleWrite: toTitleWrite(updates),
+      labels: updates.labels,
+    });
   }
 
   private async runLifecycleMutation<T>(agentId: string, mutation: () => Promise<T>): Promise<T> {
@@ -6703,6 +6740,7 @@ export class AgentManager {
     agent: ManagedAgent,
     options?: {
       title?: string | null;
+      titleWrite?: TitleWrite;
       internal?: boolean;
       previousSessions?: AgentPersistenceHandle[];
     },

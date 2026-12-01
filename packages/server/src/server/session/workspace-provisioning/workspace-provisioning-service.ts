@@ -2,6 +2,7 @@ import type { WorkspaceArchiveRestoreRequest } from "../../workspace-archive-ser
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import type { PluginLifecycle } from "../../plugins/lifecycle/index.js";
 import { describeHookWorkspace } from "../../plugins/lifecycle/index.js";
+import { initialTitleFields } from "../../title-history.js";
 import { basename, resolve } from "node:path";
 import type { ProjectCheckoutLitePayload } from "@getpaseo/protocol/messages";
 import type { Logger } from "pino";
@@ -299,7 +300,7 @@ export function createWorkspaceProvisioningService(deps: {
         ...initialWorkspacePlacement({ source: "checkout", cwd: normalizedCwd, checkout }),
         baseBranch: baseMetadata?.baseRef ?? baseMetadata?.baseRefName ?? null,
         worktreeManagerPluginId: baseMetadata?.worktreeManagerPluginId ?? null,
-        title: title?.trim() || null,
+        ...initialTitleFields(title, timestamp),
         metadata: context?.metadata,
         ...(inheritedUntrustedSource ? { untrustedSource: inheritedUntrustedSource } : {}),
         createdAt: timestamp,
@@ -342,7 +343,7 @@ export function createWorkspaceProvisioningService(deps: {
         mainRepoRoot: repoRoot,
       }),
       worktreeManagerPluginId: input.worktreeManagerPluginId ?? null,
-      title: input.title,
+      ...initialTitleFields(input.title, timestamp),
       metadata: input.metadata,
       createdAt: timestamp,
       updatedAt: timestamp,

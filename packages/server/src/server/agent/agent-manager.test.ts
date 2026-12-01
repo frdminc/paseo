@@ -6740,18 +6740,55 @@ test("updateAgentMetadata bumps updatedAt for stored agents", async () => {
   await storage.upsert(before);
   expect(manager.getAgent(snapshot.id)).toBeNull();
 
-  const upsertSpy = vi.spyOn(storage, "upsert");
+  const updateSpy = vi.spyOn(storage, "update");
 
   await manager.updateAgentMetadata(snapshot.id, {
     title: "Stored title",
     labels: { role: "worker" },
   });
 
-  expect(upsertSpy).toHaveBeenCalledTimes(1);
+  expect(updateSpy).toHaveBeenCalledTimes(1);
   const after = await storage.get(snapshot.id);
   expect(after?.title).toBe("Stored title");
   expect(after?.labels).toEqual({ surface: "mobile", role: "worker" });
   expect(Date.parse(after!.updatedAt)).toBeGreaterThan(Date.parse(before!.updatedAt));
+});
+
+test("updateAgentMetadata rejects labels along with a locked title", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-title-lock-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const manager = new AgentManager({
+    clients: {
+      codex: new TestAgentClient(),
+    },
+    registry: storage,
+    logger,
+    idFactory: () => "00000000-0000-4000-8000-000000000129",
+  });
+  const snapshot = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+    workspaceId: undefined,
+  });
+  await manager.updateAgentMetadata(snapshot.id, { title: "My name", titleSource: "user" });
+  const rename = { title: "Agent name", labels: { role: "worker" } };
+
+  // Once while the agent is live and once from its stored record.
+  await expect(manager.updateAgentMetadata(snapshot.id, rename)).rejects.toMatchObject({
+    code: "title_locked",
+  });
+  await manager.closeAgent(snapshot.id);
+  await expect(manager.updateAgentMetadata(snapshot.id, rename)).rejects.toMatchObject({
+    code: "title_locked",
+  });
+  const locked = await storage.get(snapshot.id);
+  expect(locked?.title).toBe("My name");
+  expect(locked?.labels).not.toHaveProperty("role");
+
+  await manager.updateAgentMetadata(snapshot.id, { ...rename, allowOverwriteUserTitle: true });
+  expect(await storage.get(snapshot.id)).toMatchObject({
+    title: "Agent name",
+    titleSource: "automation",
+    labels: { role: "worker" },
+  });
 });
 
 test("persists live mode, model, and thinking changes without an external snapshot subscriber", async () => {

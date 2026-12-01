@@ -6,6 +6,13 @@ import { z } from "zod";
 
 import { writeJsonFileAtomic } from "./atomic-file.js";
 import { applyRecordPatch } from "./record-patch.js";
+import {
+  NameHistoryEntrySchema,
+  TitleSourceSchema,
+  type NameHistoryEntry,
+  type TitleSource,
+} from "@getpaseo/protocol/messages";
+import { describeTitleChange, type TitleChange } from "./title-history.js";
 import { areEquivalentPaths } from "../utils/path.js";
 import {
   generateProjectId,
@@ -65,6 +72,9 @@ const PersistedWorkspaceRecordSchema = z.object({
     .nullable()
     .optional()
     .transform((value) => value ?? null),
+  // Who last wrote the title, and the names it has had. See title-history.ts.
+  titleSource: TitleSourceSchema.optional(),
+  nameHistory: z.array(NameHistoryEntrySchema).optional(),
   // The worktree's git branch. Decoupled from displayName/title by construction:
   // displayName holds the human name (title), branch holds the git branch. Only
   // worktree workspaces carry a branch; directory/local_checkout leave it null.
@@ -541,6 +551,8 @@ export class FileBackedProjectRegistry
   }
 }
 
+export type WorkspaceTitleChange = TitleChange & { workspaceId: string };
+
 export class FileBackedWorkspaceRegistry
   extends FileBackedRegistry<PersistedWorkspaceRecord>
   implements WorkspaceRegistry
@@ -555,6 +567,8 @@ export class FileBackedWorkspaceRegistry
   private readonly deferredBroadcasts = new Map<string, Set<symbol>>();
   private readonly settlingPublicationCounts = new Map<string, number>();
   private readonly deferredWaiters = new Map<string, Set<() => void>>();
+
+  private readonly titleLogger: Logger;
 
   constructor(
     filePath: string,
@@ -574,6 +588,7 @@ export class FileBackedWorkspaceRegistry
       component: "workspaces",
       writeRecords: options?.writeRecords,
     });
+    this.titleLogger = logger;
   }
 
   subscribeToMutations(
@@ -664,12 +679,45 @@ export class FileBackedWorkspaceRegistry
     }
   }
 
+  private readonly titleListeners = new Set<(change: WorkspaceTitleChange) => void>();
+
+  /** Notified after a title write to an existing record is on disk. */
+  subscribeToTitleChanges(listener: (change: WorkspaceTitleChange) => void): () => void {
+    this.titleListeners.add(listener);
+    return () => this.titleListeners.delete(listener);
+  }
+
+  private publishTitleChange(
+    previous: PersistedWorkspaceRecord | null,
+    next: PersistedWorkspaceRecord,
+  ): void {
+    const change = previous ? describeTitleChange(previous, next) : null;
+    if (!change) {
+      return;
+    }
+    for (const listener of this.titleListeners) {
+      try {
+        listener({ workspaceId: next.workspaceId, ...change });
+      } catch (error) {
+        this.titleLogger.warn(
+          { err: error, workspaceId: next.workspaceId },
+          "Workspace title listener failed",
+        );
+      }
+    }
+  }
+
   override async update(
     workspaceId: string,
     updater: (record: PersistedWorkspaceRecord) => PersistedWorkspaceRecord,
   ): Promise<PersistedWorkspaceRecord | null> {
-    const workspace = await super.update(workspaceId, updater);
+    let previous: PersistedWorkspaceRecord | null = null;
+    const workspace = await super.update(workspaceId, (record) => {
+      previous = record;
+      return updater(record);
+    });
     if (!workspace) return null;
+    this.publishTitleChange(previous, workspace);
     if (workspace.archivedAt) {
       this.clearAllDeferredHolds(workspaceId);
     }
@@ -684,6 +732,7 @@ export class FileBackedWorkspaceRegistry
     record: PersistedWorkspaceRecord,
     context?: WorkspaceMutationContext,
   ): Promise<void> {
+    const previous = await this.get(record.workspaceId);
     if (context?.publish === false) {
       const token = context.deferToken ?? Symbol("workspace-defer");
       this.acquireDeferredPublication(record.workspaceId, token);
@@ -693,9 +742,11 @@ export class FileBackedWorkspaceRegistry
         this.releaseDeferredPublication(record.workspaceId, token);
         throw error;
       }
+      this.publishTitleChange(previous, record);
       return;
     }
     await super.upsert(record);
+    this.publishTitleChange(previous, record);
     if (record.archivedAt) {
       this.clearAllDeferredHolds(record.workspaceId);
     }
@@ -938,6 +989,8 @@ export function createPersistedWorkspaceRecord(input: {
   kind: PersistedWorkspaceKind;
   displayName: string;
   title?: string | null;
+  titleSource?: TitleSource;
+  nameHistory?: NameHistoryEntry[];
   branch?: string | null;
   worktreeRoot?: string | null;
   baseBranch?: string | null;

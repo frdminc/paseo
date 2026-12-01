@@ -14,6 +14,8 @@ export function addInspectOptions(cmd: Command): Command {
 interface AgentInspect {
   Id: string;
   Name: string;
+  TitleSource?: AgentSnapshotPayload["titleSource"];
+  NameHistory?: AgentSnapshotPayload["nameHistory"];
   Provider: string;
   Model: string;
   Thinking: string;
@@ -130,6 +132,8 @@ function toInspectData(snapshot: AgentSnapshotPayload): AgentInspect {
   return {
     Id: snapshot.id,
     Name: snapshot.title ?? "-",
+    ...(snapshot.titleSource ? { TitleSource: snapshot.titleSource } : {}),
+    ...(snapshot.nameHistory ? { NameHistory: snapshot.nameHistory } : {}),
     Provider: snapshot.provider,
     Model: resolveModel(snapshot) ?? "-",
     Thinking: snapshot.effectiveThinkingOptionId ?? "auto",
