@@ -1,6 +1,14 @@
 import { pluginGallery } from "./plugin-gallery";
 
 export const en = {
+  sharedOrdering: {
+    permissionLost: "This host is now read-only. Pending order changes were cancelled.",
+    removed: "Unavailable items were removed from the pending order.",
+    unsupported: "Update this host to sync workspace and tab order across devices.",
+    failed: "Order is still pending. Reconnect or move an item to retry.",
+    conflict:
+      "Order is still pending after conflicting changes. Reconnect or move an item to retry.",
+  },
   pluginCombobox: {
     searching: "Searching…",
     empty: "No results",
@@ -734,6 +742,7 @@ export const en = {
         copyAgentId: "Copy agent id",
         copyTerminalId: "Copy terminal id",
         copyFilePath: "Copy file path",
+        copyLink: "Copy link",
         rename: "Rename",
         closeAbove: "Close tabs above",
         closeBelow: "Close tabs below",
@@ -778,6 +787,8 @@ export const en = {
         agentIdCopiedLabel: "Agent ID",
         terminalIdCopiedLabel: "Terminal ID",
         resumeCommandCopiedLabel: "resume command",
+        tabLinkCopiedLabel: "Tab link",
+        unknownHostLink: 'Host "{{hostId}}" is not connected.',
         resumeIdUnavailable: "Resume ID not available",
         resumeCommandUnavailable: "Resume command not available",
         reloadingAgent: "Reloading agent...",
@@ -828,6 +839,9 @@ export const en = {
         copyPath: "Copy workspace path",
         copyBranchName: "Copy branch name",
         showSetup: "Show setup",
+        pinWorkspace: "Pin workspace",
+        unpinWorkspace: "Unpin workspace",
+        revealInSidebar: "Reveal in sidebar",
       },
       toasts: {
         workspacePathUnavailable: "Workspace path is not available yet",
@@ -2454,6 +2468,7 @@ export const en = {
   },
   settings: {
     title: "Settings",
+    searchResults: "Search results",
     loading: "Loading settings...",
     groups: {
       app: "This device",

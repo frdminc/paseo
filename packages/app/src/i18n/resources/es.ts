@@ -2,6 +2,16 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const es: TranslationResources = {
+  sharedOrdering: {
+    permissionLost:
+      "Este host ahora es de solo lectura. Se cancelaron los cambios de orden pendientes.",
+    removed: "Se quitaron los elementos no disponibles del orden pendiente.",
+    unsupported:
+      "Actualiza este host para sincronizar el orden de espacios de trabajo y pestañas entre dispositivos.",
+    failed: "El orden sigue pendiente. Vuelve a conectar o mueve un elemento para reintentar.",
+    conflict:
+      "El orden sigue pendiente tras cambios en conflicto. Vuelve a conectar o mueve un elemento para reintentar.",
+  },
   pluginCombobox: {
     searching: "Buscando…",
     empty: "Sin resultados",
@@ -741,6 +751,7 @@ export const es: TranslationResources = {
         copyAgentId: "Copiar ID del agente",
         copyTerminalId: "Copiar ID del terminal",
         copyFilePath: "Copy file path",
+        copyLink: "Copiar enlace",
         rename: "Rebautizar",
         closeAbove: "Cerrar pestañas arriba",
         closeBelow: "Cerrar pestañas a continuación",
@@ -786,6 +797,8 @@ export const es: TranslationResources = {
         agentIdCopiedLabel: "AgentID",
         terminalIdCopiedLabel: "ID del terminal",
         resumeCommandCopiedLabel: "reanudar el comando",
+        tabLinkCopiedLabel: "Enlace de pestaña",
+        unknownHostLink: 'El host "{{hostId}}" no está conectado.',
         resumeIdUnavailable: "ReanudarIDno disponible",
         resumeCommandUnavailable: "Comando de reanudación no disponible",
         reloadingAgent: "Agente de recarga...",
@@ -838,6 +851,9 @@ export const es: TranslationResources = {
         copyPath: "Copiar ruta del espacio de trabajo",
         copyBranchName: "Copiar nombre de sucursal",
         showSetup: "Mostrar configuración",
+        pinWorkspace: "Fijar espacio de trabajo",
+        unpinWorkspace: "Desfijar espacio de trabajo",
+        revealInSidebar: "Mostrar en la barra lateral",
       },
       toasts: {
         workspacePathUnavailable: "La rutaWorkspaceaún no está disponible",
@@ -2480,6 +2496,7 @@ export const es: TranslationResources = {
   },
   settings: {
     title: "Ajustes",
+    searchResults: "Resultados de búsqueda",
     loading: "Cargando configuración...",
     groups: {
       app: "Este dispositivo",

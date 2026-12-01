@@ -24,7 +24,7 @@ import {
 import type { CreationSnapshot } from "@getpaseo/protocol/messages";
 import { CreationService } from "./creation/index.js";
 import { MessageReceipts } from "./message-receipts/index.js";
-import { WebSocket, WebSocketServer } from "ws";
+import { WebSocket, WebSocketServer, type PerMessageDeflateOptions } from "ws";
 import type { IncomingMessage, Server as HTTPServer } from "http";
 import { join } from "path";
 import { getCachedHostMachineKind } from "./host-machine-kind.js";
@@ -59,6 +59,10 @@ import {
   wrapSessionMessage,
 } from "./messages.js";
 import { NetworkTunnelService } from "./network-tunnel/index.js";
+import {
+  NETWORK_TUNNEL_HEADER_BYTES,
+  NETWORK_TUNNEL_MAX_DATA_PAYLOAD_BYTES,
+} from "@getpaseo/protocol/network-tunnel";
 import { asUint8Array, decodeBinaryFrame } from "@getpaseo/protocol/binary-frames/index";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
 import { MAX_WEBSOCKET_MESSAGE_BYTES } from "@getpaseo/protocol/websocket-message-limit";
@@ -145,6 +149,7 @@ import type { BrowserToolsBroker } from "./browser-tools/broker.js";
 import type { DaemonRuntimeConfig } from "./session/daemon/daemon-session.js";
 import { DirectorySyncService } from "./directory-sync/index.js";
 import { OWNER_PERMISSIONS, type DaemonPermission } from "./authorization/index.js";
+import type { OrderingService } from "./ordering/index.js";
 import type { WorkspaceLabelService } from "./workspace-labels/index.js";
 import {
   APPLICATION_SOCKET_LEASE_CHECK_INTERVAL_MS,
@@ -159,6 +164,37 @@ import {
 const WS_CLOSE_DAEMON_AUTH_FAILED = 4401;
 // Give clients intermediate messages that count as progress during large transfers.
 const DIRECT_WEBSOCKET_FRAME_BYTES = 512 * 1024;
+// Bound direct WebSocket frames (including inflated permessage-deflate payloads)
+// until hello admission completes, preventing pre-auth 100 MiB decompression bombs.
+const PRE_HELLO_MAX_WEBSOCKET_MESSAGE_BYTES = 64 * 1024;
+
+interface InternalWebSocketLimits {
+  _receiver?: { _maxPayload?: number };
+  _extensions?: Record<string, { _maxPayload?: number } | undefined>;
+}
+
+function setDirectWebSocketMaxPayload(ws: WebSocketLike, maxPayload: number): void {
+  const internal = ws as unknown as InternalWebSocketLimits;
+  if (internal._receiver && typeof internal._receiver._maxPayload === "number") {
+    internal._receiver._maxPayload = maxPayload;
+  }
+  const deflate = internal._extensions?.["permessage-deflate"];
+  if (deflate && typeof deflate._maxPayload === "number") {
+    deflate._maxPayload = maxPayload;
+  }
+}
+
+// Compress large JSON/timeline frames over direct WebSockets while skipping
+// tiny pings/keystrokes and resetting zlib dictionaries per message.
+export const WEBSOCKET_PER_MESSAGE_DEFLATE_OPTIONS: PerMessageDeflateOptions = {
+  threshold: 1024,
+  zlibDeflateOptions: {
+    level: 3,
+  },
+  clientNoContextTakeover: true,
+  serverNoContextTakeover: true,
+  concurrencyLimit: 10,
+};
 
 export interface ExternalSocketMetadata {
   transport: "relay" | "hub";
@@ -606,6 +642,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly networkTunnel = new NetworkTunnelService();
   private readonly handedOffTunnelSockets = new WeakSet<WebSocketLike>();
   private readonly pendingConnections: Map<WebSocketLike, PendingConnection> = new Map();
+  private readonly directSockets = new WeakSet<WebSocketLike>();
   private readonly sessions: Map<WebSocketLike, SessionConnection> = new Map();
   private readonly socketLocalEndpoints = new WeakMap<object, string>();
   private readonly socketIdentities: Map<WebSocketLike, WebSocketConnectionIdentity> = new Map();
@@ -624,6 +661,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly workspaceRegistry: WorkspaceRegistry;
   private readonly workspaceBaseBranch: WorkspaceBaseBranchService;
   private readonly workspaceLabelService: WorkspaceLabelService | null;
+  private readonly orderingService: OrderingService | undefined;
   private readonly scheduleService: ScheduleService;
   private readonly checkoutDiffManager: CheckoutDiffManager;
   private readonly github: ForgeService;
@@ -757,6 +795,7 @@ export class VoiceAssistantWebSocketServer {
     workspaceArchiveOperations?: WorkspaceArchiveOperations,
     pushNotifications?: PushNotifications,
     tunnelManager?: TunnelManager | null,
+    orderingService?: OrderingService,
   ) {
     this.logger = logger.child({ module: "websocket-server" });
     this.workspaceSetupRuntime = workspaceSetupRuntime;
@@ -840,6 +879,7 @@ export class VoiceAssistantWebSocketServer {
     this.projectRegistry = projectRegistry ?? createNoopProjectRegistry();
     this.workspaceRegistry = workspaceRegistry ?? createNoopWorkspaceRegistry();
     this.workspaceLabelService = workspaceLabelService ?? null;
+    this.orderingService = orderingService;
     const requiredServices = requireWebSocketServices({
       scheduleService,
       checkoutDiffManager,
@@ -982,7 +1022,8 @@ export class VoiceAssistantWebSocketServer {
     const wss = new WebSocketServer({
       server,
       path: "/ws",
-      maxPayload: MAX_WEBSOCKET_MESSAGE_BYTES,
+      maxPayload: PRE_HELLO_MAX_WEBSOCKET_MESSAGE_BYTES,
+      perMessageDeflate: WEBSOCKET_PER_MESSAGE_DEFLATE_OPTIONS,
       handleProtocols: (protocols) => selectWebSocketProtocol(protocols, password),
       verifyClient: ({ req }, callback) => {
         this.verifyWsUpgrade(
@@ -995,6 +1036,7 @@ export class VoiceAssistantWebSocketServer {
     });
     wss.on("connection", (ws, request) => {
       const socket = Object.assign(ws, { maxFrameBytes: DIRECT_WEBSOCKET_FRAME_BYTES });
+      this.directSockets.add(socket);
       void this.attachAuthenticatedSocket(socket, request, password);
     });
     return wss;
@@ -1239,6 +1281,8 @@ export class VoiceAssistantWebSocketServer {
             ? permissions.filter((permission) => connection.permissionCeiling!.includes(permission))
             : permissions,
         );
+        const message = this.createServerInfoMessage(connection.session);
+        for (const socket of connection.sockets) this.sendToClient(socket, message);
       }
     }
   }
@@ -1791,6 +1835,9 @@ export class VoiceAssistantWebSocketServer {
       workspaceRegistry: this.workspaceRegistry,
       workspaceBaseBranch: this.workspaceBaseBranch,
       workspaceLabelService: this.workspaceLabelService ?? undefined,
+      ordering: this.orderingService
+        ? { service: this.orderingService, principalId: options.principalId }
+        : undefined,
       directorySync: this.directorySync,
       scheduleService: this.scheduleService,
       checkoutDiffManager: this.checkoutDiffManager,
@@ -1889,7 +1936,11 @@ export class VoiceAssistantWebSocketServer {
     }
 
     pending.authenticating = true;
-    if (!pending.admission && !(await this.admitPendingHello(ws, message, pending))) return;
+    if (pending.admission) {
+      this.raiseDirectWebSocketMaxPayload(ws);
+    } else if (!(await this.admitHelloAndRaisePayloadLimit(ws, message, pending))) {
+      return;
+    }
 
     const clientId = message.clientId.trim();
     if (clientId.length === 0) {
@@ -1990,6 +2041,32 @@ export class VoiceAssistantWebSocketServer {
         }
       }
     });
+  }
+
+  private raiseDirectWebSocketMaxPayload(ws: WebSocketLike): void {
+    if (this.directSockets.has(ws)) {
+      setDirectWebSocketMaxPayload(ws, MAX_WEBSOCKET_MESSAGE_BYTES);
+    }
+  }
+
+  private async admitHelloAndRaisePayloadLimit(
+    ws: WebSocketLike,
+    message: WSHelloMessage,
+    pending: PendingConnection,
+  ): Promise<boolean> {
+    const isDirect = this.directSockets.has(ws);
+    const pausable = isDirect ? (ws as { pause?: () => void; resume?: () => void }) : null;
+    pausable?.pause?.();
+    let admitted = false;
+    try {
+      admitted = await this.admitPendingHello(ws, message, pending);
+      return admitted;
+    } finally {
+      if (admitted) {
+        this.raiseDirectWebSocketMaxPayload(ws);
+      }
+      pausable?.resume?.();
+    }
   }
 
   private async admitPendingHello(
@@ -2131,6 +2208,8 @@ export class VoiceAssistantWebSocketServer {
       permissions: session.getPermissions(),
       // COMPAT(desktopManaged): added in v0.1.X, remove optional parsing after 2027-01-16.
       desktopManaged: this.daemonRuntimeConfig?.desktopManaged === true,
+      // COMPAT(forkBuild): added in djbclark fork 3 (v0.17.4), optional fork build marker for runtime capability checks.
+      forkBuild: "djbclark fork 5",
       ...(this.serverCapabilities ? { capabilities: this.serverCapabilities } : {}),
       features: {
         connectedHosts: true,
@@ -2161,6 +2240,7 @@ export class VoiceAssistantWebSocketServer {
         directorySync: true,
         // COMPAT(workspaceLabels): added in v0.5.0, remove after 2027-08-14.
         ...(this.workspaceLabelService ? { workspaceLabels: true } : {}),
+        ...(this.orderingService ? { sharedOrdering: true, sharedOrderingTargets: true } : {}),
         terminalCollection: true,
         // COMPAT(workspaceSetupRun): added in v0.7.3, remove gate after 2027-09-02.
         workspaceSetupRun: true,
@@ -2368,6 +2448,8 @@ export class VoiceAssistantWebSocketServer {
         providerShownModels: true,
         // COMPAT(uploadedImageAttachments): added in v0.18.2, remove gate after 2027-06-01.
         uploadedImageAttachments: true,
+        // COMPAT(acpElicitationForms): added in djbclark fork 3 (v0.17.4), remove gate after 2027-05-25 once daemon floor supports ACP elicitation forms.
+        acpElicitationForms: true,
       },
     };
   }
@@ -2765,6 +2847,16 @@ export class VoiceAssistantWebSocketServer {
       return;
     }
 
+    // Raise the pre-hello cap for admitted direct tunnel sockets to the exact
+    // maximum legal tunnel frame size (header + max data payload) before handing
+    // off to TunnelSession.
+    if (this.directSockets.has(ws)) {
+      setDirectWebSocketMaxPayload(
+        ws,
+        NETWORK_TUNNEL_HEADER_BYTES + NETWORK_TUNNEL_MAX_DATA_PAYLOAD_BYTES,
+      );
+    }
+
     // Mark handed off synchronously before attaching TunnelSession so subsequent
     // binary frames (including pipelined frames on EncryptedRelaySocket) bypass
     // WebSocketServer and ChunkedTransport completely.
@@ -2957,6 +3049,7 @@ export class VoiceAssistantWebSocketServer {
       activeConnection.connectionLogger.warn(
         {
           requestType: message.message.type,
+          ...getPluginRpcLogFields(message.message),
           durationMs: Math.round(durationMs),
           inflightRequests: activeConnection.session.getRuntimeMetrics().inflightRequests,
         },
@@ -3703,6 +3796,19 @@ function stringifyCloseReason(reason: unknown): string | null {
   }
   const text = String(reason);
   return text.length > 0 ? text : null;
+}
+
+/** Every plugin RPC shares one request type; name the plugin and method so a slow one can be found. */
+function getPluginRpcLogFields(
+  message: Extract<WSInboundMessage, { type: "session" }>["message"],
+): { pluginId: string; method: string } | null {
+  if (
+    message.type === "plugin.rpc.invoke.request" ||
+    message.type === "plugin.rpc.subscribe.request"
+  ) {
+    return { pluginId: message.pluginId, method: message.method };
+  }
+  return null;
 }
 
 function getControlRpcLogInfo(

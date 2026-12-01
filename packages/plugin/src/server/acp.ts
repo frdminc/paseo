@@ -62,6 +62,11 @@ export interface AcpOptions {
    * model in turn and records the thinking options the agent lists for it, or none.
    */
   perModelThinkingOptions?: boolean;
+  /**
+   * Advertise ACP form elicitation and show the agent's forms as question cards. Opt in per
+   * agent: some agents change behaviour when the client says it can render forms.
+   */
+  elicitationForms?: boolean;
   waitForInitialCommands?: boolean;
   initialCommandsTimeoutMs?: number;
   /**
@@ -69,6 +74,11 @@ export interface AcpOptions {
    * as ready once this long passes without a history update.
    */
   loadReplayQuietPeriodMs?: number;
+  /**
+   * LOCAL patch pending upstream PR getpaseo/paseo#10428 (remove with it): the longest the
+   * `loadReplayQuietPeriodMs` wait may last when history never goes quiet. Defaults to 30_000ms.
+   */
+  loadReplayMaxWaitMs?: number;
   /**
    * Keep a turn open after `end_turn` while qualifying tool calls are still running,
    * settling once those tools finish and the agent finishes its follow-up reply.

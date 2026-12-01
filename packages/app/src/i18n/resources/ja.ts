@@ -2,6 +2,16 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ja: TranslationResources = {
+  sharedOrdering: {
+    permissionLost:
+      "このホストは読み取り専用になりました。同期待ちの並び順の変更をキャンセルしました。",
+    removed: "保留中の並び順から、利用できない項目を削除しました。",
+    unsupported:
+      "ワークスペースとタブの順序をデバイス間で同期するには、このホストを更新してください。",
+    failed: "順序は同期待ちです。再接続するか、項目を移動して再試行してください。",
+    conflict:
+      "変更が競合したため順序は同期待ちです。再接続するか、項目を移動して再試行してください。",
+  },
   pluginCombobox: {
     searching: "検索中…",
     empty: "結果がありません",
@@ -741,6 +751,7 @@ export const ja: TranslationResources = {
         copyAgentId: "エージェントIDをコピー",
         copyTerminalId: "ターミナルIDをコピー",
         copyFilePath: "ファイルパスをコピー",
+        copyLink: "リンクをコピー",
         rename: "名前を変更",
         closeAbove: "上のタブを閉じる",
         closeBelow: "下のタブを閉じる",
@@ -786,6 +797,8 @@ export const ja: TranslationResources = {
         agentIdCopiedLabel: "エージェントID",
         terminalIdCopiedLabel: "ターミナルID",
         resumeCommandCopiedLabel: "再開コマンド",
+        tabLinkCopiedLabel: "タブのリンク",
+        unknownHostLink: "ホスト「{{hostId}}」は接続されていません。",
         resumeIdUnavailable: "再開IDが利用できません",
         resumeCommandUnavailable: "再開コマンドが利用できません",
         reloadingAgent: "エージェントを再読み込み中...",
@@ -835,6 +848,9 @@ export const ja: TranslationResources = {
         copyPath: "ワークスペースパスをコピー",
         copyBranchName: "ブランチ名をコピー",
         showSetup: "セットアップを表示",
+        pinWorkspace: "ワークスペースをピン留め",
+        unpinWorkspace: "ピン留めを解除",
+        revealInSidebar: "サイドバーで表示",
       },
       toasts: {
         workspacePathUnavailable: "ワークスペースパスはまだ利用できません",
@@ -2449,6 +2465,7 @@ export const ja: TranslationResources = {
   },
   settings: {
     title: "設定",
+    searchResults: "検索結果",
     loading: "設定を読み込み中...",
     groups: {
       app: "このデバイス",

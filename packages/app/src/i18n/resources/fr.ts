@@ -2,6 +2,17 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const fr: TranslationResources = {
+  sharedOrdering: {
+    permissionLost:
+      "Cet hôte est désormais en lecture seule. Les modifications d’ordre en attente ont été annulées.",
+    removed: "Les éléments indisponibles ont été retirés de l’ordre en attente.",
+    unsupported:
+      "Mettez à jour cet hôte pour synchroniser l’ordre des espaces de travail et des onglets entre appareils.",
+    failed:
+      "L’ordre attend la synchronisation. Reconnectez-vous ou déplacez un élément pour réessayer.",
+    conflict:
+      "L’ordre reste en attente après des modifications concurrentes. Reconnectez-vous ou déplacez un élément pour réessayer.",
+  },
   pluginCombobox: {
     searching: "Recherche…",
     empty: "Aucun résultat",
@@ -741,6 +752,7 @@ export const fr: TranslationResources = {
         copyAgentId: "Copier l’ID de l’agent",
         copyTerminalId: "Copier l’ID du terminal",
         copyFilePath: "Copier le chemin du fichier",
+        copyLink: "Copier le lien",
         rename: "Renommer",
         closeAbove: "Fermer les onglets au-dessus",
         closeBelow: "Fermer les onglets en dessous",
@@ -786,6 +798,8 @@ export const fr: TranslationResources = {
         agentIdCopiedLabel: "ID de l’agent",
         terminalIdCopiedLabel: "ID du terminal",
         resumeCommandCopiedLabel: "Commande de reprise",
+        tabLinkCopiedLabel: "Lien de l’onglet",
+        unknownHostLink: "L’hôte « {{hostId}} » n’est pas connecté.",
         resumeIdUnavailable: "ID de reprise indisponible",
         resumeCommandUnavailable: "Commande de reprise indisponible",
         reloadingAgent: "Rechargement de l’agent…",
@@ -839,6 +853,9 @@ export const fr: TranslationResources = {
         copyPath: "Copier le chemin de l’espace de travail",
         copyBranchName: "Copier le nom de la branche",
         showSetup: "Afficher la configuration",
+        pinWorkspace: "Épingler l’espace de travail",
+        unpinWorkspace: "Désépingler l’espace de travail",
+        revealInSidebar: "Afficher dans la barre latérale",
       },
       toasts: {
         workspacePathUnavailable: "Le chemin de l’espace de travail n’est pas encore disponible",
@@ -2479,6 +2496,7 @@ export const fr: TranslationResources = {
   },
   settings: {
     title: "Paramètres",
+    searchResults: "Résultats de recherche",
     loading: "Chargement des paramètres…",
     groups: {
       app: "Cet appareil",

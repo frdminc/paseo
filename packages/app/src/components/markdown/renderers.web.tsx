@@ -5,6 +5,7 @@ import {
   useMemo,
   useState,
   type ComponentProps,
+  type KeyboardEvent,
   type MouseEvent,
 } from "react";
 import type {
@@ -77,10 +78,28 @@ function WebLink({ link, anchorProps, children }: LinkRendererProps) {
     event.preventDefault();
     event.stopPropagation();
   });
+  const resolvedHref = forgeUrl ?? anchorProps.href;
+  const isPaseoSchemeHref =
+    typeof resolvedHref === "string" && /^paseo:/i.test(resolvedHref.trim());
+  const anchorOnClick = copyAnchorProps.onClick;
+  const anchorOnKeyDown = copyAnchorProps.onKeyDown;
+  const handlePaseoKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLAnchorElement>) => {
+      anchorOnKeyDown?.(event);
+      if (!event.defaultPrevented && event.key === "Enter") {
+        event.preventDefault();
+        anchorOnClick?.(event as unknown as MouseEvent<HTMLAnchorElement>);
+      }
+    },
+    [anchorOnClick, anchorOnKeyDown],
+  );
   const anchor = (
     <a
       {...copyAnchorProps}
-      href={forgeUrl ?? anchorProps.href}
+      href={isPaseoSchemeHref ? undefined : resolvedHref}
+      role={isPaseoSchemeHref ? "link" : copyAnchorProps.role}
+      tabIndex={isPaseoSchemeHref ? 0 : copyAnchorProps.tabIndex}
+      onKeyDown={isPaseoSchemeHref ? handlePaseoKeyDown : anchorOnKeyDown}
       style={anchorStyle}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}

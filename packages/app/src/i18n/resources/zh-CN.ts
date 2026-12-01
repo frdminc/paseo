@@ -2,6 +2,13 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const zhCN: TranslationResources = {
+  sharedOrdering: {
+    permissionLost: "此主机现为只读。待同步的排序修改已取消。",
+    removed: "已从待同步顺序中移除不可用项。",
+    unsupported: "请更新此主机，以跨设备同步 workspace 和 tab 排序。",
+    failed: "排序仍待同步。请重新连接或移动条目以重试。",
+    conflict: "排序因并发修改仍待同步。请重新连接或移动条目以重试。",
+  },
   pluginCombobox: {
     searching: "搜索中…",
     empty: "无结果",
@@ -735,6 +742,7 @@ export const zhCN: TranslationResources = {
         copyAgentId: "复制 Agent ID",
         copyTerminalId: "复制 Terminal ID",
         copyFilePath: "Copy file path",
+        copyLink: "复制链接",
         rename: "重命名",
         closeAbove: "关闭上方标签",
         closeBelow: "关闭下方标签",
@@ -779,6 +787,8 @@ export const zhCN: TranslationResources = {
         agentIdCopiedLabel: "Agent ID",
         terminalIdCopiedLabel: "Terminal ID",
         resumeCommandCopiedLabel: "恢复命令",
+        tabLinkCopiedLabel: "标签页链接",
+        unknownHostLink: "主机“{{hostId}}”未连接。",
         resumeIdUnavailable: "恢复 ID 不可用",
         resumeCommandUnavailable: "恢复命令不可用",
         reloadingAgent: "正在重新加载 Agent...",
@@ -827,6 +837,9 @@ export const zhCN: TranslationResources = {
         copyPath: "复制 workspace 路径",
         copyBranchName: "复制分支名称",
         showSetup: "显示 setup",
+        pinWorkspace: "置顶工作区",
+        unpinWorkspace: "取消置顶工作区",
+        revealInSidebar: "在侧边栏中显示",
       },
       toasts: {
         workspacePathUnavailable: "Workspace 路径尚不可用",
@@ -2401,6 +2414,7 @@ export const zhCN: TranslationResources = {
   },
   settings: {
     title: "设置",
+    searchResults: "搜索结果",
     loading: "正在加载设置...",
     groups: {
       app: "此设备",

@@ -9,9 +9,11 @@ import {
 import { useStableEvent } from "@/hooks/use-stable-event";
 import { matchCommandLink, useAgentCommandHints, type CommandHints } from "@/agent-commands";
 import { useForgeShorthand } from "@/git/forge-shorthand";
+import { parsePaseoDeepLink } from "@getpaseo/protocol/deep-link";
 import { pluginOverviewUrl } from "@getpaseo/protocol/plugin-overview";
 import { isHttpUrl } from "@/utils/http-url";
 import { openExternalUrl } from "@/utils/open-external-url";
+import { openPaseoDeepLink } from "@/utils/paseo-deep-link";
 import { AttachmentLightbox, type ImageLightboxSource } from "@/components/attachment-lightbox";
 import type { Theme } from "@/styles/theme";
 import { isWeb } from "@/constants/platform";
@@ -21,7 +23,7 @@ import { LinkMenu, useLinkMenuLongPress, type LinkMenuSubject } from "./link-men
 import { WEB_RENDERERS } from "./renderers";
 import { createMarkdownStyles } from "./styles";
 import { PENDING_MARKDOWN_IMAGE } from "./source";
-import { splitStreamingMarkdown } from "./streaming";
+import { createStreamingMarkdownSplitter } from "./streaming";
 import { useMarkdownSource, type MarkdownImageContext } from "./images";
 
 import { MermaidFence, MermaidStreamingContext, splitMermaidFences } from "./fence/mermaid";
@@ -64,6 +66,8 @@ export interface MarkdownRendererProps extends MarkdownImageContext {
    * a paragraph join as they do on its forge.
    */
   external?: boolean;
+  /** Allow `paseo://h/...` tab/workspace deep links on trusted in-app surfaces. */
+  allowPaseoLinks?: boolean;
 }
 
 /** All Markdown surfaces share the same engine and source adaptation. */
@@ -71,10 +75,8 @@ export const MarkdownRenderer = memo(function MarkdownRenderer(props: MarkdownRe
   const streaming = !isWeb && !!props.streaming;
   // Only completed lines affect block closure. Do not run mdast on every reveal frame.
   const completeLines = streaming ? props.text.slice(0, props.text.lastIndexOf("\n") + 1) : "";
-  const boundary = useMemo(
-    () => splitStreamingMarkdown(completeLines, true).head.length,
-    [completeLines],
-  );
+  const [splitStreaming] = useState(createStreamingMarkdownSplitter);
+  const boundary = useMemo(() => splitStreaming(completeLines), [completeLines, splitStreaming]);
   const Part = props.agentCommands ? CommandMarkdownPart : MarkdownPart;
   if (!streaming || boundary === 0) return <Part {...props} />;
   return (
@@ -111,6 +113,7 @@ const MarkdownPart = memo(function MarkdownPart({
   onLinkPress,
   agentCommands: _agentCommands,
   external = false,
+  allowPaseoLinks = false,
   commandHints = null,
   ...imageContext
 }: MarkdownRendererProps & { commandHints?: CommandHints | null }) {
@@ -120,6 +123,7 @@ const MarkdownPart = memo(function MarkdownPart({
   const forgeShorthand = external ? null : workspaceForgeShorthand;
   const environmentMatchesHost =
     !imageContext.serverId || imageContext.serverId === environment.serverId;
+  const canOpenPaseoLinks = !external && allowPaseoLinks;
   const client =
     imageContext.client ??
     (environmentMatchesHost && environment.client?.readFile
@@ -137,6 +141,7 @@ const MarkdownPart = memo(function MarkdownPart({
       commandNames: commandHints?.names,
       forgeReferencePattern: forgeShorthand?.pattern,
       external,
+      allowPaseoLinks: canOpenPaseoLinks,
     },
   );
   const [image, setImage] = useState<ImageLightboxSource | null>(null);
@@ -160,6 +165,13 @@ const MarkdownPart = memo(function MarkdownPart({
     } else if (link.kind === "command") {
       commandHints?.insert(link.command);
     } else if (link.kind === "source") {
+      if (canOpenPaseoLinks) {
+        const deepLink = parsePaseoDeepLink(event.url);
+        if (deepLink) {
+          openPaseoDeepLink(deepLink, { toast: environment.toast });
+          return;
+        }
+      }
       if (onLinkPress && !actions.canResolveFile(link.source)) onLinkPress(event.url);
       else actions.open(link.source, "preferred");
     }

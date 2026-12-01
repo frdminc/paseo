@@ -2,6 +2,17 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ru: TranslationResources = {
+  sharedOrdering: {
+    permissionLost:
+      "Этот хост теперь доступен только для чтения. Ожидающие изменения порядка отменены.",
+    removed: "Недоступные элементы удалены из ожидающего синхронизации порядка.",
+    unsupported:
+      "Обновите этот хост, чтобы синхронизировать порядок рабочих пространств и вкладок между устройствами.",
+    failed:
+      "Порядок ожидает синхронизации. Подключитесь заново или переместите элемент для повтора.",
+    conflict:
+      "Порядок ожидает синхронизации после конфликта изменений. Подключитесь заново или переместите элемент для повтора.",
+  },
   pluginCombobox: {
     searching: "Поиск…",
     empty: "Нет результатов",
@@ -743,6 +754,7 @@ export const ru: TranslationResources = {
         copyAgentId: "Скопировать идентификатор агента",
         copyTerminalId: "Скопировать идентификатор терминала",
         copyFilePath: "Скопировать путь к файлу",
+        copyLink: "Скопировать ссылку",
         rename: "Переименовать",
         closeAbove: "Закрыть вкладки выше",
         closeBelow: "Закрыть вкладки ниже",
@@ -787,6 +799,8 @@ export const ru: TranslationResources = {
         agentIdCopiedLabel: "ID агента",
         terminalIdCopiedLabel: "Идентификатор терминала",
         resumeCommandCopiedLabel: "команда продолжения",
+        tabLinkCopiedLabel: "Ссылка на вкладку",
+        unknownHostLink: "Хост «{{hostId}}» не подключён.",
         resumeIdUnavailable: "ID возобновления недоступен",
         resumeCommandUnavailable: "Команда возобновления недоступна",
         reloadingAgent: "Перезагрузка агента...",
@@ -839,6 +853,9 @@ export const ru: TranslationResources = {
         copyPath: "Скопировать путь к рабочему пространству",
         copyBranchName: "Скопировать название ветки",
         showSetup: "Показать настройку рабочего пространства",
+        pinWorkspace: "Закрепить рабочее пространство",
+        unpinWorkspace: "Открепить рабочее пространство",
+        revealInSidebar: "Показать на боковой панели",
       },
       toasts: {
         workspacePathUnavailable: "Путь к рабочему пространству пока недоступен.",
@@ -2465,6 +2482,7 @@ export const ru: TranslationResources = {
   },
   settings: {
     title: "Настройки",
+    searchResults: "Результаты поиска",
     loading: "Загрузка настроек...",
     groups: {
       app: "Это устройство",

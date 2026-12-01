@@ -1,3 +1,4 @@
+import type { PaneTabOrderInput } from "@/workspace-tabs/model";
 import {
   AdaptiveWorkspaceChrome,
   type WorkspaceCompactHeaderTabs,
@@ -14,6 +15,7 @@ import { useFileExplorerActions } from "@/hooks/use-file-explorer-actions";
 import { useWorkspaceFileActions } from "@/workspace/file-actions";
 import { useWindowLayout, resolveWorkspaceActionPlacement } from "@/window-layout";
 import { revealWorkspaceTab } from "@/workspace-tabs/navigation";
+import { buildWorkspaceTabDeepLink } from "@/utils/paseo-deep-link";
 import { ExplorerSidebarDock } from "@/screens/workspace/explorer-sidebar";
 import { ForgeShorthandProvider } from "@/git/forge-shorthand";
 import { ExplorerFrame } from "./explorer-sidebar/frame";
@@ -222,6 +224,10 @@ import {
   WorkspaceHeaderMenuDesktop,
   WorkspaceHeaderMenuMobile,
 } from "@/screens/workspace/workspace-header-menu";
+import {
+  useWorkspaceHeaderPinAndReveal,
+  WorkspaceHeaderQuickActions,
+} from "@/screens/workspace/workspace-header-quick-actions";
 import { PluginHeaderButtons } from "@/plugins";
 import {
   createWorkspaceFileTabTarget,
@@ -484,6 +490,11 @@ interface WorkspaceHeaderTitleBarProps {
   showWorkspaceSetup: boolean;
   importAgentDisabled: boolean;
   copyPathDisabled: boolean;
+  canPin: boolean;
+  isPinned: boolean;
+  onTogglePin: () => void;
+  canRevealInSidebar: boolean;
+  onRevealInSidebar: () => void;
   onOpenImportSheet: () => void;
   onCopyWorkspacePath: () => void;
   onCopyBranchName: () => void;
@@ -500,6 +511,11 @@ function WorkspaceHeaderTitleBar({
   showWorkspaceSetup,
   importAgentDisabled,
   copyPathDisabled,
+  canPin,
+  isPinned,
+  onTogglePin,
+  canRevealInSidebar,
+  onRevealInSidebar,
   onOpenImportSheet,
   onCopyWorkspacePath,
   onCopyBranchName,
@@ -529,10 +545,21 @@ function WorkspaceHeaderTitleBar({
             showWorkspaceSetup={showWorkspaceSetup}
             importAgentDisabled={importAgentDisabled}
             copyPathDisabled={copyPathDisabled}
+            canPin={canPin}
+            isPinned={isPinned}
+            onTogglePin={onTogglePin}
+            onRevealInSidebar={canRevealInSidebar ? onRevealInSidebar : undefined}
             onOpenImportSheet={onOpenImportSheet}
             onCopyWorkspacePath={onCopyWorkspacePath}
             onCopyBranchName={onCopyBranchName}
             onOpenSetupTab={onOpenSetupTab}
+          />
+          <WorkspaceHeaderQuickActions
+            canPin={canPin}
+            isPinned={isPinned}
+            onTogglePin={onTogglePin}
+            canRevealInSidebar={canRevealInSidebar}
+            onRevealInSidebar={onRevealInSidebar}
           />
         </View>
       )}
@@ -1052,6 +1079,17 @@ function DesktopCenterColumnChrome({
   );
 }
 
+function resolveWorkspaceDirectoryState(descriptor: ReturnType<typeof useWorkspace>): {
+  workspaceDirectory: string | null;
+  isMissingWorkspaceDirectory: boolean;
+} {
+  const workspaceDirectory = descriptor?.workspaceDirectory || null;
+  return {
+    workspaceDirectory,
+    isMissingWorkspaceDirectory: Boolean(descriptor) && !workspaceDirectory,
+  };
+}
+
 function WorkspaceScreenContent({
   serverId,
   workspaceId,
@@ -1100,8 +1138,8 @@ function WorkspaceScreenContent({
   const supportsProvidersSnapshot = useSessionStore(
     (state) => state.sessions[normalizedServerId]?.serverInfo?.features?.providersSnapshot === true,
   );
-  const workspaceDirectory = workspaceDescriptor?.workspaceDirectory || null;
-  const isMissingWorkspaceDirectory = Boolean(workspaceDescriptor) && !workspaceDirectory;
+  const { workspaceDirectory, isMissingWorkspaceDirectory } =
+    resolveWorkspaceDirectoryState(workspaceDescriptor);
   const [isImportSheetVisible, setIsImportSheetVisible] = useState(false);
   const canOpenImportSheet = [client, isConnected, workspaceDirectory].every(Boolean);
   const openImportSheet = useCallback(() => {
@@ -1232,6 +1270,7 @@ function WorkspaceScreenContent({
     queryKey: terminalsQueryKey,
     removeTerminalFromCache,
     standaloneTerminalIds,
+    terminalsHydrated,
   } = useWorkspaceTerminals({
     client,
     isConnected,
@@ -1596,7 +1635,7 @@ function WorkspaceScreenContent({
       buildWorkspaceTabSnapshot({
         agentVisibility: workspaceAgentVisibility,
         agentsHydrated: hasHydratedAgents && !isArchiveUndoRunning,
-        terminalsHydrated: terminalsQuery.isSuccess,
+        terminalsHydrated,
         knownTerminalIds,
         standaloneTerminalIds,
         hasActivePendingTerminalCreate:
@@ -1618,7 +1657,7 @@ function WorkspaceScreenContent({
     reconcileWorkspaceTabs,
     knownTerminalIds,
     standaloneTerminalIds,
-    terminalsQuery.isSuccess,
+    terminalsHydrated,
     uiTabs,
     workspaceAgentVisibility,
   ]);
@@ -2182,6 +2221,36 @@ function WorkspaceScreenContent({
     workspaceId: normalizedWorkspaceId,
     workspaceRoot: workspaceDirectory ?? "",
   });
+
+  const canCopyTabLink = useCallback(
+    (tab: WorkspaceTabDescriptor) =>
+      buildWorkspaceTabDeepLink({
+        serverId: normalizedServerId,
+        workspaceId: normalizedWorkspaceId,
+        target: tab.target,
+        workspaceRoot: workspaceDirectory,
+      }) !== null,
+    [normalizedServerId, normalizedWorkspaceId, workspaceDirectory],
+  );
+
+  const handleCopyTabLink = useCallback(
+    async (tab: WorkspaceTabDescriptor) => {
+      const link = buildWorkspaceTabDeepLink({
+        serverId: normalizedServerId,
+        workspaceId: normalizedWorkspaceId,
+        target: tab.target,
+        workspaceRoot: workspaceDirectory,
+      });
+      if (!link) return;
+      try {
+        await Clipboard.setStringAsync(link);
+        toast.copied(t("workspace.tabs.toasts.tabLinkCopiedLabel"));
+      } catch {
+        toast.error(t("workspace.tabs.toasts.copyFailed"));
+      }
+    },
+    [normalizedServerId, normalizedWorkspaceId, workspaceDirectory, toast, t],
+  );
 
   const handleCopyResumeCommand = useCallback(
     async (agentId: string) => {
@@ -3227,24 +3296,25 @@ function WorkspaceScreenContent({
   );
 
   const handleReorderTabsInPane = useCallback(
-    function handleReorderTabsInPane(paneId: string, tabIds: string[]) {
+    function handleReorderTabsInPane(input: PaneTabOrderInput) {
       if (!persistenceKey) {
         return;
       }
-      reorderWorkspaceTabsInPane(persistenceKey, paneId, tabIds);
+      reorderWorkspaceTabsInPane({ workspaceKey: persistenceKey, ...input });
     },
     [persistenceKey, reorderWorkspaceTabsInPane],
   );
 
   const handleReorderTabsInFocusedPane = useCallback(
-    (nextTabs: WorkspaceTabDescriptor[]) => {
+    (nextTabs: WorkspaceTabDescriptor[], movedTabId: string) => {
       if (!focusedPaneId) {
         return;
       }
-      handleReorderTabsInPane(
-        focusedPaneId,
-        nextTabs.map((tab) => tab.tabId),
-      );
+      handleReorderTabsInPane({
+        paneId: focusedPaneId,
+        tabIds: nextTabs.map((tab) => tab.tabId),
+        movedTabId,
+      });
     },
     [focusedPaneId, handleReorderTabsInPane],
   );
@@ -3350,6 +3420,11 @@ function WorkspaceScreenContent({
       `${WORKSPACE_FLOATING_PANEL_PORTAL_HOST_PREFIX}:${normalizedServerId}:${normalizedWorkspaceId}`,
     [normalizedServerId, normalizedWorkspaceId],
   );
+  const headerPinAndReveal = useWorkspaceHeaderPinAndReveal({
+    serverId: normalizedServerId,
+    workspaceId: normalizedWorkspaceId,
+    descriptorId: workspaceDescriptor?.id,
+  });
   const renderWorkspaceScreenHeader = useCallback(
     () =>
       showScreenHeader ? (
@@ -3367,6 +3442,11 @@ function WorkspaceScreenContent({
                 showWorkspaceSetup={showWorkspaceSetup}
                 importAgentDisabled={!canOpenImportSheet}
                 copyPathDisabled={!workspaceDirectory}
+                canPin={headerPinAndReveal.canPin}
+                isPinned={headerPinAndReveal.isPinned}
+                onTogglePin={headerPinAndReveal.onTogglePin}
+                canRevealInSidebar={headerPinAndReveal.canRevealInSidebar}
+                onRevealInSidebar={headerPinAndReveal.onRevealInSidebar}
                 onOpenImportSheet={openImportSheet}
                 onCopyWorkspacePath={handleCopyWorkspacePath}
                 onCopyBranchName={handleCopyBranchName}
@@ -3383,6 +3463,11 @@ function WorkspaceScreenContent({
       handleCopyBranchName,
       handleCopyWorkspacePath,
       handleOpenSetupTab,
+      headerPinAndReveal.canPin,
+      headerPinAndReveal.canRevealInSidebar,
+      headerPinAndReveal.isPinned,
+      headerPinAndReveal.onRevealInSidebar,
+      headerPinAndReveal.onTogglePin,
       headerRight,
       isWorkspaceHeaderLoading,
       normalizedServerId,
@@ -3431,6 +3516,8 @@ function WorkspaceScreenContent({
           onCopyResumeCommand={handleCopyResumeCommand}
           onCopyAgentId={handleCopyAgentId}
           onCopyTerminalId={handleCopyTerminalId}
+          onCopyTabLink={handleCopyTabLink}
+          canCopyTabLink={canCopyTabLink}
           onReloadAgent={handleReloadAgent}
           onRenameTab={handleRenameTab}
           onCloseTab={handleCloseTabById}
@@ -3450,6 +3537,8 @@ function WorkspaceScreenContent({
       handleCopyResumeCommand,
       handleCopyAgentId,
       handleCopyTerminalId,
+      handleCopyTabLink,
+      canCopyTabLink,
       handleReloadAgent,
       handleRenameTab,
       handleCloseTabById,
@@ -3486,6 +3575,10 @@ function WorkspaceScreenContent({
             createTerminalDisabled={createTerminalDisabled}
             importAgentDisabled={!canOpenImportSheet}
             copyPathDisabled={!workspaceDirectory}
+            canPin={headerPinAndReveal.canPin}
+            isPinned={headerPinAndReveal.isPinned}
+            onTogglePin={headerPinAndReveal.onTogglePin}
+            onRevealInSidebar={headerPinAndReveal.menuRevealInSidebar}
             onCreateTerminalWithProfile={handleCreateTerminalWithProfile}
             onCreateBrowser={handleCreateBrowserTab}
             onOpenImportSheet={openImportSheet}
@@ -3511,6 +3604,10 @@ function WorkspaceScreenContent({
       handleCreateBrowserTab,
       handleCreateTerminalWithProfile,
       handleOpenSetupTab,
+      headerPinAndReveal.canPin,
+      headerPinAndReveal.isPinned,
+      headerPinAndReveal.menuRevealInSidebar,
+      headerPinAndReveal.onTogglePin,
       isMobile,
       isRouteFocused,
       isWorkspaceHeaderLoading,
@@ -3565,6 +3662,8 @@ function WorkspaceScreenContent({
         onCopyResumeCommand={handleCopyResumeCommand}
         onCopyAgentId={handleCopyAgentId}
         onCopyTerminalId={handleCopyTerminalId}
+        onCopyTabLink={handleCopyTabLink}
+        canCopyTabLink={canCopyTabLink}
         onReloadAgent={handleReloadAgent}
         onRenameTab={handleRenameTab}
         onCloseTabsToLeft={handleCloseTabsToLeftInPane}
@@ -3600,6 +3699,8 @@ function WorkspaceScreenContent({
     handleCopyResumeCommand,
     handleCopyAgentId,
     handleCopyTerminalId,
+    handleCopyTabLink,
+    canCopyTabLink,
     handleReloadAgent,
     handleRenameTab,
     handleCloseTabsToLeftInPane,
@@ -3685,6 +3786,8 @@ function WorkspaceScreenContent({
                 onCopyResumeCommand={handleCopyResumeCommand}
                 onCopyAgentId={handleCopyAgentId}
                 onCopyTerminalId={handleCopyTerminalId}
+                onCopyTabLink={handleCopyTabLink}
+                canCopyTabLink={canCopyTabLink}
                 onReloadAgent={handleReloadAgent}
                 onRenameTab={handleRenameTab}
                 onCloseTabsToLeft={handleCloseTabsToLeft}
@@ -3726,6 +3829,8 @@ function WorkspaceScreenContent({
         onCopyResumeCommand={handleCopyResumeCommand}
         onCopyAgentId={handleCopyAgentId}
         onCopyTerminalId={handleCopyTerminalId}
+        onCopyTabLink={handleCopyTabLink}
+        canCopyTabLink={canCopyTabLink}
         onReloadAgent={handleReloadAgent}
         onRenameTab={handleRenameTab}
         onCloseTabsToLeft={handleCloseTabsToLeftInPane}
@@ -3767,6 +3872,8 @@ function WorkspaceScreenContent({
     handleCopyResumeCommand,
     handleCopyAgentId,
     handleCopyTerminalId,
+    handleCopyTabLink,
+    canCopyTabLink,
     handleReloadAgent,
     handleRenameTab,
     handleCloseTabsToLeftInPane,

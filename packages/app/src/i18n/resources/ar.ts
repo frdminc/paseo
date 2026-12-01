@@ -2,6 +2,14 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ar: TranslationResources = {
+  sharedOrdering: {
+    permissionLost: "أصبح هذا المضيف للقراءة فقط. أُلغيت تغييرات الترتيب المعلّقة.",
+    removed: "أُزيلت العناصر غير المتاحة من الترتيب المعلّق.",
+    unsupported: "حدّث هذا المضيف لمزامنة ترتيب مساحات العمل وعلامات التبويب بين الأجهزة.",
+    failed: "الترتيب بانتظار المزامنة. أعد الاتصال أو حرّك عنصراً للمحاولة مجدداً.",
+    conflict:
+      "الترتيب بانتظار المزامنة بعد تغييرات متعارضة. أعد الاتصال أو حرّك عنصراً للمحاولة مجدداً.",
+  },
   pluginCombobox: {
     searching: "جارٍ البحث…",
     empty: "لا توجد نتائج",
@@ -735,6 +743,7 @@ export const ar: TranslationResources = {
         copyAgentId: "نسخ معرف الوكيل",
         copyTerminalId: "نسخ معرف المحطة",
         copyFilePath: "Copy file path",
+        copyLink: "نسخ الرابط",
         rename: "إعادة تسمية",
         closeAbove: "إغلاق علامات التبويب أعلاه",
         closeBelow: "إغلاق علامات التبويب أدناه",
@@ -779,6 +788,8 @@ export const ar: TranslationResources = {
         agentIdCopiedLabel: "AgentID",
         terminalIdCopiedLabel: "معرف المحطة",
         resumeCommandCopiedLabel: "أمر الاستئناف",
+        tabLinkCopiedLabel: "رابط علامة التبويب",
+        unknownHostLink: 'المضيف "{{hostId}}" غير متصل.',
         resumeIdUnavailable: "السيرة الذاتية ID غير متوفرة",
         resumeCommandUnavailable: "أمر الاستئناف غير متوفر",
         reloadingAgent: "وكيل إعادة التحميل...",
@@ -831,6 +842,9 @@ export const ar: TranslationResources = {
         copyPath: "نسخ مسار مساحة العمل",
         copyBranchName: "انسخ اسم الفرع",
         showSetup: "إظهار الإعداد",
+        pinWorkspace: "تثبيت مساحة العمل",
+        unpinWorkspace: "إلغاء تثبيت مساحة العمل",
+        revealInSidebar: "إظهار في الشريط الجانبي",
       },
       toasts: {
         workspacePathUnavailable: "مسار Workspace غير متاح بعد",
@@ -2460,6 +2474,7 @@ export const ar: TranslationResources = {
   },
   settings: {
     title: "إعدادات",
+    searchResults: "نتائج البحث",
     loading: "جارٍ تحميل الإعدادات...",
     groups: {
       app: "هذا الجهاز",

@@ -68,6 +68,17 @@ export {
   type NotificationPreferencesInput,
 } from "./notification-preferences.js";
 import { z } from "zod";
+import {
+  OrderTargetsSetRequestSchema,
+  OrderDeviceForgetRequestSchema,
+  OrderListRequestSchema,
+  OrderSetRequestSchema,
+  OrderTargetsSetResponseSchema,
+  OrderDeviceForgetResponseSchema,
+  OrderListResponseSchema,
+  OrderSetResponseSchema,
+  OrderUpdateSchema,
+} from "./ordering.js";
 import { TerminalActivitySchema } from "./terminal-activity.js";
 import { CLIENT_CAPS } from "./client-capabilities.js";
 import { AGENT_LIFECYCLE_STATUSES } from "./agent-lifecycle.js";
@@ -3691,6 +3702,10 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   AgentMetadataUpdateRequestSchema,
   WorkspaceMetadataUpdateRequestSchema,
   WorkspacePinSetRequestSchema,
+  OrderTargetsSetRequestSchema,
+  OrderDeviceForgetRequestSchema,
+  OrderListRequestSchema,
+  OrderSetRequestSchema,
   WorkspaceBaseBranchSetRequestSchema,
   WorkspaceLabelListRequestSchema,
   WorkspaceLabelAssignmentSetRequestSchema,
@@ -4063,6 +4078,8 @@ export const ServerInfoStatusPayloadSchema = z
     permissions: z.array(DaemonPermissionSchema).optional(),
     // COMPAT(desktopManaged): added in v0.1.X, remove optional parsing after 2027-01-16.
     desktopManaged: z.boolean().optional(),
+    // COMPAT(forkBuild): added in djbclark fork 3 (v0.17.4), optional fork build marker for runtime capability checks.
+    forkBuild: z.string().optional(),
     capabilities: ServerCapabilitiesFromUnknownSchema.optional(),
     // COMPAT(providersSnapshot): added in v0.1.48, remove gating when all clients use snapshot
     features: z
@@ -4095,6 +4112,10 @@ export const ServerInfoStatusPayloadSchema = z
         directorySync: z.boolean().optional(),
         // COMPAT(workspaceLabels): added in v0.5.0, remove after 2027-08-14.
         workspaceLabels: z.boolean().optional(),
+        // COMPAT(sharedOrdering): added in v0.11.x, remove optional parsing after 2027-04-12.
+        sharedOrdering: z.boolean().optional(),
+        // COMPAT(sharedOrderingTargets): added in v0.11.x, remove optional parsing after 2027-04-17.
+        sharedOrderingTargets: z.boolean().optional(),
         terminalCollection: z.boolean().optional(),
         // COMPAT(workspaceBaseBranch): added after v0.11.2, remove gate after 2027-10-14.
         workspaceBaseBranch: z.boolean().optional(),
@@ -4330,6 +4351,8 @@ export const ServerInfoStatusPayloadSchema = z
         // Older hosts strip `role: "image"` from `uploaded_file` attachments and render them
         // as plain file-path text instead of vision blocks.
         uploadedImageAttachments: z.boolean().optional(),
+        // COMPAT(acpElicitationForms): added in djbclark fork 3 (v0.17.4), remove gate after 2027-05-25 once daemon floor supports ACP elicitation forms.
+        acpElicitationForms: z.boolean().optional(),
       })
       .optional(),
   })
@@ -7939,6 +7962,11 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   ArtifactMessageSchema,
   AgentUpdateMessageSchema,
   WorkspaceUpdateMessageSchema,
+  OrderTargetsSetResponseSchema,
+  OrderDeviceForgetResponseSchema,
+  OrderListResponseSchema,
+  OrderSetResponseSchema,
+  OrderUpdateSchema,
   WorkspaceLabelListResponseSchema,
   WorkspaceLabelUpdateSchema,
   WorkspaceLabelAssignmentSetResponseSchema,

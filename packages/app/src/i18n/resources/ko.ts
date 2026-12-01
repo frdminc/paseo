@@ -2,6 +2,14 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ko: TranslationResources = {
+  sharedOrdering: {
+    permissionLost: "이 호스트는 이제 읽기 전용입니다. 대기 중인 순서 변경을 취소했습니다.",
+    removed: "대기 중인 순서에서 사용할 수 없는 항목을 제거했습니다.",
+    unsupported: "기기 간 워크스페이스와 탭 순서를 동기화하려면 이 호스트를 업데이트하세요.",
+    failed: "순서가 동기화 대기 중입니다. 다시 연결하거나 항목을 이동하여 재시도하세요.",
+    conflict:
+      "변경 충돌로 순서가 동기화 대기 중입니다. 다시 연결하거나 항목을 이동하여 재시도하세요.",
+  },
   pluginCombobox: {
     searching: "검색 중…",
     empty: "결과 없음",
@@ -736,6 +744,7 @@ export const ko: TranslationResources = {
         copyAgentId: "에이전트 ID 복사",
         copyTerminalId: "터미널 ID 복사",
         copyFilePath: "파일 경로 복사",
+        copyLink: "링크 복사",
         rename: "이름 변경",
         closeAbove: "위쪽 탭 닫기",
         closeBelow: "아래쪽 탭 닫기",
@@ -781,6 +790,8 @@ export const ko: TranslationResources = {
         agentIdCopiedLabel: "에이전트 ID",
         terminalIdCopiedLabel: "터미널 ID",
         resumeCommandCopiedLabel: "재개 명령",
+        tabLinkCopiedLabel: "탭 링크",
+        unknownHostLink: '호스트 "{{hostId}}"에 연결되어 있지 않습니다.',
         resumeIdUnavailable: "재개 ID를 사용할 수 없습니다",
         resumeCommandUnavailable: "재개 명령을 사용할 수 없습니다",
         reloadingAgent: "에이전트 다시 로드 중...",
@@ -831,6 +842,9 @@ export const ko: TranslationResources = {
         copyPath: "워크스페이스 경로 복사",
         copyBranchName: "브랜치 이름 복사",
         showSetup: "설정 표시",
+        pinWorkspace: "워크스페이스 고정",
+        unpinWorkspace: "워크스페이스 고정 해제",
+        revealInSidebar: "사이드바에서 보기",
       },
       toasts: {
         workspacePathUnavailable: "워크스페이스 경로를 아직 사용할 수 없습니다",
@@ -2436,6 +2450,7 @@ export const ko: TranslationResources = {
   },
   settings: {
     title: "설정",
+    searchResults: "검색 결과",
     loading: "설정 불러오는 중...",
     groups: {
       app: "이 기기",

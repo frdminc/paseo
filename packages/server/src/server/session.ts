@@ -1,7 +1,18 @@
+import {
+  OrderingSession,
+  createOrderingSession,
+  type OrderingSessionDependency,
+} from "./ordering/session.js";
 import { DiffSession } from "./diff/index.js";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import type { AgentMessageBehavior, AgentMessageDelivery } from "./agent/agent-messages/index.js";
-import { AgentDirectory, type BackgroundVisibility } from "./agent/directory.js";
+import {
+  AgentDirectory,
+  candidateSnapshot,
+  candidateStatusPriority,
+  type AgentDirectoryCandidate,
+  type BackgroundVisibility,
+} from "./agent/directory.js";
 import { ConnectedHostSession } from "./connected-hosts/index.js";
 import { TunnelSession, type TunnelManager } from "./tunnels/index.js";
 import type { ConnectedHosts } from "./connected-hosts/index.js";
@@ -105,7 +116,6 @@ import {
 import { toWireDaemonConfig, type DaemonConfigStore } from "./daemon-config-store.js";
 import { releaseWorkspaceServicePortPlan } from "./workspace-service-port-registry.js";
 import { getErrorMessage, getErrorMessageOr } from "@getpaseo/protocol/error-utils";
-import { getAgentStatusPriority } from "@getpaseo/protocol/agent-state-bucket";
 import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 import { applyRecordPatch } from "./record-patch.js";
 import type { WorkspaceGitRuntimeSnapshot, WorkspaceGitService } from "./workspace-git-service.js";
@@ -545,6 +555,7 @@ export interface SessionOptions {
   workspaceBaseBranch?: WorkspaceBaseBranchService;
   directorySync?: DirectorySyncService;
   workspaceLabelService?: WorkspaceLabelService;
+  ordering?: OrderingSessionDependency;
   filesystem?: SessionFileSystem;
   scheduleService: ScheduleService;
   checkoutDiffManager: CheckoutDiffManager;
@@ -907,6 +918,7 @@ export class Session {
     WorkspaceUpdatesSubscriptionState
   >();
   private readonly workspaceLabelService: WorkspaceLabelService | null;
+  private readonly orderingSession: OrderingSession | null;
   private readonly eventSubscriptions = new Map<
     string,
     { owner: OwnedSubscription; events: Set<SessionEventSubscription>; notifications: boolean }
@@ -1061,6 +1073,12 @@ export class Session {
     this.workspaceRegistry = workspaceRegistry;
     this.directorySync = resolveDirectorySync(directorySync);
     this.workspaceLabelService = resolveWorkspaceLabelService(workspaceLabelService);
+    this.orderingSession = createOrderingSession({
+      ordering: options.ordering,
+      delivery: this.delivery,
+      emit: (message) => this.emit(message),
+      clientId: options.clientId,
+    });
     this.filesystem = filesystem ?? nodeSessionFileSystem;
     this.github = github ?? createGitHubService();
     this.renameCurrentBranch = renameCurrentBranch ?? renameCurrentBranchDefault;
@@ -1316,13 +1334,9 @@ export class Session {
       storage: this.agentStorage,
       workspaces: this.workspaceRegistry,
       projectLive: (agent) => this.buildAgentPayload(agent),
-      projectStored: (record) => this.buildStoredAgentPayload(record),
+      projectStored: (record, providers) => this.buildStoredAgentPayload(record, providers),
       isProviderVisible: (provider) => this.isProviderVisibleToClient(provider),
-      isStoredProviderAvailable: (record) =>
-        isStoredAgentProviderAvailable(
-          record,
-          new Set(this.providerSnapshotManager.listRegisteredProviderIds()),
-        ),
+      registeredProviders: () => this.providerSnapshotManager.listRegisteredProviderIds(),
     });
     this.agentUpdates = createAgentUpdatesService({
       includesWorkspace: (agent, backgroundVisibility) =>
@@ -1493,6 +1507,7 @@ export class Session {
     this.clientCapabilities = parseClientCapabilities(capabilities);
     if (source) {
       this.delivery.attach(source, capabilities?.[CLIENT_CAPS.ownedSubscriptions] === true);
+      this.orderingSession?.attach(source);
       this.clientSources.set(source, {
         capabilities: this.clientCapabilities,
         appVersion,
@@ -2478,7 +2493,9 @@ export class Session {
 
   private buildStoredAgentPayload(
     record: StoredAgentRecord,
-    registeredProviderIds = new Set(this.providerSnapshotManager.listRegisteredProviderIds()),
+    registeredProviderIds: ReadonlySet<string> = new Set(
+      this.providerSnapshotManager.listRegisteredProviderIds(),
+    ),
   ): AgentSnapshotPayload {
     return buildStoredAgentPayload(
       record,
@@ -2552,7 +2569,7 @@ export class Session {
     }
     try {
       // Stringifying a binary plugin input costs its size; test logger stubs lack isLevelEnabled.
-      if (this.sessionLogger.isLevelEnabled?.("trace"))
+      if (this.sessionLogger.isLevelEnabled?.("trace")) {
         this.sessionLogger.trace(
           {
             messageType: msg.type,
@@ -2560,6 +2577,7 @@ export class Session {
           },
           "agent.session.inbound",
         );
+      }
       if (!this.authorization.allowsInbound(msg)) {
         const requestId = sessionRequestId(msg);
         if (requestId) {
@@ -2857,6 +2875,7 @@ export class Session {
 
   private dispatchWorkspaceLifecycleMessage(msg: SessionInboundMessage): Promise<void> | undefined {
     return (
+      this.orderingSession?.dispatch(msg) ??
       this.dispatchWorkspaceStateMessage(msg) ??
       this.dispatchWorkspaceLabelMessage(msg) ??
       this.dispatchWorkspaceSetupMessage(msg) ??
@@ -6220,7 +6239,7 @@ export class Session {
   }
 
   private async collectFetchAgentsEntries(params: {
-    candidates: AgentSnapshotPayload[];
+    candidates: AgentDirectoryCandidate[];
     limit: number;
     getPlacement: (workspaceId: string | undefined) => Promise<ProjectPlacementPayload | null>;
     filter: AgentUpdatesFilter | undefined;
@@ -6236,9 +6255,10 @@ export class Session {
     ) {
       const batch = candidates.slice(start, start + batchSize);
       const batchEntries = await Promise.all(
-        batch.map(async (agent) => {
-          const project = await getPlacement(agent.workspaceId);
-          return project ? { agent, project } : null;
+        batch.map(async (candidate) => {
+          const row = "stored" in candidate ? candidate.stored : candidate;
+          const project = await getPlacement(row.workspaceId);
+          return project ? { agent: candidateSnapshot(candidate), project } : null;
         }),
       );
       for (const entry of batchEntries) {
@@ -6292,7 +6312,7 @@ export class Session {
     const scope = request.type === "fetch_agents_request" ? request.scope : undefined;
     const sort = this.agentsPager.normalizeSort(request.sort);
 
-    let agents = await this.listAgentPayloads({
+    let agents = await this.agentDirectory.listCandidates({
       labels: filter?.labels,
       includeArchived: filter?.includeArchived,
       includeBackground: backgroundVisibility,
@@ -6301,12 +6321,14 @@ export class Session {
     const activePlacementsByWorkspaceId =
       scope === "active" ? await this.buildActiveProjectPlacementsByWorkspaceId() : null;
     if (activePlacementsByWorkspaceId) {
-      agents = agents.filter(
-        (agent) =>
+      agents = agents.filter((candidate) => {
+        const agent = "stored" in candidate ? candidate.stored : candidate;
+        return (
           !agent.archivedAt &&
           agent.workspaceId != null &&
-          activePlacementsByWorkspaceId.has(agent.workspaceId),
-      );
+          activePlacementsByWorkspaceId.has(agent.workspaceId)
+        );
+      });
     }
 
     const placementByWorkspaceId = new Map<string, Promise<ProjectPlacementPayload | null>>();
@@ -6329,12 +6351,10 @@ export class Session {
     };
 
     const search = agentDirectorySearchQuery(request);
-    let candidates = [...agents];
-    candidates.sort((left, right) => this.agentsPager.compare(left, right, sort));
     const cursorToken = request.page?.cursor;
     if (cursorToken) {
       const cursor = this.decodeAgentCursor(cursorToken, sort);
-      candidates = candidates.filter(
+      agents = agents.filter(
         (agent) => this.agentsPager.compareWithCursor(agent, cursor, sort) > 0,
       );
     }
@@ -6342,7 +6362,7 @@ export class Session {
     const limit = request.page?.limit ?? 200;
 
     const matchedEntries = await this.collectFetchAgentsEntries({
-      candidates,
+      candidates: this.agentsPager.sorted(agents, sort),
       limit,
       getPlacement,
       filter,
@@ -6367,29 +6387,28 @@ export class Session {
   }
 
   private readonly agentsPager = new SortablePager<
-    AgentSnapshotPayload,
+    AgentDirectoryCandidate,
     FetchAgentsRequestSort["key"]
   >({
     validKeys: FETCH_AGENTS_SORT_KEYS,
     defaultSort: [{ key: "updated_at", direction: "desc" }],
     label: "fetch_agents",
-    getId: (agent) => agent.id,
-    getSortValue: (agent, key): number | string => {
+    getId: (candidate) => ("stored" in candidate ? candidate.stored : candidate).id,
+    getSortValue: (candidate, key): number | string => {
+      const row = "stored" in candidate ? candidate.stored : candidate;
       switch (key) {
         case "status_priority":
-          return getAgentStatusPriority({
-            status: agent.status,
-            pendingPermissionCount: agent.pendingPermissions?.length ?? 0,
-            requiresAttention: agent.requiresAttention,
-            attentionReason: agent.attentionReason ?? null,
-            backgroundWork: agent.backgroundWork,
-          });
+          return candidateStatusPriority(candidate);
         case "created_at":
-          return Date.parse(agent.createdAt);
+          return Date.parse(row.createdAt);
         case "updated_at":
-          return Date.parse(agent.updatedAt);
+          return Date.parse(
+            "stored" in candidate
+              ? resolveStoredAgentUpdatedAt(candidate.stored)
+              : candidate.updatedAt,
+          );
         case "title":
-          return agent.title?.toLocaleLowerCase() ?? "";
+          return row.title?.toLocaleLowerCase() ?? "";
       }
     },
   });

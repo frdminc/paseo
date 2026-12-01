@@ -1,5 +1,6 @@
 import { useWorkspaceRowPress } from "../../modules/paseo-press-feedback";
 import { PressHighlight as Pressable } from "@/components/ui/press-highlight";
+import { observeOrderErrors } from "@/ordering/intents";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import {
   View,
@@ -11,6 +12,8 @@ import {
   type ViewStyle,
 } from "react-native";
 import {
+  Children,
+  Fragment,
   memo,
   useCallback,
   useMemo,
@@ -54,6 +57,17 @@ import {
   type ToggleSidebarWorkspacePin,
 } from "@/hooks/use-sidebar-workspace-pin";
 import { useSidebarCollapsedSectionsStore } from "@/stores/sidebar-collapsed-sections-store";
+import {
+  useIsSidebarWorkspaceRevealHighlighted,
+  useSidebarRevealStore,
+} from "@/stores/sidebar-reveal-store";
+import {
+  SidebarRevealHighlightOverlay,
+  SidebarRevealRowRegistryProvider,
+  scrollSidebarToRowNode,
+  useMergedSidebarRevealRowRef,
+  useSidebarRevealRowRegistry,
+} from "@/components/sidebar/sidebar-reveal-context";
 import { useHostFeatureMap } from "@/runtime/host-features";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useProjectIcons } from "@/projects/icons";
@@ -1130,6 +1144,11 @@ function WorkspaceRowInner({
   );
   const isEditingTitle = titleEditor !== null;
   const disableDrag = isEditingTitle || isSelectionMode;
+  const isRevealHighlighted = useIsSidebarWorkspaceRevealHighlighted(workspace.workspaceKey);
+  const mergedRowRef = useMergedSidebarRevealRowRef(
+    workspace.workspaceKey,
+    dragHandleProps?.setActivatorNodeRef,
+  );
 
   return (
     <SidebarWorkspaceRowFrame
@@ -1156,7 +1175,7 @@ function WorkspaceRowInner({
           <View
             {...dragAttributes}
             {...(disableDrag ? null : dragHandleProps?.listeners)}
-            ref={dragHandleProps?.setActivatorNodeRef as unknown as Ref<View>}
+            ref={mergedRowRef}
             style={styles.workspaceRowContainer}
             {...hoverHandlers}
           >
@@ -1239,6 +1258,9 @@ function WorkspaceRowInner({
               </SidebarWorkspaceRowContent>
               {feedback}
             </SidebarWorkspaceContextMenu>
+            {isRevealHighlighted ? (
+              <SidebarRevealHighlightOverlay workspaceKey={workspace.workspaceKey} />
+            ) : null}
           </View>
         );
       }}
@@ -1603,7 +1625,11 @@ function ProjectBlock({
   onToggleWorkspacesExpanded: (projectViewKey: string) => void;
   onWorkspacePress?: () => void;
   parentGestureRef?: MutableRefObject<GestureType | undefined>;
-  onWorkspaceReorder: (projectViewKey: string, workspaces: SidebarWorkspacePlacement[]) => void;
+  onWorkspaceReorder: (
+    projectViewKey: string,
+    workspaces: SidebarWorkspacePlacement[],
+    movedKey: string,
+  ) => void;
   useNestable: boolean;
   dragGestureHostActive?: boolean;
   manualSort: boolean;
@@ -1721,8 +1747,8 @@ function ProjectBlock({
   );
 
   const handleWorkspaceDragEnd = useCallback(
-    (workspaces: SidebarWorkspacePlacement[]) => {
-      onWorkspaceReorder(project.viewKey, workspaces);
+    (workspaces: SidebarWorkspacePlacement[], movedKey: string) => {
+      onWorkspaceReorder(project.viewKey, workspaces, movedKey);
     },
     [onWorkspaceReorder, project.viewKey],
   );
@@ -1990,6 +2016,15 @@ export function SidebarWorkspaceList({
   parentGestureRef,
   dragGestureHostActive,
 }: SidebarWorkspaceListProps) {
+  const toast = useToast();
+  const { t } = useTranslation();
+  useEffect(
+    () =>
+      observeOrderErrors((error) => {
+        toast.error(t(`sharedOrdering.${error.kind}`));
+      }),
+    [toast, t],
+  );
   const pathname = usePathname();
   const hosts = useHosts();
   const rowItems = useSidebarRowItems();
@@ -2007,7 +2042,7 @@ export function SidebarWorkspaceList({
   const getPinnedWorkspaceOrder = useSidebarOrderStore((state) => state.getPinnedWorkspaceOrder);
   const setPinnedWorkspaceOrder = useSidebarOrderStore((state) => state.setPinnedWorkspaceOrder);
   const handlePinnedWorkspaceReorder = useCallback(
-    (reorderedWorkspaces: SidebarWorkspacePlacement[]) => {
+    (reorderedWorkspaces: SidebarWorkspacePlacement[], movedKey: string) => {
       const reorderedWorkspaceKeys = reorderedWorkspaces.map((workspace) => workspace.workspaceKey);
       const currentOrder = getPinnedWorkspaceOrder();
       if (
@@ -2019,12 +2054,10 @@ export function SidebarWorkspaceList({
         return;
       }
 
-      setPinnedWorkspaceOrder(
-        mergeWithRemainder({
-          currentOrder,
-          reorderedVisibleKeys: reorderedWorkspaceKeys,
-        }),
-      );
+      setPinnedWorkspaceOrder({
+        keys: mergeWithRemainder({ currentOrder, reorderedVisibleKeys: reorderedWorkspaceKeys }),
+        gesture: { userInitiated: true, movedKey },
+      });
     },
     [getPinnedWorkspaceOrder, setPinnedWorkspaceOrder],
   );
@@ -2090,7 +2123,7 @@ export function SidebarWorkspaceList({
       />
     );
 
-  return content;
+  return <SidebarRevealRowRegistryProvider>{content}</SidebarRevealRowRegistryProvider>;
 }
 
 /**
@@ -2124,7 +2157,7 @@ function SidebarGroupedModeList({
   hostBadgeByServerId: ReadonlyMap<string, HostBadgeModel>;
   supportsPinningByServerId: ReadonlyMap<string, boolean>;
   onToggleWorkspacePin: ToggleSidebarWorkspacePin;
-  onPinnedWorkspaceReorder: (workspaces: SidebarWorkspacePlacement[]) => void;
+  onPinnedWorkspaceReorder: (workspaces: SidebarWorkspacePlacement[], movedKey: string) => void;
   listHeaderComponent?: ReactElement | null;
   sidebarFilterEmpty: boolean;
   parentGestureRef?: MutableRefObject<GestureType | undefined>;
@@ -2200,7 +2233,7 @@ function ProjectModeList({
   supportsMultiplicityByServerId: ReadonlyMap<string, boolean>;
   supportsPinningByServerId: ReadonlyMap<string, boolean>;
   onToggleWorkspacePin: ToggleSidebarWorkspacePin;
-  onPinnedWorkspaceReorder: (workspaces: SidebarWorkspacePlacement[]) => void;
+  onPinnedWorkspaceReorder: (workspaces: SidebarWorkspacePlacement[], movedKey: string) => void;
 }) {
   const { t } = useTranslation();
   const hasActiveHostFilter = useSidebarViewStore((state) => state.hostFilters.length > 0);
@@ -2391,7 +2424,11 @@ function ProjectModeList({
   );
 
   const handleWorkspaceReorder = useCallback(
-    (projectViewKey: string, reorderedWorkspaces: SidebarWorkspacePlacement[]) => {
+    (
+      projectViewKey: string,
+      reorderedWorkspaces: SidebarWorkspacePlacement[],
+      movedKey: string,
+    ) => {
       const reorderedWorkspaceKeys = reorderedWorkspaces.map((workspace) => workspace.workspaceKey);
       const currentWorkspaceOrder = getWorkspaceOrder(projectViewKey);
       if (
@@ -2409,6 +2446,7 @@ function ProjectModeList({
           currentOrder: currentWorkspaceOrder,
           reorderedVisibleKeys: reorderedWorkspaceKeys,
         }),
+        { userInitiated: true, movedKey },
       );
     },
     [getWorkspaceOrder, setWorkspaceOrder],
@@ -2596,69 +2634,195 @@ function ProjectModeList({
       />
     );
 
-  const content = (
-    <>
-      {pinnedChats.length > 0 ? (
-        <View style={styles.pinnedSection} testID="sidebar-pinned-section">
-          <SidebarSectionHeader
-            title={t("sidebar.pinned.title")}
-            collapsed={pinnedCollapsed}
-            onToggle={togglePinnedCollapsed}
-            testID="sidebar-pinned-section-header"
-          />
-          {pinnedCollapsed ? null : (
-            <>
-              {leadingPinnedChat ? renderPinnedChatRow(leadingPinnedChat) : null}
-              <DraggableList
-                testID="sidebar-pinned-list"
-                data={visiblePinnedChats}
-                keyExtractor={workspaceKeyExtractor}
-                renderItem={renderPinnedChat}
-                onDragEnd={onPinnedWorkspaceReorder}
-                extraData={activeWorkspaceSelectionKey(activeWorkspaceSelection)}
-                scrollEnabled={false}
-                useDragHandle
-                nestable={platformIsNative}
-                simultaneousGestureRef={parentGestureRef}
-                gestureHostPresented={dragGestureHostActive}
-                containerStyle={styles.workspaceListContainer}
+  const pinnedSection =
+    pinnedChats.length > 0 ? (
+      <View key="pinned" style={styles.pinnedSection} testID="sidebar-pinned-section">
+        <SidebarSectionHeader
+          title={t("sidebar.pinned.title")}
+          collapsed={pinnedCollapsed}
+          onToggle={togglePinnedCollapsed}
+          testID="sidebar-pinned-section-header"
+        />
+        {pinnedCollapsed ? null : (
+          <>
+            {leadingPinnedChat ? renderPinnedChatRow(leadingPinnedChat) : null}
+            <DraggableList
+              testID="sidebar-pinned-list"
+              data={visiblePinnedChats}
+              keyExtractor={workspaceKeyExtractor}
+              renderItem={renderPinnedChat}
+              onDragEnd={onPinnedWorkspaceReorder}
+              extraData={activeWorkspaceSelectionKey(activeWorkspaceSelection)}
+              scrollEnabled={false}
+              useDragHandle
+              nestable={platformIsNative}
+              simultaneousGestureRef={parentGestureRef}
+              gestureHostPresented={dragGestureHostActive}
+              containerStyle={styles.workspaceListContainer}
+            />
+            {canTogglePinnedChats ? (
+              <SidebarGroupToggleRow
+                expanded={pinnedChatsExpanded}
+                onPress={togglePinnedChatsExpanded}
+                testID="sidebar-pinned-show-more"
               />
-              {canTogglePinnedChats ? (
-                <SidebarGroupToggleRow
-                  expanded={pinnedChatsExpanded}
-                  onPress={togglePinnedChatsExpanded}
-                  testID="sidebar-pinned-show-more"
-                />
-              ) : null}
-            </>
-          )}
-        </View>
-      ) : null}
-      {/* The header carries the display menu, which is the only way back out of a filter, so it
-        stays for as long as a filter is what emptied the list. It is absent only when the
-        sidebar is genuinely empty, where a section heading would sit over nothing.
-        Every filter that can empty this branch needs a term here: a project filter pinned to a
-        project whose chats are all pinned leaves `unpinnedProjects` empty, and without its term
-        the header would go with it, taking the only route back to the filter page. */}
-      {unpinnedProjects.length > 0 ||
-      hasActiveHostFilter ||
-      hasActiveProjectFilter ||
-      sidebarFilterEmpty
-        ? listHeaderComponent
-        : null}
+            ) : null}
+          </>
+        )}
+      </View>
+    ) : null;
+  // A filtered empty list keeps its Display menu so the filter can be cleared.
+  const header =
+    unpinnedProjects.length > 0 ||
+    hasActiveHostFilter ||
+    hasActiveProjectFilter ||
+    sidebarFilterEmpty
+      ? listHeaderComponent
+      : null;
+  // Explicit keys: React warns about an unkeyed element in an array, and the app shows that
+  // warning as an error toast.
+  const content = Children.toArray([
+    pinnedSection,
+    header ? <Fragment key="header">{header}</Fragment> : null,
+    <Fragment key="body">
       {sidebarFilterEmpty ? <SidebarFilterEmptyState /> : projectBody}
       {listFooterComponent}
       <SidebarToastClearance />
-    </>
+    </Fragment>,
+  ]);
+  const stickyHeaderIndices = header ? [pinnedSection ? 1 : 0] : [];
+
+  const revealRowRegistry = useSidebarRevealRowRegistry();
+  const revealRequest = useSidebarRevealStore((state) => state.request);
+  const clearRevealRequest = useSidebarRevealStore((state) => state.clearRequest);
+  const scrollViewRef = useRef<ScrollView | null>(null);
+  const scrollViewportHeightRef = useRef(0);
+  const handleScrollLayout = useCallback(
+    (event: { nativeEvent: { layout: { height: number } } }) => {
+      scrollViewportHeightRef.current = event.nativeEvent.layout.height;
+    },
+    [],
   );
 
+  // If the reveal target sits behind a "Show more" limit in the pinned section or a project,
+  // expand that group so the row mounts and can be scrolled into view.
+  useEffect(() => {
+    if (!revealRequest) {
+      return;
+    }
+    const { workspaceKey } = revealRequest;
+    const isInPinned = pinnedChats.some((item) => item.workspaceKey === workspaceKey);
+    if (isInPinned && !pinnedChatsExpanded) {
+      const visibleInPinned =
+        leadingPinnedChat?.workspaceKey === workspaceKey ||
+        visiblePinnedChats.some((item) => item.workspaceKey === workspaceKey);
+      if (!visibleInPinned) {
+        setPinnedChatsExpanded(true);
+        return;
+      }
+    }
+    if (!isInPinned) {
+      const policy =
+        createWorkspaceVisibilityPolicy<SidebarWorkspacePlacement>(workspaceEntriesByKey);
+      const selection = selectionEnabled ? activeWorkspaceSelection : null;
+      for (const project of unpinnedProjects) {
+        if (!project.workspaces.some((item) => item.workspaceKey === workspaceKey)) {
+          continue;
+        }
+        if (!expandedProjectKeys.has(project.viewKey)) {
+          const { leadingItem, visibleItems } = selectSidebarGroupVisibility({
+            items: project.workspaces,
+            selection,
+            expanded: false,
+            policy,
+          });
+          const isVisible =
+            leadingItem?.workspaceKey === workspaceKey ||
+            visibleItems.some((item) => item.workspaceKey === workspaceKey);
+          if (!isVisible) {
+            setExpandedProjectKeys((current) => {
+              const next = new Set(current);
+              next.add(project.viewKey);
+              return next;
+            });
+            return;
+          }
+        }
+        break;
+      }
+    }
+  }, [
+    activeWorkspaceSelection,
+    expandedProjectKeys,
+    leadingPinnedChat,
+    pinnedChats,
+    pinnedChatsExpanded,
+    revealRequest,
+    selectionEnabled,
+    unpinnedProjects,
+    visiblePinnedChats,
+    workspaceEntriesByKey,
+  ]);
+
+  // Once the revealed workspace row is mounted (after section expansion / layout), scroll to it.
+  useEffect(() => {
+    if (!revealRequest || !revealRowRegistry) {
+      return;
+    }
+    let cancelled = false;
+    let attempts = 0;
+    let frameId: number | null = null;
+    const MAX_ATTEMPTS = 24;
+
+    const tryScroll = () => {
+      if (cancelled) return;
+      const rowNode = revealRowRegistry.getRowNode(revealRequest.workspaceKey);
+      if (
+        rowNode &&
+        scrollSidebarToRowNode({
+          rowNode,
+          scrollViewRef,
+          viewportHeight: scrollViewportHeightRef.current,
+        })
+      ) {
+        clearRevealRequest(revealRequest.requestId);
+        return;
+      }
+      attempts += 1;
+      if (attempts < MAX_ATTEMPTS) {
+        frameId = requestAnimationFrame(tryScroll);
+      } else {
+        clearRevealRequest(revealRequest.requestId);
+      }
+    };
+
+    frameId = requestAnimationFrame(tryScroll);
+    return () => {
+      cancelled = true;
+      if (frameId !== null) {
+        cancelAnimationFrame(frameId);
+      }
+    };
+  }, [
+    clearRevealRequest,
+    collapsedProjectKeys,
+    expandedProjectKeys,
+    pinnedChatsExpanded,
+    pinnedCollapsed,
+    projects,
+    revealRequest,
+    revealRowRegistry,
+  ]);
+
   return (
-    <View style={styles.container}>
+    <View style={styles.container} onLayout={handleScrollLayout}>
       {platformIsNative ? (
         <NestableScrollContainer
+          ref={scrollViewRef as unknown as ComponentProps<typeof NestableScrollContainer>["ref"]}
           {...nativeScrollGestureProps}
           style={styles.list}
           contentContainerStyle={styles.listContent}
+          stickyHeaderIndices={stickyHeaderIndices}
           showsVerticalScrollIndicator={false}
           testID="sidebar-project-workspace-list-scroll"
         >
@@ -2666,8 +2830,10 @@ function ProjectModeList({
         </NestableScrollContainer>
       ) : (
         <ScrollView
+          ref={scrollViewRef}
           style={styles.list}
           contentContainerStyle={styles.listContent}
+          stickyHeaderIndices={stickyHeaderIndices}
           showsVerticalScrollIndicator={false}
           testID="sidebar-project-workspace-list-scroll"
         >

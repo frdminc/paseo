@@ -1,15 +1,17 @@
 import { useWorkspaceRowPress } from "../../../modules/paseo-press-feedback";
 import { PressHighlight as Pressable } from "@/components/ui/press-highlight";
 import {
+  Children,
+  Fragment,
   memo,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
   type MutableRefObject,
   type ReactNode,
-  type Ref,
 } from "react";
 import { useTranslation } from "react-i18next";
 import { View, Text, ScrollView } from "react-native";
@@ -65,6 +67,16 @@ import {
   type SidebarWorkspaceTrailing,
 } from "@/components/sidebar/workspace-trailing";
 import { useSidebarCollapsedSectionsStore } from "@/stores/sidebar-collapsed-sections-store";
+import {
+  useIsSidebarWorkspaceRevealHighlighted,
+  useSidebarRevealStore,
+} from "@/stores/sidebar-reveal-store";
+import {
+  SidebarRevealHighlightOverlay,
+  scrollSidebarToRowNode,
+  useMergedSidebarRevealRowRef,
+  useSidebarRevealRowRegistry,
+} from "@/components/sidebar/sidebar-reveal-context";
 import {
   SidebarWorkspaceContextMenu,
   SidebarWorkspaceMenu,
@@ -126,7 +138,7 @@ interface StatusWorkspaceListProps {
   hostBadgeByServerId: ReadonlyMap<string, HostBadgeModel>;
   supportsPinningByServerId: ReadonlyMap<string, boolean>;
   onToggleWorkspacePin: ToggleSidebarWorkspacePin;
-  onPinnedWorkspaceReorder: (workspaces: SidebarWorkspaceEntry[]) => void;
+  onPinnedWorkspaceReorder: (workspaces: SidebarWorkspaceEntry[], movedKey: string) => void;
   listHeaderComponent?: ReactNode;
   /** Swaps the group list for the label filter's empty state. Never the header above it. */
   sidebarFilterEmpty?: boolean;
@@ -287,43 +299,48 @@ export function SidebarStatusWorkspaceList({
       }),
     [renderPinnedWorkspaceRow],
   );
-  const content = (
-    <>
-      {pinnedWorkspaces.length > 0 ? (
-        <View style={styles.pinnedSection} testID="sidebar-pinned-section">
-          <SidebarSectionHeader
-            title={t("sidebar.pinned.title")}
-            collapsed={pinnedCollapsed}
-            onToggle={togglePinnedCollapsed}
-            testID="sidebar-pinned-section-header"
-          />
-          {pinnedCollapsed ? null : (
-            <>
-              {leadingPinnedWorkspace ? renderPinnedWorkspaceRow(leadingPinnedWorkspace) : null}
-              <DraggableList
-                testID="sidebar-pinned-list"
-                data={visiblePinnedWorkspaces}
-                keyExtractor={statusWorkspaceKeyExtractor}
-                renderItem={renderPinnedWorkspace}
-                onDragEnd={onPinnedWorkspaceReorder}
-                scrollEnabled={false}
-                useDragHandle
-                nestable={platformIsNative}
-                simultaneousGestureRef={parentGestureRef}
-                gestureHostPresented={dragGestureHostActive}
+  const pinnedSection =
+    pinnedWorkspaces.length > 0 ? (
+      <View key="pinned" style={styles.pinnedSection} testID="sidebar-pinned-section">
+        <SidebarSectionHeader
+          title={t("sidebar.pinned.title")}
+          collapsed={pinnedCollapsed}
+          onToggle={togglePinnedCollapsed}
+          testID="sidebar-pinned-section-header"
+        />
+        {pinnedCollapsed ? null : (
+          <>
+            {leadingPinnedWorkspace ? renderPinnedWorkspaceRow(leadingPinnedWorkspace) : null}
+            <DraggableList
+              testID="sidebar-pinned-list"
+              data={visiblePinnedWorkspaces}
+              keyExtractor={statusWorkspaceKeyExtractor}
+              renderItem={renderPinnedWorkspace}
+              onDragEnd={onPinnedWorkspaceReorder}
+              scrollEnabled={false}
+              useDragHandle
+              nestable={platformIsNative}
+              simultaneousGestureRef={parentGestureRef}
+              gestureHostPresented={dragGestureHostActive}
+            />
+            {canTogglePinnedWorkspaces ? (
+              <SidebarGroupToggleRow
+                expanded={pinnedWorkspacesExpanded}
+                onPress={togglePinnedWorkspacesExpanded}
+                testID="sidebar-pinned-show-more"
               />
-              {canTogglePinnedWorkspaces ? (
-                <SidebarGroupToggleRow
-                  expanded={pinnedWorkspacesExpanded}
-                  onPress={togglePinnedWorkspacesExpanded}
-                  testID="sidebar-pinned-show-more"
-                />
-              ) : null}
-            </>
-          )}
-        </View>
-      ) : null}
-      {listHeaderComponent}
+            ) : null}
+          </>
+        )}
+      </View>
+    ) : null;
+  const header = listHeaderComponent;
+  // Explicit keys: React warns about an unkeyed element in an array, and the app shows that
+  // warning as an error toast.
+  const content = Children.toArray([
+    pinnedSection,
+    header ? <Fragment key="header">{header}</Fragment> : null,
+    <Fragment key="body">
       {sidebarFilterEmpty ? (
         <SidebarFilterEmptyState />
       ) : (
@@ -342,15 +359,132 @@ export function SidebarStatusWorkspaceList({
         />
       )}
       <SidebarToastClearance />
-    </>
+    </Fragment>,
+  ]);
+  const stickyHeaderIndices = header ? [pinnedSection ? 1 : 0] : [];
+
+  const revealRowRegistry = useSidebarRevealRowRegistry();
+  const revealRequest = useSidebarRevealStore((state) => state.request);
+  const clearRevealRequest = useSidebarRevealStore((state) => state.clearRequest);
+  const scrollViewRef = useRef<ScrollView | null>(null);
+  const scrollViewportHeightRef = useRef(0);
+  const handleScrollLayout = useCallback(
+    (event: { nativeEvent: { layout: { height: number } } }) => {
+      scrollViewportHeightRef.current = event.nativeEvent.layout.height;
+    },
+    [],
   );
 
+  useEffect(() => {
+    if (!revealRequest) {
+      return;
+    }
+    const { workspaceKey } = revealRequest;
+    const isInPinned = pinnedWorkspaces.some((item) => item.workspaceKey === workspaceKey);
+    if (isInPinned && !pinnedWorkspacesExpanded) {
+      const visibleInPinned =
+        leadingPinnedWorkspace?.workspaceKey === workspaceKey ||
+        visiblePinnedWorkspaces.some((item) => item.workspaceKey === workspaceKey);
+      if (!visibleInPinned) {
+        setPinnedWorkspacesExpanded(true);
+        return;
+      }
+    }
+    if (!isInPinned) {
+      for (const group of groups) {
+        if (!group.rows.some((item) => item.workspaceKey === workspaceKey)) {
+          continue;
+        }
+        if (!expandedGroupKeys.has(group.key)) {
+          const { leadingItem, visibleItems } = selectSidebarGroupVisibility({
+            items: group.rows,
+            selection: activeWorkspaceSelection,
+            expanded: false,
+            policy: STATUS_GROUP_VISIBILITY,
+          });
+          const isVisible =
+            leadingItem?.workspaceKey === workspaceKey ||
+            visibleItems.some((item) => item.workspaceKey === workspaceKey);
+          if (!isVisible) {
+            setExpandedGroupKeys((current) => {
+              const next = new Set(current);
+              next.add(group.key);
+              return next;
+            });
+            return;
+          }
+        }
+        break;
+      }
+    }
+  }, [
+    activeWorkspaceSelection,
+    expandedGroupKeys,
+    groups,
+    leadingPinnedWorkspace,
+    pinnedWorkspaces,
+    pinnedWorkspacesExpanded,
+    revealRequest,
+    visiblePinnedWorkspaces,
+  ]);
+
+  useEffect(() => {
+    if (!revealRequest || !revealRowRegistry) {
+      return;
+    }
+    let cancelled = false;
+    let attempts = 0;
+    let frameId: number | null = null;
+    const MAX_ATTEMPTS = 24;
+
+    const tryScroll = () => {
+      if (cancelled) return;
+      const rowNode = revealRowRegistry.getRowNode(revealRequest.workspaceKey);
+      if (
+        rowNode &&
+        scrollSidebarToRowNode({
+          rowNode,
+          scrollViewRef,
+          viewportHeight: scrollViewportHeightRef.current,
+        })
+      ) {
+        clearRevealRequest(revealRequest.requestId);
+        return;
+      }
+      attempts += 1;
+      if (attempts < MAX_ATTEMPTS) {
+        frameId = requestAnimationFrame(tryScroll);
+      } else {
+        clearRevealRequest(revealRequest.requestId);
+      }
+    };
+
+    frameId = requestAnimationFrame(tryScroll);
+    return () => {
+      cancelled = true;
+      if (frameId !== null) {
+        cancelAnimationFrame(frameId);
+      }
+    };
+  }, [
+    clearRevealRequest,
+    collapsedWorkspaceGroupKeys,
+    expandedGroupKeys,
+    groups,
+    pinnedCollapsed,
+    pinnedWorkspacesExpanded,
+    revealRequest,
+    revealRowRegistry,
+  ]);
+
   return (
-    <View style={styles.container}>
+    <View style={styles.container} onLayout={handleScrollLayout}>
       {platformIsNative ? (
         <NestableScrollContainer
+          ref={scrollViewRef as unknown as ComponentProps<typeof NestableScrollContainer>["ref"]}
           style={styles.list}
           contentContainerStyle={styles.listContent}
+          stickyHeaderIndices={stickyHeaderIndices}
           showsVerticalScrollIndicator={false}
           testID="sidebar-status-list-scroll"
         >
@@ -358,8 +492,10 @@ export function SidebarStatusWorkspaceList({
         </NestableScrollContainer>
       ) : (
         <ScrollView
+          ref={scrollViewRef}
           style={styles.list}
           contentContainerStyle={styles.listContent}
+          stickyHeaderIndices={stickyHeaderIndices}
           showsVerticalScrollIndicator={false}
           testID="sidebar-status-list-scroll"
         >
@@ -926,6 +1062,11 @@ function StatusWorkspaceRowInnerContent({
   );
   const isEditingTitle = titleEditor !== null;
   const disableDrag = isEditingTitle || isSelectionMode;
+  const isRevealHighlighted = useIsSidebarWorkspaceRevealHighlighted(workspace.workspaceKey);
+  const mergedRowRef = useMergedSidebarRevealRowRef(
+    workspace.workspaceKey,
+    dragHandleProps?.setActivatorNodeRef,
+  );
   const didLongPressRef = dragInteraction?.didLongPressRef;
   const startDragPress = dragInteraction?.handlePressIn;
   const moveDragPress = dragInteraction?.handleTouchMove;
@@ -983,7 +1124,7 @@ function StatusWorkspaceRowInnerContent({
           <View
             {...dragAttributes}
             {...(disableDrag ? null : dragHandleProps?.listeners)}
-            ref={dragHandleProps?.setActivatorNodeRef as unknown as Ref<View>}
+            ref={mergedRowRef}
             style={styles.workspaceRowContainer}
             {...hoverHandlers}
           >
@@ -1068,6 +1209,9 @@ function StatusWorkspaceRowInnerContent({
               </SidebarWorkspaceRowContent>
               {feedback}
             </SidebarWorkspaceContextMenu>
+            {isRevealHighlighted ? (
+              <SidebarRevealHighlightOverlay workspaceKey={workspace.workspaceKey} />
+            ) : null}
           </View>
         );
       }}
