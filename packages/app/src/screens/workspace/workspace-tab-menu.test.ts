@@ -398,5 +398,17 @@ describe("buildWorkspaceTabMenuEntries", () => {
     expect(draftEntries.some((entry) => entry.kind === "item" && entry.key === "copy-link")).toBe(
       false,
     );
+
+    const fileTab: WorkspaceTabDescriptor = {
+      key: "file_1",
+      tabId: "file_1",
+      kind: "file",
+      target: { kind: "file", path: "src/app.ts" },
+    };
+    const fileEntries = buildWorkspaceTabMenuEntries({ ...shared, tab: fileTab });
+    const fileKeys = fileEntries.map((entry) => entry.key);
+    expect(fileKeys.indexOf("copy-link")).toBeGreaterThan(fileKeys.indexOf("file-panel-open-with"));
+    expect(fileKeys.indexOf("copy-link")).toBeLessThan(fileKeys.indexOf("file-separator"));
+    expect(fileKeys.indexOf("file-separator")).toBeLessThan(fileKeys.indexOf("close-before"));
   });
 });

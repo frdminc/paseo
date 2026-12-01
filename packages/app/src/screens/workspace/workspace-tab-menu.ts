@@ -246,7 +246,6 @@ export function buildWorkspaceTabMenuEntries(
   if (tab.target.kind === "file") {
     entries.push({ kind: "file-actions", key: "file-actions" });
     entries.push({ kind: "file-panel-open-with", key: "file-panel-open-with" });
-    entries.push({ kind: "separator", key: "file-separator" });
   }
 
   if (onCopyTabLink && (canCopyTabLink ? canCopyTabLink(tab) : true)) {
@@ -260,6 +259,10 @@ export function buildWorkspaceTabMenuEntries(
         void onCopyTabLink(tab);
       },
     });
+  }
+
+  if (tab.target.kind === "file") {
+    entries.push({ kind: "separator", key: "file-separator" });
   }
 
   if (tab.target.kind === "agent" || tab.target.kind === "terminal") {
