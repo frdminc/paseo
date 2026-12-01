@@ -16,8 +16,8 @@ env:
 
 jobs:
   build:
-    name: macOS arm64 (GitHub-hosted macos-26) source, tests and desktop artifact
-    runs-on: macos-26
+    name: macOS arm64 (GitHub-hosted macos-latest) source, tests and desktop artifact
+    runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
