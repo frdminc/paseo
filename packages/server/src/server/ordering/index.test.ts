@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
+import { z } from "zod";
 import { InactiveOrderScopeError, OrderingService } from "./index.js";
 import { createOrderingRuntime } from "./runtime.js";
 
@@ -1286,4 +1287,146 @@ test("sidebar header and footer order records persist across restarts and surviv
     { scope: headerScope, revision: 2, order: [] },
     { scope: footerScope, revision: 1, order: footerOrder },
   ]);
+
+  // M1: persisted JSON keeps sidebar records in principal.sidebarRecords so an older daemon
+  // (Build 7 / vendor v0.18.2 without "sidebar" in OrderScopeSchema) still parses cleanly.
+  await ordering.set({
+    principalId: "owner",
+    scope: { kind: "pinned" },
+    expectedRevision: 0,
+    order: ["w1"],
+  });
+  const persisted = JSON.parse(await readFile(filePath, "utf8")) as unknown;
+  const legacyScopeSchema = z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("workspaces"), projectId: z.string() }),
+    z.object({ kind: z.literal("tabs"), workspaceId: z.string() }),
+    z.object({ kind: z.literal("pinned") }),
+  ]);
+  const legacyRecordSchema = z.object({
+    scope: legacyScopeSchema,
+    revision: z.number().int().nonnegative(),
+    order: z.array(z.string()),
+  });
+  const legacyStateSchema = z.object({
+    principals: z.array(
+      z.object({
+        principalId: z.string(),
+        records: z.array(legacyRecordSchema),
+        evictedEpochFloor: z.number().int().nonnegative().optional(),
+      }),
+    ),
+    devices: z.array(z.unknown()),
+  });
+  expect(legacyStateSchema.parse(persisted)).toEqual({
+    principals: [
+      {
+        principalId: "owner",
+        records: [{ scope: { kind: "pinned" }, revision: 1, order: ["w1"] }],
+      },
+    ],
+    devices: [],
+  });
+});
+
+test("runtime validates sidebar bounds, duplicate rejection, control characters, and future builtin slugs", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-order-runtime-sidebar-"));
+  homes.push(home);
+  const runtime = await createOrderingRuntime({
+    paseoHome: home,
+    projects: {
+      list: async () => [],
+      get: async () => null,
+      upsert: async () => {},
+      update: async () => null,
+      archive: async () => {},
+      remove: async () => {},
+      subscribeToMutations: () => () => {},
+    },
+    workspaces: {
+      initialize: async () => {},
+      existsOnDisk: async () => true,
+      listAll: async () => [],
+      listActive: async () => [],
+      get: async () => null,
+      update: async () => null,
+      upsert: async () => {},
+      archive: async () => true,
+      remove: async () => {},
+      commitWorkspaceLabelMutation: async () => {
+        throw new Error("unused");
+      },
+      subscribeToMutations: () => () => {},
+    } as never,
+    logger: { error: vi.fn() } as never,
+  });
+  try {
+    const headerScope = { kind: "sidebar", section: "header" } as const;
+    const footerScope = { kind: "sidebar", section: "footer" } as const;
+
+    // Future lowercase builtin slug is accepted; opposite-section builtin stays rejected.
+    const futureResult = await runtime.service.set({
+      principalId: "owner",
+      scope: headerScope,
+      expectedRevision: 0,
+      order: ["new-workspace", "future-builtin", "plugin:pr-radar:inbox"],
+    });
+    expect(futureResult.accepted).toBe(true);
+
+    await expect(
+      runtime.service.set({
+        principalId: "owner",
+        scope: headerScope,
+        expectedRevision: 1,
+        order: ["usage"],
+      }),
+    ).rejects.toThrow("outside its scope");
+
+    await expect(
+      runtime.service.set({
+        principalId: "owner",
+        scope: footerScope,
+        expectedRevision: 0,
+        order: ["history"],
+      }),
+    ).rejects.toThrow("outside its scope");
+
+    await expect(
+      runtime.service.set({
+        principalId: "owner",
+        scope: headerScope,
+        expectedRevision: 1,
+        order: ["new-workspace", "new-workspace"],
+      }),
+    ).rejects.toThrow("duplicate item");
+
+    await expect(
+      runtime.service.set({
+        principalId: "owner",
+        scope: headerScope,
+        expectedRevision: 1,
+        order: ["plugin:pr-radar:bad\nkey"],
+      }),
+    ).rejects.toThrow("invalid sidebar item");
+
+    await expect(
+      runtime.service.set({
+        principalId: "owner",
+        scope: headerScope,
+        expectedRevision: 1,
+        order: [`plugin:a:${"x".repeat(260)}`],
+      }),
+    ).rejects.toThrow("invalid sidebar item");
+
+    const tooMany = Array.from({ length: 257 }, (_, i) => `plugin:test:item-${i}`);
+    await expect(
+      runtime.service.set({
+        principalId: "owner",
+        scope: headerScope,
+        expectedRevision: 1,
+        order: tooMany,
+      }),
+    ).rejects.toThrow("exceeds maximum of 256 items");
+  } finally {
+    await runtime.dispose();
+  }
 });

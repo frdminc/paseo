@@ -60,6 +60,9 @@ export const CLIENT_CAPS = {
   // An agent sender's steer means wait-for-turn-end from clients without it, because older
   // CLIs and connected hosts send an explicit steer for every default agent send.
   agentActiveTurnBehaviors: "agent_active_turn_behaviors",
+  // COMPAT(sharedOrderingSidebar): added after v0.18.2, remove gate after 2027-06-01 once client floor supports sidebar order scopes.
+  // Sources without it never receive scope.kind === "sidebar" records in ui.order.list.response or ui.order.update.
+  sharedOrderingSidebar: "shared_ordering_sidebar",
 } as const;
 
 export type ClientCapability = (typeof CLIENT_CAPS)[keyof typeof CLIENT_CAPS];

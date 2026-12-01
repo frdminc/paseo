@@ -5,7 +5,9 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { DaemonClient } from "../test-utils/daemon-client.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
+import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { applySharedOrder, type OrderRecord } from "@getpaseo/protocol/ordering";
+import { z } from "zod";
 
 test("two clients share workspace and tab order, stale writes lose, reconnect reads authority", async () => {
   const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
@@ -489,6 +491,101 @@ test("two clients sync sidebar header and footer order and reject invalid sideba
     await subscription.release();
   } finally {
     await Promise.all([desktop.close(), mobile.close()]);
+    await daemon.close();
+  }
+}, 60000);
+
+test("H1: clients without sharedOrderingSidebar capability omit sidebar records from lists and live updates", async () => {
+  const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
+  const modern = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    clientId: "sidebar-modern",
+    appVersion: "0.18.2",
+  });
+  const legacy = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    clientId: "sidebar-legacy",
+    appVersion: "0.18.2",
+    capabilities: { [CLIENT_CAPS.sharedOrderingSidebar]: false },
+  });
+  try {
+    await Promise.all([modern.connect(), legacy.connect()]);
+    const cwd = join(daemon.paseoHome, "legacy-sidebar-compat");
+    await mkdir(cwd);
+    const first = await modern.createWorkspace({
+      source: { kind: "directory", path: cwd },
+      title: "Pinned",
+    });
+    const second = await modern.createWorkspace({
+      source: { kind: "directory", path: cwd, projectId: first.workspace!.projectId },
+      title: "Pinned 2",
+    });
+    const workspaceId = first.workspace!.id;
+    const secondWorkspaceId = second.workspace!.id;
+    await modern.setWorkspacePinned(workspaceId, true);
+    await modern.setWorkspacePinned(secondWorkspaceId, true);
+    await modern.setOrder({
+      scope: { kind: "pinned" },
+      expectedRevision: 0,
+      order: [workspaceId],
+    });
+    await modern.setOrder({
+      scope: { kind: "sidebar", section: "header" },
+      expectedRevision: 0,
+      order: ["new-workspace", "schedules", "history", "search"],
+    });
+
+    const legacyUpdates: OrderRecord[] = [];
+    const sub = legacy.observeOrders();
+    sub.subscribe({
+      snapshot: (snapshot) => {
+        for (const record of snapshot.records) legacyUpdates.push(record);
+      },
+      update: (message) => {
+        if (message.type === "ui.order.update" && message.payload.record) {
+          legacyUpdates.push(message.payload.record);
+        }
+      },
+    });
+    await sub.ready;
+
+    // Emit another sidebar update while the legacy subscription is active, followed by a pinned update
+    // so we prove any sidebar update would already have reached legacy on the same ordered socket.
+    await modern.setOrder({
+      scope: { kind: "sidebar", section: "footer" },
+      expectedRevision: 0,
+      order: ["plugin:tasks:footer", "usage"],
+    });
+    await modern.setOrder({
+      scope: { kind: "pinned" },
+      expectedRevision: 1,
+      order: [workspaceId, secondWorkspaceId],
+    });
+    await expect
+      .poll(() =>
+        legacyUpdates.some((record) => record.scope.kind === "pinned" && record.revision === 2),
+      )
+      .toBe(true);
+
+    const legacyList = await legacy.listOrders();
+    const legacyRecordSchema = z.object({
+      scope: z.discriminatedUnion("kind", [
+        z.object({ kind: z.literal("workspaces"), projectId: z.string() }),
+        z.object({ kind: z.literal("tabs"), workspaceId: z.string() }),
+        z.object({ kind: z.literal("pinned") }),
+      ]),
+      revision: z.number().int().nonnegative(),
+      order: z.array(z.string()),
+    });
+    expect(z.array(legacyRecordSchema).parse(legacyList.records)).toEqual([
+      { scope: { kind: "pinned" }, revision: 2, order: [workspaceId, secondWorkspaceId] },
+    ]);
+    expect(legacyUpdates.some((record) => record.scope.kind === "sidebar")).toBe(false);
+    expect((await modern.listOrders()).records.some((r) => r.scope.kind === "sidebar")).toBe(true);
+    await sub.release();
+    await modern.removeProject(first.workspace!.projectId);
+  } finally {
+    await Promise.all([modern.close(), legacy.close()]);
     await daemon.close();
   }
 }, 60000);

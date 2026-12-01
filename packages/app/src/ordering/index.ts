@@ -113,6 +113,9 @@ class SharedOrderingController {
   private readonly unsupported = new Set<string>();
   private readonly readOnly = new Set<string>();
   private readonly sidebarCapable = new Set<string>();
+  private sidebarUpdateSeq = 0;
+  private readonly sidebarHostSeq = new Map<string, number>();
+  private readonly sidebarHostSnapshot = new Map<string, string>();
 
   private observing = false;
 
@@ -253,12 +256,17 @@ class SharedOrderingController {
         if (snapshot.deviceRevision === undefined)
           throw new Error("Ordering target revision is missing");
         host.deviceRevision = snapshot.deviceRevision;
+        this.recordSidebarSnapshot(input.serverId, snapshot.records);
         replica.snapshot(snapshot.records);
         this.syncInventories();
       },
       update: (message) => {
-        if (this.hosts.get(input.serverId) === host && message.type === "ui.order.update")
+        if (this.hosts.get(input.serverId) === host && message.type === "ui.order.update") {
+          if (message.payload.scope.kind === "sidebar") {
+            this.recordSidebarUpdate(input.serverId, message.payload.scope, message.payload.record);
+          }
           replica.receive(message.payload.scope, message.payload.record);
+        }
       },
       error: (error) => {
         if (this.hosts.get(input.serverId) !== host) return;
@@ -297,6 +305,60 @@ class SharedOrderingController {
     this.hosts.get(serverId)?.release();
     this.hosts.delete(serverId);
     this.unsupported.delete(serverId);
+    this.clearSidebarHostTracking(serverId);
+  }
+
+  private sidebarRecordKey(serverId: string, section: "header" | "footer"): string {
+    return `${serverId}:${section}`;
+  }
+
+  private clearSidebarHostTracking(serverId: string): void {
+    for (const section of ["header", "footer"] as const) {
+      const key = this.sidebarRecordKey(serverId, section);
+      this.sidebarHostSeq.delete(key);
+      this.sidebarHostSnapshot.delete(key);
+    }
+  }
+
+  private sidebarSignature(record: OrderRecord | null): string | null {
+    if (!record || record.order.length === 0) return null;
+    return `${record.revision}:${JSON.stringify(record.order)}`;
+  }
+
+  private recordSidebarSnapshot(serverId: string, records: readonly OrderRecord[]): void {
+    for (const section of ["header", "footer"] as const) {
+      const record =
+        records.find(
+          (candidate) => candidate.scope.kind === "sidebar" && candidate.scope.section === section,
+        ) ?? null;
+      const key = this.sidebarRecordKey(serverId, section);
+      const signature = this.sidebarSignature(record);
+      if (!signature) {
+        this.sidebarHostSeq.delete(key);
+        this.sidebarHostSnapshot.delete(key);
+        continue;
+      }
+      this.sidebarHostSnapshot.set(key, signature);
+      if (!this.sidebarHostSeq.has(key)) this.sidebarHostSeq.set(key, 0);
+    }
+  }
+
+  private recordSidebarUpdate(
+    serverId: string,
+    scope: OrderScope,
+    record: OrderRecord | null,
+  ): void {
+    if (scope.kind !== "sidebar") return;
+    const key = this.sidebarRecordKey(serverId, scope.section);
+    const signature = this.sidebarSignature(record);
+    if (!signature) {
+      this.sidebarHostSeq.delete(key);
+      this.sidebarHostSnapshot.delete(key);
+      return;
+    }
+    if (this.sidebarHostSnapshot.get(key) === signature) return;
+    this.sidebarHostSnapshot.set(key, signature);
+    this.sidebarHostSeq.set(key, ++this.sidebarUpdateSeq);
   }
 
   private reapply(): void {
@@ -382,17 +444,17 @@ class SharedOrderingController {
     for (const section of ["header", "footer"] as const) {
       const scope: OrderScope = { kind: "sidebar", section };
       if (hostsWithSidebar.some(([, host]) => host.replica.hasPending(scope))) continue;
-      let winner: { serverId: string; record: OrderRecord } | null = null;
+      let winner: { serverId: string; record: OrderRecord; seq: number } | null = null;
       for (const [hostId, host] of hostsWithSidebar) {
         const candidate = host.replica.peek(scope);
         if (!candidate || candidate.order.length === 0) continue;
+        const seq = this.sidebarHostSeq.get(this.sidebarRecordKey(hostId, section)) ?? 0;
         if (
           !winner ||
-          candidate.revision > winner.record.revision ||
-          (candidate.revision === winner.record.revision &&
-            hostId.localeCompare(winner.serverId) < 0)
+          seq > winner.seq ||
+          (seq === winner.seq && hostId.localeCompare(winner.serverId) < 0)
         ) {
-          winner = { serverId: hostId, record: candidate };
+          winner = { serverId: hostId, record: candidate, seq };
         }
       }
       if (!winner) continue;
@@ -434,7 +496,11 @@ class SharedOrderingController {
           if (this.hosts.get(serverId) !== host) throw new Error("Ordering connection changed");
           if (!host.canWrite || permissionGeneration !== host.permissionGeneration)
             throw new Error("Ordering permissions changed");
-          return host.client.setOrder(input);
+          const result = await host.client.setOrder(input);
+          if (result.accepted && result.record.scope.kind === "sidebar") {
+            this.recordSidebarUpdate(serverId, input.scope, result.record);
+          }
+          return result;
         },
       },
       apply: (records) => this.apply(serverId, records),
@@ -487,7 +553,7 @@ class SharedOrderingController {
 
   private inventory(serverId: string) {
     if (!orderingSettingsReady()) return null;
-    if (!readOrderingSettings().syncWorkspaceOrder) return [];
+    if (!readOrderingSettings().syncWorkspaceOrder) return null;
     const session = useSessionStore.getState().sessions[serverId];
     if (!useWorkspaceLayoutStore.persist.hasHydrated() || !session?.hasHydratedWorkspaces)
       return null;
@@ -623,9 +689,13 @@ class SharedOrderingController {
       this.reapply();
       return;
     }
+    let reportedFailed = false;
     for (const serverId of writableIds) {
       const host = this.hosts.get(serverId);
-      if (!host || host.deviceRevision === null) reportOrderError({ kind: "failed" });
+      if ((!host || host.deviceRevision === null) && !reportedFailed) {
+        reportedFailed = true;
+        reportOrderError({ kind: "failed" });
+      }
       this.replica(serverId).reorder({
         scope: { kind: "sidebar", section: intent.section },
         move: createOrderMove({
