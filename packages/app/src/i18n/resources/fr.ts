@@ -8,6 +8,8 @@ export const fr: TranslationResources = {
     removed: "Les éléments indisponibles ont été retirés de l’ordre en attente.",
     unsupported:
       "Mettez à jour cet hôte pour synchroniser l’ordre des espaces de travail et des onglets entre appareils.",
+    unsupportedSidebar:
+      "Mettez à jour cet hôte pour synchroniser l’ordre de navigation de la barre latérale entre appareils.",
     failed:
       "L’ordre attend la synchronisation. Reconnectez-vous ou déplacez un élément pour réessayer.",
     conflict:
@@ -2892,6 +2894,17 @@ export const fr: TranslationResources = {
           title: "Pied de page",
           description:
             "Choisissez les lignes affichées en bas de la barre latérale et leur ordre. « Ajouter un projet » et la rangée d’icônes restent toujours visibles",
+        },
+        sync: {
+          title: "Synchronisation de l’ordre",
+          description:
+            "Choisissez quels réarrangements manuels sont synchronisés entre les appareils connectés au même hôte",
+          workspacesTitle: "Espaces de travail et onglets",
+          workspacesHint:
+            "Synchroniser les espaces de travail épinglés, l’ordre manuel et l’ordre des onglets entre appareils",
+          navigationTitle: "Navigation de la barre latérale",
+          navigationHint:
+            "Synchroniser l’ordre des éléments de l’en-tête et du pied de page entre appareils tout en gardant la visibilité par appareil",
         },
         moveUp: "Monter",
         moveDown: "Descendre",

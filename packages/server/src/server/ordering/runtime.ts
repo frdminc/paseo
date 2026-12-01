@@ -3,6 +3,10 @@ import type { Logger } from "pino";
 import type { ProjectRegistry, WorkspaceRegistry } from "../workspace-registry.js";
 import { InactiveOrderScopeError, OrderingService, type OrderSetInput } from "./index.js";
 
+const HEADER_BUILTIN_IDS = new Set(["new-workspace", "history", "search", "schedules"]);
+const FOOTER_BUILTIN_IDS = new Set(["usage"]);
+const PLUGIN_SIDEBAR_KEY_PATTERN = /^plugin:[^:]+:.+$/;
+
 export interface OrderingRuntime {
   service: OrderingService;
   dispose(): Promise<void>;
@@ -96,6 +100,15 @@ export async function createOrderingRuntime(
   }
 
   async function validate({ scope, order }: OrderSetInput): Promise<void> {
+    if (scope.kind === "sidebar") {
+      const builtins = scope.section === "header" ? HEADER_BUILTIN_IDS : FOOTER_BUILTIN_IDS;
+      for (const id of order) {
+        if (!builtins.has(id) && !PLUGIN_SIDEBAR_KEY_PATTERN.test(id)) {
+          throw new Error("Order contains a sidebar item outside its scope");
+        }
+      }
+      return;
+    }
     if (scope.kind === "tabs") {
       const workspace = await input.workspaces.get(scope.workspaceId);
       if (!workspace || workspace.archivedAt)

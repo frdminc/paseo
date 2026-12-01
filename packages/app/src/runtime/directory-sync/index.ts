@@ -701,6 +701,7 @@ export class DirectorySync {
         serverId: this.serverId,
         client,
         supported: serverInfo?.features?.sharedOrderingTargets === true,
+        sidebarSupported: serverInfo?.features?.sharedOrderingSidebar === true,
         directoryReady: this.orderingDirectoryReady,
       }),
       workspaceLabels.connect({

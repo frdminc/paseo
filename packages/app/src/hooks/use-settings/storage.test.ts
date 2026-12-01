@@ -1324,3 +1324,88 @@ describe("notification preferences storage", () => {
     });
   });
 });
+
+describe("ordering sync preferences storage", () => {
+  it("defaults both order sync switches to true", async () => {
+    const deps = makeDeps();
+    const settings = await loadAppSettingsFromStorage(deps);
+    expect(settings.syncWorkspaceOrder).toBe(true);
+    expect(settings.syncSidebarNavOrder).toBe(true);
+  });
+
+  it("persists explicit false values independently and falls back to true when malformed", async () => {
+    const deps = makeDeps();
+    const queryClient = new QueryClient();
+    await saveAppSettings({
+      queryClient,
+      deps,
+      updates: { syncWorkspaceOrder: false, syncSidebarNavOrder: false },
+    });
+    expect(await loadAppSettingsFromStorage(deps)).toMatchObject({
+      syncWorkspaceOrder: false,
+      syncSidebarNavOrder: false,
+    });
+
+    await saveAppSettings({
+      queryClient,
+      deps,
+      updates: { syncWorkspaceOrder: true },
+    });
+    expect(await loadAppSettingsFromStorage(deps)).toMatchObject({
+      syncWorkspaceOrder: true,
+      syncSidebarNavOrder: false,
+    });
+
+    const malformedDeps = makeDeps({
+      storage: createInMemoryKeyValueStorage({
+        [APP_SETTINGS_KEY]: JSON.stringify({
+          syncWorkspaceOrder: "no",
+          syncSidebarNavOrder: 0,
+        }),
+      }),
+    });
+    expect(await loadAppSettingsFromStorage(malformedDeps)).toMatchObject({
+      syncWorkspaceOrder: true,
+      syncSidebarNavOrder: true,
+    });
+  });
+
+  it("serializes synchronous nested saveAppSettings writes without clobbering disk state", async () => {
+    const deps = makeDeps();
+    const queryClient = new QueryClient();
+    await saveAppSettings({
+      queryClient,
+      deps,
+      updates: { syncSidebarNavOrder: false, sidebarNavItems: [{ key: "search", visible: true }] },
+    });
+
+    let triggered = false;
+    let nestedSave: Promise<void> | undefined;
+    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+      if (triggered || event.query.queryKey[0] !== APP_SETTINGS_QUERY_KEY[0]) return;
+      const data = event.query.state.data as { syncSidebarNavOrder?: boolean } | undefined;
+      if (data?.syncSidebarNavOrder) {
+        triggered = true;
+        nestedSave = saveAppSettings({
+          queryClient,
+          deps,
+          updates: { sidebarNavItems: [{ key: "schedules", visible: true }] },
+        });
+      }
+    });
+
+    try {
+      await saveAppSettings({
+        queryClient,
+        deps,
+        updates: { syncSidebarNavOrder: true },
+      });
+      await nestedSave;
+      expect((await loadAppSettingsFromStorage(deps)).sidebarNavItems).toEqual([
+        { key: "schedules", visible: true },
+      ]);
+    } finally {
+      unsubscribe();
+    }
+  });
+});

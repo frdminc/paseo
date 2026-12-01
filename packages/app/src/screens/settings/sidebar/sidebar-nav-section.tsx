@@ -18,6 +18,7 @@ import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { Button } from "@/components/ui/button";
 import { Shortcut } from "@/components/ui/shortcut";
 import { Switch } from "@/components/ui/switch";
+import { useAppSettings } from "@/hooks/use-settings";
 import { useShortcutKeys } from "@/hooks/use-shortcut-keys";
 import { SettingsSection } from "@/components/settings/headings/settings-section";
 import {
@@ -180,6 +181,67 @@ function SidebarItemsCard({ section }: { section: SidebarSection }): ReactElemen
   );
 }
 
+function SidebarOrderSyncCard(): ReactElement {
+  const { t } = useTranslation();
+  const { settings, updateSettings } = useAppSettings();
+
+  const handleWorkspacesSyncChange = useCallback(
+    (syncWorkspaceOrder: boolean) => {
+      void updateSettings({ syncWorkspaceOrder });
+    },
+    [updateSettings],
+  );
+  const handleNavigationSyncChange = useCallback(
+    (syncSidebarNavOrder: boolean) => {
+      void updateSettings({ syncSidebarNavOrder });
+    },
+    [updateSettings],
+  );
+
+  return (
+    <SettingsSection
+      title={t("settings.appearance.sidebar.sync.title")}
+      info={t("settings.appearance.sidebar.sync.description")}
+      testID="sidebar-order-sync-section"
+    >
+      <View style={settingsStyles.card}>
+        <View style={settingsStyles.row}>
+          <View style={settingsStyles.rowContent}>
+            <Text style={settingsStyles.rowTitle}>
+              {t("settings.appearance.sidebar.sync.workspacesTitle")}
+            </Text>
+            <Text style={settingsStyles.rowHint}>
+              {t("settings.appearance.sidebar.sync.workspacesHint")}
+            </Text>
+          </View>
+          <Switch
+            value={settings.syncWorkspaceOrder}
+            onValueChange={handleWorkspacesSyncChange}
+            accessibilityLabel={t("settings.appearance.sidebar.sync.workspacesTitle")}
+            testID="sidebar-order-sync-workspaces-toggle"
+          />
+        </View>
+        <View style={[settingsStyles.row, settingsStyles.rowBorder]}>
+          <View style={settingsStyles.rowContent}>
+            <Text style={settingsStyles.rowTitle}>
+              {t("settings.appearance.sidebar.sync.navigationTitle")}
+            </Text>
+            <Text style={settingsStyles.rowHint}>
+              {t("settings.appearance.sidebar.sync.navigationHint")}
+            </Text>
+          </View>
+          <Switch
+            value={settings.syncSidebarNavOrder}
+            onValueChange={handleNavigationSyncChange}
+            accessibilityLabel={t("settings.appearance.sidebar.sync.navigationTitle")}
+            testID="sidebar-order-sync-navigation-toggle"
+          />
+        </View>
+      </View>
+    </SettingsSection>
+  );
+}
+
 /** Settings > Sidebar: one card per section. The footer's bottom line is fixed and not listed. */
 export function SidebarNavSection(): ReactElement {
   return (
@@ -187,6 +249,7 @@ export function SidebarNavSection(): ReactElement {
       <SidebarViewPicker />
       <SidebarItemsCard section="header" />
       <SidebarItemsCard section="footer" />
+      <SidebarOrderSyncCard />
     </>
   );
 }

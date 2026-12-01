@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 import {
   applySharedOrder,
+  orderScopeKey,
   OrderSetRequestSchema,
   OrderListResponseSchema,
   OrderTargetsSetRequestSchema,
@@ -47,4 +48,37 @@ test("old order snapshots still parse and inventories cannot select a principal 
     expectedRevision: 0,
     workspaces: [],
   });
+});
+
+test("sidebar scopes validate header/footer sections and produce distinct scope keys", () => {
+  expect(
+    OrderSetRequestSchema.safeParse({
+      type: "ui.order.set.request",
+      requestId: "s1",
+      scope: { kind: "sidebar", section: "header" },
+      expectedRevision: 0,
+      order: ["new-workspace", "schedules", "plugin:pr-radar:inbox"],
+    }).success,
+  ).toBe(true);
+  expect(
+    OrderSetRequestSchema.safeParse({
+      type: "ui.order.set.request",
+      requestId: "s2",
+      scope: { kind: "sidebar", section: "footer" },
+      expectedRevision: 1,
+      order: ["usage", "plugin:tasks:summary"],
+    }).success,
+  ).toBe(true);
+  expect(
+    OrderSetRequestSchema.safeParse({
+      type: "ui.order.set.request",
+      requestId: "s3",
+      scope: { kind: "sidebar", section: "middle" },
+      expectedRevision: 0,
+      order: ["usage"],
+    }).success,
+  ).toBe(false);
+  expect(orderScopeKey({ kind: "sidebar", section: "header" })).not.toBe(
+    orderScopeKey({ kind: "sidebar", section: "footer" }),
+  );
 });
