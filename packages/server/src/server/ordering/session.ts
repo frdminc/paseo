@@ -8,6 +8,7 @@ export interface OrderingSessionInput {
   emit: (message: SessionOutboundMessage) => void;
   principalId: string;
   clientId: string;
+  supportsSidebar?: () => boolean;
 }
 export interface OrderingSessionDependency {
   service: OrderingService;
@@ -106,12 +107,16 @@ export class OrderingSession {
   private async list(
     request: Extract<SessionInboundMessage, { type: "ui.order.list.request" }>,
   ): Promise<void> {
+    // COMPAT(sharedOrderingSidebar): added after v0.18.2, remove gate after 2027-06-01 once client floor supports sidebar order scopes.
+    const includeSidebar = this.input.supportsSidebar ? this.input.supportsSidebar() : true;
+    const filterRecords = (records: ReturnType<OrderingService["list"]>) =>
+      includeSidebar ? records : records.filter((record) => record.scope.kind !== "sidebar");
     if (!request.subscribe) {
       this.input.emit({
         type: "ui.order.list.response",
         payload: {
           requestId: request.requestId,
-          records: this.input.service.list(this.input.principalId),
+          records: filterRecords(this.input.service.list(this.input.principalId)),
           deviceRevision: this.input.service.deviceRevision(this.lease()),
         },
       });
@@ -124,6 +129,7 @@ export class OrderingSession {
     const subscription = this.input.service.subscribe({
       principalId: this.input.principalId,
       listener: (change) => {
+        if (!includeSidebar && change.scope.kind === "sidebar") return;
         owner.emit({ type: "ui.order.update", payload: change });
       },
     });
@@ -133,7 +139,7 @@ export class OrderingSession {
       payload: {
         requestId: request.requestId,
         subscriptionId: owner.responseId,
-        records: subscription.records,
+        records: filterRecords(subscription.records),
         deviceRevision: this.input.service.deviceRevision(this.lease()),
       },
     });

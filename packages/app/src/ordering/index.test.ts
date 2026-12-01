@@ -1334,14 +1334,14 @@ test("sidebar header and footer order sync preserves per-device visibility and u
   expect(pluginRegistry.getSnapshot()).toEqual([]);
 });
 
-test("multi-host sidebar sync resolves deterministically by highest revision and tie-break without ping-pong", async () => {
+test("multi-host sidebar sync uses initial serverId tie-break then latest live update regardless of revision count", async () => {
   const otherHost = "other-order-host";
   const clientA = new FakeClient();
   const clientB = new FakeClient();
   clientA.records = [
     {
       scope: { kind: "sidebar", section: "header" },
-      revision: 1,
+      revision: 40,
       order: ["new-workspace", "history", "search", "schedules"],
     },
   ];
@@ -1369,6 +1369,23 @@ test("multi-host sidebar sync resolves deterministically by highest revision and
     directoryReady: true,
   });
 
+  // Initial snapshot ties on local receive sequence (0), so serverId order ("order-host" < "other-order-host") wins cleanly.
+  await expect
+    .poll(async () => (await loadAppSettingsFromStorage()).sidebarNavItems.map((i) => i.key))
+    .toEqual(["new-workspace", "history", "search", "schedules"]);
+
+  // A live update arriving on the lower-revision host (rev 4 vs 40) wins without ping-pong.
+  clientB.receive({
+    type: "ui.order.update",
+    payload: {
+      scope: { kind: "sidebar", section: "header" },
+      record: {
+        scope: { kind: "sidebar", section: "header" },
+        revision: 4,
+        order: ["new-workspace", "schedules", "search", "history"],
+      },
+    },
+  });
   await expect
     .poll(async () => (await loadAppSettingsFromStorage()).sidebarNavItems.map((i) => i.key))
     .toEqual(["new-workspace", "schedules", "search", "history"]);
@@ -1451,12 +1468,15 @@ test("turning off syncWorkspaceOrder clears target inventories while leaving sid
       workspaces: [{ workspaceId: "a", targets: ["agent_1", "changes_tree", "files"] }],
     });
 
-  // Disable workspace/tab ordering sync; pending or new workspace moves stay local and targets clear.
+  // Disable workspace/tab ordering sync; pending or new workspace moves stay local without clearing targets on host.
   await saveAppSettings({
     queryClient: appQueryClient,
     updates: { syncWorkspaceOrder: false },
   });
-  await expect.poll(() => targetInventories.at(-1)).toEqual({ workspaces: [] });
+  await expect
+    .poll(() => (sharedOrdering as unknown as { applying: boolean }).applying)
+    .toBe(false);
+  expect(targetInventories).toHaveLength(1);
 
   useSidebarOrderStore.getState().setPinnedWorkspaceOrder({
     keys: [`${host}:b`, `${host}:a`],
@@ -1493,7 +1513,7 @@ test("turning off syncWorkspaceOrder clears target inventories while leaving sid
       },
     ]);
 
-  // Turning workspace sync back ON re-applies committed remote pinned order and restores inventory.
+  // Turning workspace sync back ON re-applies committed remote pinned order and resumes inventory sync.
   await saveAppSettings({
     queryClient: appQueryClient,
     updates: { syncWorkspaceOrder: true },
@@ -1501,11 +1521,71 @@ test("turning off syncWorkspaceOrder clears target inventories while leaving sid
   await expect
     .poll(() => useSidebarOrderStore.getState().pinnedWorkspaceOrder)
     .toEqual([`${host}:a`, `${host}:b`]);
-  await expect
-    .poll(() => targetInventories.at(-1))
-    .toEqual({
-      workspaces: [{ workspaceId: "a", targets: ["agent_1", "changes_tree", "files"] }],
+  expect(targetInventories.at(-1)).toEqual({
+    workspaces: [{ workspaceId: "a", targets: ["agent_1", "changes_tree", "files"] }],
+  });
+});
+
+test("L4: a sidebar move across multiple unready hosts emits at most one failed toast", async () => {
+  const { performOrderGesture } = await import("./intents");
+  const otherHost = "other-order-host";
+  let resolveA = () => {};
+  let resolveB = () => {};
+  const createDelayedClient = (onReady: (resolve: () => void) => void) => {
+    const client = new FakeClient();
+    client.observeOrders = () =>
+      subscriptionFixture(
+        new Promise((resolve) => {
+          onReady(() => resolve({ requestId: "r", deviceRevision: 0, records: [] }));
+        }),
+        () => () => {},
+      );
+    return client;
+  };
+  const clientA = createDelayedClient((resolve) => {
+    resolveA = resolve;
+  });
+  const clientB = createDelayedClient((resolve) => {
+    resolveB = resolve;
+  });
+  useSessionStore.getState().initializeSession(host, null);
+  useSessionStore.getState().initializeSession(otherHost, null);
+  const errors: OrderError[] = [];
+  const release = observeOrderErrors((error) => errors.push(error));
+  try {
+    const connA = sharedOrdering.connect({
+      serverId: host,
+      client: clientA,
+      supported: true,
+      sidebarSupported: true,
+      directoryReady: true,
     });
+    const connB = sharedOrdering.connect({
+      serverId: otherHost,
+      client: clientB,
+      supported: true,
+      sidebarSupported: true,
+      directoryReady: true,
+    });
+    performOrderGesture(
+      {
+        kind: "sidebar",
+        section: "header",
+        moved: "search",
+        before: ["new-workspace", "history", "search", "schedules"],
+        after: ["new-workspace", "search", "history", "schedules"],
+      },
+      () => {},
+    );
+    expect(errors).toEqual([{ kind: "failed" }]);
+    resolveA();
+    resolveB();
+    await Promise.all([connA, connB]);
+  } finally {
+    resolveA();
+    resolveB();
+    release();
+  }
 });
 
 test("turning off syncSidebarNavOrder keeps sidebar moves local while workspace sync stays active", async () => {

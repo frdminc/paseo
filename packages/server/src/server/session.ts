@@ -1058,6 +1058,7 @@ export class Session {
       delivery: this.delivery,
       emit: (message) => this.emit(message),
       clientId: options.clientId,
+      supportsSidebar: () => this.supports(CLIENT_CAPS.sharedOrderingSidebar),
     });
     this.filesystem = filesystem ?? nodeSessionFileSystem;
     this.github = github ?? createGitHubService();

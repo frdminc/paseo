@@ -3,9 +3,42 @@ import type { Logger } from "pino";
 import type { ProjectRegistry, WorkspaceRegistry } from "../workspace-registry.js";
 import { InactiveOrderScopeError, OrderingService, type OrderSetInput } from "./index.js";
 
-const HEADER_BUILTIN_IDS = new Set(["new-workspace", "history", "search", "schedules"]);
-const FOOTER_BUILTIN_IDS = new Set(["usage"]);
+const HEADER_EXCLUSIVE_BUILTINS = new Set(["new-workspace", "history", "search", "schedules"]);
+const FOOTER_EXCLUSIVE_BUILTINS = new Set(["usage"]);
+const MAX_SIDEBAR_ORDER_ITEMS = 256;
+const MAX_SIDEBAR_KEY_LENGTH = 256;
+const BUILTIN_SIDEBAR_SLUG_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 const PLUGIN_SIDEBAR_KEY_PATTERN = /^plugin:[^:]+:.+$/;
+
+function hasControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function validateSidebarOrder(section: "header" | "footer", order: readonly string[]): void {
+  if (order.length > MAX_SIDEBAR_ORDER_ITEMS) {
+    throw new Error(`Sidebar order exceeds maximum of ${MAX_SIDEBAR_ORDER_ITEMS} items`);
+  }
+  const oppositeBuiltins =
+    section === "header" ? FOOTER_EXCLUSIVE_BUILTINS : HEADER_EXCLUSIVE_BUILTINS;
+  const seen = new Set<string>();
+  for (const id of order) {
+    if (seen.has(id)) {
+      throw new Error("Sidebar order contains duplicate item");
+    }
+    seen.add(id);
+    if (id.length > MAX_SIDEBAR_KEY_LENGTH || hasControlChar(id)) {
+      throw new Error("Order contains an invalid sidebar item");
+    }
+    const isBuiltin = BUILTIN_SIDEBAR_SLUG_PATTERN.test(id) && !oppositeBuiltins.has(id);
+    if (!isBuiltin && !PLUGIN_SIDEBAR_KEY_PATTERN.test(id)) {
+      throw new Error("Order contains a sidebar item outside its scope");
+    }
+  }
+}
 
 export interface OrderingRuntime {
   service: OrderingService;
@@ -101,12 +134,7 @@ export async function createOrderingRuntime(
 
   async function validate({ scope, order }: OrderSetInput): Promise<void> {
     if (scope.kind === "sidebar") {
-      const builtins = scope.section === "header" ? HEADER_BUILTIN_IDS : FOOTER_BUILTIN_IDS;
-      for (const id of order) {
-        if (!builtins.has(id) && !PLUGIN_SIDEBAR_KEY_PATTERN.test(id)) {
-          throw new Error("Order contains a sidebar item outside its scope");
-        }
-      }
+      validateSidebarOrder(scope.section, order);
       return;
     }
     if (scope.kind === "tabs") {
