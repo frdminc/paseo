@@ -1,5 +1,10 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { ServerInfoStatusPayload, SessionOutboundMessage } from "@getpaseo/protocol/messages";
 import { applySharedOrder, type OrderRecord } from "@getpaseo/protocol/ordering";
+import { queryClient as appQueryClient } from "@/data/query-client";
+import { loadAppSettingsFromStorage, saveAppSettings } from "@/hooks/use-settings";
+import { APP_SETTINGS_QUERY_KEY } from "@/hooks/use-settings/storage";
+import { pluginRegistry } from "@/plugins/registry";
 import {
   collectAllPanes,
   collectAllTabs,
@@ -92,13 +97,15 @@ class FakeClient implements Client {
     };
   }
 }
-afterEach(() => {
+afterEach(async () => {
   sharedOrdering.disconnect(host);
   sharedOrdering.disconnect("other-order-host");
   useSessionStore.getState().clearSession("other-order-host");
   useWorkspaceLayoutStore.setState({ layoutByWorkspace: {}, sheetsByWorkspace: {} });
   useSessionStore.getState().clearSession(host);
   useSidebarOrderStore.setState({ pinnedWorkspaceOrder: [], workspaceOrderByProject: {} });
+  appQueryClient.removeQueries({ queryKey: APP_SETTINGS_QUERY_KEY });
+  await AsyncStorage.clear();
 });
 
 test("live permission changes grant ordering without reconnecting", async () => {
@@ -1232,4 +1239,344 @@ test("workspaces and pinned moves seed only crossed unpersisted items", async ()
     },
     { scope: { kind: "pinned" }, expectedRevision: 1, order: ["a", "w2", "b"] },
   ]);
+});
+
+test("sidebar header and footer order sync preserves per-device visibility and unloaded plugin slots", async () => {
+  const { performOrderGesture } = await import("./intents");
+  const client = new FakeClient();
+  client.records = [
+    {
+      scope: { kind: "sidebar", section: "header" },
+      revision: 2,
+      order: ["new-workspace", "schedules", "plugin:pr-radar:inbox", "history", "search"],
+    },
+    {
+      scope: { kind: "sidebar", section: "footer" },
+      revision: 1,
+      order: ["plugin:tasks:footer", "usage"],
+    },
+  ];
+  await saveAppSettings({
+    queryClient: appQueryClient,
+    updates: {
+      sidebarNavItems: [
+        { key: "new-workspace", visible: true },
+        { key: "history", visible: false },
+        { key: "search", visible: true },
+        { key: "schedules", visible: true },
+      ],
+      sidebarFooterItems: [
+        { key: "usage", visible: false },
+        { key: "plugin:tasks:footer", visible: true },
+      ],
+    },
+  });
+  useSessionStore.getState().initializeSession(host, null);
+  await sharedOrdering.connect({
+    serverId: host,
+    client,
+    supported: true,
+    sidebarSupported: true,
+    directoryReady: false,
+  });
+
+  await expect
+    .poll(async () => (await loadAppSettingsFromStorage()).sidebarNavItems)
+    .toEqual([
+      { key: "new-workspace", visible: true },
+      { key: "schedules", visible: true },
+      { key: "plugin:pr-radar:inbox", visible: true },
+      { key: "history", visible: false },
+      { key: "search", visible: true },
+    ]);
+  await expect
+    .poll(async () => (await loadAppSettingsFromStorage()).sidebarFooterItems)
+    .toEqual([
+      { key: "plugin:tasks:footer", visible: true },
+      { key: "usage", visible: false },
+    ]);
+
+  // Moving Search above History publishes to the daemon without needing directoryReady.
+  performOrderGesture(
+    {
+      kind: "sidebar",
+      section: "header",
+      moved: "search",
+      before: ["new-workspace", "schedules", "plugin:pr-radar:inbox", "history", "search"],
+      after: ["new-workspace", "schedules", "plugin:pr-radar:inbox", "search", "history"],
+    },
+    () => {
+      void saveAppSettings({
+        queryClient: appQueryClient,
+        updates: {
+          sidebarNavItems: [
+            { key: "new-workspace", visible: true },
+            { key: "schedules", visible: true },
+            { key: "plugin:pr-radar:inbox", visible: true },
+            { key: "search", visible: true },
+            { key: "history", visible: false },
+          ],
+        },
+      });
+    },
+  );
+  await expect
+    .poll(() => client.calls)
+    .toEqual([
+      {
+        scope: { kind: "sidebar", section: "header" },
+        expectedRevision: 2,
+        order: ["new-workspace", "schedules", "plugin:pr-radar:inbox", "search", "history"],
+      },
+    ]);
+  expect(client.targetCalls).toBe(0);
+  // Suppress unused import lint if pluginRegistry listener wasn't asserted directly.
+  expect(pluginRegistry.getSnapshot()).toEqual([]);
+});
+
+test("multi-host sidebar sync resolves deterministically by highest revision and tie-break without ping-pong", async () => {
+  const otherHost = "other-order-host";
+  const clientA = new FakeClient();
+  const clientB = new FakeClient();
+  clientA.records = [
+    {
+      scope: { kind: "sidebar", section: "header" },
+      revision: 1,
+      order: ["new-workspace", "history", "search", "schedules"],
+    },
+  ];
+  clientB.records = [
+    {
+      scope: { kind: "sidebar", section: "header" },
+      revision: 3,
+      order: ["new-workspace", "schedules", "search", "history"],
+    },
+  ];
+  useSessionStore.getState().initializeSession(host, null);
+  useSessionStore.getState().initializeSession(otherHost, null);
+  await sharedOrdering.connect({
+    serverId: host,
+    client: clientA,
+    supported: true,
+    sidebarSupported: true,
+    directoryReady: true,
+  });
+  await sharedOrdering.connect({
+    serverId: otherHost,
+    client: clientB,
+    supported: true,
+    sidebarSupported: true,
+    directoryReady: true,
+  });
+
+  await expect
+    .poll(async () => (await loadAppSettingsFromStorage()).sidebarNavItems.map((i) => i.key))
+    .toEqual(["new-workspace", "schedules", "search", "history"]);
+  expect(clientA.calls).toEqual([]);
+  expect(clientB.calls).toEqual([]);
+});
+
+test("hosts without sharedOrderingSidebar report unsupportedSidebar on sidebar moves without writing", async () => {
+  const { performOrderGesture } = await import("./intents");
+  const client = new FakeClient();
+  client.records = [];
+  useSessionStore.getState().initializeSession(host, null);
+  populate();
+  useSessionStore.getState().setHasHydratedWorkspaces(host, true);
+  await sharedOrdering.connect({
+    serverId: host,
+    client,
+    supported: true,
+    sidebarSupported: false,
+    directoryReady: true,
+  });
+
+  const errors: OrderError[] = [];
+  const release = observeOrderErrors((error) => errors.push(error));
+  try {
+    performOrderGesture(
+      {
+        kind: "sidebar",
+        section: "header",
+        moved: "schedules",
+        before: ["new-workspace", "history", "search", "schedules"],
+        after: ["new-workspace", "history", "schedules", "search"],
+      },
+      () => {},
+    );
+    expect(errors).toEqual([{ kind: "unsupportedSidebar" }]);
+    expect(client.calls).toEqual([]);
+  } finally {
+    release();
+  }
+});
+
+test("turning off syncWorkspaceOrder clears target inventories while leaving sidebar sync active", async () => {
+  const { performOrderGesture } = await import("./intents");
+  const targetInventories: Array<{
+    workspaces: Array<{ workspaceId: string; targets: string[] }>;
+  }> = [];
+  const client = new FakeClient();
+  client.setOrderTargets = async (input?: Parameters<DaemonClient["setOrderTargets"]>[0]) => {
+    client.targetCalls++;
+    if (input) targetInventories.push({ workspaces: input.workspaces });
+    return { requestId: "targets", accepted: true, revision: client.targetCalls };
+  };
+  useSessionStore.getState().initializeSession(host, null);
+  populate();
+  useWorkspaceLayoutStore.getState().openTab({
+    workspaceKey: `${host}:a`,
+    target: { kind: "agent", agentId: "1" },
+    intent: "new",
+  });
+  useSessionStore.getState().setHasHydratedWorkspaces(host, true);
+  client.records = [
+    { scope: { kind: "pinned" }, revision: 1, order: ["a", "b"] },
+    {
+      scope: { kind: "sidebar", section: "header" },
+      revision: 1,
+      order: ["new-workspace", "schedules", "history", "search"],
+    },
+  ];
+  await sharedOrdering.connect({
+    serverId: host,
+    client,
+    supported: true,
+    sidebarSupported: true,
+    directoryReady: true,
+  });
+  await expect
+    .poll(() => targetInventories.at(-1))
+    .toEqual({
+      workspaces: [{ workspaceId: "a", targets: ["agent_1", "changes_tree", "files"] }],
+    });
+
+  // Disable workspace/tab ordering sync; pending or new workspace moves stay local and targets clear.
+  await saveAppSettings({
+    queryClient: appQueryClient,
+    updates: { syncWorkspaceOrder: false },
+  });
+  await expect.poll(() => targetInventories.at(-1)).toEqual({ workspaces: [] });
+
+  useSidebarOrderStore.getState().setPinnedWorkspaceOrder({
+    keys: [`${host}:b`, `${host}:a`],
+    gesture: { userInitiated: true, movedKey: `${host}:b` },
+  });
+  client.receive({
+    type: "ui.order.update",
+    payload: {
+      scope: { kind: "pinned" },
+      record: { scope: { kind: "pinned" }, revision: 2, order: ["a", "b"] },
+    },
+  });
+  expect(useSidebarOrderStore.getState().pinnedWorkspaceOrder).toEqual([`${host}:b`, `${host}:a`]);
+  expect(client.calls).toEqual([]);
+
+  // Sidebar sync still works while workspace sync is off.
+  performOrderGesture(
+    {
+      kind: "sidebar",
+      section: "header",
+      moved: "search",
+      before: ["new-workspace", "schedules", "history", "search"],
+      after: ["new-workspace", "schedules", "search", "history"],
+    },
+    () => {},
+  );
+  await expect
+    .poll(() => client.calls)
+    .toEqual([
+      {
+        scope: { kind: "sidebar", section: "header" },
+        expectedRevision: 1,
+        order: ["new-workspace", "schedules", "search", "history"],
+      },
+    ]);
+
+  // Turning workspace sync back ON re-applies committed remote pinned order and restores inventory.
+  await saveAppSettings({
+    queryClient: appQueryClient,
+    updates: { syncWorkspaceOrder: true },
+  });
+  await expect
+    .poll(() => useSidebarOrderStore.getState().pinnedWorkspaceOrder)
+    .toEqual([`${host}:a`, `${host}:b`]);
+  await expect
+    .poll(() => targetInventories.at(-1))
+    .toEqual({
+      workspaces: [{ workspaceId: "a", targets: ["agent_1", "changes_tree", "files"] }],
+    });
+});
+
+test("turning off syncSidebarNavOrder keeps sidebar moves local while workspace sync stays active", async () => {
+  const { performOrderGesture } = await import("./intents");
+  const client = new FakeClient();
+  client.records = [
+    { scope: { kind: "pinned" }, revision: 1, order: ["a", "b"] },
+    {
+      scope: { kind: "sidebar", section: "header" },
+      revision: 1,
+      order: ["new-workspace", "schedules", "history", "search"],
+    },
+  ];
+  await saveAppSettings({
+    queryClient: appQueryClient,
+    updates: { syncSidebarNavOrder: false },
+  });
+  useSessionStore.getState().initializeSession(host, null);
+  populate();
+  useSessionStore.getState().setHasHydratedWorkspaces(host, true);
+  await sharedOrdering.connect({
+    serverId: host,
+    client,
+    supported: true,
+    sidebarSupported: true,
+    directoryReady: true,
+  });
+
+  // Remote sidebar record was not applied while disabled.
+  expect((await loadAppSettingsFromStorage()).sidebarNavItems).toEqual([]);
+
+  // Local sidebar gesture does not publish while disabled.
+  performOrderGesture(
+    {
+      kind: "sidebar",
+      section: "header",
+      moved: "search",
+      before: ["new-workspace", "history", "search", "schedules"],
+      after: ["search", "new-workspace", "history", "schedules"],
+    },
+    () => {
+      void saveAppSettings({
+        queryClient: appQueryClient,
+        updates: {
+          sidebarNavItems: [
+            { key: "search", visible: true },
+            { key: "new-workspace", visible: true },
+            { key: "history", visible: true },
+            { key: "schedules", visible: true },
+          ],
+        },
+      });
+    },
+  );
+  expect(client.calls).toEqual([]);
+
+  // Workspace sync still publishes while sidebar sync is disabled.
+  useSidebarOrderStore.getState().setPinnedWorkspaceOrder({
+    keys: [`${host}:b`, `${host}:a`],
+    gesture: { userInitiated: true, movedKey: `${host}:b` },
+  });
+  await expect
+    .poll(() => client.calls)
+    .toEqual([{ scope: { kind: "pinned" }, expectedRevision: 1, order: ["b", "a"] }]);
+
+  // Re-enabling sidebar sync applies the host's shared order cleanly.
+  await saveAppSettings({
+    queryClient: appQueryClient,
+    updates: { syncSidebarNavOrder: true },
+  });
+  await expect
+    .poll(async () => (await loadAppSettingsFromStorage()).sidebarNavItems.map((i) => i.key))
+    .toEqual(["new-workspace", "schedules", "history", "search"]);
 });

@@ -6,6 +6,7 @@ export const ko: TranslationResources = {
     permissionLost: "이 호스트는 이제 읽기 전용입니다. 대기 중인 순서 변경을 취소했습니다.",
     removed: "대기 중인 순서에서 사용할 수 없는 항목을 제거했습니다.",
     unsupported: "기기 간 워크스페이스와 탭 순서를 동기화하려면 이 호스트를 업데이트하세요.",
+    unsupportedSidebar: "기기 간 사이드바 탐색 순서를 동기화하려면 이 호스트를 업데이트하세요.",
     failed: "순서가 동기화 대기 중입니다. 다시 연결하거나 항목을 이동하여 재시도하세요.",
     conflict:
       "변경 충돌로 순서가 동기화 대기 중입니다. 다시 연결하거나 항목을 이동하여 재시도하세요.",
@@ -2866,6 +2867,16 @@ export const ko: TranslationResources = {
           title: "푸터",
           description:
             "사이드바 하단에 표시할 행과 순서를 선택하세요. 프로젝트 추가와 아이콘 행은 항상 표시됩니다",
+        },
+        sync: {
+          title: "순서 동기화",
+          description: "같은 호스트에 연결된 기기 간에 동기화할 수동 정렬 변경 사항을 선택하세요",
+          workspacesTitle: "워크스페이스 및 탭",
+          workspacesHint:
+            "고정된 워크스페이스, 수동 워크스페이스 순서 및 워크스페이스 탭 순서를 기기 간에 동기화합니다",
+          navigationTitle: "사이드바 탐색",
+          navigationHint:
+            "표시 여부는 기기별로 유지하면서 헤더 및 푸터 항목 순서를 기기 간에 동기화합니다",
         },
         moveUp: "위로 이동",
         moveDown: "아래로 이동",

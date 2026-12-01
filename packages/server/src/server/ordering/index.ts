@@ -520,6 +520,7 @@ export class OrderingService {
       for (const principal of next.principals) {
         principal.records = principal.records.flatMap((record) => {
           const scope = record.scope;
+          if (scope.kind === "sidebar") return [record];
           if (scope.kind === "tabs")
             return snapshot.workspaceIds.has(scope.workspaceId) ? [record] : [];
           if (scope.kind === "workspaces" && !snapshot.projectIds.has(scope.projectId)) return [];

@@ -417,3 +417,78 @@ test.each(["unpin", "archive"] as const)(
   },
   60000,
 );
+
+test("two clients sync sidebar header and footer order and reject invalid sidebar keys", async () => {
+  const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
+  const desktop = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    clientId: "sidebar-desktop",
+    appVersion: "0.18.2",
+  });
+  const mobile = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    clientId: "sidebar-mobile",
+    appVersion: "0.18.2",
+  });
+  try {
+    await Promise.all([desktop.connect(), mobile.connect()]);
+    expect(desktop.getLastServerInfoMessage()?.features?.sharedOrderingSidebar).toBe(true);
+    const mobileUpdates: OrderRecord[] = [];
+    const subscription = mobile.observeOrders();
+    subscription.subscribe({
+      snapshot: () => {},
+      update: (message) => {
+        if (message.type === "ui.order.update" && message.payload.record)
+          mobileUpdates.push(message.payload.record);
+      },
+    });
+    await subscription.ready;
+
+    const headerScope = { kind: "sidebar", section: "header" } as const;
+    const footerScope = { kind: "sidebar", section: "footer" } as const;
+    const headerOrder = [
+      "new-workspace",
+      "schedules",
+      "plugin:pr-radar:inbox",
+      "history",
+      "search",
+    ];
+    const footerOrder = ["plugin:tasks:footer", "usage"];
+
+    const headerSet = await desktop.setOrder({
+      scope: headerScope,
+      expectedRevision: 0,
+      order: headerOrder,
+    });
+    expect(headerSet.accepted).toBe(true);
+    const footerSet = await desktop.setOrder({
+      scope: footerScope,
+      expectedRevision: 0,
+      order: footerOrder,
+    });
+    expect(footerSet.accepted).toBe(true);
+
+    await expect
+      .poll(() => mobileUpdates)
+      .toEqual([
+        { scope: headerScope, revision: 1, order: headerOrder },
+        { scope: footerScope, revision: 1, order: footerOrder },
+      ]);
+    expect((await mobile.listOrders()).records).toEqual([
+      { scope: headerScope, revision: 1, order: headerOrder },
+      { scope: footerScope, revision: 1, order: footerOrder },
+    ]);
+
+    await expect(
+      desktop.setOrder({ scope: headerScope, expectedRevision: 1, order: ["usage"] }),
+    ).rejects.toThrow("outside its scope");
+    await expect(
+      desktop.setOrder({ scope: footerScope, expectedRevision: 1, order: ["history"] }),
+    ).rejects.toThrow("outside its scope");
+
+    await subscription.release();
+  } finally {
+    await Promise.all([desktop.close(), mobile.close()]);
+    await daemon.close();
+  }
+}, 60000);

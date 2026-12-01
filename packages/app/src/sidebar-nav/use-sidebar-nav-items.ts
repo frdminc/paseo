@@ -1,6 +1,8 @@
+import { ordersEqual } from "@getpaseo/protocol/ordering";
 import { useCallback, useMemo } from "react";
 import { useAppSettings } from "@/hooks/use-settings";
 import type { AppSettings } from "@/hooks/use-settings/storage";
+import { performOrderGesture } from "@/ordering/intents";
 import { useInstalledPlugins } from "@/plugins/registry";
 import { groupPluginSidebarItems } from "@/plugins/sidebar-groups";
 import {
@@ -56,19 +58,39 @@ export function useSidebarNavItems<Section extends SidebarSection>(
 
   const move = useCallback(
     (key: string, direction: "up" | "down") => {
-      void updateSettings((current) => {
-        const previous = current[field];
-        const currentItems = resolveSidebarNavItems({
+      const before = items.map((item) => item.key);
+      const nextPreferences = moveSidebarNavItem({ items, key, direction, previous: preferences });
+      const after = resolveSidebarNavItems({
+        section,
+        pluginGroups,
+        preferences: nextPreferences,
+      }).map((item) => item.key);
+      if (ordersEqual(before, after)) return;
+
+      performOrderGesture(
+        {
+          kind: "sidebar",
           section,
-          pluginGroups,
-          preferences: previous,
-        });
-        return {
-          [field]: moveSidebarNavItem({ items: currentItems, key, direction, previous }),
-        };
-      });
+          moved: key,
+          before,
+          after,
+        },
+        () => {
+          void updateSettings((current) => {
+            const previous = current[field];
+            const currentItems = resolveSidebarNavItems({
+              section,
+              pluginGroups,
+              preferences: previous,
+            });
+            return {
+              [field]: moveSidebarNavItem({ items: currentItems, key, direction, previous }),
+            };
+          });
+        },
+      );
     },
-    [field, pluginGroups, section, updateSettings],
+    [field, items, pluginGroups, preferences, section, updateSettings],
   );
 
   return { items, setVisible, move };

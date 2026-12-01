@@ -1,6 +1,13 @@
 export type OrderIntent =
   | { kind: "pinned" | "workspaces"; moved: string; before: string[]; after: string[] }
-  | { kind: "tabs"; workspaceKey: string; paneId: string; movedTabId: string };
+  | { kind: "tabs"; workspaceKey: string; paneId: string; movedTabId: string }
+  | {
+      kind: "sidebar";
+      section: "header" | "footer";
+      moved: string;
+      before: string[];
+      after: string[];
+    };
 
 const listeners = new Set<(intent: OrderIntent) => void>();
 const beforeListeners = new Set<(intent: OrderIntent) => void>();
@@ -33,7 +40,7 @@ export function performOrderGesture(intent: OrderIntent, action: () => void): vo
 }
 
 export interface OrderError {
-  kind: "unsupported" | "failed" | "conflict" | "removed" | "permissionLost";
+  kind: "unsupported" | "unsupportedSidebar" | "failed" | "conflict" | "removed" | "permissionLost";
   detail?: string;
 }
 const errorListeners = new Set<(error: OrderError) => void>();

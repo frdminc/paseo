@@ -8,6 +8,8 @@ export const es: TranslationResources = {
     removed: "Se quitaron los elementos no disponibles del orden pendiente.",
     unsupported:
       "Actualiza este host para sincronizar el orden de espacios de trabajo y pestañas entre dispositivos.",
+    unsupportedSidebar:
+      "Actualiza este host para sincronizar el orden de navegación de la barra lateral entre dispositivos.",
     failed: "El orden sigue pendiente. Vuelve a conectar o mueve un elemento para reintentar.",
     conflict:
       "El orden sigue pendiente tras cambios en conflicto. Vuelve a conectar o mueve un elemento para reintentar.",
@@ -2919,6 +2921,17 @@ export const es: TranslationResources = {
           title: "Pie",
           description:
             "Elige qué filas aparecen en la parte inferior de la barra lateral y en qué orden. Añadir proyecto y la fila de iconos siempre se muestran",
+        },
+        sync: {
+          title: "Sincronización del orden",
+          description:
+            "Elige qué cambios de orden manual se sincronizan entre dispositivos conectados al mismo host",
+          workspacesTitle: "Espacios de trabajo y pestañas",
+          workspacesHint:
+            "Sincroniza los espacios de trabajo fijados, el orden manual y el orden de pestañas entre dispositivos",
+          navigationTitle: "Navegación de la barra lateral",
+          navigationHint:
+            "Sincroniza el orden de los elementos del encabezado y pie entre dispositivos manteniendo la visibilidad por dispositivo",
         },
         moveUp: "Mover hacia arriba",
         moveDown: "Mover hacia abajo",

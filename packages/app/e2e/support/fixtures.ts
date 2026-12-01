@@ -1,4 +1,5 @@
 import { test as base, expect, type Page } from "@playwright/test";
+import { orderScopeKey } from "@getpaseo/protocol/ordering";
 import { hideDeveloperToasts } from "./developer-ui.mjs";
 import { startOutdatedDaemon, type OutdatedDaemon } from "./helpers/daemon-update";
 import { startE2EWorker } from "./helpers/e2e-worker";
@@ -85,8 +86,34 @@ const daemonTest = metroTest.extend<
       const before = new Set(
         (await e2eWorkerClient.fetchWorkspaces()).entries.map((workspace) => workspace.projectId),
       );
+      const sidebarBefore = new Map(
+        (await e2eWorkerClient.listOrders()).records
+          .filter((record) => record.scope.kind === "sidebar")
+          .map((record) => [orderScopeKey(record.scope), record.order]),
+      );
 
-      await provide();
+      try {
+        await provide();
+      } finally {
+        const afterOrders = await e2eWorkerClient.listOrders().catch(() => null);
+        if (afterOrders) {
+          for (const record of afterOrders.records) {
+            if (record.scope.kind !== "sidebar") continue;
+            const targetOrder = sidebarBefore.get(orderScopeKey(record.scope)) ?? [];
+            const unchanged =
+              record.order.length === targetOrder.length &&
+              record.order.every((key, index) => key === targetOrder[index]);
+            if (unchanged) continue;
+            await e2eWorkerClient
+              .setOrder({
+                scope: record.scope,
+                expectedRevision: record.revision,
+                order: targetOrder,
+              })
+              .catch(() => undefined);
+          }
+        }
+      }
 
       const leaked = [
         ...new Set(

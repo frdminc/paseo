@@ -9,6 +9,9 @@ import {
 import { useSessionStore } from "@/stores/session-store";
 import { useSidebarOrderStore } from "@/stores/sidebar-order-store";
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import { pluginRegistry } from "@/plugins/registry";
+import { groupPluginSidebarItems } from "@/plugins/sidebar-groups";
+import { applySharedSidebarNavOrder } from "@/sidebar-nav/model";
 import { isOrderGesture, observeOrderIntents, reportOrderError, type OrderIntent } from "./intents";
 import { createOrderMove } from "./move";
 import { buildWorkspaceStructureProjects } from "@/projects/workspace-structure";
@@ -19,6 +22,13 @@ import {
   OrderItemsRemovedError,
   type OrderMembership,
 } from "./replica";
+import {
+  ensureOrderingSettingsHydrated,
+  orderingSettingsReady,
+  readOrderingSettings,
+  subscribeOrderingSettings,
+  updateSidebarPreferencesFromSync,
+} from "./settings";
 
 type OrderingClient = Pick<
   DaemonClient,
@@ -30,6 +40,7 @@ interface HostOrdering {
   canWrite: boolean;
   permissionGeneration: number;
   directoryReady: boolean;
+  sidebarSupported: boolean;
   replica: OrderReplica;
   release: () => void;
   ready: Promise<void>;
@@ -42,6 +53,7 @@ export interface ConnectOrderingInput {
   serverId: string;
   client: OrderingClient;
   supported: boolean;
+  sidebarSupported?: boolean;
   directoryReady: boolean;
 }
 function completeSidebarBefore(
@@ -100,6 +112,7 @@ class SharedOrderingController {
   private applying = false;
   private readonly unsupported = new Set<string>();
   private readonly readOnly = new Set<string>();
+  private readonly sidebarCapable = new Set<string>();
 
   private observing = false;
 
@@ -123,6 +136,11 @@ class SharedOrderingController {
       }
     });
     useSessionStore.subscribe((state, previous) => {
+      for (const id of this.sidebarCapable) {
+        if (!this.hosts.has(id) && !(id in state.sessions)) {
+          this.sidebarCapable.delete(id);
+        }
+      }
       if (
         [...this.hosts.keys()].some(
           (id) =>
@@ -138,6 +156,32 @@ class SharedOrderingController {
       }
     });
     useWorkspaceLayoutStore.persist.onFinishHydration(() => this.syncInventories());
+    subscribeOrderingSettings((state, previous) => {
+      if (previous?.syncWorkspaceOrder && !state.syncWorkspaceOrder) {
+        for (const replica of this.replicas.values()) {
+          replica.cancelPendingWhere((scope) => scope.kind !== "sidebar");
+        }
+        this.syncInventories();
+      } else if (previous && !previous.syncWorkspaceOrder && state.syncWorkspaceOrder) {
+        this.reapply();
+        this.syncInventories();
+      }
+      if (previous?.syncSidebarNavOrder && !state.syncSidebarNavOrder) {
+        for (const replica of this.replicas.values()) {
+          replica.cancelPendingWhere((scope) => scope.kind === "sidebar");
+        }
+      } else if (previous && !previous.syncSidebarNavOrder && state.syncSidebarNavOrder) {
+        this.reapply();
+      } else if (
+        state.syncSidebarNavOrder &&
+        (!previous ||
+          state.sidebarNavItems !== previous.sidebarNavItems ||
+          state.sidebarFooterItems !== previous.sidebarFooterItems)
+      ) {
+        this.reapply();
+      }
+    });
+    pluginRegistry.subscribe(() => this.reapply());
   }
 
   async connect(input: ConnectOrderingInput): Promise<void> {
@@ -151,8 +195,12 @@ class SharedOrderingController {
     // COMPAT(sharedOrderingTargets): added in v0.11.x, remove gate after 2027-04-17 once daemon floor supports target inventories.
     if (!input.supported) {
       this.unsupported.add(input.serverId);
+      this.sidebarCapable.delete(input.serverId);
       return;
     }
+    const sidebarSupported = input.sidebarSupported ?? input.supported;
+    if (sidebarSupported) this.sidebarCapable.add(input.serverId);
+    else this.sidebarCapable.delete(input.serverId);
     const permissions = input.client.getLastServerInfoMessage()?.permissions;
     const canWrite = permissions?.includes("workspace.manage") === true;
     if (canWrite) this.readOnly.delete(input.serverId);
@@ -168,17 +216,28 @@ class SharedOrderingController {
       canWrite,
       permissionGeneration: 0,
       directoryReady: input.directoryReady,
+      sidebarSupported,
       replica,
       release: () => {
         releasePermissions();
         replica.pause();
         void subscription.release().catch(() => undefined);
       },
-      ready: subscription.ready.then(() => undefined),
+      ready: Promise.resolve(),
       deviceRevision: null,
       inventory: null,
       syncing: null,
     };
+    const hydration = orderingSettingsReady()
+      ? Promise.resolve()
+      : (async () => {
+          await ensureOrderingSettingsHydrated();
+          if (this.hosts.get(input.serverId) !== host) return;
+          this.reapply();
+          this.syncInventories();
+          host.replica.retry();
+        })();
+    host.ready = subscription.ready.then(() => hydration);
     this.hosts.set(input.serverId, host);
     releasePermissions = input.client.subscribe((event) => {
       if (
@@ -246,67 +305,114 @@ class SharedOrderingController {
   }
 
   private apply(serverId: string, records: readonly OrderRecord[]): void {
-    if (this.applying || isOrderGesture()) return;
+    if (this.applying || isOrderGesture() || !orderingSettingsReady()) return;
+    const settings = readOrderingSettings();
     this.applying = true;
     try {
-      let workspaceProjects: ReturnType<typeof buildWorkspaceStructureProjects> | undefined;
-      for (const record of records) {
-        const scope = record.scope;
-        if (scope.kind === "tabs") {
-          const workspaceKey = `${serverId}:${scope.workspaceId}`;
-          const store = useWorkspaceLayoutStore.getState();
-          const layout = store.layoutByWorkspace[workspaceKey];
-          if (!layout) continue;
-          const next = applyTabOrder(layout, record.order);
-          if (next !== layout)
-            useWorkspaceLayoutStore.setState({
-              layoutByWorkspace: { ...store.layoutByWorkspace, [workspaceKey]: next },
-            });
-          continue;
-        }
-        const store = useSidebarOrderStore.getState();
-        const shared = record.order.map((id) => `${serverId}:${id}`);
-        if (scope.kind === "pinned") {
-          const available = [
-            ...(useSessionStore.getState().sessions[serverId]?.workspaces.values() ?? []),
-          ]
-            .filter((workspace) => workspace.pinnedAt)
-            .sort((left, right) => right.pinnedAt!.localeCompare(left.pinnedAt!))
-            .map((workspace) => `${serverId}:${workspace.id}`);
-          const present = new Set(store.pinnedWorkspaceOrder);
-          const complete = [
-            ...store.pinnedWorkspaceOrder,
-            ...available.filter((key) => !present.has(key)),
-          ];
-          const next = applySharedOrder(complete, shared);
-          if (!ordersEqual(next, store.pinnedWorkspaceOrder))
-            store.setPinnedWorkspaceOrder({ keys: next });
-          continue;
-        }
-        // Resolve display identity through the same project boundary as the sidebar.
-        // Only Manual reads this cache; Created/Last prompt retain their host order.
-        workspaceProjects ??= buildWorkspaceStructureProjects({
-          sessions: Object.entries(useSessionStore.getState().sessions).map(([id, session]) => ({
-            serverId: id,
-            projects: session.projects.values(),
-            workspaces: session.workspaces.values(),
-          })),
-          workspaceSort: "manual",
-        });
-        const project = workspaceProjects.find((candidate) =>
-          candidate.hosts.some(
-            (host) => host.serverId === serverId && host.projectId === scope.projectId,
-          ),
-        );
-        if (!project) continue;
-        const current = store.getWorkspaceOrder(project.viewKey);
-        const present = new Set(current);
-        const complete = [...project.workspaceKeys.filter((key) => !present.has(key)), ...current];
-        const next = applySharedOrder(complete, shared);
-        if (!ordersEqual(next, current)) store.setWorkspaceOrder(project.viewKey, next);
-      }
+      if (settings.syncWorkspaceOrder) this.applyWorkspaceOrders(serverId, records);
+      if (settings.syncSidebarNavOrder) this.applySidebarOrders();
     } finally {
       this.applying = false;
+    }
+  }
+
+  private applyWorkspaceOrders(serverId: string, records: readonly OrderRecord[]): void {
+    let workspaceProjects: ReturnType<typeof buildWorkspaceStructureProjects> | undefined;
+    for (const record of records) {
+      const scope = record.scope;
+      if (scope.kind === "sidebar") continue;
+      if (scope.kind === "tabs") {
+        const workspaceKey = `${serverId}:${scope.workspaceId}`;
+        const store = useWorkspaceLayoutStore.getState();
+        const layout = store.layoutByWorkspace[workspaceKey];
+        if (!layout) continue;
+        const next = applyTabOrder(layout, record.order);
+        if (next !== layout)
+          useWorkspaceLayoutStore.setState({
+            layoutByWorkspace: { ...store.layoutByWorkspace, [workspaceKey]: next },
+          });
+        continue;
+      }
+      const store = useSidebarOrderStore.getState();
+      const shared = record.order.map((id) => `${serverId}:${id}`);
+      if (scope.kind === "pinned") {
+        const available = [
+          ...(useSessionStore.getState().sessions[serverId]?.workspaces.values() ?? []),
+        ]
+          .filter((workspace) => workspace.pinnedAt)
+          .sort((left, right) => right.pinnedAt!.localeCompare(left.pinnedAt!))
+          .map((workspace) => `${serverId}:${workspace.id}`);
+        const present = new Set(store.pinnedWorkspaceOrder);
+        const complete = [
+          ...store.pinnedWorkspaceOrder,
+          ...available.filter((key) => !present.has(key)),
+        ];
+        const next = applySharedOrder(complete, shared);
+        if (!ordersEqual(next, store.pinnedWorkspaceOrder))
+          store.setPinnedWorkspaceOrder({ keys: next });
+        continue;
+      }
+      // Resolve display identity through the same project boundary as the sidebar.
+      // Only Manual reads this cache; Created/Last prompt retain their host order.
+      workspaceProjects ??= buildWorkspaceStructureProjects({
+        sessions: Object.entries(useSessionStore.getState().sessions).map(([id, session]) => ({
+          serverId: id,
+          projects: session.projects.values(),
+          workspaces: session.workspaces.values(),
+        })),
+        workspaceSort: "manual",
+      });
+      const project = workspaceProjects.find((candidate) =>
+        candidate.hosts.some(
+          (host) => host.serverId === serverId && host.projectId === scope.projectId,
+        ),
+      );
+      if (!project) continue;
+      const current = store.getWorkspaceOrder(project.viewKey);
+      const present = new Set(current);
+      const complete = [...project.workspaceKeys.filter((key) => !present.has(key)), ...current];
+      const next = applySharedOrder(complete, shared);
+      if (!ordersEqual(next, current)) store.setWorkspaceOrder(project.viewKey, next);
+    }
+  }
+
+  private applySidebarOrders(): void {
+    const plugins = pluginRegistry.getSnapshot();
+    const hostsWithSidebar = [...this.hosts.entries()].filter(([, host]) => host.sidebarSupported);
+    for (const section of ["header", "footer"] as const) {
+      const scope: OrderScope = { kind: "sidebar", section };
+      if (hostsWithSidebar.some(([, host]) => host.replica.hasPending(scope))) continue;
+      let winner: { serverId: string; record: OrderRecord } | null = null;
+      for (const [hostId, host] of hostsWithSidebar) {
+        const candidate = host.replica.peek(scope);
+        if (!candidate || candidate.order.length === 0) continue;
+        if (
+          !winner ||
+          candidate.revision > winner.record.revision ||
+          (candidate.revision === winner.record.revision &&
+            hostId.localeCompare(winner.serverId) < 0)
+        ) {
+          winner = { serverId: hostId, record: candidate };
+        }
+      }
+      if (!winner) continue;
+      const winningRecord = winner.record;
+      const winningServerId = winner.serverId;
+      const pluginGroups = groupPluginSidebarItems(plugins, section);
+      void updateSidebarPreferencesFromSync(section, (current) =>
+        applySharedSidebarNavOrder({
+          section,
+          pluginGroups,
+          previous: current,
+          order: winningRecord.order,
+        }),
+      ).catch((error: unknown) => {
+        console.error("[SharedOrdering] Failed to persist synced sidebar order", {
+          serverId: winningServerId,
+          section,
+          error,
+        });
+      });
     }
   }
 
@@ -324,7 +430,7 @@ class SharedOrderingController {
           const host = this.hosts.get(serverId);
           if (!host) throw new Error("Ordering host is offline");
           const permissionGeneration = host.permissionGeneration;
-          await this.syncInventory(serverId, host);
+          if (input.scope.kind !== "sidebar") await this.syncInventory(serverId, host);
           if (this.hosts.get(serverId) !== host) throw new Error("Ordering connection changed");
           if (!host.canWrite || permissionGeneration !== host.permissionGeneration)
             throw new Error("Ordering permissions changed");
@@ -351,8 +457,9 @@ class SharedOrderingController {
 
   private membership(serverId: string, scope: OrderScope): OrderMembership {
     const host = this.hosts.get(serverId);
-    if (!host?.canWrite || !host.directoryReady || this.inventory(serverId) === null)
-      return "pending";
+    if (!orderingSettingsReady() || !host?.canWrite) return "pending";
+    if (scope.kind === "sidebar") return host.sidebarSupported ? "all" : "pending";
+    if (!host.directoryReady || this.inventory(serverId) === null) return "pending";
     const session = useSessionStore.getState().sessions[serverId]!;
     if (scope.kind === "tabs") return session.workspaces.has(scope.workspaceId) ? "all" : new Set();
     return new Set(
@@ -379,6 +486,8 @@ class SharedOrderingController {
   }
 
   private inventory(serverId: string) {
+    if (!orderingSettingsReady()) return null;
+    if (!readOrderingSettings().syncWorkspaceOrder) return [];
     const session = useSessionStore.getState().sessions[serverId];
     if (!useWorkspaceLayoutStore.persist.hasHydrated() || !session?.hasHydratedWorkspaces)
       return null;
@@ -452,6 +561,7 @@ class SharedOrderingController {
   }
 
   private publishTabs(intent: Extract<OrderIntent, { kind: "tabs" }>): void {
+    if (!readOrderingSettings().syncWorkspaceOrder) return;
     const before = this.beforeTabsByIntent.get(intent);
     this.beforeTabsByIntent.delete(intent);
     const sessions = useSessionStore.getState().sessions;
@@ -488,8 +598,49 @@ class SharedOrderingController {
       });
     }
   }
+  private publishSidebar(intent: Extract<OrderIntent, { kind: "sidebar" }>): void {
+    if (!readOrderingSettings().syncSidebarNavOrder) return;
+    if (ordersEqual(intent.before, intent.after)) return;
+    const sessions = useSessionStore.getState().sessions;
+    const candidateIds = new Set<string>();
+    for (const [id, host] of this.hosts) {
+      if (host.sidebarSupported) candidateIds.add(id);
+    }
+    for (const id of this.sidebarCapable) {
+      if (id in sessions) candidateIds.add(id);
+    }
+    if (candidateIds.size === 0) {
+      if (this.hosts.size > 0 || this.unsupported.size > 0) {
+        reportOrderError({ kind: "unsupportedSidebar" });
+      }
+      return;
+    }
+    const writableIds = [...candidateIds].filter((id) => {
+      const host = this.hosts.get(id);
+      return host ? host.canWrite : !this.readOnly.has(id);
+    });
+    if (writableIds.length === 0) {
+      this.reapply();
+      return;
+    }
+    for (const serverId of writableIds) {
+      const host = this.hosts.get(serverId);
+      if (!host || host.deviceRevision === null) reportOrderError({ kind: "failed" });
+      this.replica(serverId).reorder({
+        scope: { kind: "sidebar", section: intent.section },
+        move: createOrderMove({
+          moved: intent.moved,
+          before: intent.before,
+          order: intent.after,
+        }),
+      });
+    }
+  }
+
   private publish(intent: OrderIntent): void {
     if (intent.kind === "tabs") return this.publishTabs(intent);
+    if (intent.kind === "sidebar") return this.publishSidebar(intent);
+    if (!readOrderingSettings().syncWorkspaceOrder) return;
     const sessions = useSessionStore.getState().sessions;
     for (const [serverId, session] of Object.entries(sessions)) {
       const moved = [...session.workspaces.values()].find(

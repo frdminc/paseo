@@ -8,6 +8,8 @@ export const ptBR: TranslationResources = {
     removed: "Os itens indisponíveis foram removidos da ordem pendente.",
     unsupported:
       "Atualize este host para sincronizar a ordem dos espaços de trabalho e das abas entre dispositivos.",
+    unsupportedSidebar:
+      "Atualize este host para sincronizar a ordem da navegação da barra lateral entre dispositivos.",
     failed: "A ordem está pendente. Reconecte ou mova um item para tentar novamente.",
     conflict:
       "A ordem continua pendente após alterações conflitantes. Reconecte ou mova um item para tentar novamente.",
@@ -2900,6 +2902,17 @@ export const ptBR: TranslationResources = {
           title: "Rodapé",
           description:
             "Escolha quais linhas aparecem na parte inferior da barra lateral e em que ordem. Adicionar projeto e a linha de ícones sempre aparecem",
+        },
+        sync: {
+          title: "Sincronização de ordem",
+          description:
+            "Escolha quais alterações manuais de ordem são sincronizadas entre dispositivos conectados ao mesmo host",
+          workspacesTitle: "Espaços de trabalho e abas",
+          workspacesHint:
+            "Sincroniza espaços de trabalho fixados, ordem manual e ordem das abas entre dispositivos",
+          navigationTitle: "Navegação da barra lateral",
+          navigationHint:
+            "Sincroniza a ordem dos itens de Cabeçalho e Rodapé entre dispositivos mantendo a visibilidade por dispositivo",
         },
         moveUp: "Mover para cima",
         moveDown: "Mover para baixo",

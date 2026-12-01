@@ -73,6 +73,27 @@ export class OrderReplica {
     this.reapply();
     return true;
   }
+  cancelPendingWhere(predicate: (scope: OrderScope) => boolean): boolean {
+    let changed = false;
+    let cancelledInFlight = false;
+    for (const [key, entry] of this.pending) {
+      if (!predicate(entry.scope)) continue;
+      this.pending.delete(key);
+      this.blocked.delete(key);
+      if (this.inFlight.delete(key)) cancelledInFlight = true;
+      changed = true;
+    }
+    if (cancelledInFlight) this.generation++;
+    if (!changed) return false;
+    this.reapply();
+    return true;
+  }
+  peek(scope: OrderScope): OrderRecord | undefined {
+    return this.records.get(orderScopeKey(scope));
+  }
+  hasPending(scope: OrderScope): boolean {
+    return this.pending.has(orderScopeKey(scope));
+  }
   receive(scope: OrderScope, record: OrderRecord | null): void {
     const key = orderScopeKey(scope);
     const current = this.records.get(key);
@@ -137,8 +158,11 @@ export class OrderReplica {
     }
     const moves = pending.moves.slice();
     const current = this.records.get(key);
-    // Only a gesture can seed an uninitialized scope. A CAS loser replays moves on the winner.
-    const initial = (current?.revision ?? 0) === 0 ? moves[0]!.initialOrder : current!.order;
+    // Only a gesture can seed an uninitialized or emptied scope. A CAS loser replays moves on the winner.
+    const initial =
+      (current?.revision ?? 0) === 0 || current!.order.length === 0
+        ? moves[0]!.initialOrder
+        : current!.order;
     const base = membership === "all" ? initial : initial.filter((id) => membership.has(id));
     const available = membership === "all" ? this.input.targets?.(pending.scope) : membership;
     return {
@@ -163,7 +187,7 @@ export class OrderReplica {
         if (!prepared) return;
         const { moves, request } = prepared;
         const result = await this.input.port.setOrder(request);
-        if (generation !== this.generation) return;
+        if (this.inFlight.get(key) !== generation) return;
         const latest = this.records.get(key);
         if (!latest || result.record.revision >= latest.revision)
           this.records.set(key, result.record);
@@ -176,7 +200,7 @@ export class OrderReplica {
       this.blocked.add(key);
       this.input.failed(new OrderConflictError());
     } catch (error) {
-      if (generation === this.generation) {
+      if (this.inFlight.get(key) === generation) {
         this.blocked.add(key);
         this.input.failed(error);
       }

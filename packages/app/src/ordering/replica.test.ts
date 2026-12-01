@@ -317,3 +317,83 @@ test("applyOrderMove scopes seeded unpersisted peers to the dragged pane", () =>
     ),
   ).toEqual(["agent_e", "agent_a", "agent_b"]);
 });
+
+test("re-seeding after an emptied record starts from the next gesture instead of []", async () => {
+  const { port, replica } = setup();
+  const sidebarScope = { kind: "sidebar", section: "header" } as const;
+  replica.snapshot([{ scope: sidebarScope, revision: 2, order: [] }]);
+  expect(replica.peek(sidebarScope)).toEqual({ scope: sidebarScope, revision: 2, order: [] });
+  replica.reorder({
+    scope: sidebarScope,
+    move: createOrderMove({
+      moved: "schedules",
+      before: ["new-workspace", "history", "search", "schedules"],
+      order: ["new-workspace", "schedules", "history", "search"],
+    }),
+  });
+  expect(replica.hasPending(sidebarScope)).toBe(true);
+  expect(port.calls).toEqual([
+    {
+      scope: sidebarScope,
+      expectedRevision: 2,
+      order: ["new-workspace", "schedules", "history", "search"],
+    },
+  ]);
+  port.replies[0]!({
+    accepted: true,
+    record: {
+      scope: sidebarScope,
+      revision: 3,
+      order: ["new-workspace", "schedules", "history", "search"],
+    },
+  });
+  await Promise.resolve();
+  expect(replica.hasPending(sidebarScope)).toBe(false);
+});
+
+test("cancelPendingWhere drops only matching scopes and leaves unrelated in-flight writes intact", async () => {
+  const { port, replica, applied, setMembership } = setup();
+  const sidebarScope = { kind: "sidebar", section: "header" } as const;
+  replica.snapshot([
+    { scope, revision: 1, order: ["a", "b"] },
+    {
+      scope: sidebarScope,
+      revision: 1,
+      order: ["new-workspace", "history", "search", "schedules"],
+    },
+  ]);
+  replica.reorder({ scope, move: createOrderMove({ moved: "b", order: ["b", "a"] }) });
+  replica.reorder({
+    scope: sidebarScope,
+    move: createOrderMove({
+      moved: "schedules",
+      order: ["new-workspace", "schedules", "history", "search"],
+    }),
+  });
+  expect(replica.cancelPendingWhere((candidate) => candidate.kind !== "sidebar")).toBe(true);
+  expect(replica.hasPending(scope)).toBe(false);
+  expect(replica.hasPending(sidebarScope)).toBe(true);
+
+  // Stale ack for cancelled tab write is ignored while unrelated sidebar write commits cleanly.
+  setMembership("all");
+  port.replies[0]!({ accepted: true, record: { scope, revision: 2, order: ["b", "a"] } });
+  port.replies[1]!({
+    accepted: true,
+    record: {
+      scope: sidebarScope,
+      revision: 2,
+      order: ["new-workspace", "schedules", "history", "search"],
+    },
+  });
+  await Promise.resolve();
+  expect(replica.hasPending(sidebarScope)).toBe(false);
+  expect(port.calls).toHaveLength(2);
+  expect(applied.at(-1)).toEqual([
+    { scope, revision: 1, order: ["a", "b"] },
+    {
+      scope: sidebarScope,
+      revision: 2,
+      order: ["new-workspace", "schedules", "history", "search"],
+    },
+  ]);
+});

@@ -1222,3 +1222,68 @@ test("createOrderingRuntime coalesces registry mutations into async prune withou
     await runtime.dispose();
   }
 });
+
+test("sidebar header and footer order records persist across restarts and survive workspace/project pruning", async () => {
+  const { ordering, home } = await service();
+  const filePath = join(home, "order.json");
+  const headerScope = { kind: "sidebar", section: "header" } as const;
+  const footerScope = { kind: "sidebar", section: "footer" } as const;
+  const headerOrder = ["new-workspace", "schedules", "plugin:pr-radar:inbox", "history", "search"];
+  const footerOrder = ["plugin:tasks:footer", "usage"];
+
+  expect(
+    await ordering.set({
+      principalId: "owner",
+      scope: headerScope,
+      expectedRevision: 0,
+      order: headerOrder,
+    }),
+  ).toEqual({
+    accepted: true,
+    record: { scope: headerScope, revision: 1, order: headerOrder },
+  });
+  expect(
+    await ordering.set({
+      principalId: "owner",
+      scope: footerScope,
+      expectedRevision: 0,
+      order: footerOrder,
+    }),
+  ).toEqual({
+    accepted: true,
+    record: { scope: footerScope, revision: 1, order: footerOrder },
+  });
+
+  // Workspace/project/pinned pruning must not drop or alter sidebar nav scopes.
+  await ordering.prune({
+    load: async () => ({
+      projectIds: new Set(),
+      workspaceIds: new Set(),
+      pinnedWorkspaceIds: new Set(),
+    }),
+  });
+  expect(ordering.list("owner")).toEqual([
+    { scope: headerScope, revision: 1, order: headerOrder },
+    { scope: footerScope, revision: 1, order: footerOrder },
+  ]);
+
+  // Empty order clears shared ordering constraints on a CAS match.
+  expect(
+    await ordering.set({
+      principalId: "owner",
+      scope: headerScope,
+      expectedRevision: 1,
+      order: [],
+    }),
+  ).toEqual({
+    accepted: true,
+    record: { scope: headerScope, revision: 2, order: [] },
+  });
+
+  const reloaded = new OrderingService({ filePath, validate: async () => {} });
+  await reloaded.initialize();
+  expect(reloaded.list("owner")).toEqual([
+    { scope: headerScope, revision: 2, order: [] },
+    { scope: footerScope, revision: 1, order: footerOrder },
+  ]);
+});
