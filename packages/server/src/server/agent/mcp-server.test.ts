@@ -268,6 +268,7 @@ function buildAgentManagerSpies() {
     setLabels: vi.fn().mockResolvedValue(undefined),
     setTitle: vi.fn().mockResolvedValue(undefined),
     updateAgentMetadata: vi.fn().mockResolvedValue(undefined),
+    assertTitleWritable: vi.fn().mockResolvedValue(undefined),
     archiveAgent: vi.fn().mockResolvedValue({ archivedAt: new Date().toISOString() }),
     notifyAgentState: vi.fn(),
     getAgent: vi.fn(),
@@ -5919,6 +5920,29 @@ describe("update_agent MCP tool", () => {
     expect(spies.agentManager.setAgentOptions).not.toHaveBeenCalled();
   });
 
+  it("changes no setting when the user's title is locked", async () => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    spies.agentManager.assertTitleWritable.mockRejectedValue(new Error("title is locked"));
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      logger,
+    });
+    const tool = registeredTool(server, "update_agent");
+
+    await expect(
+      tool.handler({
+        agentId: "agent-1",
+        name: "Agent name",
+        settings: { features: { fast_mode: true } },
+      }),
+    ).rejects.toThrow("title is locked");
+
+    expect(spies.agentManager.setAgentOptions).not.toHaveBeenCalled();
+    expect(spies.agentManager.updateAgentMetadata).not.toHaveBeenCalled();
+  });
+
   it("does not update metadata when runtime settings fail", async () => {
     const { agentManager, agentStorage, spies } = createTestDeps();
     spies.agentManager.setAgentOptions.mockRejectedValue(new Error("unsupported feature"));
@@ -5944,6 +5968,33 @@ describe("update_agent MCP tool", () => {
   });
 });
 
+function createWorkspaceRegistryStub(initial: PersistedWorkspaceRecord[]) {
+  const records = new Map(initial.map((record) => [record.workspaceId, record]));
+  const updatedRecords: PersistedWorkspaceRecord[] = [];
+  return {
+    records,
+    updatedRecords,
+    registry: {
+      get: async (workspaceId: string) => records.get(workspaceId) ?? null,
+      listActive: async () => Array.from(records.values()).filter((r) => !r.archivedAt),
+      upsert: async (record: PersistedWorkspaceRecord) => {
+        records.set(record.workspaceId, record);
+      },
+      update: async (
+        workspaceId: string,
+        updater: (record: PersistedWorkspaceRecord) => PersistedWorkspaceRecord,
+      ) => {
+        const existing = records.get(workspaceId);
+        if (!existing) return null;
+        const next = updater(existing);
+        records.set(workspaceId, next);
+        updatedRecords.push(next);
+        return next;
+      },
+    },
+  };
+}
+
 describe("rename_workspace MCP tool", () => {
   const logger = createTestLogger();
 
@@ -5958,8 +6009,7 @@ describe("rename_workspace MCP tool", () => {
       createdAt: "2026-07-03T09:00:00.000Z",
       updatedAt: "2026-07-03T09:00:00.000Z",
     });
-    const workspaces = new Map([[workspace.workspaceId, workspace]]);
-    const upsertedWorkspaces: PersistedWorkspaceRecord[] = [];
+    const stub = createWorkspaceRegistryStub([workspace]);
     const emittedWorkspaceIds: string[][] = [];
     spies.agentManager.getAgent.mockReturnValue(
       createManagedAgent({
@@ -5972,13 +6022,7 @@ describe("rename_workspace MCP tool", () => {
       agentManager,
       agentStorage,
       providerSnapshotManager: createOpenCodeManager().manager,
-      workspaceRegistry: {
-        get: async (workspaceId) => workspaces.get(workspaceId) ?? null,
-        upsert: async (record) => {
-          upsertedWorkspaces.push(record);
-          workspaces.set(record.workspaceId, record);
-        },
-      },
+      workspaceRegistry: stub.registry,
       emitWorkspaceUpdatesForWorkspaceIds: async (workspaceIds) => {
         emittedWorkspaceIds.push(Array.from(workspaceIds));
       },
@@ -5991,10 +6035,12 @@ describe("rename_workspace MCP tool", () => {
       title: "  Payments flow  ",
     });
 
-    expect(upsertedWorkspaces).toEqual([
+    expect(stub.updatedRecords).toEqual([
       {
         ...workspace,
         title: "Payments flow",
+        titleSource: "automation",
+        nameHistory: [{ name: "Payments flow", at: expect.any(String), source: "automation" }],
         updatedAt: expect.any(String),
       },
     ]);
@@ -6026,11 +6072,7 @@ describe("rename_workspace MCP tool", () => {
       createdAt: "2026-07-03T09:00:00.000Z",
       updatedAt: "2026-07-03T09:00:00.000Z",
     });
-    const workspaces = new Map([
-      [parentWorkspace.workspaceId, parentWorkspace],
-      [otherWorkspace.workspaceId, otherWorkspace],
-    ]);
-    const upsertedWorkspaces: PersistedWorkspaceRecord[] = [];
+    const stub = createWorkspaceRegistryStub([parentWorkspace, otherWorkspace]);
     const emittedWorkspaceIds: string[][] = [];
     spies.agentManager.getAgent.mockReturnValue(
       createManagedAgent({
@@ -6043,13 +6085,7 @@ describe("rename_workspace MCP tool", () => {
       agentManager,
       agentStorage,
       providerSnapshotManager: createOpenCodeManager().manager,
-      workspaceRegistry: {
-        get: async (workspaceId) => workspaces.get(workspaceId) ?? null,
-        upsert: async (record) => {
-          upsertedWorkspaces.push(record);
-          workspaces.set(record.workspaceId, record);
-        },
-      },
+      workspaceRegistry: stub.registry,
       emitWorkspaceUpdatesForWorkspaceIds: async (workspaceIds) => {
         emittedWorkspaceIds.push(Array.from(workspaceIds));
       },
@@ -6063,10 +6099,12 @@ describe("rename_workspace MCP tool", () => {
       title: "Payments flow",
     });
 
-    expect(upsertedWorkspaces).toEqual([
+    expect(stub.updatedRecords).toEqual([
       {
         ...otherWorkspace,
         title: "Payments flow",
+        titleSource: "automation",
+        nameHistory: [{ name: "Payments flow", at: expect.any(String), source: "automation" }],
         updatedAt: expect.any(String),
       },
     ]);
@@ -6090,8 +6128,7 @@ describe("rename_workspace MCP tool", () => {
       createdAt: "2026-07-03T09:00:00.000Z",
       updatedAt: "2026-07-03T10:00:00.000Z",
     });
-    const workspaces = new Map([[workspace.workspaceId, workspace]]);
-    const upsertedWorkspaces: PersistedWorkspaceRecord[] = [];
+    const stub = createWorkspaceRegistryStub([workspace]);
     const emittedWorkspaceIds: string[][] = [];
     spies.agentManager.getAgent.mockReturnValue(
       createManagedAgent({
@@ -6104,13 +6141,7 @@ describe("rename_workspace MCP tool", () => {
       agentManager,
       agentStorage,
       providerSnapshotManager: createOpenCodeManager().manager,
-      workspaceRegistry: {
-        get: async (workspaceId) => workspaces.get(workspaceId) ?? null,
-        upsert: async (record) => {
-          upsertedWorkspaces.push(record);
-          workspaces.set(record.workspaceId, record);
-        },
-      },
+      workspaceRegistry: stub.registry,
       emitWorkspaceUpdatesForWorkspaceIds: async (workspaceIds) => {
         emittedWorkspaceIds.push(Array.from(workspaceIds));
       },
@@ -6124,40 +6155,47 @@ describe("rename_workspace MCP tool", () => {
         title: "Payments flow",
       }),
     ).rejects.toThrow("Workspace wks_archived is archived");
-    expect(upsertedWorkspaces).toEqual([]);
+    expect(stub.updatedRecords).toEqual([]);
+    expect(emittedWorkspaceIds).toEqual([]);
+  });
+
+  it("rejects a title the user set and leaves it in place", async () => {
+    const { agentManager, agentStorage } = createTestDeps();
+    const workspace = createPersistedWorkspaceRecord({
+      workspaceId: "wks_locked",
+      projectId: "proj_parent",
+      cwd: REPO_CWD,
+      kind: "local_checkout",
+      displayName: "main",
+      title: "My name",
+      titleSource: "user",
+      createdAt: "2026-07-03T09:00:00.000Z",
+      updatedAt: "2026-07-03T09:00:00.000Z",
+    });
+    const stub = createWorkspaceRegistryStub([workspace]);
+    const emittedWorkspaceIds: string[][] = [];
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      workspaceRegistry: stub.registry,
+      emitWorkspaceUpdatesForWorkspaceIds: async (workspaceIds) => {
+        emittedWorkspaceIds.push(Array.from(workspaceIds));
+      },
+      logger,
+    });
+    const tool = registeredTool(server, "rename_workspace");
+
+    await expect(
+      invokeToolWithParsedInput(tool, { workspaceId: "wks_locked", title: "Agent name" }),
+    ).rejects.toThrow("was set by the user and is locked");
+    expect(stub.records.get("wks_locked")).toEqual(workspace);
     expect(emittedWorkspaceIds).toEqual([]);
   });
 });
 
 describe("update_workspace MCP tool", () => {
   const logger = createTestLogger();
-
-  function createWorkspaceRegistryStub(initial: PersistedWorkspaceRecord[]) {
-    const records = new Map(initial.map((record) => [record.workspaceId, record]));
-    const updatedRecords: PersistedWorkspaceRecord[] = [];
-    return {
-      records,
-      updatedRecords,
-      registry: {
-        get: async (workspaceId: string) => records.get(workspaceId) ?? null,
-        listActive: async () => Array.from(records.values()).filter((r) => !r.archivedAt),
-        upsert: async (record: PersistedWorkspaceRecord) => {
-          records.set(record.workspaceId, record);
-        },
-        update: async (
-          workspaceId: string,
-          updater: (record: PersistedWorkspaceRecord) => PersistedWorkspaceRecord,
-        ) => {
-          const existing = records.get(workspaceId);
-          if (!existing) return null;
-          const next = updater(existing);
-          records.set(workspaceId, next);
-          updatedRecords.push(next);
-          return next;
-        },
-      },
-    };
-  }
 
   it("patches metadata on the caller workspace when workspaceId is omitted", async () => {
     const { agentManager, agentStorage, spies } = createTestDeps();

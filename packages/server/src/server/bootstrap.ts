@@ -953,6 +953,12 @@ export async function createPaseoDaemon(
       });
     }
   });
+  agentStorage.subscribeToTitleChanges((change) => {
+    pluginRuntime.emit("agent.update.after", change);
+  });
+  workspaceRegistry.subscribeToTitleChanges((change) => {
+    pluginRuntime.emit("workspace.update.after", change);
+  });
   const workspaceProvisioning = createWorkspaceProvisioningService({
     unarchiveWorkspaceAgents: (request) =>
       unarchiveWorkspaceAgents({

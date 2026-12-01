@@ -99,6 +99,7 @@ import {
   setAgentModeCommand,
   updateAgentCommand,
 } from "../lifecycle-command.js";
+import { resolveTitleChange, withTitleFields } from "../../title-history.js";
 import type { ForgeService } from "../../../services/forge-service.js";
 import type { WorkspaceGitService } from "../../workspace-git-service.js";
 import type {
@@ -2411,6 +2412,11 @@ function createToolCatalog(
       },
     },
     async ({ agentId, name, labels, settings }) => {
+      // A locked title rejects the whole call, so check before any setting changes.
+      if (name?.trim() && settings) {
+        await agentManager.assertTitleWritable(agentId);
+      }
+
       if (settings?.modeId !== undefined) {
         await agentManager.setAgentMode(agentId, settings.modeId);
       }
@@ -2467,19 +2473,17 @@ function createToolCatalog(
       }
 
       const workspaceId = resolveWorkspaceIdForRename(requestedWorkspaceId);
-      const existing = await options.workspaceRegistry.get(workspaceId);
-      if (!existing) {
+      const renamed = await options.workspaceRegistry.update(workspaceId, (existing) => {
+        if (existing.archivedAt) {
+          throw new PaseoToolInputError(`Workspace ${workspaceId} is archived`);
+        }
+        const updatedAt = new Date().toISOString();
+        const fields = resolveTitleChange(existing, title, { source: "automation" }, updatedAt);
+        return { ...withTitleFields(existing, fields), updatedAt };
+      });
+      if (!renamed) {
         throw new PaseoToolInputError(`Workspace ${workspaceId} not found`);
       }
-      if (existing.archivedAt) {
-        throw new PaseoToolInputError(`Workspace ${workspaceId} is archived`);
-      }
-
-      await options.workspaceRegistry.upsert({
-        ...existing,
-        title,
-        updatedAt: new Date().toISOString(),
-      });
       await options.emitWorkspaceUpdatesForWorkspaceIds([workspaceId]);
 
       return {
@@ -2542,13 +2546,20 @@ function createToolCatalog(
         if (existing.archivedAt) {
           throw new PaseoToolInputError(`Workspace ${workspaceId} is archived`);
         }
+        const updatedAt = new Date().toISOString();
+        const titled =
+          title !== undefined
+            ? withTitleFields(
+                existing,
+                resolveTitleChange(existing, title, { source: "automation" }, updatedAt),
+              )
+            : existing;
         return {
-          ...existing,
-          ...(title !== undefined ? { title } : {}),
+          ...titled,
           ...(validatedPatch !== undefined
             ? { metadata: applyRecordPatch<JsonValue>(existing.metadata, validatedPatch) }
             : {}),
-          updatedAt: new Date().toISOString(),
+          updatedAt,
         };
       });
       if (!updated) {
