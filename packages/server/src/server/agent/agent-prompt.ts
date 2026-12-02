@@ -458,6 +458,7 @@ export async function sendPreparedPromptToAgent(
       agentStorage: params.agentStorage,
       logger: params.logger,
     });
+    await params.agentManager.prepareInteractiveSession?.(params.agentId);
   } catch (error) {
     // A send that could not load the agent leaves it where it was: still archived.
     // Concurrent sends share this load, so none of them holds a live session.

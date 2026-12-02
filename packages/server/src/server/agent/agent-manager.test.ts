@@ -7044,6 +7044,73 @@ test("archiveSnapshot restoring an earlier archive time on a loaded agent keeps 
   expect(events.at(-1)?.updatedAt.getTime()).toBeGreaterThanOrEqual(unarchivedAt);
 });
 
+test("a send restores the archive timestamp when upgrading a history session fails", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-history-upgrade-archive-"));
+  const cwd = join(workdir, "checkout");
+  mkdirSync(cwd);
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const pluginSessions = instructionPluginSessions(() => []);
+  const manager = new (class extends AgentManager {
+    override async unarchiveSnapshot(agentId: string): Promise<boolean> {
+      const restored = await super.unarchiveSnapshot(agentId);
+      // A history reader can reopen the session after the restore releases its lifecycle lane
+      // and before the checkout is available for an interactive open.
+      await ensureAgentLoaded(agentId, {
+        agentManager: this,
+        agentStorage: storage,
+        logger,
+        purpose: "history",
+      });
+      mkdirSync(cwd);
+      return restored;
+    }
+  })({
+    clients: { codex: new TestAgentClient() },
+    registry: storage,
+    logger,
+    pluginSessions: {
+      ...pluginSessions,
+      async openSession(request) {
+        if (request.reason === "refresh" && request.purpose === "interactive") {
+          throw new Error("Interactive session refused");
+        }
+        return pluginSessions.openSession(request);
+      },
+    },
+  });
+
+  try {
+    const agent = await manager.createAgent({ provider: "codex", cwd }, undefined, {
+      workspaceId: undefined,
+    });
+    const { archivedAt } = await manager.archiveAgent(agent.id);
+    rmSync(cwd, { recursive: true });
+    await ensureAgentLoaded(agent.id, {
+      agentManager: manager,
+      agentStorage: storage,
+      logger,
+      purpose: "history",
+    });
+    expect(manager.getAgent(agent.id)).not.toBeNull();
+    expect((await storage.get(agent.id))?.archivedAt).toBe(archivedAt);
+
+    await expect(
+      sendPreparedPromptToAgent({
+        agentManager: manager,
+        agentStorage: storage,
+        agentId: agent.id,
+        prompt: "Continue",
+        logger,
+      }),
+    ).rejects.toThrow("Interactive session refused");
+    expect((await storage.get(agent.id))?.archivedAt).toBe(archivedAt);
+  } finally {
+    await manager.flush();
+    await storage.flush();
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
 test("markAgentUnread restores error attention on a read errored agent", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-mark-unread-error-"));
   const storage = new AgentStorage(join(workdir, "agents"), logger);

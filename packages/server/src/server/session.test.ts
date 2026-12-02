@@ -47,8 +47,11 @@ import {
 import { OWNER_PERMISSIONS, type DaemonPermission } from "./authorization/index.js";
 import { DownloadTokenStore } from "./file-download/token-store.js";
 import { StructuredAgentFallbackError } from "./agent/agent-response-loop.js";
-import type { StoredAgentRecord } from "./agent/agent-storage.js";
-import type { AgentManagerEvent } from "./agent/agent-manager.js";
+import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
+import { AgentManager, type AgentManagerEvent } from "./agent/agent-manager.js";
+import type { AgentPromptInput } from "./agent/agent-sdk-types.js";
+import { createTestAgentMessages } from "./test-utils/agent-messages.js";
+import { createTestAgentClient } from "./test-utils/fake-agent-client.js";
 import type { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import { WorkspaceLabelError, type WorkspaceLabelService } from "./workspace-labels/index.js";
 import {
@@ -319,6 +322,7 @@ interface SessionForTestOptions {
   permissions?: readonly DaemonPermission[];
   agentManager?: { [K in keyof SessionOptions["agentManager"]]?: unknown };
   agentStorage?: { [K in keyof SessionOptions["agentStorage"]]?: unknown };
+  agentRuntime?: Pick<SessionOptions, "agentManager" | "agentStorage">;
   github?: Partial<ForgeService & GitHubService>;
   checkoutDiffManager?: { scheduleRefreshForCwd: ReturnType<typeof vi.fn> };
   workspaceGitService?: {
@@ -421,6 +425,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
       listAgents: vi.fn(() => []),
       listProviderSubagentActivity: vi.fn(() => []),
       getAgentBackgroundWorkSummary: () => undefined,
+      prepareInteractiveSession: async () => {},
       subscribe: vi.fn(() => () => {}),
       ...options.agentManager,
     }),
@@ -429,6 +434,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
       list: vi.fn().mockResolvedValue([]),
       ...options.agentStorage,
     }),
+    ...options.agentRuntime,
     projectRegistry: {
       list: vi.fn().mockResolvedValue([]),
       get: vi.fn(),
@@ -7208,4 +7214,77 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
       rmSync(receiptDir, { recursive: true, force: true });
     }
   });
+});
+
+test("agent-originated messages reject an archived recipient that a human message can restore", async () => {
+  const paseoHome = mkdtempSync(join(tmpdir(), "paseo-send-archived-"));
+  const logger = pino({ level: "silent" });
+  const prompts: AgentPromptInput[] = [];
+  const agentStorage = new AgentStorage(join(paseoHome, "agents"), logger);
+  const agentManager = new AgentManager({
+    clients: {
+      codex: createTestAgentClient("codex", {
+        onStartTurn: (prompt) => prompts.push(prompt),
+      }),
+    },
+    registry: agentStorage,
+    logger,
+  });
+  const agentMessages = createTestAgentMessages({ agentManager, agentStorage, logger });
+  const messages: SessionOutboundMessage[] = [];
+  const session = createSessionForTest({
+    messages,
+    agentRuntime: { agentManager, agentStorage },
+    agentMessages,
+    paseoHome,
+  });
+
+  try {
+    const sender = await agentManager.createAgent(
+      { provider: "codex", cwd: paseoHome },
+      undefined,
+      {
+        workspaceId: undefined,
+      },
+    );
+    const recipient = await agentManager.createAgent(
+      { provider: "codex", cwd: paseoHome, title: "Recipient" },
+      undefined,
+      { workspaceId: undefined },
+    );
+    const { archivedAt } = await agentManager.archiveAgent(recipient.id);
+    const request = { type: "send_agent_message_request", agentId: recipient.id } as const;
+
+    await session.handleMessage({
+      ...request,
+      requestId: "from-agent",
+      text: "Peer follow-up",
+      sourceAgentId: sender.id,
+    });
+    expect(findByType(messages, "send_agent_message_response")?.payload).toMatchObject({
+      requestId: "from-agent",
+      agentId: recipient.id,
+      accepted: false,
+      error: `Agent ${recipient.id} is archived`,
+    });
+    expect(agentMessages.hasPending(recipient.id)).toBe(false);
+    expect((await agentStorage.get(recipient.id))?.archivedAt).toBe(archivedAt);
+    expect(prompts).toEqual([]);
+
+    messages.length = 0;
+    await session.handleMessage({ ...request, requestId: "from-human", text: "Please continue" });
+    expect(findByType(messages, "send_agent_message_response")?.payload).toMatchObject({
+      requestId: "from-human",
+      agentId: recipient.id,
+      accepted: true,
+      error: null,
+    });
+    expect((await agentStorage.get(recipient.id))?.archivedAt).toBeNull();
+    expect(prompts).toEqual(["Please continue"]);
+  } finally {
+    await agentMessages.close();
+    await agentManager.flush();
+    await agentStorage.flush();
+    rmSync(paseoHome, { recursive: true, force: true });
+  }
 });

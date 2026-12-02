@@ -2082,8 +2082,14 @@ function createToolCatalog(
       notifyOnFinish = Boolean(callerAgentId),
       activeTurnBehavior,
     }) => {
-      if (callerAgentId && !agentManager.getAgent(agentId) && !(await agentStorage.get(agentId))) {
-        throw new PaseoToolInputError(`Agent ${agentId} not found`);
+      if (callerAgentId) {
+        const storedRecipient = await agentStorage.get(agentId);
+        if (!agentManager.getAgent(agentId) && !storedRecipient) {
+          throw new PaseoToolInputError(`Agent ${agentId} not found`);
+        }
+        if (storedRecipient?.archivedAt) {
+          throw new PaseoToolInputError(`Agent ${agentId} is archived`);
+        }
       }
       const notifying = Boolean(callerAgentId && notifyOnFinish);
       // The subscription names the queued prompt, so a restart keeps waiting for its dispatch.
@@ -2130,6 +2136,7 @@ function createToolCatalog(
               sessionMode,
               activeTurnBehavior,
               onDispatch: confirmDispatch,
+              unarchive: false,
             });
           } catch (error) {
             rejectNotification();

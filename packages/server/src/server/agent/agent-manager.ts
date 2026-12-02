@@ -3620,6 +3620,13 @@ export class AgentManager {
     }
   }
 
+  async prepareInteractiveSession(agentId: string): Promise<void> {
+    const session = this.agents.get(agentId)?.session;
+    if (session && this.historySessions.has(session)) {
+      await this.ensureInteractiveSession(agentId);
+    }
+  }
+
   private async ensureInteractiveSession(agentId: string): Promise<ActiveManagedAgent> {
     const agent = this.requireSessionAgent(agentId);
     if (this.historySessions.has(agent.session)) {

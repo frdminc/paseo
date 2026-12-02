@@ -9628,6 +9628,19 @@ export class Session {
 
     try {
       const agentId = resolved.agentId;
+      const storedRecipient = msg.sourceAgentId ? await this.agentStorage.get(agentId) : null;
+      if (storedRecipient?.archivedAt) {
+        this.emit({
+          type: "send_agent_message_response",
+          payload: {
+            requestId: msg.requestId,
+            agentId,
+            accepted: false,
+            error: `Agent ${agentId} is archived`,
+          },
+        });
+        return;
+      }
 
       const { prompt, uploadedImages } = await resolveAgentPrompt({
         paseoHome: this.paseoHome,
@@ -9681,6 +9694,7 @@ export class Session {
             activeTurnBehavior: msg.sourceAgentId ? this.agentSenderBehavior(requested) : "queue",
             sessionMode: msg.sessionMode,
             clearPendingPermissions: false,
+            ...(msg.sourceAgentId ? { unarchive: false } : {}),
           };
           let receipt: ReturnType<AgentMessageDelivery["enqueue"]>;
           try {
