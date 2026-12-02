@@ -860,7 +860,7 @@ export class VoiceAssistantWebSocketServer {
           sessionMode: batch.sessionMode,
           clearPendingPermissions: batch.clearPendingPermissions,
           unarchive: batch.unarchive,
-        rejectIfArchived: true,
+          rejectIfArchived: true,
           runOptions: { clientMessageId: batch.messageIds[0] },
           logger: this.logger,
         });
@@ -2234,7 +2234,7 @@ export class VoiceAssistantWebSocketServer {
       // COMPAT(desktopManaged): added in v0.1.X, remove optional parsing after 2027-01-16.
       desktopManaged: this.daemonRuntimeConfig?.desktopManaged === true,
       // COMPAT(forkBuild): added in djbclark fork 3 (v0.17.4), optional fork build marker for runtime capability checks.
-      forkBuild: "djbclark fork 8",
+      forkBuild: "djbclark fork 9",
       ...(this.serverCapabilities ? { capabilities: this.serverCapabilities } : {}),
       features: {
         connectedHosts: true,
