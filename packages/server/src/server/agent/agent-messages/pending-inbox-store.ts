@@ -60,8 +60,8 @@ const pendingMessageSchema = z.object({
   held: z.boolean().default(false),
   releasedAfterStop: z.literal(true).optional(),
   admittedAt: z.iso.datetime(),
-  /** "dispatching": handed to a provider, and not known to have been refused. Absent: queued. */
-  status: z.enum(["queued", "dispatching"]).optional(),
+  /** A dispatching row may have reached the provider. A discarding row was retired unsent. */
+  status: z.enum(["queued", "dispatching", "discarding"]).optional(),
   dispatchId: z.string().optional(),
   dispatchedAt: z.iso.datetime().optional(),
   /** The request receipt a delivery of this row completes. */
@@ -84,6 +84,10 @@ export class PendingInboxBudgetError extends Error {
 
 export function pendingMessageBytes(message: PendingAgentMessageInput): number {
   return Buffer.byteLength(JSON.stringify(message));
+}
+
+function quarantineKey(row: Pick<PendingAgentMessageInput, "recipientId" | "messageId">): string {
+  return `${row.recipientId}\0${row.messageId}`;
 }
 
 export class PendingInboxStore {
@@ -229,23 +233,34 @@ export class PendingInboxStore {
     }
   }
 
-  quarantine(messages: readonly PendingAgentMessageInput[]): void {
-    let rows: PendingAgentMessageInput[] = [...this.loadQuarantine()];
-    const added = new Set(messages.map((message) => message.messageId));
-    rows = [...rows.filter((row) => !added.has(row.messageId)), ...messages];
-    rows = rows.slice(-QUARANTINE_ROWS);
-    const sizes = rows.map(pendingMessageBytes);
-    // An array adds its brackets and one comma between rows.
-    let bytes = sizes.reduce((sum, size) => sum + size + 1, 1);
-    let oldest = 0;
-    while (oldest < rows.length - 1 && bytes > this.limits.fileBytes) {
-      bytes -= sizes[oldest++]! + 1;
-    }
-    this.saveQuarantine(rows.slice(oldest));
+  quarantine(messages: readonly PendingAgentMessageInput[]): PendingAgentMessage[] {
+    return this.writeQuarantine([...this.loadQuarantine(), ...messages]);
   }
 
-  saveQuarantine(rows: readonly PendingAgentMessageInput[]): void {
-    writePrivateFileAtomicSync(this.quarantinePath, JSON.stringify(rows));
+  removeQuarantined(messages: readonly PendingAgentMessage[]): PendingAgentMessage[] {
+    const removed = new Set(messages.map(quarantineKey));
+    return this.writeQuarantine(
+      this.loadQuarantine().filter((row) => !removed.has(quarantineKey(row))),
+    );
+  }
+
+  private writeQuarantine(messages: readonly PendingAgentMessageInput[]): PendingAgentMessage[] {
+    const unique = new Map<string, PendingAgentMessage>();
+    for (const message of messages) {
+      const key = quarantineKey(message);
+      unique.delete(key);
+      unique.set(key, pendingMessageSchema.parse(message));
+    }
+    const rows = Array.from(unique.values()).slice(-QUARANTINE_ROWS);
+    const sizes = rows.map(pendingMessageBytes);
+    const limit = this.limits.fileBytes;
+    if (limit < 2) throw new PendingInboxBudgetError("Quarantine budget cannot fit an empty array");
+    let bytes = sizes.reduce((sum, size) => sum + size + 1, 1);
+    let oldest = 0;
+    while (oldest < rows.length && bytes > limit) bytes -= sizes[oldest++]! + 1;
+    const retained = rows.slice(oldest);
+    writePrivateFileAtomicSync(this.quarantinePath, JSON.stringify(retained));
+    return retained;
   }
 
   reportWriteFailure(error: unknown): void {

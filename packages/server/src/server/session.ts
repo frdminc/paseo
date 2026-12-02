@@ -9643,7 +9643,7 @@ export class Session {
         });
         return {
           prompt,
-          ...(uploadedImages ? { uploadedImages } : {}),
+          ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
           sourceAgentId: msg.sourceAgentId,
           sourceAgentServerId: msg.sourceAgentServerId,
           sessionMode: msg.sessionMode,
@@ -9673,7 +9673,7 @@ export class Session {
         discardReceipt: () => Promise<void>,
       ) => {
         if (!msg.messageId) await checkRecipient();
-        const { prompt, uploadedImages } = await getRequest();
+        const { prompt, uploadedImages = [] } = await getRequest();
         if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
         if (msg.sourceAgentId || requested === "queue") {
           await beforeDispatch();
@@ -9684,7 +9684,7 @@ export class Session {
               ? { receiptKey: this.messageReceipts.keyFor(agentId, msg.messageId) }
               : {}),
             prompt,
-            ...(uploadedImages ? { uploadedImages } : {}),
+            ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
             ...(msg.sourceAgentId
               ? {
                   source: {
@@ -9729,7 +9729,7 @@ export class Session {
           agentStorage: this.agentStorage,
           agentId,
           prompt,
-          ...(uploadedImages ? { uploadedImages } : {}),
+          ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
           messageId: msg.messageId,
           activeTurnBehavior: requested === "steer" ? "steer" : "interrupt",
           sessionMode: msg.sessionMode,

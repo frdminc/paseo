@@ -2840,6 +2840,78 @@ describe("durable inbox recovery boundaries", () => {
     expect(restarted.store.load()).toEqual([]);
   });
 
+  test.each(["timer", "restart"] as const)(
+    "an archived restored peer stays on disk until its receipt is discarded by %s",
+    async (retry) => {
+      const receipts = new MessageReceipts(join(directory, "archived-receipts"));
+      const agentId = "archived";
+      const messageId = "peer-message";
+      const receiptKey = receipts.keyFor(agentId, messageId);
+      const request = { agentId, messageId, request: { prompt: "report" } };
+      const provider = vi.fn(async () => {});
+      await expect(
+        receipts.send({
+          ...request,
+          async send(beforeDispatch) {
+            await beforeDispatch();
+            throw new Error("interrupted before provider dispatch");
+          },
+        }),
+      ).rejects.toThrow("interrupted");
+      const seed = boot({ startPaused: true });
+      seed.delivery.enqueue({
+        ...message,
+        recipientId: agentId,
+        messageId,
+        receiptKey,
+        unarchive: true,
+      });
+      await seed.delivery.close();
+
+      const discardReceipt = vi.fn((key: string) => receipts.discard(key));
+      discardReceipt.mockRejectedValueOnce(new Error("receipt temporarily busy"));
+      if (retry === "restart")
+        discardReceipt.mockRejectedValueOnce(new Error("still busy at shutdown"));
+      const first = boot({ startPaused: true, discardReceipt });
+      first.delivery.resumePending((recipientId) => recipientId !== agentId);
+      await settle();
+      expect(discardReceipt).toHaveBeenCalledExactlyOnceWith(receiptKey);
+      expect(first.delivery.hasPending(agentId)).toBe(false);
+
+      await first.delivery.enqueue({ recipientId: "active", prompt: "another message" }).dispatched;
+      const retired = expect.objectContaining({
+        recipientId: agentId,
+        messageId,
+        receiptKey,
+        status: "discarding",
+        unarchive: false,
+      });
+      expect(first.store.load()).toEqual([retired]);
+      expect(first.dispatch.mock.calls.map(([req]) => req.recipientId)).toEqual(["active"]);
+      await expect(receipts.send({ ...request, send: provider })).rejects.toThrow(
+        "agent_request_outcome_unknown",
+      );
+      expect(provider).not.toHaveBeenCalled();
+
+      if (retry === "timer") {
+        first.clock.advance(2000);
+        await vi.waitFor(() => expect(first.store.load()).toEqual([]));
+        await first.delivery.close();
+      } else {
+        await first.delivery.close();
+        expect(first.store.load()).toEqual([retired]);
+        const restarted = boot({ startPaused: true, discardReceipt });
+        // A user could have unarchived the recipient while the daemon was down.
+        restarted.delivery.resumePending(() => true);
+        await restarted.delivery.close();
+        expect(restarted.dispatch).not.toHaveBeenCalled();
+        expect(restarted.store.load()).toEqual([]);
+      }
+      await receipts.send({ ...request, send: provider });
+      expect(provider).toHaveBeenCalledOnce();
+    },
+  );
+
   test("a failed removal write after acceptance cannot execute the message again", async () => {
     let failing = false;
     const original = boot({

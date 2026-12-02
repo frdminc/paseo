@@ -1305,6 +1305,7 @@ export class VoiceAssistantWebSocketServer {
         Boolean(archivedAt),
       ]),
     );
+    // Cold archived agents without timeline evidence keep their ambiguous receipts.
     await this.agentMessages.recoverArchivedReceipts(
       (agentId) => agents.get(agentId) === true,
       (agentId) => this.agentManager.getDeliveredPeerMessageIds(agentId),

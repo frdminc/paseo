@@ -1633,8 +1633,8 @@ export class AgentManager {
     return this.timelineStore.getRows(id);
   }
 
-  async getDeliveredPeerMessageIds(agentId: string): Promise<ReadonlySet<string>> {
-    if (!this.durableTimelineStore && !this.getAgent(agentId)) return new Set();
+  async getDeliveredPeerMessageIds(agentId: string): Promise<ReadonlySet<string> | null> {
+    if (!this.durableTimelineStore && !this.getAgent(agentId)) return null;
     const rows = this.durableTimelineStore
       ? await this.durableTimelineStore.getCommittedRows(agentId)
       : this.timelineStore.getRows(agentId);

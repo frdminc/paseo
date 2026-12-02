@@ -274,7 +274,7 @@ function modeGroups(messages: Admitted[]): Admitted[][] {
 export function createAgentMessageDelivery(dependencies: Dependencies): AgentMessageDelivery & {
   recoverArchivedReceipts(
     isArchived: (recipientId: string) => boolean,
-    readDeliveredPeerIds: (recipientId: string) => Promise<ReadonlySet<string>>,
+    readDeliveredPeerIds: (recipientId: string) => Promise<ReadonlySet<string> | null>,
   ): Promise<void>;
   resumePending(canReplay?: (recipientId: string, unarchive: boolean) => boolean): void;
 } {
@@ -295,7 +295,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   let persistRetries = 0;
   const receiptWrites = new Set<Promise<void>>();
   /** Rows that were with a provider when the daemon ended, or ran out of replay attempts. */
-  const quarantined: PendingAgentMessage[] = store?.loadQuarantine() ?? [];
+  let quarantined = store?.loadQuarantine() ?? [];
+  const pendingReceiptDiscards = new Map<string, PendingAgentMessageInput>();
+  let discardFlush: Promise<void> | undefined;
+  let cancelDiscardRetry: (() => void) | undefined;
+  let discardRetryDelay = QUIET_MS;
   let closed = false;
   let closing: Promise<void> | undefined;
 
@@ -332,7 +336,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     };
   }
 
-  function persist(excluded: readonly Admitted[] = [], reheldRecipientId?: string): void {
+  function persist(
+    excluded: readonly Admitted[] = [],
+    reheldRecipientId?: string,
+    extraDiscards: readonly PendingAgentMessageInput[] = [],
+  ): void {
     if (!store) return;
     const removed = new Set(excluded);
     const pending = Array.from(inboxes, ([recipientId, inbox]) => {
@@ -346,7 +354,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           : undefined;
       return messages.map((message) => toRow(message, releasedAfterStop));
     }).flat();
-    store.save(pending);
+    store.save([...pending, ...pendingReceiptDiscards.values(), ...extraDiscards]);
     persistenceDirty = false;
     unsavedHold = false;
     persistRetries = 0;
@@ -397,9 +405,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
 
   /** Keep rows that will not replay. False when they could not be written. */
   function quarantine(rows: PendingAgentMessage[]): boolean {
-    quarantined.push(...rows);
     try {
-      store?.quarantine(rows);
+      if (store) quarantined = store.quarantine(rows);
       return true;
     } catch (error) {
       store?.reportWriteFailure(error);
@@ -544,31 +551,70 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     if (unmarked) persistAfterTransition();
   }
 
-  function fail(message: Admitted, error: unknown): void {
-    settle(message, "rejected");
-    message.reject(error);
+  /** Save a retired receipt row outside the active inbox so restarts only retry its discard. */
+  function receiptDiscards(messages: readonly Admitted[]): PendingAgentMessageInput[] {
+    return messages
+      .filter((message) => message.restored && !message.dispatching && message.receiptKey)
+      .map((message) => {
+        const row = toRow(message);
+        row.status = "discarding";
+        row.unarchive = false;
+        return row;
+      });
   }
 
-  /** A restored message no provider was handed will never be sent: its request may be retried. */
-  function discardUnsentReceipt(message: Admitted): void {
-    if (message.restored && !message.dispatching && message.receiptKey)
-      writeReceipt(dependencies.discardReceipt?.(message.receiptKey));
+  function rememberDiscards(rows: readonly PendingAgentMessageInput[]): void {
+    for (const row of rows) pendingReceiptDiscards.set(row.receiptKey!, row);
   }
 
-  function withdraw(message: Admitted, error: DOMException): void {
-    discardUnsentReceipt(message);
-    settle(message, "withdrawn");
-    message.reject(error);
-  }
-
-  /** Drop messages whose dispatch failed for good. */
-  function abandon(messages: Admitted[], error: unknown): void {
-    if (!messages.length) return;
-    persistAfterTransition(messages);
-    for (const message of messages) {
-      discardUnsentReceipt(message);
-      fail(message, error);
+  async function discardPendingReceipts(
+    discard: NonNullable<Dependencies["discardReceipt"]>,
+  ): Promise<void> {
+    if (persistenceDirty) persistAfterTransition();
+    if (persistenceDirty) return;
+    for (const key of pendingReceiptDiscards.keys()) {
+      try {
+        await discard(key);
+        pendingReceiptDiscards.delete(key);
+        persistAfterTransition();
+      } catch (error) {
+        store?.report(error, "Could not discard an unsent agent message receipt");
+      }
     }
+  }
+
+  function flushReceiptDiscards(): Promise<void> | undefined {
+    if (discardFlush) return discardFlush;
+    const discard = dependencies.discardReceipt;
+    if (!discard || !pendingReceiptDiscards.size) return;
+    discardFlush = discardPendingReceipts(discard).finally(() => {
+      discardFlush = undefined;
+      if (closed || !pendingReceiptDiscards.size) {
+        discardRetryDelay = QUIET_MS;
+        return;
+      }
+      cancelDiscardRetry = schedule(discardRetryDelay, () => {
+        cancelDiscardRetry = undefined;
+        void flushReceiptDiscards();
+      });
+      discardRetryDelay = Math.min(discardRetryDelay * 2, MAX_PERSIST_RETRY_MS);
+    });
+    return discardFlush;
+  }
+
+  function retireUnsent(
+    messages: readonly Admitted[],
+    error: unknown,
+    state: "rejected" | "withdrawn",
+  ): void {
+    if (!messages.length) return;
+    rememberDiscards(receiptDiscards(messages));
+    for (const message of messages) {
+      settle(message, state);
+      message.reject(error);
+    }
+    persistAfterTransition();
+    if (!cancelDiscardRetry) void flushReceiptDiscards();
   }
 
   /** Try restored messages again later, and give up on them after enough attempts. */
@@ -586,7 +632,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         ),
         "Dropping restored agent messages",
       );
-      abandon(exhausted, error);
+      retireUnsent(exhausted, error, "rejected");
     }
     const inbox = inboxes.get(recipientId);
     const remaining = messages.filter((message) => inbox?.messages.includes(message));
@@ -618,9 +664,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     // Only what a provider never had is tried again.
     const retryable = !handedOver && !(error instanceof AgentNotFoundError);
     const replay = retryable ? messages.filter((message) => message.restored) : [];
-    abandon(
+    retireUnsent(
       messages.filter((message) => !replay.includes(message)),
       error,
+      "rejected",
     );
     if (replay.length) retryReplay(request.recipientId, replay, error);
   }
@@ -680,9 +727,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         return;
       } catch (error) {
         if (error instanceof ArchivedAgentMessageError) {
-          const withdrawn = messages.filter((message) => !isWithdrawn(message));
-          persistAfterTransition(withdrawn);
-          for (const message of withdrawn) withdraw(message, error);
+          retireUnsent(
+            messages.filter((message) => !isWithdrawn(message)),
+            error,
+            "withdrawn",
+          );
           return;
         }
         // A Stop reached the recipient before the provider admitted the prompt.
@@ -840,7 +889,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   function admit(item: Admitted): void {
     if (store) {
       const pending = Array.from(inboxes.values(), (entry) => entry.messages).flat();
-      item.bytes = store.assertAdmissible(toRow(item), pending);
+      const discarding = Array.from(pendingReceiptDiscards.values(), (row) => ({
+        recipientId: row.recipientId,
+        bytes: pendingMessageBytes(row),
+      }));
+      item.bytes = store.assertAdmissible(toRow(item), [...pending, ...discarding]);
     }
     const inbox = addToInbox(item);
     try {
@@ -918,7 +971,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     }
     if (store && closed) return;
     const request = requestFor(riders[0]!.recipientId, riders, false, () => false);
-    abandon(riders, error);
+    retireUnsent(riders, error, "rejected");
     dependencies.onError(error, request);
   }
 
@@ -1032,6 +1085,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   function restoreRows(rows: PendingAgentMessage[]): void {
     for (const entry of rows) {
       if (entry.status === "dispatching") continue;
+      if (entry.status === "discarding") {
+        if (entry.receiptKey) pendingReceiptDiscards.set(entry.receiptKey, entry);
+        continue;
+      }
       const message =
         entry.source?.kind === "agent-message" ? { ...entry, unarchive: false } : entry;
       const item = createAdmitted(message, entry.admittedAt, entry.held);
@@ -1053,10 +1110,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
 
   async function recoverArchivedReceipts(
     isArchived: (recipientId: string) => boolean,
-    readDeliveredPeerIds: (recipientId: string) => Promise<ReadonlySet<string>>,
+    readDeliveredPeerIds: (recipientId: string) => Promise<ReadonlySet<string> | null>,
   ): Promise<void> {
-    const deliveredByRecipient = new Map<string, ReadonlySet<string>>();
-    const settled = new Set<PendingAgentMessage>();
+    const deliveredByRecipient = new Map<string, ReadonlySet<string> | null>();
+    const settled: PendingAgentMessage[] = [];
     for (const row of quarantined) {
       if (
         row.status !== "dispatching" ||
@@ -1067,22 +1124,24 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         continue;
       try {
         let delivered = deliveredByRecipient.get(row.recipientId);
-        if (!delivered) {
+        if (delivered === undefined) {
           delivered = await readDeliveredPeerIds(row.recipientId);
           deliveredByRecipient.set(row.recipientId, delivered);
         }
-        if (delivered.has(row.messageId)) await dependencies.completeReceipt?.(row.receiptKey);
-        else await dependencies.discardReceipt?.(row.receiptKey);
-        settled.add(row);
+        if (delivered === null) continue;
+        const settleReceipt = delivered.has(row.messageId)
+          ? dependencies.completeReceipt
+          : dependencies.discardReceipt;
+        if (!settleReceipt) continue;
+        await settleReceipt(row.receiptKey);
+        settled.push(row);
       } catch (error) {
         store?.report(error, `Could not recover archived agent message ${row.messageId}`);
       }
     }
-    if (!settled.size) return;
-    const remaining = quarantined.filter((row) => !settled.has(row));
+    if (!settled.length || !store) return;
     try {
-      store?.saveQuarantine(remaining);
-      quarantined.splice(0, quarantined.length, ...remaining);
+      quarantined = store.removeQuarantined(settled);
     } catch (error) {
       store?.reportWriteFailure(error);
     }
@@ -1101,8 +1160,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       const present = dropped.filter((item) =>
         inboxes.get(item.recipientId)?.messages.includes(item),
       );
-      abandon(present, new Error("Pending agent message recipient is unavailable"));
+      retireUnsent(
+        present,
+        new Error("Pending agent message recipient is unavailable"),
+        "rejected",
+      );
     }
+    if (!cancelDiscardRetry) void flushReceiptDiscards();
     for (const [recipientId, inbox] of inboxes) {
       if (inbox.phase === "held") continue;
       if (inbox.messages.some(isUrgent)) lineUp(recipientId, inbox);
@@ -1150,13 +1214,18 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       const withdrawn = (inboxes.get(recipientId)?.messages ?? []).filter(
         (message) => isQueued(message) && message.source !== undefined && matches(message.source),
       );
-      if (withdrawn.length) persist(withdrawn, recipientId);
+      if (!withdrawn.length) return 0;
+      const discards = receiptDiscards(withdrawn);
+      persist(withdrawn, recipientId, discards);
+      rememberDiscards(discards);
       for (const message of withdrawn) {
-        withdraw(message, new DOMException("Agent message withdrawn", "AbortError"));
+        settle(message, "withdrawn");
+        message.reject(new DOMException("Agent message withdrawn", "AbortError"));
       }
+      if (!cancelDiscardRetry) void flushReceiptDiscards();
       // Without the message that reopened it after a Stop, the queue is held again.
       const inbox = inboxes.get(recipientId);
-      if (withdrawn.length && inbox?.messages.every((message) => message.held)) hold(inbox);
+      if (inbox?.messages.every((message) => message.held)) hold(inbox);
       return withdrawn.length;
     },
     hasPending(recipientId) {
@@ -1280,6 +1349,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       closing = Promise.allSettled(releasing.values()).then(async () => {
         if (persistenceDirty) persistAfterTransition();
         if (unsavedHold) setAsideUnheldSnapshot();
+        cancelDiscardRetry?.();
+        await discardFlush;
+        await flushReceiptDiscards();
         await Promise.all(receiptWrites);
         return undefined;
       });

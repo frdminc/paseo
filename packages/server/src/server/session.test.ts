@@ -13,6 +13,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -7297,7 +7298,8 @@ test("archival preserves delivered peer receipts and leaves skipped peer sends u
     registry: agentStorage,
     logger,
   });
-  const messageReceipts = new MessageReceipts(join(paseoHome, "receipts"));
+  const receiptDirectory = join(paseoHome, "receipts");
+  const messageReceipts = new MessageReceipts(receiptDirectory);
   const timers = new Set<() => void>();
   const agentMessages = createTestAgentMessages({
     agentManager,
@@ -7360,7 +7362,24 @@ test("archival preserves delivered peer receipts and leaves skipped peer sends u
     });
     await drain();
 
+    expect(
+      await send("queued-before-archive", "skipped", { activeTurnBehavior: "queue" }),
+    ).toMatchObject({ accepted: true, deliveryStatus: "queued" });
+    const queued = agentMessages.findPending(recipient.id, "skipped");
+    expect(queued).toBeDefined();
+    const receiptFile = join(
+      receiptDirectory,
+      `${messageReceipts.keyFor(recipient.id, "skipped")}.json`,
+    );
+    expect(JSON.parse(readFileSync(receiptFile, "utf8"))).toMatchObject({ state: "pending" });
+
     const { archivedAt } = await agentManager.archiveAgent(recipient.id);
+    await drain();
+    await expect(queued!.dispatched).rejects.toMatchObject({
+      name: "AbortError",
+      message: `Agent ${recipient.id} is archived`,
+    });
+    await vi.waitFor(() => expect(existsSync(receiptFile)).toBe(false));
     const archiveError = `Agent ${recipient.id} is archived`;
     expect((await agentStorage.get(recipient.id))?.archivedAt).toBe(archivedAt);
 
@@ -7399,6 +7418,60 @@ test("archival preserves delivered peer receipts and leaves skipped peer sends u
       error: archiveError,
     });
     expect(agentMessages.hasPending(recipient.id)).toBe(false);
+  } finally {
+    await agentMessages.close();
+    await agentManager.flush();
+    await agentStorage.flush();
+    rmSync(paseoHome, { recursive: true, force: true });
+  }
+});
+
+test("an identical plain-text WebSocket send reuses a completed Build 8 receipt", async () => {
+  const paseoHome = mkdtempSync(join(tmpdir(), "paseo-build8-receipt-"));
+  const logger = pino({ level: "silent" });
+  const agentStorage = new AgentStorage(join(paseoHome, "agents"), logger);
+  const onStartTurn = vi.fn();
+  const agentManager = new AgentManager({
+    clients: { codex: createTestAgentClient("codex", { onStartTurn }) },
+    registry: agentStorage,
+    logger,
+  });
+  const messageReceipts = new MessageReceipts(join(paseoHome, "receipts"));
+  const agentMessages = createTestAgentMessages({ agentManager, agentStorage, logger });
+  const messages: SessionOutboundMessage[] = [];
+  const session = createSessionForTest({
+    messages,
+    agentRuntime: { agentManager, agentStorage },
+    agentMessages,
+    messageReceipts,
+    paseoHome,
+  });
+  try {
+    const agent = await agentManager.createAgent({ provider: "codex", cwd: paseoHome }, undefined, {
+      workspaceId: undefined,
+    });
+    // Build 8 omitted uploadedImages when resolving a plain-text prompt.
+    await messageReceipts.send({
+      agentId: agent.id,
+      messageId: "build8-message",
+      request: { prompt: "Follow-up", activeTurnBehavior: "interrupt" },
+      send: async (beforeDispatch) => {
+        await beforeDispatch();
+      },
+    });
+    await session.handleMessage({
+      type: "send_agent_message_request",
+      requestId: "build9-retry",
+      messageId: "build8-message",
+      agentId: agent.id,
+      text: "Follow-up",
+    });
+    expect(findByType(messages, "send_agent_message_response")?.payload).toMatchObject({
+      requestId: "build9-retry",
+      accepted: true,
+      error: null,
+    });
+    expect(onStartTurn).not.toHaveBeenCalled();
   } finally {
     await agentMessages.close();
     await agentManager.flush();
