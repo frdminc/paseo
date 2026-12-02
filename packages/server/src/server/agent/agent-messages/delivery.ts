@@ -1050,19 +1050,27 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         !row.receiptKey ||
         !isArchived(row.recipientId)
       ) continue;
-      let delivered = deliveredByRecipient.get(row.recipientId);
-      if (!delivered) {
-        delivered = await readDeliveredPeerIds(row.recipientId);
-        deliveredByRecipient.set(row.recipientId, delivered);
+      try {
+        let delivered = deliveredByRecipient.get(row.recipientId);
+        if (!delivered) {
+          delivered = await readDeliveredPeerIds(row.recipientId);
+          deliveredByRecipient.set(row.recipientId, delivered);
+        }
+        if (delivered.has(row.messageId)) await dependencies.completeReceipt?.(row.receiptKey);
+        else await dependencies.discardReceipt?.(row.receiptKey);
+        settled.add(row);
+      } catch (error) {
+        store?.report(error, `Could not recover archived agent message ${row.messageId}`);
       }
-      if (delivered.has(row.messageId)) await dependencies.completeReceipt?.(row.receiptKey);
-      else await dependencies.discardReceipt?.(row.receiptKey);
-      settled.add(row);
     }
     if (!settled.size) return;
     const remaining = quarantined.filter((row) => !settled.has(row));
-    store?.saveQuarantine(remaining);
-    quarantined.splice(0, quarantined.length, ...remaining);
+    try {
+      store?.saveQuarantine(remaining);
+      quarantined.splice(0, quarantined.length, ...remaining);
+    } catch (error) {
+      store?.reportWriteFailure(error);
+    }
   }
 
   function resumePending(canReplay?: (recipientId: string, unarchive: boolean) => boolean): void {
