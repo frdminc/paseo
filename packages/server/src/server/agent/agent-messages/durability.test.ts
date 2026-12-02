@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
@@ -246,6 +246,93 @@ test("a quarantine reread error preserves unresolved rows on disk and in memory"
     expect(store.loadQuarantine()).toEqual([]);
   } finally {
     vi.mocked(fs.readFileSync).mockReset();
+    await delivery.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("a rejected quarantine merge preserves interrupted rows across admission and restart", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-quarantine-startup-"));
+  const quarantine = join(home, "pending-inboxes.quarantine.json");
+  const corrupt = "[{}]";
+  const store = new PendingInboxStore(home, vi.fn(), { rows: 2 });
+  const interrupted = { ...peerRow("archived", "interrupted"), dedupeKeys: ["notice:one"] };
+  await writeFile(quarantine, corrupt);
+  store.save([interrupted]);
+  const dispatch = vi.fn(async () => "turn_started" as const);
+  const options = { pendingInboxStore: store, startPaused: true, dispatch, onError: vi.fn() };
+  const first = createAgentMessageDelivery(options);
+  try {
+    const duplicate = first.enqueue({
+      recipientId: interrupted.recipientId,
+      messageId: "duplicate",
+      prompt: "duplicate",
+      dedupeKeys: interrupted.dedupeKeys,
+    });
+    expect(duplicate.messageId).toBe(interrupted.messageId);
+
+    const unrelated = first.enqueue({ recipientId: "other", messageId: "new", prompt: "new" });
+    expect(store.load()).toEqual([expect.objectContaining({ messageId: "new" }), interrupted]);
+    expect(() =>
+      first.enqueue({ recipientId: "extra", messageId: "overflow", prompt: "overflow" }),
+    ).toThrow("already holds 2 messages");
+    first.resumePending();
+    await unrelated.dispatched;
+    await first.close();
+    expect(store.load()).toEqual([interrupted]);
+    expect(await readFile(quarantine, "utf8")).toBe(corrupt);
+
+    await writeFile(quarantine, "[]");
+    const restarted = createAgentMessageDelivery(options);
+    try {
+      restarted.resumePending();
+      await restarted.close();
+      expect(store.load()).toEqual([]);
+      expect(store.loadQuarantine()).toEqual([interrupted]);
+      expect(dispatch).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ recipientId: "other" }),
+      );
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await first.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("archived recovery removes only settled interrupted rows that quarantine rejected", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-retained-archive-"));
+  const quarantine = join(home, "pending-inboxes.quarantine.json");
+  const corrupt = "[{}]";
+  const store = new PendingInboxStore(home, vi.fn());
+  const interrupted = peerRow("archived", "keep");
+  await writeFile(quarantine, corrupt);
+  store.save([peerRow("archived", "settle"), interrupted]);
+  const completeReceipt = vi.fn(async () => {});
+  const discardReceipt = vi.fn(async () => {
+    throw new Error("receipt unavailable");
+  });
+  const dispatch = vi.fn(async () => "turn_started" as const);
+  const delivery = createAgentMessageDelivery({
+    pendingInboxStore: store,
+    startPaused: true,
+    dispatch,
+    onError: vi.fn(),
+    completeReceipt,
+    discardReceipt,
+  });
+  try {
+    await delivery.recoverArchivedReceipts(
+      () => true,
+      async () => new Set(["settle"]),
+    );
+    expect(completeReceipt).toHaveBeenCalledExactlyOnceWith("settle");
+    expect(discardReceipt).toHaveBeenCalledExactlyOnceWith("keep", undefined);
+    expect(store.load()).toEqual([interrupted]);
+    expect(await readFile(quarantine, "utf8")).toBe(corrupt);
+    expect(dispatch).not.toHaveBeenCalled();
+  } finally {
     await delivery.close();
     await rm(home, { recursive: true, force: true });
   }

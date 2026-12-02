@@ -356,7 +356,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           : undefined;
       return messages.map((message) => toRow(message, releasedAfterStop));
     }).flat();
-    store.save([...pending, ...pendingReceiptDiscards.values(), ...extraDiscards]);
+    store.save([
+      ...pending,
+      ...pendingReceiptDiscards.values(),
+      ...retainedAmbiguous,
+      ...extraDiscards,
+    ]);
     persistenceDirty = false;
     unsavedHold = false;
     persistRetries = 0;
@@ -895,11 +900,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   function admit(item: Admitted): void {
     if (store) {
       const pending = Array.from(inboxes.values(), (entry) => entry.messages).flat();
-      const discarding = Array.from(pendingReceiptDiscards.values(), (row) => ({
+      const retained = [...pendingReceiptDiscards.values(), ...retainedAmbiguous].map((row) => ({
         recipientId: row.recipientId,
         bytes: pendingMessageBytes(row),
       }));
-      item.bytes = store.assertAdmissible(toRow(item), [...pending, ...discarding]);
+      item.bytes = store.assertAdmissible(toRow(item), [...pending, ...retained]);
     }
     const inbox = addToInbox(item);
     try {
@@ -1086,6 +1091,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   const loaded = store?.load() ?? [];
   const ambiguous = loaded.filter((entry) => entry.status === "dispatching");
   const quarantineSaved = !ambiguous.length || quarantineAmbiguous(ambiguous);
+  // A failed transfer leaves these rows in the pending snapshot, outside the runnable inboxes.
+  let retainedAmbiguous = quarantineSaved ? [] : ambiguous;
 
   const restored = new Map<string, Admitted[]>();
   function restoreRows(rows: PendingAgentMessage[]): void {
@@ -1111,7 +1118,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     }
   }
   restoreRows(loaded);
-  // Unless they are safe in quarantine, ambiguous rows stay in the snapshot until it next changes.
+  // Remove the source rows only once quarantine has accepted them.
   if (ambiguous.length && quarantineSaved) persistAfterTransition();
 
   async function recoverArchivedReceipts(
@@ -1119,8 +1126,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     readDeliveredPeerIds: (recipientId: string) => Promise<ReadonlySet<string> | null>,
   ): Promise<void> {
     const deliveredByRecipient = new Map<string, ReadonlySet<string> | null>();
-    const settled: PendingAgentMessage[] = [];
-    for (const row of quarantined) {
+    const quarantineRows = quarantined;
+    const settled = new Set<PendingAgentMessage>();
+    for (const row of [...quarantineRows, ...retainedAmbiguous]) {
       if (
         row.status !== "dispatching" ||
         row.source?.kind !== "agent-message" ||
@@ -1142,14 +1150,21 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           if (!dependencies.discardReceipt) continue;
           await dependencies.discardReceipt(row.receiptKey, row.receiptIncarnation);
         }
-        settled.push(row);
+        settled.add(row);
       } catch (error) {
         store?.report(error, `Could not recover archived agent message ${row.messageId}`);
       }
     }
-    if (!settled.length || !store) return;
+    if (!settled.size || !store) return;
+    const remaining = retainedAmbiguous.filter((row) => !settled.has(row));
+    if (remaining.length !== retainedAmbiguous.length) {
+      retainedAmbiguous = remaining;
+      persistAfterTransition();
+    }
+    const settledQuarantine = quarantineRows.filter((row) => settled.has(row));
+    if (!settledQuarantine.length) return;
     try {
-      quarantined = store.removeQuarantined(settled);
+      quarantined = store.removeQuarantined(settledQuarantine);
     } catch (error) {
       store?.reportWriteFailure(error);
     }
@@ -1190,9 +1205,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       Boolean(entry.dedupeKeys?.some((key) => keys.has(key)));
     const pending = inboxes.get(message.recipientId)?.messages.find(matches);
     if (pending) return pending.receipt;
-    const unknown = quarantined.find(
-      (row) => row.recipientId === message.recipientId && row.status && matches(row),
-    );
+    const matchingInterrupted = (row: PendingAgentMessage) =>
+      row.recipientId === message.recipientId && row.status && matches(row);
+    const unknown =
+      quarantined.find(matchingInterrupted) ?? retainedAmbiguous.find(matchingInterrupted);
     if (!unknown) return undefined;
     // It may have been delivered, so it is settled rather than reported a second time.
     return {
