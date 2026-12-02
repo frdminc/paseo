@@ -272,7 +272,11 @@ function modeGroups(messages: Admitted[]): Admitted[][] {
  * that carries it, so agent messages, a person's prompts, and Stop all decide over the same list.
  */
 export function createAgentMessageDelivery(dependencies: Dependencies): AgentMessageDelivery & {
-  resumePending(canReplay?: (recipientId: string) => boolean): void;
+  recoverArchivedReceipts(
+    isArchived: (recipientId: string) => boolean,
+    readDeliveredPeerIds: (recipientId: string) => Promise<ReadonlySet<string>>,
+  ): Promise<void>;
+  resumePending(canReplay?: (recipientId: string, unarchive: boolean) => boolean): void;
 } {
   const schedule =
     dependencies.schedule ??
@@ -1033,12 +1037,40 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   // Unless they are safe in quarantine, ambiguous rows stay in the snapshot until it next changes.
   if (ambiguous.length && quarantineSaved) persistAfterTransition();
 
-  function resumePending(canReplay?: (recipientId: string) => boolean): void {
+  async function recoverArchivedReceipts(
+    isArchived: (recipientId: string) => boolean,
+    readDeliveredPeerIds: (recipientId: string) => Promise<ReadonlySet<string>>,
+  ): Promise<void> {
+    const deliveredByRecipient = new Map<string, ReadonlySet<string>>();
+    const settled = new Set<PendingAgentMessage>();
+    for (const row of quarantined) {
+      if (
+        row.status !== "dispatching" ||
+        row.source?.kind !== "agent-message" ||
+        !row.receiptKey ||
+        !isArchived(row.recipientId)
+      ) continue;
+      let delivered = deliveredByRecipient.get(row.recipientId);
+      if (!delivered) {
+        delivered = await readDeliveredPeerIds(row.recipientId);
+        deliveredByRecipient.set(row.recipientId, delivered);
+      }
+      if (delivered.has(row.messageId)) await dependencies.completeReceipt?.(row.receiptKey);
+      else await dependencies.discardReceipt?.(row.receiptKey);
+      settled.add(row);
+    }
+    if (!settled.size) return;
+    const remaining = quarantined.filter((row) => !settled.has(row));
+    store?.saveQuarantine(remaining);
+    quarantined.splice(0, quarantined.length, ...remaining);
+  }
+
+  function resumePending(canReplay?: (recipientId: string, unarchive: boolean) => boolean): void {
     if (closed) return;
     paused = false;
     const dropped: Admitted[] = [];
     for (const [recipientId, items] of restored) {
-      if (canReplay && !canReplay(recipientId)) dropped.push(...items);
+      if (canReplay) dropped.push(...items.filter((item) => !canReplay(recipientId, item.unarchive !== false)));
     }
     restored.clear();
     if (dropped.length) {
@@ -1088,6 +1120,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   if (!paused) resumePending();
 
   return {
+    recoverArchivedReceipts,
     resumePending,
     withdrawPending(recipientId, matches) {
       const withdrawn = (inboxes.get(recipientId)?.messages ?? []).filter(

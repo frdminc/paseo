@@ -1633,6 +1633,18 @@ export class AgentManager {
     return this.timelineStore.getRows(id);
   }
 
+  async getDeliveredPeerMessageIds(agentId: string): Promise<ReadonlySet<string>> {
+    const rows = this.durableTimelineStore
+      ? await this.durableTimelineStore.getCommittedRows(agentId)
+      : (this.getAgent(agentId) ? this.timelineStore.getRows(agentId) : []);
+    const prefix = "paseo-agent-message:";
+    return new Set(rows.flatMap(({ item }) =>
+      item.type === "tool_call" && item.name === "agent_message" && item.callId.startsWith(prefix)
+        ? [item.callId.slice(prefix.length)]
+        : [],
+    ));
+  }
+
   /** The timeline head of a loaded agent, or null when this agent is not loaded. Never loads. */
   getLoadedTimelineHead(id: string): { epoch: string; seq: number } | null {
     return this.getAgent(id) ? this.timelineStore.getHead(id) : null;

@@ -241,7 +241,11 @@ export class PendingInboxStore {
     while (oldest < rows.length - 1 && bytes > this.limits.fileBytes) {
       bytes -= sizes[oldest++]! + 1;
     }
-    writePrivateFileAtomicSync(this.quarantinePath, JSON.stringify(rows.slice(oldest)));
+    this.saveQuarantine(rows.slice(oldest));
+  }
+
+  saveQuarantine(rows: readonly PendingAgentMessageInput[]): void {
+    writePrivateFileAtomicSync(this.quarantinePath, JSON.stringify(rows));
   }
 
   reportWriteFailure(error: unknown): void {

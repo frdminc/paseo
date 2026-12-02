@@ -1299,9 +1299,18 @@ export class VoiceAssistantWebSocketServer {
   }
 
   public async restorePendingAgentMessages(): Promise<void> {
-    const activeAgents = new Set((await this.agentStorage.listActive()).map(({ id }) => id));
-    this.agentMessages.resumePending((agentId) => {
-      if (activeAgents.has(agentId)) return true;
+    const agents = new Map(
+      (await this.agentStorage.listActive({ includeArchived: true })).map(({ id, archivedAt }) => [
+        id,
+        Boolean(archivedAt),
+      ]),
+    );
+    await this.agentMessages.recoverArchivedReceipts(
+      (agentId) => agents.get(agentId) === true,
+      (agentId) => this.agentManager.getDeliveredPeerMessageIds(agentId),
+    );
+    this.agentMessages.resumePending((agentId, unarchive) => {
+      if (agents.has(agentId)) return unarchive || agents.get(agentId) === false;
       this.logger.warn({ agentId }, "Dropping pending messages for unavailable agent");
       return false;
     });
