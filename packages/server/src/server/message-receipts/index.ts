@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -8,6 +8,7 @@ const ReceiptSchema = z.object({
   fingerprint: z.string(),
   state: z.enum(["pending", "completed"]),
   agentId: z.string(),
+  incarnation: z.string().optional(),
 });
 interface SendMessageInput {
   agentId: string;
@@ -23,6 +24,7 @@ interface SendMessageInput {
     beforeDispatch: () => Promise<void>,
     /** Call when the message was refused after `beforeDispatch` and nothing can submit it. */
     discard: () => Promise<void>,
+    incarnation?: string,
   ) => Promise<void>;
 }
 
@@ -52,10 +54,12 @@ export class MessageReceipts {
   }
 
   /** Remove a pending receipt whose message will never be submitted, so a retry sends it. */
-  discard(key: string): Promise<void> {
+  discard(key: string, expectedIncarnation?: string): Promise<void> {
     return this.inOrder(key, async () => {
       const existing = await readReceipt(this.fileFor(key));
-      if (existing?.state === "pending") await rm(this.fileFor(key), { force: true });
+      if (existing?.state === "pending" && existing.incarnation === expectedIncarnation) {
+        await rm(this.fileFor(key), { force: true });
+      }
     });
   }
 
@@ -86,7 +90,8 @@ export class MessageReceipts {
       // A provider may have accepted the message before its receipt was committed.
       throw new Error("agent_request_outcome_unknown");
     }
-    const receipt = { fingerprint, agentId: input.agentId };
+    const incarnation = randomUUID();
+    const receipt = { fingerprint, agentId: input.agentId, incarnation };
     let pending: Promise<void> | null = null;
     await input.send(
       () => {
@@ -97,6 +102,7 @@ export class MessageReceipts {
         await pending;
         await rm(file, { force: true });
       },
+      incarnation,
     );
     await writeJsonFileAtomic(file, { ...receipt, state: "completed" });
   }

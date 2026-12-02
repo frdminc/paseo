@@ -42,6 +42,7 @@ interface Message {
   activeTurnBehavior?: AgentMessageBehavior;
   /** Completed when this message is delivered after a restart. */
   receiptKey?: string;
+  receiptIncarnation?: string;
   /**
    * A producer's identity for what this message reports. While a message holding one of these keys
    * is pending, another is not admitted: the caller gets the pending message's receipt.
@@ -168,7 +169,7 @@ interface Dependencies {
   /** A restored message with a request receipt reached its recipient. */
   completeReceipt?(receiptKey: string): Promise<void>;
   /** A restored message with a request receipt will never be handed to its recipient. */
-  discardReceipt?(receiptKey: string): Promise<void>;
+  discardReceipt?(receiptKey: string, incarnation?: string): Promise<void>;
   /** Return a cancellation function. Production uses the daemon's event loop. */
   schedule?: (delayMs: number, callback: () => void) => () => void;
 }
@@ -331,6 +332,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       releasedAfterStop,
       admittedAt: message.admittedAt,
       receiptKey: message.receiptKey,
+      receiptIncarnation: message.receiptIncarnation,
       dedupeKeys: message.dedupeKeys ? [...message.dedupeKeys] : undefined,
       ...(message.dispatching ? { status: "dispatching" as const, ...message.dispatching } : {}),
     };
@@ -564,7 +566,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   }
 
   function rememberDiscards(rows: readonly PendingAgentMessageInput[]): void {
-    for (const row of rows) pendingReceiptDiscards.set(row.receiptKey!, row);
+    for (const row of rows) {
+      if (!row.receiptKey) continue;
+      const identity = JSON.stringify([row.receiptKey, row.receiptIncarnation]);
+      pendingReceiptDiscards.set(identity, row);
+    }
   }
 
   async function discardPendingReceipts(
@@ -572,10 +578,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   ): Promise<void> {
     if (persistenceDirty) persistAfterTransition();
     if (persistenceDirty) return;
-    for (const key of pendingReceiptDiscards.keys()) {
+    for (const [identity, row] of pendingReceiptDiscards) {
       try {
-        await discard(key);
-        pendingReceiptDiscards.delete(key);
+        await discard(row.receiptKey!, row.receiptIncarnation);
+        pendingReceiptDiscards.delete(identity);
         persistAfterTransition();
       } catch (error) {
         store?.report(error, "Could not discard an unsent agent message receipt");
@@ -1086,7 +1092,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     for (const entry of rows) {
       if (entry.status === "dispatching") continue;
       if (entry.status === "discarding") {
-        if (entry.receiptKey) pendingReceiptDiscards.set(entry.receiptKey, entry);
+        rememberDiscards([entry]);
         continue;
       }
       const message =
@@ -1129,11 +1135,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           deliveredByRecipient.set(row.recipientId, delivered);
         }
         if (delivered === null) continue;
-        const settleReceipt = delivered.has(row.messageId)
-          ? dependencies.completeReceipt
-          : dependencies.discardReceipt;
-        if (!settleReceipt) continue;
-        await settleReceipt(row.receiptKey);
+        if (delivered.has(row.messageId)) {
+          if (!dependencies.completeReceipt) continue;
+          await dependencies.completeReceipt(row.receiptKey);
+        } else {
+          if (!dependencies.discardReceipt) continue;
+          await dependencies.discardReceipt(row.receiptKey, row.receiptIncarnation);
+        }
         settled.push(row);
       } catch (error) {
         store?.report(error, `Could not recover archived agent message ${row.messageId}`);

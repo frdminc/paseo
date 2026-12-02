@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,8 @@ import { AgentStorage } from "../agent-storage.js";
 import { createTestAgentClient } from "../../test-utils/fake-agent-client.js";
 import { MessageReceipts } from "../../message-receipts/index.js";
 import { PendingInboxStore, type PendingAgentMessage } from "./pending-inbox-store.js";
+
+vi.mock("node:fs", { spy: true });
 
 test("archived peer receipts settle independently without replaying interrupted messages", async () => {
   const home = await mkdtemp(join(tmpdir(), "paseo-archived-receipts-"));
@@ -44,7 +47,7 @@ test("archived peer receipts settle independently without replaying interrupted 
     await delivery.recoverArchivedReceipts(() => true, readHistory);
     expect(readHistory).toHaveBeenCalledOnce();
     expect(completeReceipt.mock.calls).toEqual([["retry"], ["delivered"]]);
-    expect(discardReceipt).toHaveBeenCalledWith("undelivered");
+    expect(discardReceipt).toHaveBeenCalledWith("undelivered", undefined);
     expect(store.loadQuarantine().map(({ messageId }) => messageId)).toEqual(["retry"]);
     expect(dispatch).not.toHaveBeenCalled();
   } finally {
@@ -161,7 +164,7 @@ test("archived quarantine settlement keeps the same message ID for another recip
       (id) => id === "first",
       async () => new Set(),
     );
-    expect(discardReceipt).toHaveBeenCalledExactlyOnceWith("first-receipt");
+    expect(discardReceipt).toHaveBeenCalledExactlyOnceWith("first-receipt", undefined);
     expect(store.loadQuarantine()).toEqual([peerRow("second", "message", "second-receipt")]);
   } finally {
     await delivery.close();
@@ -195,6 +198,54 @@ test("archived recovery rewrites quarantine within its byte budget", async () =>
     expect(completeReceipt).toHaveBeenCalledExactlyOnceWith("new-1");
     expect(store.loadQuarantine()).toEqual(incoming.slice(1));
   } finally {
+    await delivery.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("a quarantine reread error preserves unresolved rows on disk and in memory", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-quarantine-reread-"));
+  const warn = vi.fn();
+  const store = new PendingInboxStore(home, warn);
+  const path = join(home, "pending-inboxes.quarantine.json");
+  const rows = [peerRow("archived", "row-settled"), peerRow("archived", "row-failed")];
+  const originalFs = await vi.importActual<typeof fs>("node:fs");
+  const completeReceipt = vi.fn(async (key: string) => {
+    if (key !== "row-failed") return;
+    vi.mocked(fs.readFileSync).mockImplementationOnce((...args) => {
+      if (args[0] === path)
+        throw Object.assign(new Error("quarantine temporarily unreadable"), { code: "EIO" });
+      return Reflect.apply(originalFs.readFileSync, undefined, args);
+    });
+    throw new Error("receipt temporarily unavailable");
+  });
+  store.quarantine(rows);
+  const original = await readFile(path, "utf8");
+  const delivery = createAgentMessageDelivery({
+    pendingInboxStore: store,
+    startPaused: true,
+    dispatch: vi.fn(async () => "turn_started" as const),
+    onError: vi.fn(),
+    completeReceipt,
+  });
+  const recover = () =>
+    delivery.recoverArchivedReceipts(
+      () => true,
+      async () => new Set(["row-settled", "row-failed"]),
+    );
+  try {
+    await recover();
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ cause: expect.objectContaining({ code: "EIO" }) }),
+      "Could not update pending agent message file",
+    );
+    expect(await readFile(path, "utf8")).toBe(original);
+    completeReceipt.mockClear().mockResolvedValue(undefined);
+    await recover();
+    expect(completeReceipt.mock.calls).toEqual([["row-settled"], ["row-failed"]]);
+    expect(store.loadQuarantine()).toEqual([]);
+  } finally {
+    vi.mocked(fs.readFileSync).mockReset();
     await delivery.close();
     await rm(home, { recursive: true, force: true });
   }

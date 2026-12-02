@@ -9671,6 +9671,7 @@ export class Session {
       const send = async (
         beforeDispatch: () => Promise<void>,
         discardReceipt: () => Promise<void>,
+        receiptIncarnation?: string,
       ) => {
         if (!msg.messageId) await checkRecipient();
         const { prompt, uploadedImages = [] } = await getRequest();
@@ -9681,7 +9682,10 @@ export class Session {
             recipientId: agentId,
             messageId: msg.messageId,
             ...(msg.messageId
-              ? { receiptKey: this.messageReceipts.keyFor(agentId, msg.messageId) }
+              ? {
+                  receiptKey: this.messageReceipts.keyFor(agentId, msg.messageId),
+                  receiptIncarnation,
+                }
               : {}),
             prompt,
             ...(uploadedImages.length > 0 ? { uploadedImages } : {}),

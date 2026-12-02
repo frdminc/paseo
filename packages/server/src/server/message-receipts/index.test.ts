@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
@@ -75,4 +75,36 @@ test("a send that fails before beforeDispatch can be retried with the same messa
   available = false;
   await requests.send(input);
   expect(sends).toBe(1);
+});
+
+test("discard only removes pending receipts with the matching incarnation", async () => {
+  const { requests, directory } = await fixture();
+  const agentId = "agent";
+  const messageId = "same-key";
+  const key = requests.keyFor(agentId, messageId);
+  const file = path.join(directory, `${key}.json`);
+  let incarnation: string | undefined;
+  const input = {
+    agentId,
+    messageId,
+    request: { text: "hello" },
+    send: async (
+      beforeDispatch: () => Promise<void>,
+      _discard: () => Promise<void>,
+      id?: string,
+    ) => {
+      incarnation = id;
+      await beforeDispatch();
+      throw new Error("interrupted");
+    },
+  };
+  await expect(requests.send(input)).rejects.toThrow("interrupted");
+  expect(incarnation).toEqual(expect.any(String));
+  const original = await readFile(file, "utf8");
+  expect(JSON.parse(original)).toMatchObject({ incarnation, state: "pending" });
+  await requests.discard(key);
+  await requests.discard(key, "stale-incarnation");
+  expect(await readFile(file, "utf8")).toBe(original);
+  await requests.discard(key, incarnation);
+  await expect(readFile(file, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
 });

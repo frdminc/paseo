@@ -66,6 +66,7 @@ const pendingMessageSchema = z.object({
   dispatchedAt: z.iso.datetime().optional(),
   /** The request receipt a delivery of this row completes. */
   receiptKey: z.string().optional(),
+  receiptIncarnation: z.string().optional(),
   /** A producer's identity for what this row reports. A pending key is not admitted twice. */
   dedupeKeys: z.array(z.string()).optional(),
 });
@@ -116,7 +117,7 @@ export class PendingInboxStore {
         "A pending agent message snapshot was set aside after a failed Stop write",
       );
     }
-    const content = this.read(this.filePath);
+    const content = this.readPendingFile();
     if (content === undefined) return [];
 
     let rows: unknown[];
@@ -220,9 +221,9 @@ export class PendingInboxStore {
 
   /** Rows that will not replay, kept for inspection. */
   loadQuarantine(): PendingAgentMessage[] {
-    const content = this.read(this.quarantinePath);
-    if (content === undefined) return [];
     try {
+      const content = this.readQuarantineFile();
+      if (content === undefined) return [];
       return z
         .array(z.unknown())
         .parse(JSON.parse(content))
@@ -233,14 +234,42 @@ export class PendingInboxStore {
     }
   }
 
+  private readQuarantineFile(): string | undefined {
+    try {
+      const { size } = statSync(this.quarantinePath);
+      if (size > this.limits.fileBytes) {
+        throw new PendingInboxBudgetError(
+          `Quarantine is ${size} bytes, limit ${this.limits.fileBytes}`,
+        );
+      }
+      const content = readFileSync(this.quarantinePath, "utf8");
+      if (Buffer.byteLength(content) > this.limits.fileBytes) {
+        throw new PendingInboxBudgetError("Quarantine grew beyond the file budget while reading");
+      }
+      return content;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+
+  private loadQuarantineForMutation(): PendingAgentMessage[] {
+    try {
+      const content = this.readQuarantineFile();
+      return content === undefined ? [] : z.array(pendingMessageSchema).parse(JSON.parse(content));
+    } catch (error) {
+      throw new Error("Could not read the quarantine before updating it", { cause: error });
+    }
+  }
+
   quarantine(messages: readonly PendingAgentMessageInput[]): PendingAgentMessage[] {
-    return this.writeQuarantine([...this.loadQuarantine(), ...messages]);
+    return this.writeQuarantine([...this.loadQuarantineForMutation(), ...messages]);
   }
 
   removeQuarantined(messages: readonly PendingAgentMessage[]): PendingAgentMessage[] {
     const removed = new Set(messages.map(quarantineKey));
     return this.writeQuarantine(
-      this.loadQuarantine().filter((row) => !removed.has(quarantineKey(row))),
+      this.loadQuarantineForMutation().filter((row) => !removed.has(quarantineKey(row))),
     );
   }
 
@@ -302,20 +331,20 @@ export class PendingInboxStore {
   }
 
   /** Bounded read. Undefined when there is nothing usable. */
-  private read(path: string): string | undefined {
+  private readPendingFile(): string | undefined {
+    const path = this.filePath;
     try {
       const { size } = statSync(path);
       if (size <= this.limits.fileBytes) return readFileSync(path, "utf8");
       const error = new PendingInboxBudgetError(
         `${path} is ${size} bytes, limit ${this.limits.fileBytes}`,
       );
-      if (path === this.filePath) this.reject(error, "Ignoring oversized pending message file");
-      else this.warn(error, "Ignoring oversized pending agent message file");
+      this.reject(error, "Ignoring oversized pending message file");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
       const failure = new Error("Pending agent message file could not be read", { cause: error });
       // An unread snapshot must not be overwritten.
-      if (path === this.filePath) this.readError = failure;
+      this.readError = failure;
       this.warn(failure, "Could not load pending agent messages");
     }
     return undefined;

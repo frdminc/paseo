@@ -7312,6 +7312,7 @@ test("archival preserves delivered peer receipts and leaves skipped peer sends u
       };
     },
   });
+  const enqueue = vi.spyOn(agentMessages, "enqueue");
   const messages: SessionOutboundMessage[] = [];
   const session = createSessionForTest({
     messages,
@@ -7371,7 +7372,11 @@ test("archival preserves delivered peer receipts and leaves skipped peer sends u
       receiptDirectory,
       `${messageReceipts.keyFor(recipient.id, "skipped")}.json`,
     );
-    expect(JSON.parse(readFileSync(receiptFile, "utf8"))).toMatchObject({ state: "pending" });
+    const pending = JSON.parse(readFileSync(receiptFile, "utf8"));
+    expect(pending).toMatchObject({ state: "pending", incarnation: expect.any(String) });
+    expect(enqueue).toHaveBeenCalledWith(
+      expect.objectContaining({ messageId: "skipped", receiptIncarnation: pending.incarnation }),
+    );
 
     const { archivedAt } = await agentManager.archiveAgent(recipient.id);
     await drain();
@@ -7459,6 +7464,14 @@ test("an identical plain-text WebSocket send reuses a completed Build 8 receipt"
         await beforeDispatch();
       },
     });
+    const file = join(
+      paseoHome,
+      "receipts",
+      `${messageReceipts.keyFor(agent.id, "build8-message")}.json`,
+    );
+    const legacy = JSON.parse(readFileSync(file, "utf8"));
+    delete legacy.incarnation;
+    writeFileSync(file, JSON.stringify(legacy));
     await session.handleMessage({
       type: "send_agent_message_request",
       requestId: "build9-retry",

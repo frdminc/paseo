@@ -1,6 +1,7 @@
 import { AgentTurnBusyError, AgentTurnChangedError } from "../agent-prompt.js";
 import { AgentNotFoundError } from "../agent-loading.js";
 import { mkdtempSync, rmSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -2832,11 +2833,14 @@ describe("durable inbox recovery boundaries", () => {
       },
     });
     expect(restarted.delivery.withdrawPending("other", () => true)).toBe(1);
-    expect(discardReceipt).toHaveBeenCalledExactlyOnceWith("withdrawn");
+    expect(discardReceipt).toHaveBeenCalledExactlyOnceWith("withdrawn", undefined);
 
     restarted.delivery.resumePending();
     await settle();
-    expect(discardReceipt.mock.calls).toEqual([["withdrawn"], ["missing"]]);
+    expect(discardReceipt.mock.calls).toEqual([
+      ["withdrawn", undefined],
+      ["missing", undefined],
+    ]);
     expect(restarted.store.load()).toEqual([]);
   });
 
@@ -2848,11 +2852,13 @@ describe("durable inbox recovery boundaries", () => {
       const messageId = "peer-message";
       const receiptKey = receipts.keyFor(agentId, messageId);
       const request = { agentId, messageId, request: { prompt: "report" } };
+      let receiptIncarnation: string | undefined;
       const provider = vi.fn(async () => {});
       await expect(
         receipts.send({
           ...request,
-          async send(beforeDispatch) {
+          async send(beforeDispatch, _discard, incarnation) {
+            receiptIncarnation = incarnation;
             await beforeDispatch();
             throw new Error("interrupted before provider dispatch");
           },
@@ -2864,18 +2870,21 @@ describe("durable inbox recovery boundaries", () => {
         recipientId: agentId,
         messageId,
         receiptKey,
+        receiptIncarnation,
         unarchive: true,
       });
       await seed.delivery.close();
 
-      const discardReceipt = vi.fn((key: string) => receipts.discard(key));
+      const discardReceipt = vi.fn((key: string, incarnation?: string) =>
+        receipts.discard(key, incarnation),
+      );
       discardReceipt.mockRejectedValueOnce(new Error("receipt temporarily busy"));
       if (retry === "restart")
         discardReceipt.mockRejectedValueOnce(new Error("still busy at shutdown"));
       const first = boot({ startPaused: true, discardReceipt });
       first.delivery.resumePending((recipientId) => recipientId !== agentId);
       await settle();
-      expect(discardReceipt).toHaveBeenCalledExactlyOnceWith(receiptKey);
+      expect(discardReceipt).toHaveBeenCalledExactlyOnceWith(receiptKey, receiptIncarnation);
       expect(first.delivery.hasPending(agentId)).toBe(false);
 
       await first.delivery.enqueue({ recipientId: "active", prompt: "another message" }).dispatched;
@@ -2883,6 +2892,7 @@ describe("durable inbox recovery boundaries", () => {
         recipientId: agentId,
         messageId,
         receiptKey,
+        receiptIncarnation,
         status: "discarding",
         unarchive: false,
       });
@@ -2909,6 +2919,80 @@ describe("durable inbox recovery boundaries", () => {
       }
       await receipts.send({ ...request, send: provider });
       expect(provider).toHaveBeenCalledOnce();
+    },
+  );
+
+  test.each(["legacy", "current"] as const)(
+    "a stale %s discard marker cannot delete a newer pending receipt after restart",
+    async (format) => {
+      const receiptDirectory = join(directory, "receipts");
+      const receipts = new MessageReceipts(receiptDirectory);
+      const agentId = "parent";
+      const messageId = "first";
+      const receiptKey = receipts.keyFor(agentId, messageId);
+      const receiptFile = join(receiptDirectory, `${receiptKey}.json`);
+      const request = { agentId, messageId, request: { prompt: "report" } };
+      async function interrupt(owner: MessageReceipts): Promise<string | undefined> {
+        let incarnation: string | undefined;
+        await expect(
+          owner.send({
+            ...request,
+            async send(beforeDispatch, _discard, id) {
+              incarnation = id;
+              await beforeDispatch();
+              throw new Error("interrupted");
+            },
+          }),
+        ).rejects.toThrow("interrupted");
+        expect(incarnation).toEqual(expect.any(String));
+        return incarnation;
+      }
+
+      const firstIncarnation = await interrupt(receipts);
+      const receiptIncarnation = format === "legacy" ? undefined : firstIncarnation;
+      if (format === "legacy") {
+        const legacy = JSON.parse(await readFile(receiptFile, "utf8"));
+        delete legacy.incarnation;
+        await writeFile(receiptFile, JSON.stringify(legacy));
+      }
+      const seed = boot({ startPaused: true });
+      seed.delivery.enqueue({ ...message, receiptKey, receiptIncarnation });
+      await seed.delivery.close();
+
+      const first = boot({
+        startPaused: true,
+        discardReceipt: (key, incarnation) => receipts.discard(key, incarnation),
+      });
+      const save = first.store.save.bind(first.store);
+      vi.spyOn(first.store, "save").mockImplementation((rows) => {
+        if (!rows.length) throw new Error("discard marker removal failed");
+        save(rows);
+      });
+      first.delivery.resumePending(() => false);
+      await first.delivery.close();
+      expect(first.dispatch).not.toHaveBeenCalled();
+      await expect(readFile(receiptFile, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+      expect(first.store.load()).toEqual([
+        expect.objectContaining({ receiptKey, status: "discarding" }),
+      ]);
+      expect(first.store.load()[0]?.receiptIncarnation).toBe(receiptIncarnation);
+
+      const afterRestart = new MessageReceipts(receiptDirectory);
+      const nextIncarnation = await interrupt(afterRestart);
+      expect(nextIncarnation).not.toBe(firstIncarnation);
+      const pending = await readFile(receiptFile, "utf8");
+      expect(JSON.parse(pending)).toMatchObject({ incarnation: nextIncarnation, state: "pending" });
+      const discardReceipt = vi.fn((key: string, incarnation?: string) =>
+        afterRestart.discard(key, incarnation),
+      );
+      const restarted = boot({ startPaused: true, discardReceipt });
+      // The recipient is now unarchived, but its old cleanup marker still cannot dispatch.
+      restarted.delivery.resumePending(() => true);
+      await restarted.delivery.close();
+      expect(discardReceipt).toHaveBeenCalledExactlyOnceWith(receiptKey, receiptIncarnation);
+      expect(restarted.dispatch).not.toHaveBeenCalled();
+      expect(restarted.store.load()).toEqual([]);
+      expect(await readFile(receiptFile, "utf8")).toBe(pending);
     },
   );
 
@@ -3069,7 +3153,7 @@ describe("durable inbox recovery boundaries", () => {
     expect(dispatch).toHaveBeenCalledTimes(MAX_REPLAY_ATTEMPTS);
     expect(restarted.store.load()).toEqual([]);
     expect(restarted.store.loadQuarantine()).toHaveLength(1);
-    expect(discardReceipt).toHaveBeenCalledExactlyOnceWith("key");
+    expect(discardReceipt).toHaveBeenCalledExactlyOnceWith("key", undefined);
     expect(restarted.warn).toHaveBeenCalledWith(
       expect.anything(),
       "Dropping restored agent messages",

@@ -146,6 +146,22 @@ describe("pending inbox store", () => {
     expect(readFileSync(file, "utf8")).toBe("[]");
   });
 
+  test.each(["{broken", "{}", "[{}]", "x".repeat(1025)])(
+    "preserves an unusable quarantine when a mutation cannot validate its contents (case %#)",
+    (content) => {
+      const store = new PendingInboxStore(directory, vi.fn(), { fileBytes: 1024 });
+      const quarantineFile = join(directory, "pending-inboxes.quarantine.json");
+      writeFileSync(quarantineFile, content);
+      expect(() => store.quarantine([])).toThrow(
+        "Could not read the quarantine before updating it",
+      );
+      expect(() => store.removeQuarantined([])).toThrow(
+        "Could not read the quarantine before updating it",
+      );
+      expect(readFileSync(quarantineFile, "utf8")).toBe(content);
+    },
+  );
+
   test("skips rows past the row budgets on load", () => {
     const row = (recipientId: string, messageId: string) => ({
       recipientId,
@@ -222,7 +238,10 @@ describe("pending inbox store", () => {
     const path = join(directory, "pending-inboxes.quarantine.json");
     new PendingInboxStore(directory, vi.fn(), { fileBytes }).quarantine(rows);
     expect(readFileSync(path, "utf8")).toBe(JSON.stringify(rows.slice(1)));
-    new PendingInboxStore(directory, vi.fn(), { fileBytes: fileBytes - 1 }).quarantine(rows);
-    expect(readFileSync(path, "utf8")).toBe(JSON.stringify(rows.slice(2)));
+    const smaller = join(directory, "smaller");
+    new PendingInboxStore(smaller, vi.fn(), { fileBytes: fileBytes - 1 }).quarantine(rows);
+    expect(readFileSync(join(smaller, "pending-inboxes.quarantine.json"), "utf8")).toBe(
+      JSON.stringify(rows.slice(2)),
+    );
   });
 });
