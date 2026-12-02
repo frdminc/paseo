@@ -34,6 +34,12 @@ export class AgentTurnBusyError extends Error {}
 /** The turn a steer targeted ended or changed before the provider took the steer. */
 export class AgentTurnChangedError extends Error {}
 
+export class ArchivedAgentMessageError extends DOMException {
+  constructor(agentId: string) {
+    super(`Agent ${agentId} is archived`, "AbortError");
+  }
+}
+
 export interface StartAgentRunOptions {
   idleOnly?: boolean;
   admit?: () => boolean;
@@ -437,7 +443,10 @@ export async function sendPromptToAgent(
 
 /** Dispatch daemon-prepared context without reclassifying it as human input. */
 export async function sendPreparedPromptToAgent(
-  params: Omit<SendPromptToAgentParams, "source" | "messageId">,
+  params: Omit<SendPromptToAgentParams, "source" | "messageId"> & {
+    /** Queued sends must settle their receipts as undelivered if the recipient was archived. */
+    rejectIfArchived?: boolean;
+  },
 ): Promise<PromptDispatchResult> {
   const unarchive = params.unarchive ?? true;
 
@@ -445,6 +454,7 @@ export async function sendPreparedPromptToAgent(
   let archivedAtToRestore: string | null = null;
   if (record?.archivedAt) {
     if (!unarchive) {
+      if (params.rejectIfArchived) throw new ArchivedAgentMessageError(params.agentId);
       return { disposition: "turn_started", started: Promise.resolve() };
     }
     if (await unarchiveAgentState(params.agentStorage, params.agentManager, params.agentId)) {

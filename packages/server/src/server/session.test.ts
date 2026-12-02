@@ -7288,3 +7288,125 @@ test("agent-originated messages reject an archived recipient that a human messag
     rmSync(paseoHome, { recursive: true, force: true });
   }
 });
+test("archival preserves delivered peer receipts and leaves skipped peer sends undelivered", async () => {
+  const paseoHome = mkdtempSync(join(tmpdir(), "paseo-peer-send-receipts-"));
+  const logger = pino({ level: "silent" });
+  const agentStorage = new AgentStorage(join(paseoHome, "agents"), logger);
+  const agentManager = new AgentManager({
+    clients: { codex: createTestAgentClient("codex") },
+    registry: agentStorage,
+    logger,
+  });
+  const messageReceipts = new MessageReceipts(join(paseoHome, "receipts"));
+  const timers = new Set<() => void>();
+  const agentMessages = createTestAgentMessages({
+    agentManager,
+    agentStorage,
+    logger,
+    schedule: (_delay, callback) => {
+      timers.add(callback);
+      return () => {
+        timers.delete(callback);
+      };
+    },
+  });
+  const messages: SessionOutboundMessage[] = [];
+  const session = createSessionForTest({
+    messages,
+    agentRuntime: { agentManager, agentStorage },
+    agentMessages,
+    messageReceipts,
+    paseoHome,
+  });
+
+  try {
+    const recipient = await agentManager.createAgent(
+      { provider: "codex", cwd: paseoHome, title: "Recipient" },
+      undefined,
+      { workspaceId: undefined },
+    );
+    async function send(
+      requestId: string,
+      messageId: string,
+      overrides: Partial<
+        Extract<SessionInboundMessage, { type: "send_agent_message_request" }>
+      > = {},
+    ) {
+      messages.length = 0;
+      await session.handleMessage({
+        type: "send_agent_message_request",
+        agentId: recipient.id,
+        sourceAgentId: "peer",
+        sourceAgentServerId: "remote-host",
+        text: "Peer follow-up",
+        requestId,
+        messageId,
+        ...overrides,
+      });
+      return findByType(messages, "send_agent_message_response")?.payload;
+    }
+    async function drain() {
+      const drained = agentMessages.waitForDispatch(recipient.id, AbortSignal.timeout(5_000));
+      for (const callback of timers) {
+        timers.delete(callback);
+        callback();
+      }
+      await drained;
+    await vi.waitFor(async () => {
+      const replay = await send("confirm-receipt", "delivered");
+      expect(replay).toMatchObject({ accepted: true });
+    });
+    }
+
+    expect(await send("original", "delivered")).toMatchObject({
+      accepted: true,
+      deliveryStatus: "queued",
+    });
+    await drain();
+
+    const { archivedAt } = await agentManager.archiveAgent(recipient.id);
+    const archiveError = `Agent ${recipient.id} is archived`;
+    expect((await agentStorage.get(recipient.id))?.archivedAt).toBe(archivedAt);
+
+    expect(await send("replay", "delivered")).toMatchObject({
+      requestId: "replay",
+      accepted: true,
+      error: null,
+    });
+    expect(await send("conflict", "delivered", { text: "Different prompt" })).toMatchObject({
+      requestId: "conflict",
+      accepted: false,
+      error: "agent_request_key_conflict",
+    });
+    expect(await send("retry-skipped", "skipped")).toMatchObject({
+      requestId: "retry-skipped",
+      accepted: false,
+      error: archiveError,
+    });
+    expect(
+      await send("fresh", "fresh", {
+        attachments: [
+          {
+            type: "uploaded_file",
+            role: "image",
+            id: "missing",
+            fileName: "missing.png",
+            mimeType: "image/png",
+            size: 1,
+            path: join(paseoHome, "missing.png"),
+          },
+        ],
+      }),
+    ).toMatchObject({
+      requestId: "fresh",
+      accepted: false,
+      error: archiveError,
+    });
+    expect(agentMessages.hasPending(recipient.id)).toBe(false);
+  } finally {
+    await agentMessages.close();
+    await agentManager.flush();
+    await agentStorage.flush();
+    rmSync(paseoHome, { recursive: true, force: true });
+  }
+});

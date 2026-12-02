@@ -1,6 +1,7 @@
 import {
   AgentTurnBusyError,
   AgentTurnChangedError,
+  ArchivedAgentMessageError,
   type PromptDispatchDisposition,
   type PromptDispatchResult,
 } from "../agent-prompt.js";
@@ -157,6 +158,7 @@ interface Dependencies {
   subscribe?: (listener: (recipientId: string) => void) => () => void;
   /** Notify before a recipient's turn is stopped with no prompt replacing it. */
   onStop?: (listener: (recipientId: string) => void) => () => void;
+  isArchived?(recipientId: string): Promise<boolean>;
   tryRunOutOfBand?(request: DispatchRequest, onAccepted: () => void): Promise<boolean>;
   /** Hand a batch to the recipient. Resolves once the provider admitted it. */
   dispatch(request: DispatchRequest): Promise<PromptDispatchDisposition>;
@@ -667,6 +669,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         claim(messages, disposition, request);
         return;
       } catch (error) {
+        if (error instanceof ArchivedAgentMessageError) {
+          abandon(messages.filter((message) => !isWithdrawn(message)), error);
+          return;
+        }
         // A Stop reached the recipient before the provider admitted the prompt.
         if (stopped()) {
           handBack(messages);
@@ -708,7 +714,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       if (!isOfferable(message)) continue;
       const request = requestFor(recipientId, [message], true, stopped);
       try {
-        const accepted = await tryRunOutOfBand(request, () => {
+        const archived = !request.unarchive && (await dependencies.isArchived?.(recipientId));
+        const accepted = !archived && await tryRunOutOfBand(request, () => {
           if (!request.admit()) throw new Error("Queued agent message was withdrawn");
           message.beforeDispatch?.();
         });
@@ -1010,7 +1017,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   const restored = new Map<string, Admitted[]>();
   for (const entry of loaded) {
     if (entry.status === "dispatching") continue;
-    const item = createAdmitted(entry, entry.admittedAt, entry.held);
+    const message = entry.source?.kind === "agent-message" ? { ...entry, unarchive: false } : entry;
+    const item = createAdmitted(message, entry.admittedAt, entry.held);
     item.restored = true;
     item.bytes = pendingMessageBytes(entry);
     const inbox = addToInbox(item);

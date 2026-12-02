@@ -15,6 +15,7 @@ export function createTestAgentMessages(params: {
   schedule?: (delayMs: number, callback: () => void) => () => void;
 }) {
   return createAgentMessageDelivery({
+    isArchived: async (agentId) => Boolean((await params.agentStorage.get(agentId))?.archivedAt),
     tryRunOutOfBand: (request, onAccepted) =>
       params.agentManager.tryRunOutOfBand(
         request.recipientId,
@@ -50,6 +51,7 @@ export function createTestAgentMessages(params: {
         ...(request.uploadedImages.length > 0 ? { uploadedImages: request.uploadedImages } : {}),
         sessionMode: request.sessionMode,
         unarchive: request.unarchive,
+        rejectIfArchived: true,
         activeTurnBehavior: request.activeTurnBehavior,
         idleOnly: request.idleOnly,
         admit: request.admit,

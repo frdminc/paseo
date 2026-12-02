@@ -820,6 +820,7 @@ export class VoiceAssistantWebSocketServer {
         this.logger.warn({ err }, message),
       ),
       startPaused: wsConfig.startPaused,
+      isArchived: async (agentId) => Boolean((await agentStorage.get(agentId))?.archivedAt),
       tryRunOutOfBand: (request, onAccepted) =>
         agentManager.tryRunOutOfBand(
           request.recipientId,
@@ -859,6 +860,7 @@ export class VoiceAssistantWebSocketServer {
           sessionMode: batch.sessionMode,
           clearPendingPermissions: batch.clearPendingPermissions,
           unarchive: batch.unarchive,
+        rejectIfArchived: true,
           runOptions: { clientMessageId: batch.messageIds[0] },
           logger: this.logger,
         });

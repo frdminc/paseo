@@ -12,7 +12,9 @@ const ReceiptSchema = z.object({
 interface SendMessageInput {
   agentId: string;
   messageId: string;
-  request: unknown;
+  request?: unknown;
+  resolveRequest?: () => unknown | Promise<unknown>;
+  beforeNewRequest?: () => Promise<void>;
   /**
    * Delivers the message. It awaits `beforeDispatch` immediately before the provider can receive
    * the message; a failure before that call proves nothing was submitted and leaves no receipt.
@@ -75,8 +77,9 @@ export class MessageReceipts {
 
   private async sendOnce(key: string, input: SendMessageInput): Promise<void> {
     const file = this.fileFor(key);
-    const fingerprint = digest(input.request);
     const existing = await readReceipt(file);
+    if (!existing) await input.beforeNewRequest?.();
+    const fingerprint = digest(input.resolveRequest ? await input.resolveRequest() : input.request);
     if (existing) {
       if (existing.fingerprint !== fingerprint) throw new Error("agent_request_key_conflict");
       if (existing.state === "completed") return;

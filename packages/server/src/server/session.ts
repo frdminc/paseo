@@ -96,6 +96,7 @@ import {
 } from "./persistence-hooks.js";
 import { ensureAgentLoaded, ensureUnarchivedAgentLoaded } from "./agent/agent-loading.js";
 import {
+  ArchivedAgentMessageError,
   sendPromptToAgent,
   waitForAgentRunStartWithTimeout,
   unarchiveAgentState,
@@ -9628,26 +9629,29 @@ export class Session {
 
     try {
       const agentId = resolved.agentId;
-      const storedRecipient = msg.sourceAgentId ? await this.agentStorage.get(agentId) : null;
-      if (storedRecipient?.archivedAt) {
-        this.emit({
-          type: "send_agent_message_response",
-          payload: {
-            requestId: msg.requestId,
-            agentId,
-            accepted: false,
-            error: `Agent ${agentId} is archived`,
-          },
+      const checkRecipient = async () => {
+        if (msg.sourceAgentId && (await this.agentStorage.get(agentId))?.archivedAt) {
+          throw new ArchivedAgentMessageError(agentId);
+        }
+      };
+      const resolveRequest = async () => {
+        const { prompt, uploadedImages } = await resolveAgentPrompt({
+          paseoHome: this.paseoHome,
+          text: msg.text,
+          images: msg.images,
+          attachments: msg.attachments,
         });
-        return;
-      }
-
-      const { prompt, uploadedImages } = await resolveAgentPrompt({
-        paseoHome: this.paseoHome,
-        text: msg.text,
-        images: msg.images,
-        attachments: msg.attachments,
-      });
+        return {
+          prompt,
+          ...(uploadedImages ? { uploadedImages } : {}),
+          sourceAgentId: msg.sourceAgentId,
+          sourceAgentServerId: msg.sourceAgentServerId,
+          sessionMode: msg.sessionMode,
+          activeTurnBehavior: msg.activeTurnBehavior ?? (msg.sourceAgentId ? "steer" : "interrupt"),
+        };
+      };
+      let request: ReturnType<typeof resolveRequest> | undefined;
+      const getRequest = () => (request ??= resolveRequest());
       this.sessionLogger.trace(
         {
           agentId,
@@ -9668,6 +9672,8 @@ export class Session {
         beforeDispatch: () => Promise<void>,
         discardReceipt: () => Promise<void>,
       ) => {
+        if (!msg.messageId) await checkRecipient();
+        const { prompt, uploadedImages } = await getRequest();
         if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
         if (msg.sourceAgentId || requested === "queue") {
           await beforeDispatch();
@@ -9678,7 +9684,7 @@ export class Session {
               ? { receiptKey: this.messageReceipts.keyFor(agentId, msg.messageId) }
               : {}),
             prompt,
-            ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
+            ...(uploadedImages ? { uploadedImages } : {}),
             ...(msg.sourceAgentId
               ? {
                   source: {
@@ -9709,7 +9715,12 @@ export class Session {
           deliveryStatus = "queued";
           queuedReceipt = receipt;
           queued();
-          await receipt.dispatched;
+          try {
+            await receipt.dispatched;
+          } catch (error) {
+            if (error instanceof ArchivedAgentMessageError) await discardReceipt();
+            throw error;
+          }
           return;
         }
         const result = await sendPromptToAgent({
@@ -9718,7 +9729,7 @@ export class Session {
           agentStorage: this.agentStorage,
           agentId,
           prompt,
-          ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
+          ...(uploadedImages ? { uploadedImages } : {}),
           messageId: msg.messageId,
           activeTurnBehavior: requested === "steer" ? "steer" : "interrupt",
           sessionMode: msg.sessionMode,
@@ -9739,15 +9750,8 @@ export class Session {
         ? this.messageReceipts.send({
             agentId,
             messageId: msg.messageId,
-            request: {
-              prompt,
-              ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
-              sourceAgentId: msg.sourceAgentId,
-              sourceAgentServerId: msg.sourceAgentServerId,
-              sessionMode: msg.sessionMode,
-              activeTurnBehavior:
-                msg.activeTurnBehavior ?? (msg.sourceAgentId ? "steer" : "interrupt"),
-            },
+            resolveRequest: getRequest,
+            beforeNewRequest: checkRecipient,
             send,
           })
         : send(
@@ -9755,7 +9759,7 @@ export class Session {
             async () => {},
           );
       void sent.catch((error) => {
-        if (deliveryStatus === "queued") {
+        if (deliveryStatus === "queued" && !(error instanceof ArchivedAgentMessageError)) {
           this.handleAgentRunError(agentId, error, "Failed to dispatch queued agent message");
         }
       });
@@ -9779,7 +9783,9 @@ export class Session {
       });
     } catch (error) {
       if (this.delivery.requestSignal.aborted) return;
-      this.handleAgentRunError(resolved.agentId, error, "Failed to send agent message");
+      if (!(error instanceof ArchivedAgentMessageError)) {
+        this.handleAgentRunError(resolved.agentId, error, "Failed to send agent message");
+      }
       this.emit({
         type: "send_agent_message_response",
         payload: {
