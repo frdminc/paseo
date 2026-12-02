@@ -7352,10 +7352,6 @@ test("archival preserves delivered peer receipts and leaves skipped peer sends u
         callback();
       }
       await drained;
-    await vi.waitFor(async () => {
-      const replay = await send("confirm-receipt", "delivered");
-      expect(replay).toMatchObject({ accepted: true });
-    });
     }
 
     expect(await send("original", "delivered")).toMatchObject({

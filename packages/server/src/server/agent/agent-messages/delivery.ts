@@ -555,6 +555,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       writeReceipt(dependencies.discardReceipt?.(message.receiptKey));
   }
 
+  function withdraw(message: Admitted, error: DOMException): void {
+    discardUnsentReceipt(message);
+    settle(message, "withdrawn");
+    message.reject(error);
+  }
+
   /** Drop messages whose dispatch failed for good. */
   function abandon(messages: Admitted[], error: unknown): void {
     if (!messages.length) return;
@@ -674,7 +680,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         return;
       } catch (error) {
         if (error instanceof ArchivedAgentMessageError) {
-          abandon(messages.filter((message) => !isWithdrawn(message)), error);
+          const withdrawn = messages.filter((message) => !isWithdrawn(message));
+          persistAfterTransition(withdrawn);
+          for (const message of withdrawn) withdraw(message, error);
           return;
         }
         // A Stop reached the recipient before the provider admitted the prompt.
@@ -719,10 +727,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       const request = requestFor(recipientId, [message], true, stopped);
       try {
         const archived = !request.unarchive && (await dependencies.isArchived?.(recipientId));
-        const accepted = !archived && await tryRunOutOfBand(request, () => {
-          if (!request.admit()) throw new Error("Queued agent message was withdrawn");
-          message.beforeDispatch?.();
-        });
+        const accepted =
+          !archived &&
+          (await tryRunOutOfBand(request, () => {
+            if (!request.admit()) throw new Error("Queued agent message was withdrawn");
+            message.beforeDispatch?.();
+          }));
         if (accepted) {
           claim([message], "out_of_band", request);
         } else {
@@ -1019,21 +1029,25 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   const quarantineSaved = !ambiguous.length || quarantineAmbiguous(ambiguous);
 
   const restored = new Map<string, Admitted[]>();
-  for (const entry of loaded) {
-    if (entry.status === "dispatching") continue;
-    const message = entry.source?.kind === "agent-message" ? { ...entry, unarchive: false } : entry;
-    const item = createAdmitted(message, entry.admittedAt, entry.held);
-    item.restored = true;
-    item.bytes = pendingMessageBytes(entry);
-    const inbox = addToInbox(item);
-    const items = restored.get(entry.recipientId);
-    if (items) items.push(item);
-    else {
-      restored.set(entry.recipientId, [item]);
-      if (entry.held && !entry.releasedAfterStop) inbox.phase = "held";
+  function restoreRows(rows: PendingAgentMessage[]): void {
+    for (const entry of rows) {
+      if (entry.status === "dispatching") continue;
+      const message =
+        entry.source?.kind === "agent-message" ? { ...entry, unarchive: false } : entry;
+      const item = createAdmitted(message, entry.admittedAt, entry.held);
+      item.restored = true;
+      item.bytes = pendingMessageBytes(entry);
+      const inbox = addToInbox(item);
+      const items = restored.get(entry.recipientId);
+      if (items) items.push(item);
+      else {
+        restored.set(entry.recipientId, [item]);
+        if (entry.held && !entry.releasedAfterStop) inbox.phase = "held";
+      }
+      if (!entry.held || entry.releasedAfterStop) inbox.phase = "waiting";
     }
-    if (!entry.held || entry.releasedAfterStop) inbox.phase = "waiting";
   }
+  restoreRows(loaded);
   // Unless they are safe in quarantine, ambiguous rows stay in the snapshot until it next changes.
   if (ambiguous.length && quarantineSaved) persistAfterTransition();
 
@@ -1049,7 +1063,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         row.source?.kind !== "agent-message" ||
         !row.receiptKey ||
         !isArchived(row.recipientId)
-      ) continue;
+      )
+        continue;
       try {
         let delivered = deliveredByRecipient.get(row.recipientId);
         if (!delivered) {
@@ -1078,7 +1093,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     paused = false;
     const dropped: Admitted[] = [];
     for (const [recipientId, items] of restored) {
-      if (canReplay) dropped.push(...items.filter((item) => !canReplay(recipientId, item.unarchive !== false)));
+      if (canReplay)
+        dropped.push(...items.filter((item) => !canReplay(recipientId, item.unarchive !== false)));
     }
     restored.clear();
     if (dropped.length) {
@@ -1136,9 +1152,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       );
       if (withdrawn.length) persist(withdrawn, recipientId);
       for (const message of withdrawn) {
-        discardUnsentReceipt(message);
-        settle(message, "withdrawn");
-        message.reject(new DOMException("Agent message withdrawn", "AbortError"));
+        withdraw(message, new DOMException("Agent message withdrawn", "AbortError"));
       }
       // Without the message that reopened it after a Stop, the queue is held again.
       const inbox = inboxes.get(recipientId);

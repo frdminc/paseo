@@ -8,22 +8,19 @@ import { PendingInboxStore } from "./pending-inbox-store.js";
 test("archived peer receipts settle independently without replaying interrupted messages", async () => {
   const home = await mkdtemp(join(tmpdir(), "paseo-archived-receipts-"));
   const store = new PendingInboxStore(home, vi.fn());
-  const row = {
-    recipientId: "archived",
-    source: { kind: "agent-message", agentId: "peer" },
-    prompt: "follow-up",
-    activeTurnBehavior: "queue",
-    admittedAt: new Date().toISOString(),
-    held: false,
-    status: "dispatching",
-  } as const;
-  store.save(
-    ["retry", "delivered", "undelivered"].map((id) => ({
-      ...row,
+  const row = (id: string) =>
+    ({
       messageId: id,
       receiptKey: id,
-    })),
-  );
+      recipientId: "archived",
+      source: { kind: "agent-message", agentId: "peer" },
+      prompt: "follow-up",
+      activeTurnBehavior: "queue",
+      admittedAt: new Date().toISOString(),
+      held: false,
+      status: "dispatching",
+    }) as const;
+  store.save([row("retry"), row("delivered"), row("undelivered")]);
   const dispatch = vi.fn(async () => "turn_started" as const);
   const completeReceipt = vi.fn(async (key: string) => {
     if (key === "retry") throw new Error("receipt unavailable");
