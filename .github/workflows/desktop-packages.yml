@@ -83,6 +83,24 @@ jobs:
         env:
           PASEO_DESKTOP_SMOKE_ARTIFACT_DIR: ${{ runner.temp }}/desktop-smoke/rpm
 
+      - name: Verify fork updater policy in Debian package
+        run: |
+          set -euo pipefail
+          root=$(mktemp -d)
+          dpkg-deb --extract packages/desktop/release/*.deb "$root"
+          marker=$(find "$root" -path '*/resources/disable-app-updates' -print)
+          test -f "$marker" && test ! -L "$marker"
+          test -z "$(find "$root" -name app-update.yml -print)"
+          sha256sum packages/desktop/release/*.deb
+
+      - name: Upload Debian package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: paseo-fork-debian-x64
+          path: packages/desktop/release/*.deb
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Upload packaged smoke diagnostics
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}

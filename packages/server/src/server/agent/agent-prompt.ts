@@ -38,6 +38,12 @@ export class AgentTurnChangedError extends Error {}
 /** The provider took a queued prompt and then refused to start a turn with it. */
 export class AgentTurnStartRejectedError extends Error {}
 
+export class ArchivedAgentMessageError extends DOMException {
+  constructor(agentId: string) {
+    super(`Agent ${agentId} is archived`, "AbortError");
+  }
+}
+
 export interface StartAgentRunOptions {
   idleOnly?: boolean;
   /** Skip plugin-reload lifecycle checks when caller already holds the agent lifecycle lock. */
@@ -319,6 +325,8 @@ export async function unarchiveAgentState(
 
 export interface SendPromptToAgentParams {
   idleOnly?: boolean;
+  /** Queued provider switches must wait until idle even if a passive turn accepts steers. */
+  allowDeferredSteer?: boolean;
   admit?: StartAgentRunOptions["admit"];
   /** Awaited after the agent is loaded and its mode is set, before the prompt is handed to a run. */
   beforeDispatch?: () => Promise<void>;
@@ -516,37 +524,35 @@ export async function sendPromptToAgent(
 
 /** Dispatch daemon-prepared context without reclassifying it as human input. */
 export async function sendPreparedPromptToAgent(
-  params: Omit<SendPromptToAgentParams, "source" | "messageId">,
+  params: Omit<SendPromptToAgentParams, "source" | "messageId"> & {
+    /** Queued sends must settle their receipts as undelivered if the recipient was archived. */
+    rejectIfArchived?: boolean;
+  },
 ): Promise<PromptDispatchResult> {
   const unarchive = params.unarchive ?? true;
 
   const record = await params.agentStorage.get(params.agentId);
-  let archivedAtToRestore: string | null = null;
-  if (record?.archivedAt) {
-    if (!unarchive) {
-      return { disposition: "turn_started", started: Promise.resolve() };
-    }
-    if (await unarchiveAgentState(params.agentStorage, params.agentManager, params.agentId)) {
-      archivedAtToRestore = record.archivedAt;
-    }
+  if (record?.archivedAt && !unarchive) {
+    if (params.rejectIfArchived) throw new ArchivedAgentMessageError(params.agentId);
+    return { disposition: "turn_started", started: Promise.resolve() };
   }
 
-  try {
+  const prepare = async () => {
     await ensureAgentLoaded(params.agentId, {
       agentManager: params.agentManager,
       agentStorage: params.agentStorage,
       logger: params.logger,
     });
-  } catch (error) {
-    // A send that could not load the agent leaves it where it was: still archived.
-    // Concurrent sends share this load, so none of them holds a live session.
-    if (archivedAtToRestore) {
-      await params.agentManager.archiveSnapshot(params.agentId, archivedAtToRestore);
-    }
-    throw error;
+    await params.agentManager.prepareInteractiveSession?.(params.agentId);
+  };
+  if (record?.archivedAt) {
+    await params.agentManager.withAgentRestoreForSend(params.agentId, prepare);
+  } else {
+    await prepare();
   }
 
-  if (params.idleOnly && params.agentManager.hasInFlightRun(params.agentId)) {
+  const isRunning = () => params.agentManager.hasInFlightRun(params.agentId);
+  if (params.idleOnly && isRunning() && !canEnterDeferredTurn(params)) {
     throw new AgentTurnBusyError(`Agent ${params.agentId} is running`);
   }
   if (params.sessionMode) {
@@ -554,6 +560,7 @@ export async function sendPreparedPromptToAgent(
   }
 
   await params.beforeDispatch?.();
+  if (params.idleOnly && isRunning()) return await steerDeferredTurn(params);
   if (!params.idleOnly && params.admit?.() === false) {
     throw new Error("Queued agent message was withdrawn");
   }
@@ -567,6 +574,39 @@ export async function sendPreparedPromptToAgent(
     runOptions: params.runOptions,
     uploadedImages: params.uploadedImages,
   });
+}
+
+/**
+ * A mode change waits for idle: a provider can refuse it while any prompt is active, and the queue
+ * treats that refusal as final.
+ */
+function canEnterDeferredTurn(
+  params: Omit<SendPromptToAgentParams, "source" | "messageId">,
+): boolean {
+  return (
+    params.allowDeferredSteer !== false &&
+    !params.sessionMode &&
+    params.agentManager.canSteerDeferredTurn(params.agentId)
+  );
+}
+
+async function steerDeferredTurn(
+  params: Omit<SendPromptToAgentParams, "source" | "messageId">,
+): Promise<PromptDispatchResult> {
+  const { agentManager, agentId, prompt } = params;
+  if (canEnterDeferredTurn(params)) {
+    const result = await agentManager.steerAgentRun(
+      agentId,
+      prompt,
+      toSubmissionOptions(params.runOptions, params.uploadedImages),
+      { admit: params.admit },
+    );
+    if (result.status === "accepted") {
+      params.onDispatch?.("steered");
+      return { disposition: "steered" };
+    }
+  }
+  throw new AgentTurnBusyError(`Agent ${agentId} is running`);
 }
 
 export async function startCreatedAgentInitialPrompt(

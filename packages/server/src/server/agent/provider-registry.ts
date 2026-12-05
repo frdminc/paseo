@@ -490,6 +490,7 @@ export function wrapSessionProvider(provider: AgentProvider, inner: AgentSession
     get steerActiveTurn() {
       return inner.steerActiveTurn?.bind(inner);
     },
+    canSteerDeferredTurn: inner.canSteerDeferredTurn?.bind(inner),
     subscribe: (callback) => inner.subscribe((event) => callback(mapStreamEvent(provider, event))),
     async *streamHistory() {
       for await (const event of inner.streamHistory()) {
@@ -667,10 +668,11 @@ function wrapClientProvider(
         }
       : undefined,
     archiveNativeSession: archiveNativeSession
-      ? async (handle) => await archiveNativeSession({ ...handle, provider: inner.provider })
+      ? (handle, options) => archiveNativeSession({ ...handle, provider: inner.provider }, options)
       : undefined,
     unarchiveNativeSession: unarchiveNativeSession
-      ? async (handle) => await unarchiveNativeSession({ ...handle, provider: inner.provider })
+      ? (handle, options) =>
+          unarchiveNativeSession({ ...handle, provider: inner.provider }, options)
       : undefined,
     isAvailable: (signal, options) => inner.isAvailable(signal, options),
     installation: inner.installation,

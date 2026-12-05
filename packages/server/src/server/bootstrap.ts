@@ -115,7 +115,7 @@ import type { LocalSpeechProviderConfig } from "./speech/providers/local/config.
 import type { RequestedSpeechProviders } from "./speech/speech-types.js";
 import { createSpeechService, type SpeechService } from "./speech/speech-runtime.js";
 import { createSpeechSettingsOwner } from "./speech/speech-settings.js";
-import { AgentManager } from "./agent/agent-manager.js";
+import { AgentManager, type AgentManagerRescueTimeouts } from "./agent/agent-manager.js";
 import {
   createStoredAgentTimeline,
   timelineSchema,
@@ -134,6 +134,7 @@ import type { PaseoToolRuntimeContext } from "./agent/tools/types.js";
 import { createAgentProviderRuntime } from "./agent/provider-runtime.js";
 import { PROVIDER_BACKGROUND_REFRESH_INTERVAL_MS } from "./agent/provider-refresh-schedule.js";
 import { bootstrapWorkspaceRegistries } from "./workspace-registry-bootstrap.js";
+import { pruneDeadProjects } from "./project-pruning.js";
 import { WorkspaceReconciliationService } from "./workspace-reconciliation-service.js";
 import {
   FileBackedProjectRegistry,
@@ -396,6 +397,7 @@ export interface PaseoDaemonConfig {
   isDev?: boolean;
   agentClients: Partial<Record<AgentProvider, AgentClient>>;
   agentStoragePath: string;
+  agentRescueTimeouts?: AgentManagerRescueTimeouts;
   relayEnabled?: boolean;
   relayEnabledMutable?: boolean;
   relayRequireProtectedSecurity?: boolean;
@@ -1060,6 +1062,7 @@ async function assemblePaseoDaemon({
     wsServer?.resolveVoiceCallerContext(agentId)?.enableVoiceTools === true;
   const initialAgentManagerState = providerSnapshotManager.getAgentManagerProviderState();
   const agentManager = new AgentManager({
+    rescueTimeouts: config.agentRescueTimeouts,
     pluginLifecycle: pluginRuntime,
     pluginSessions: pluginRuntime,
     clients: initialAgentManagerState.clients,
@@ -1074,6 +1077,11 @@ async function assemblePaseoDaemon({
     hasActiveVoiceTools,
     resolvePaseoToolPolicy: (provider) =>
       resolvePaseoToolPolicy(provider, daemonConfigStore.get().providers),
+    canRestoreAgentWorkspace: async (workspaceId) => {
+      if (workspaceArchiveOperations.getArchivingAt(workspaceId) !== null) return false;
+      const workspace = await workspaceRegistry.get(workspaceId);
+      return workspace ? !workspace.archivedAt : true;
+    },
     resolveWorkspaceProjectResourceApproval: async (workspaceId, cwd) => {
       const workspace = await workspaceRegistry.get(workspaceId);
       return (
@@ -1162,6 +1170,16 @@ async function assemblePaseoDaemon({
   await workspaceReconciliation.start();
   void workspaceReconciliation.reconcileNow().catch((error) => {
     logger.warn({ err: error }, "Initial workspace reconciliation failed");
+  });
+  // Never awaited: a slow or hung filesystem must not delay daemon startup.
+  void pruneDeadProjects({
+    dryRun: false,
+    projectRegistry,
+    workspaceRegistry,
+    paseoHome: config.paseoHome,
+    logger,
+  }).catch((error) => {
+    logger.warn({ err: error }, "Startup project pruning failed");
   });
   const checkoutDiffManager = new CheckoutDiffManager({
     logger,
@@ -2070,6 +2088,7 @@ async function assemblePaseoDaemon({
             pluginRuntime.bindPaseoSessionHost(wsServer);
             await pluginRuntime.start();
             providerSnapshotManager.settlePluginProviders();
+            await agentManager.startPendingSendRestoreReconciliation();
             connectAgentMessageLifecycle(wsServer.agentMessages, wsServer.agentQueue);
             // Queues are restored before anything can prompt an agent or observe it as finished.
             await wsServer.agentMessages.start({
@@ -2144,7 +2163,11 @@ async function assemblePaseoDaemon({
       await tunnelManager.closeAll().catch(() => undefined);
       unsubscribeObservedUsage();
       await pluginRuntime.stopAllPlugins().catch(() => undefined);
-      await agentProviderRuntime.shutdown().catch(() => undefined);
+      await withTimeout({
+        promise: agentProviderRuntime.shutdown(),
+        timeoutMs: AGENT_CLOSE_TIMEOUT_MS,
+        label: "shut down agent provider runtime after failed start",
+      }).catch(() => undefined);
       await listeners.stop();
       await loopbackAgentEndpoint?.stop().catch(() => undefined);
       if (mainStarted) {
@@ -2166,8 +2189,8 @@ async function assemblePaseoDaemon({
       await deleteLocalCredential(config.paseoHome);
       // Stop tracking plugin provider registrations before anything tears plugins
       // down, so plugin shutdown cannot withdraw a provider from under an agent
-      // that is still open. Plugins themselves are stopped once every session
-      // they serve has been closed, further down.
+      // that is still open. Give sessions and providers time to close before
+      // stopping the plugin workers.
       unsubscribePluginProviders();
       unsubscribeObservedUsage();
       unsubscribeServiceTunnelStatus();
@@ -2207,26 +2230,52 @@ async function assemblePaseoDaemon({
       });
       detachAgentStoragePersistence();
       await agentStorage.flush().catch(() => undefined);
-      await agentProviderRuntime.shutdown();
-      if (shutdownFlushTimedOut) {
-        await withTimeout({
-          promise: agentManager.flushForShutdown(),
-          timeoutMs: AGENT_CLOSE_TIMEOUT_MS,
-          label: "flush agent shutdown tasks after provider shutdown",
-        }).catch((error) =>
-          logger.warn(
-            { err: error },
-            "Agent shutdown tasks did not finish after provider shutdown",
-          ),
+      const providerShutdown = agentProviderRuntime
+        .shutdown()
+        .catch((error) =>
+          logger.warn({ err: error }, "Failed to shut down agent provider runtime"),
         );
-        await agentStorage.flush().catch(() => undefined);
-      }
+      let providerShutdownTimedOut = false;
+      await withTimeout({
+        promise: providerShutdown,
+        timeoutMs: AGENT_CLOSE_TIMEOUT_MS,
+        label: "shut down agent provider runtime",
+      }).catch((error) => {
+        providerShutdownTimedOut = true;
+        logger.warn(
+          { err: error },
+          "Agent provider runtime did not finish shutting down before plugin stop",
+        );
+      });
       await withTimeout({
         promise: tunnelManager.closeAll(),
         timeoutMs: AGENT_CLOSE_TIMEOUT_MS,
         label: "close active tunnels",
       }).catch((error) => logger.warn({ err: error }, "Failed to close active tunnels"));
+      // A stuck provider close can settle once plugin shutdown observes the worker exit.
       await pluginRuntime.stopAllPlugins();
+      if (providerShutdownTimedOut) {
+        await withTimeout({
+          promise: providerShutdown,
+          timeoutMs: AGENT_CLOSE_TIMEOUT_MS,
+          label: "shut down agent provider runtime after plugin stop",
+        }).catch((error) =>
+          logger.warn(
+            { err: error },
+            "Agent provider runtime did not finish shutting down after plugin stop",
+          ),
+        );
+      }
+      if (shutdownFlushTimedOut) {
+        await withTimeout({
+          promise: agentManager.flushForShutdown(),
+          timeoutMs: AGENT_CLOSE_TIMEOUT_MS,
+          label: "flush agent shutdown tasks after plugin stop",
+        }).catch((error) =>
+          logger.warn({ err: error }, "Agent shutdown tasks did not finish after plugin stop"),
+        );
+        await agentStorage.flush().catch(() => undefined);
+      }
       try {
         if (keepTerminals) {
           await terminalManager.detach();
@@ -2292,8 +2341,8 @@ async function assemblePaseoDaemon({
 /**
  * Closing an agent asks its provider to close the session and waits for the
  * answer. A provider that never answers must not hold the daemon open, so a
- * close that outlives this deadline is abandoned; `agentProviderRuntime`
- * shutdown runs next and rejects the request that was still pending.
+ * close that outlives this deadline can settle during provider shutdown or
+ * after the worker exits.
  */
 const AGENT_CLOSE_TIMEOUT_MS = 5_000;
 

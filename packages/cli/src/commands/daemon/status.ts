@@ -52,6 +52,17 @@ export async function runStatusCommand(options: CommandOptions, _command: Comman
   };
 }
 
+function describeServerInfo(
+  info: ReturnType<Awaited<ReturnType<typeof connectToDaemon>>["getLastServerInfoMessage"]>,
+): Record<string, unknown> {
+  return {
+    serverId: info?.serverId,
+    daemonVersion: info?.version,
+    ...(info?.features ? { features: info.features } : {}),
+    ...(info?.forkBuild ? { forkBuild: info.forkBuild } : {}),
+  };
+}
+
 async function probeDaemonStatus(
   target: DaemonTarget,
   instance: Awaited<ReturnType<typeof readDaemonInstance>>,
@@ -85,8 +96,7 @@ async function probeDaemonStatus(
         "DAEMON_REPLACED",
         "Supervisor exited or was replaced during status observation.",
       );
-    const info = client.getLastServerInfoMessage();
-    live = { serverId: info?.serverId, daemonVersion: info?.version };
+    live = describeServerInfo(client.getLastServerInfoMessage());
     connectedDaemon = client.isConnected ? "reachable" : "unreachable";
     if (!status) {
       const failure = toCommandError(requestError);

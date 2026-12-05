@@ -294,6 +294,14 @@ describe("wire schema compatibility", () => {
     });
   });
 
+  test("server info exposes an optional fork build marker", () => {
+    const payload = { status: "server_info", serverId: "fork-daemon" };
+    expect(ServerInfoStatusPayloadSchema.parse(payload).forkBuild).toBeUndefined();
+    expect(
+      ServerInfoStatusPayloadSchema.parse({ ...payload, forkBuild: "djbclark fork 10" }).forkBuild,
+    ).toBe("djbclark fork 10");
+  });
+
   test("server info accepts optional machineKind and older clients drop it cleanly", () => {
     const legacyServerInfo = z.object({
       status: z.literal("server_info"),

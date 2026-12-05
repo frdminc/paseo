@@ -20,6 +20,7 @@ import {
   type RuntimeUpdateInfo,
 } from "./app-update-service.js";
 import { createAppUpdatePacing } from "./app-update-pacing.js";
+import { areAppUpdatesDisabled } from "./app-update-policy.js";
 import {
   rolloutBucket,
   type AppReleaseChannel,
@@ -392,7 +393,10 @@ const appUpdatePacing = createAppUpdatePacing({
 
 const appUpdateService = createAppUpdateService({
   runtime: new ElectronAppUpdateRuntime(),
-  isPackaged: () => app.isPackaged,
+  // Fork builds turn the updater off entirely; see app-update-policy.ts.
+  isPackaged: () =>
+    app.isPackaged &&
+    !areAppUpdatesDisabled({ resourcesPath: process.resourcesPath, env: process.env }),
   now: () => Date.now(),
   bucket: async (version) => rolloutBucket(await getStagingUserId(), version),
   pacing: appUpdatePacing,

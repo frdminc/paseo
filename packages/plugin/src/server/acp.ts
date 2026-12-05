@@ -88,6 +88,14 @@ export interface AcpOptions {
     quietLimitMs?: number;
     /** Predicate deciding whether an open tool call keeps the turn open. Defaults to all running tools. */
     keepsTurnOpen?: (toolCall: AcpToolCallSnapshot) => boolean;
+    /**
+     * Predicate for an open tool call the agent ends itself after the turn, such as a timer. The
+     * turn that opened it leaves it running when it completes and closes it when it fails or is
+     * canceled. A later turn leaves it running unless that turn's end closes the session. While one
+     * is running, the session vetoes idle runtime cleanup, and losing or closing the session closes
+     * it. Defaults to none.
+     */
+    remainsPendingAfterTurn?: (toolCall: AcpToolCallSnapshot) => boolean;
   };
   /** An unattended mode that approves ACP allow-once requests in the specified native mode. */
   autoAcceptMode?: {
@@ -154,6 +162,11 @@ export interface AcpToolCallSnapshot {
   detail?: ProviderToolCallDetail;
 }
 
+/** A content block of the prompt sent with `session/prompt`. */
+export type AcpPromptBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string; uri?: string | null };
+
 export type AcpVendorUpdate =
   | { type: "commands"; commands: readonly ProviderCommand[] }
   | { type: "config"; config: ProviderConfigState }
@@ -181,6 +194,14 @@ export interface AcpTransformer {
     notification: { method: string; params: JsonValue },
     context: AcpContext,
   ): AcpVendorUpdate | readonly AcpVendorUpdate[] | null;
+  /** Rewrites wire prompt blocks before `session/prompt` is sent to the ACP agent. */
+  prompt?(
+    blocks: readonly AcpPromptBlock[],
+    context: AcpContext & {
+      /** Commands advertised by the session so far (may be empty before initial discovery). */
+      commands: readonly ProviderCommand[];
+    },
+  ): readonly AcpPromptBlock[];
   /** Rewrites each update of a tool call, merged with the call's earlier updates. */
   toolCall?(
     toolCall: AcpToolCallSnapshot,

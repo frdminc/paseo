@@ -245,6 +245,7 @@ export type SteerResult =
 
 export interface SteerActiveTurnOptions extends AgentSteerOptions {
   expectedTurnId: string;
+  deferredOnly?: boolean;
 }
 
 export interface AgentUsage {
@@ -857,6 +858,8 @@ export interface AgentSession {
   /** Returns an ID unique across the agent lifetime, including resumed sessions and daemon restarts. */
   startTurn(prompt: AgentPromptInput, options?: AgentRunOptions): Promise<{ turnId: string }>;
   steerActiveTurn?(prompt: AgentPromptInput, options: SteerActiveTurnOptions): Promise<SteerResult>;
+  /** Whether a guarded steer can enter this turn while the model is passively waiting. */
+  canSteerDeferredTurn?(turnId: string): boolean;
   subscribe(callback: (event: AgentStreamEvent) => void): () => void;
   streamHistory(): AsyncGenerator<AgentStreamEvent>;
   getRuntimeInfo(): Promise<AgentRuntimeInfo>;
@@ -1007,6 +1010,8 @@ export type AgentClientAvailability =
   | { status: "unavailable" }
   | { status: "error"; message: string };
 
+export const NATIVE_ARCHIVE_SESSION_TIMEOUT_MS = 5_000;
+
 export interface AgentClient {
   resolveUsageLaunch?(): Promise<
     import("@getpaseo/plugin/server/provider").ProviderLaunch | undefined
@@ -1101,13 +1106,21 @@ export interface AgentClient {
   /**
    * Archive a durable native session (best-effort). Runtime release belongs to AgentSession.close().
    * Called when Paseo archives an agent so the provider's own UI reflects the same state.
+   * Return false if the current provider runtime cannot perform the archive.
    */
-  archiveNativeSession?(handle: AgentPersistenceHandle): Promise<void>;
+  archiveNativeSession?(
+    handle: AgentPersistenceHandle,
+    options?: { signal?: AbortSignal },
+  ): Promise<boolean | void>;
   /**
    * Unarchive a durable native session in the provider.
    * Called before Paseo clears its archived flag so provider resume can succeed.
+   * Return false if the current provider runtime cannot perform the restore.
    */
-  unarchiveNativeSession?(handle: AgentPersistenceHandle): Promise<void>;
+  unarchiveNativeSession?(
+    handle: AgentPersistenceHandle,
+    options?: { signal?: AbortSignal },
+  ): Promise<boolean | void>;
   /**
    * Release any provider-owned resources held by this client (background
    * processes, sockets, cached subprocesses, etc.). Called when the daemon

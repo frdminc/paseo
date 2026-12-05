@@ -1,6 +1,7 @@
 import {
   AgentTurnBusyError,
   AgentTurnChangedError,
+  ArchivedAgentMessageError,
   type PromptDispatchDisposition,
   type PromptDispatchResult,
 } from "../agent-prompt.js";
@@ -182,10 +183,12 @@ interface Dependencies {
   ) => Promise<void>;
   /** Includes admitted starts and provider turns, including compaction. */
   isRunning?: (recipientId: string) => boolean;
+  /** A running recipient that can accept a queued prompt without interrupting its turn. */
+  canSteerDeferredTurn?: (recipientId: string) => boolean;
   /** The recipient's provider can take a message into a running turn. */
   canSteer?: (recipientId: string) => boolean;
   hasPendingPermission?: (recipientId: string) => boolean;
-  /** Notify when recipient state changes; admission still checks whether it is idle. */
+  /** Notify when recipient state changes; dispatch still checks current turn readiness. */
   subscribe?: (listener: (recipientId: string) => void) => () => void;
   /** Notify before a recipient's turn is stopped with no prompt replacing it. */
   onStop?: (listener: (recipientId: string) => void) => () => void;
@@ -208,9 +211,9 @@ export interface AgentMessageDelivery {
     waitForResume?: (recipientId: string) => Promise<void>;
   }): Promise<void>;
   /**
-   * Admit a message and resolve once it is saved. A queued one waits for the running turn to
-   * end; a steer or an interrupt releases at once, and human or promoted ones take queued items
-   * ahead of them.
+   * Admit a message and resolve once it is saved. A queued one waits for idle or a passive
+   * deferred turn. A steer or an interrupt releases at once, and human or promoted ones take
+   * queued items ahead of them.
    */
   enqueue(message: Message): Promise<AgentMessageReceipt>;
   /**
@@ -472,6 +475,16 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     dependencies.canSteer ? dependencies.canSteer(recipientId) : true;
   const isHeld = (recipientId: string): boolean => inboxes.get(recipientId)?.phase === "held";
 
+  /** The mode group that leaves next. Later groups stay queued for the turn ends that follow. */
+  const headGroup = (messages: Admitted[]): Admitted[] =>
+    modeGroups(messages.filter(isQueued))[0] ?? [];
+
+  /** Guarded steers keep the current provider and mode; switches and mode changes wait for idle. */
+  const canSteerDeferred = (recipientId: string, group: Admitted[]): boolean =>
+    group.length > 0 &&
+    !group.some((message) => message.sessionMode || message.providerSwitch) &&
+    Boolean(dependencies.canSteerDeferredTurn?.(recipientId));
+
   function report(error: unknown, recipientId: string, messageIds: readonly string[] = []): void {
     dependencies.onError(error, { recipientId, messageIds });
   }
@@ -549,7 +562,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       messageIds: idsOf(messages),
       prompt: formatBatch(batch),
       uploadedImages: uploadedImagesOf(batch),
-      // A batch that waited for the turn to end is dispatched idle-only, so it never steers.
+      // Idle-only dispatch may steer only when a passive deferred turn still accepts it.
       activeTurnBehavior: resolvedBehavior,
       replaceRunning: !idleOnly && (resolvedBehavior === "interrupt" || allowReplace),
       // Every message in a batch belongs to one compatible mode group.
@@ -598,9 +611,26 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     message.reject(error);
   }
 
-  function withdrawFromInbox(message: Admitted): void {
+  function withdrawFromInbox(
+    message: Admitted,
+    error = new DOMException("Agent message withdrawn", "AbortError"),
+  ): void {
     settle(message, "withdrawn");
-    message.reject(new DOMException("Agent message withdrawn", "AbortError"));
+    message.reject(error);
+  }
+
+  async function withdrawArchived(
+    recipientId: string,
+    messages: Admitted[],
+    error: ArchivedAgentMessageError,
+  ): Promise<void> {
+    const withdrawn = messages.filter((message) => !isWithdrawn(message));
+    const ids = idsOf(withdrawn);
+    if (!ids.length) return;
+    const removed = write(store.remove(recipientId, ids), recipientId, ids);
+    for (const message of withdrawn) withdrawFromInbox(message, error);
+    await removed;
+    for (const id of ids) await announceWithdrawn(recipientId, id);
   }
 
   /** The provider may receive these from here on. Returns the ones that are still saved. */
@@ -725,6 +755,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     stopped: () => boolean;
   }): Promise<"retry" | "done"> {
     const { error, recipientId, messages, request, stopped } = input;
+    if (error instanceof ArchivedAgentMessageError) {
+      await withdrawArchived(recipientId, messages, error);
+      return "done";
+    }
     // A Stop reached the recipient before the provider admitted the prompt.
     if (stopped()) {
       await handBack(recipientId, messages);
@@ -823,10 +857,16 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       }
       const request = requestFor(recipientId, dispatching, stopped, { idleOnly: true });
       try {
-        const accepted = await tryRunOutOfBand(request, () => {
-          if (!request.admit()) throw new Error("Queued agent message was withdrawn");
-          message.beforeDispatch?.();
-        });
+        // An archived recipient can still have a live session while archive cleanup runs.
+        // Leave this candidate for normal dispatch, where a human message can carry it.
+        const archived =
+          !request.unarchive && (await dependencies.recipientStatus?.(recipientId)) === "archived";
+        const accepted =
+          !archived &&
+          (await tryRunOutOfBand(request, () => {
+            if (!request.admit()) throw new Error("Queued agent message was withdrawn");
+            message.beforeDispatch?.();
+          }));
         if (accepted) await complete(recipientId, [message], "out_of_band");
         else {
           message.outOfBandDeclined = true;
@@ -895,8 +935,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   }
 
   /**
-   * Move the queue forward: a steer or an interrupt takes it now, a closed window once the turn
-   * has ended.
+   * Move the queue forward: a steer or an interrupt takes it now. A closed window releases
+   * when the recipient is idle or can accept a guarded steer into a passive deferred turn.
    * `ahead` is what was admitted before this step got in line; it leaves later messages alone.
    */
   async function advance(
@@ -917,11 +957,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     if (!waiting()) return;
     const running = (): boolean => waiting() && isRunning(recipientId);
     if (running()) await offerOutOfBand(recipientId, beforeSwitch(ahead), stopped, running);
-    // Later mode groups stay queued for the turn ends that follow.
-    if (waiting() && !isRunning(recipientId))
-      await deliver(recipientId, modeGroups(ahead.filter(isQueued))[0] ?? [], stopped, {
-        idleOnly: true,
-      });
+    const group = headGroup(ahead);
+    if (waiting() && (!isRunning(recipientId) || canSteerDeferred(recipientId, group)))
+      await deliver(recipientId, group, stopped, { idleOnly: true });
   }
 
   /**
@@ -960,7 +998,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         canInterruptOrDirectSteer(message) || (isUrgent(message) && canSteer(recipientId)),
     );
     const hasOfferable = Boolean(dependencies.tryRunOutOfBand) && inbox.messages.some(isOfferable);
-    if (running && !hasOfferable && !hasSteerableUrgent) return;
+    if (
+      running &&
+      !hasOfferable &&
+      !hasSteerableUrgent &&
+      !canSteerDeferred(recipientId, headGroup(inbox.messages))
+    )
+      return;
     nudge(recipientId, inbox);
   }
 
@@ -1160,15 +1204,61 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     if (inbox?.messages.every((message) => message.held)) hold(recipientId, inbox);
   }
 
+  async function readRecoveryHistory(
+    recipientId: string,
+    interrupted: readonly { id: string }[],
+  ): Promise<readonly AgentTimelineItem[]> {
+    try {
+      return (await dependencies.readHistory?.(recipientId)) ?? [];
+    } catch (error) {
+      report(
+        error,
+        recipientId,
+        interrupted.map(({ id }) => id),
+      );
+      return [];
+    }
+  }
+
+  async function withdrawSaved(
+    recipientId: string,
+    records: PersistedQueuedMessage[],
+  ): Promise<void> {
+    if (!records.length) return;
+    const ids = records.map(({ id }) => id);
+    await store.remove(recipientId, ids);
+    for (const id of ids) await announceWithdrawn(recipientId, id);
+  }
+
+  /** Recover receipts without putting archived messages back into the active queue. */
+  async function reconcileArchived(
+    recipientId: string,
+    interrupted: PersistedQueuedMessage[],
+  ): Promise<void> {
+    if (!interrupted.length) return;
+    const history = await readRecoveryHistory(recipientId, interrupted);
+    const submitted = findSubmitted(history, interrupted);
+    const delivered = interrupted.filter(({ id }) => submitted.has(id));
+    const recordedIds: string[] = [];
+    // A receipt write can fail independently of SQLite. Leave that row for the next startup.
+    for (const record of delivered) {
+      try {
+        await dependencies.onDelivered?.(record);
+        recordedIds.push(record.id);
+      } catch (error) {
+        report(error, recipientId, [record.id]);
+      }
+    }
+    if (recordedIds.length) await store.remove(recipientId, recordedIds);
+    await withdrawSaved(
+      recipientId,
+      interrupted.filter(({ id }) => !submitted.has(id)),
+    );
+  }
+
   /** Settle the dispatches a crash or shutdown interrupted, from what the history shows. */
   async function reconcile(recipientId: string, interrupted: Admitted[]): Promise<void> {
-    let history: readonly AgentTimelineItem[] = [];
-    try {
-      history = (await dependencies.readHistory?.(recipientId)) ?? [];
-    } catch (error) {
-      // Without a history, send again: a repeat is recoverable and a lost message is not.
-      report(error, recipientId, idsOf(interrupted));
-    }
+    const history = await readRecoveryHistory(recipientId, interrupted);
     const queued = interrupted.filter(isQueued);
     const submitted = findSubmitted(history, queued);
     await complete(
@@ -1324,7 +1414,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       const queues = new Map<string, PersistedQueuedMessage[]>();
       for (const record of await store.listAll()) {
         const queue = queues.get(record.recipientId) ?? [];
-        queue.push(record);
+        // Older daemons saved peer prompts with the default restore policy.
+        queue.push(
+          record.source?.kind === "agent-message" ? { ...record, unarchive: false } : record,
+        );
         queues.set(record.recipientId, queue);
       }
       for (const [recipientId, records] of queues) {
@@ -1332,13 +1425,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         const purged = records.filter(
           (record) => status === "deleted" || (status === "archived" && !record.unarchive),
         );
-        if (purged.length) {
-          await store.remove(
-            recipientId,
-            purged.map((record) => record.id),
-          );
-          for (const record of purged) await announceWithdrawn(recipientId, record.id);
-        }
+        const archivedDispatching =
+          status === "archived" ? purged.filter(({ state }) => state === "dispatching") : [];
+        await withdrawSaved(
+          recipientId,
+          purged.filter((record) => !archivedDispatching.includes(record)),
+        );
+        await reconcileArchived(recipientId, archivedDispatching);
         restore(
           recipientId,
           records.filter((record) => !purged.includes(record)),

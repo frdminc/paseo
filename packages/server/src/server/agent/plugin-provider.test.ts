@@ -36,7 +36,8 @@ import { toStoredAgentRecord } from "./agent-projections.js";
 import { AgentManager } from "./agent-manager.js";
 import { buildProviderRegistry } from "./provider-registry.js";
 import { ProviderOverrideSchema } from "@getpaseo/protocol/provider-config";
-import { PluginAgentClientRegistry } from "./plugin-provider.js";
+import { attachProviderConnectionLifecycle, PluginAgentClientRegistry } from "./plugin-provider.js";
+import { projectTimelineRows } from "./timeline-projection.js";
 import { ToolPolicyUnsupportedError } from "./provider-options.js";
 import { runProviderRefreshWithDeadline } from "./provider-refresh-deadline.js";
 import {
@@ -324,6 +325,464 @@ test("preserves skills in a plugin session's command list", async () => {
     ]);
   } finally {
     await session.close();
+  }
+});
+
+test("native archive and restore report completion for a capable plugin", async () => {
+  const harness = createProviderHarness({
+    capabilities: [...CAPABILITIES, "session.archive", "session.unarchive"],
+    async handleInput(input, emit) {
+      if (input.type !== "session.archive" && input.type !== "session.unarchive") return false;
+      emit({ type: "request.completed", requestId: input.requestId });
+      return true;
+    },
+  });
+  const registry = new PluginAgentClientRegistry(createTestLogger());
+  registry.replace([harness.registration]);
+  const client = registry.clients()[harness.registration.id]!;
+  const handle = {
+    provider: harness.registration.id,
+    sessionId: 'plugin:{"version":1,"data":{"token":"saved"}}',
+  };
+  try {
+    await expect(client.archiveNativeSession!(handle)).resolves.toBe(true);
+    await expect(client.unarchiveNativeSession!(handle)).resolves.toBe(true);
+    expect(harness.inputs.map((input) => input.type)).toEqual([
+      "session.archive",
+      "session.unarchive",
+    ]);
+  } finally {
+    await registry.shutdown();
+  }
+});
+
+test.each([false, true])(
+  "native archive abort keeps restore and open fenced (request.cancel capability %s)",
+  async (supportsCancel) => {
+    const archiveStarted = Promise.withResolvers<string>();
+    const restoreStarted = Promise.withResolvers<string>();
+    const harness = createProviderHarness({
+      capabilities: [
+        ...CAPABILITIES,
+        "session.archive",
+        "session.unarchive",
+        ...(supportsCancel ? ["request.cancel" as const] : []),
+      ],
+      async handleInput(input) {
+        if (input.type === "session.archive") {
+          archiveStarted.resolve(input.requestId);
+          return true;
+        }
+        if (input.type === "session.unarchive") {
+          restoreStarted.resolve(input.requestId);
+          return true;
+        }
+        return false;
+      },
+    });
+    const registry = new PluginAgentClientRegistry(createTestLogger());
+    registry.replace([harness.registration]);
+    const client = registry.clients()[harness.registration.id]!;
+    const handle = {
+      provider: harness.registration.id,
+      sessionId: 'plugin:{"version":1,"data":{"token":"saved","other":1}}',
+    };
+    const reorderedHandle = {
+      ...handle,
+      sessionId: 'plugin:{"data":{"other":1,"token":"saved"},"version":1}',
+    };
+    const controller = new AbortController();
+    const archive = client.archiveNativeSession!(handle, { signal: controller.signal });
+    let retryArchive: Promise<boolean | void> | undefined;
+    let restore: Promise<boolean | void> | undefined;
+    let opening: ReturnType<typeof client.resumeSession> | undefined;
+    try {
+      const requestId = await archiveStarted.promise;
+      const error = new Error("Archive deadline elapsed");
+      controller.abort(error);
+      await expect(archive).rejects.toBe(error);
+
+      retryArchive = client.archiveNativeSession!(reorderedHandle);
+      void retryArchive.catch(() => undefined);
+      const restoreAbort = new AbortController();
+      const blocked = client.unarchiveNativeSession!(reorderedHandle, {
+        signal: restoreAbort.signal,
+      });
+      const blockedRejection = expect(blocked).rejects.toThrow("Restore deadline elapsed");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      restoreAbort.abort(new Error("Restore deadline elapsed"));
+      await blockedRejection;
+
+      restore = client.unarchiveNativeSession!(reorderedHandle);
+      void restore.catch(() => undefined);
+      opening = client.resumeSession(reorderedHandle, { cwd: tmpdir() });
+      void opening.catch(() => undefined);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(harness.inputs.map((input) => input.type)).toEqual(["session.archive"]);
+
+      harness.emit({ type: "request.completed", requestId });
+      await expect(retryArchive).resolves.toBe(true);
+      const restoreRequestId = await restoreStarted.promise;
+      expect(harness.inputs.map((input) => input.type)).toEqual([
+        "session.archive",
+        "session.unarchive",
+      ]);
+      harness.emit({ type: "request.completed", requestId: restoreRequestId });
+      await expect(restore).resolves.toBe(true);
+      const session = await opening;
+      expect(harness.inputs.map((input) => input.type)).toEqual([
+        "session.archive",
+        "session.unarchive",
+        "session.open",
+      ]);
+      await session.close();
+    } finally {
+      await registry.shutdown();
+      await Promise.allSettled([archive, retryArchive, restore, opening]);
+    }
+  },
+);
+
+test.each(["terminal reply", "connection retirement"] as const)(
+  "a replacement client keeps the native fence until %s",
+  async (settlement) => {
+    const archiveStarted = Promise.withResolvers<string>();
+    const restoreStarted = Promise.withResolvers<string>();
+    const closeStarted = Promise.withResolvers<void>();
+    const finishClose = Promise.withResolvers<void>();
+    const capabilities = [
+      ...CAPABILITIES,
+      "session.archive",
+      "session.unarchive",
+      "request.cancel",
+    ] as const;
+    const older = createProviderHarness({
+      capabilities,
+      async handleInput(input) {
+        if (input.type !== "session.archive") return false;
+        archiveStarted.resolve(input.requestId);
+        return true;
+      },
+    });
+    const newer = createProviderHarness({
+      capabilities,
+      async handleInput(input) {
+        if (input.type !== "session.unarchive") return false;
+        restoreStarted.resolve(input.requestId);
+        return true;
+      },
+    });
+    let connected = false;
+    const registration: ProviderRegistration = {
+      ...older.registration,
+      async connect(options) {
+        if (connected) return newer.registration.connect(options);
+        connected = true;
+        const connection = await older.registration.connect(options);
+        return {
+          ...connection,
+          async close() {
+            closeStarted.resolve();
+            await finishClose.promise;
+            await connection.close();
+          },
+        };
+      },
+    };
+    const logger = createTestLogger();
+    const registry = new PluginAgentClientRegistry(logger);
+    registry.replace([registration]);
+    const { id } = registration;
+    const client1 = registry.definitions()[id]!.createClient(logger, {});
+    const handle = {
+      provider: id,
+      sessionId: 'plugin:{"version":1,"data":{"token":"saved"}}',
+    };
+    const controller = new AbortController();
+    const archive = client1.archiveNativeSession!(handle, { signal: controller.signal });
+    let restore: Promise<boolean | void> | undefined;
+    let opening: ReturnType<AgentClient["resumeSession"]> | undefined;
+    try {
+      const requestId = await archiveStarted.promise;
+      controller.abort(new Error("Archive deadline elapsed"));
+      await expect(archive).rejects.toThrow("Archive deadline elapsed");
+
+      if (settlement === "connection retirement") {
+        registry.replace([newer.registration]);
+        await closeStarted.promise;
+      }
+      const client2 = registry.definitions()[id]!.createClient(logger, {});
+      expect(await client2.isAvailable()).toBe(true);
+      const abortRestore = new AbortController();
+      const canceledRestore = client2.unarchiveNativeSession!(handle, {
+        signal: abortRestore.signal,
+      });
+      const rejectedRestore = expect(canceledRestore).rejects.toThrow("Restore deadline elapsed");
+      restore = client2.unarchiveNativeSession!(handle);
+      void restore.catch(() => undefined);
+      opening = client2.resumeSession(handle, { cwd: tmpdir() });
+      void opening.catch(() => undefined);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      abortRestore.abort(new Error("Restore deadline elapsed"));
+      await rejectedRestore;
+      expect(older.inputs.map((input) => input.type)).toEqual(["session.archive"]);
+      expect(newer.inputs).toEqual([]);
+
+      if (settlement === "terminal reply") {
+        older.emit({ type: "request.completed", requestId });
+      } else {
+        finishClose.resolve();
+      }
+      const restoreRequestId = await restoreStarted.promise;
+      expect(newer.inputs.map((input) => input.type)).toEqual(["session.unarchive"]);
+      newer.emit({ type: "request.completed", requestId: restoreRequestId });
+      await expect(restore).resolves.toBe(true);
+      const session = await opening;
+      expect(newer.inputs.map((input) => input.type)).toEqual([
+        "session.unarchive",
+        "session.open",
+      ]);
+      await session.close();
+    } finally {
+      finishClose.resolve();
+      await registry.shutdown();
+      await Promise.allSettled([archive, restore, opening]);
+    }
+  },
+);
+
+test("connection closing rejects catalog and keeps an accepted native write fenced until retired", async () => {
+  const capabilities = [...CAPABILITIES, "session.archive", "session.unarchive"] as const;
+  const older = createProviderHarness({
+    capabilities,
+    async handleInput(input) {
+      return input.type === "session.archive" || input.type === "catalog";
+    },
+  });
+  const newer = createProviderHarness({
+    capabilities,
+    async handleInput(input, emit) {
+      if (input.type !== "session.unarchive") return false;
+      emit({ type: "request.completed", requestId: input.requestId });
+      return true;
+    },
+  });
+  const closing = new Set<(error?: Error) => void>();
+  const retired = new Set<(error?: Error) => void>();
+  let connections = 0;
+  const registration: ProviderRegistration = {
+    ...older.registration,
+    async connect(options) {
+      if (++connections > 1) return newer.registration.connect(options);
+      return attachProviderConnectionLifecycle(await older.registration.connect(options), {
+        onClosing(listener) {
+          closing.add(listener);
+          return () => closing.delete(listener);
+        },
+        onRetired(listener) {
+          retired.add(listener);
+          return () => retired.delete(listener);
+        },
+      });
+    },
+  };
+  const logger = createTestLogger();
+  const registry = new PluginAgentClientRegistry(logger);
+  registry.replace([registration]);
+  const client = registry.clients()[registration.id]!;
+  const handle = {
+    provider: registration.id,
+    sessionId: 'plugin:{"version":1,"data":{"token":"saved"}}',
+  };
+  const error = new Error("Provider protocol error");
+  const archiveSettled = vi.fn();
+  const archive = client.archiveNativeSession!(handle);
+  void archive.then(archiveSettled, archiveSettled);
+  const catalog = client.fetchCatalog({ scope: "global" });
+  void catalog.catch(() => undefined);
+  let restore: Promise<boolean | void> | undefined;
+  let opening: ReturnType<AgentClient["resumeSession"]> | undefined;
+  try {
+    await expect
+      .poll(() => older.inputs.map((input) => input.type))
+      .toEqual(expect.arrayContaining(["session.archive", "catalog"]));
+    for (const listener of closing) listener(error);
+    await expect(catalog).rejects.toThrow("Provider protocol error");
+
+    restore = client.unarchiveNativeSession!(handle);
+    void restore.catch(() => undefined);
+    opening = client.resumeSession(handle, { cwd: tmpdir() });
+    void opening.catch(() => undefined);
+    await expect.poll(() => connections).toBe(2);
+    expect(archiveSettled).not.toHaveBeenCalled();
+    expect(newer.inputs).toEqual([]);
+
+    for (const listener of retired) listener(error);
+    await expect(archive).rejects.toThrow("Provider protocol error");
+    await expect(restore).resolves.toBe(true);
+    const session = await opening;
+    expect(newer.inputs.map((input) => input.type)).toEqual(["session.unarchive", "session.open"]);
+    expect(closing.size).toBe(0);
+    expect(retired.size).toBe(0);
+    await session.close();
+  } finally {
+    await registry.shutdown();
+    await Promise.allSettled([archive, catalog, restore, opening]);
+  }
+});
+
+function manualProviderLifecycle() {
+  const closing = new Set<(error?: Error) => void>();
+  const retired = new Set<(error?: Error) => void>();
+  return {
+    attach(connection: ProviderConnection) {
+      return attachProviderConnectionLifecycle(connection, {
+        onClosing(listener) {
+          closing.add(listener);
+          return () => closing.delete(listener);
+        },
+        onRetired(listener) {
+          retired.add(listener);
+          return () => retired.delete(listener);
+        },
+      });
+    },
+    begin(error: Error) {
+      for (const listener of closing) listener(error);
+    },
+    retire(error: Error) {
+      for (const listener of retired) listener(error);
+    },
+  };
+}
+
+test.each(["bare", "lifecycle"] as const)(
+  "a rejected %s connection close still leaves the shared native write fenced",
+  async (kind) => {
+    const capabilities = [...CAPABILITIES, "session.archive", "session.unarchive"] as const;
+    const older = createProviderHarness({
+      capabilities,
+      async handleInput(input) {
+        return input.type === "session.archive";
+      },
+    });
+    const newer = createProviderHarness({
+      capabilities,
+      async handleInput(input, emit) {
+        if (input.type !== "session.unarchive") return false;
+        emit({ type: "request.completed", requestId: input.requestId });
+        return true;
+      },
+    });
+    const lifecycle = manualProviderLifecycle();
+    const error = new Error("Provider close failed");
+    let connected = false;
+    const registration: ProviderRegistration = {
+      ...older.registration,
+      async connect(options) {
+        if (connected) return newer.registration.connect(options);
+        connected = true;
+        const original = await older.registration.connect(options);
+        const connection = {
+          ...original,
+          async close() {
+            await original.close();
+            throw error;
+          },
+        };
+        return kind === "lifecycle" ? lifecycle.attach(connection) : connection;
+      },
+    };
+    const logger = createTestLogger();
+    const registry = new PluginAgentClientRegistry(logger);
+    registry.replace([registration]);
+    const definition = registry.definitions()[registration.id]!;
+    const first = definition.createClient(logger, {});
+    const replacement = definition.createClient(logger, {});
+    const handle = {
+      provider: registration.id,
+      sessionId: 'plugin:{"version":1,"data":{"token":"saved"}}',
+    };
+    const archiveAbort = new AbortController();
+    const archive = first.archiveNativeSession!(handle, { signal: archiveAbort.signal });
+    void archive.catch(() => undefined);
+    try {
+      await expect.poll(() => older.inputs.map((input) => input.type)).toEqual(["session.archive"]);
+      await expect(first.shutdown!()).rejects.toBe(error);
+      archiveAbort.abort(new Error("Caller stopped waiting"));
+      await expect(archive).rejects.toThrow("Caller stopped waiting");
+
+      expect(await replacement.isAvailable()).toBe(true);
+      const restoreAbort = new AbortController();
+      const restore = replacement.unarchiveNativeSession!(handle, { signal: restoreAbort.signal });
+      const rejected = expect(restore).rejects.toThrow("Still fenced");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      restoreAbort.abort(new Error("Still fenced"));
+      await rejected;
+      expect(newer.inputs).toEqual([]);
+
+      if (kind === "lifecycle") {
+        lifecycle.retire(error);
+        await expect(replacement.unarchiveNativeSession!(handle)).resolves.toBe(true);
+        expect(newer.inputs.map((input) => input.type)).toEqual(["session.unarchive"]);
+      }
+    } finally {
+      archiveAbort.abort();
+      await registry.shutdown().catch(() => undefined);
+    }
+  },
+);
+
+test("retried session close waits for its original connection even after replacement", async () => {
+  const older = createProviderHarness({
+    async handleInput(input, emit) {
+      if (input.type !== "session.close") return false;
+      emit({
+        type: "request.failed",
+        requestId: input.requestId,
+        error: { message: "Session close refused" },
+      });
+      return true;
+    },
+  });
+  const newer = createProviderHarness();
+  const lifecycle = manualProviderLifecycle();
+  let connected = false;
+  const registration: ProviderRegistration = {
+    ...older.registration,
+    async connect(options) {
+      if (connected) return newer.registration.connect(options);
+      connected = true;
+      return lifecycle.attach(await older.registration.connect(options));
+    },
+  };
+  const logger = createTestLogger();
+  const registry = new PluginAgentClientRegistry(logger);
+  registry.replace([registration]);
+  const client = registry.clients()[registration.id]!;
+  const error = new Error("Original connection failed");
+  try {
+    const session = await client.createSession({ provider: registration.id, cwd: tmpdir() });
+    await expect(session.close()).rejects.toThrow("Session close refused");
+    lifecycle.begin(error);
+    expect(await client.isAvailable()).toBe(true);
+
+    const settled = vi.fn();
+    const first = session.close();
+    const second = session.close();
+    void first.then(settled, settled);
+    void second.then(settled, settled);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(settled).not.toHaveBeenCalled();
+    expect(newer.inputs).toEqual([]);
+
+    lifecycle.retire(error);
+    await Promise.all([first, second]);
+    expect(older.inputs.filter((input) => input.type === "session.close")).toHaveLength(1);
+    expect(newer.inputs).toEqual([]);
+  } finally {
+    lifecycle.retire(error);
+    await registry.shutdown();
   }
 });
 
@@ -2047,8 +2506,8 @@ describe("PluginAgentClientRegistry", () => {
       sessionId: 'plugin:{"version":1,"data":{"token":"root"}}',
       metadata: { pluginProviderPersistence: { version: 1, data: { token: "root" } } },
     };
-    await expect(client.archiveNativeSession?.(persistence)).resolves.toBeUndefined();
-    await expect(client.unarchiveNativeSession?.(persistence)).resolves.toBeUndefined();
+    await expect(client.archiveNativeSession?.(persistence)).resolves.toBe(false);
+    await expect(client.unarchiveNativeSession?.(persistence)).resolves.toBe(false);
     expect(harness.inputs).toEqual([]);
     await registry.shutdown();
   });
@@ -2457,6 +2916,219 @@ describe("PluginAgentClientRegistry", () => {
     } finally {
       await session.close();
       registry.replace([]);
+    }
+  });
+
+  async function openDeferredSession(options: ProviderHarnessOptions) {
+    const harness = createProviderHarness(options);
+    const registry = new PluginAgentClientRegistry(createTestLogger());
+    registry.replace([harness.registration]);
+    const session = await registry.clients()[harness.registration.id]!.createSession({
+      provider: harness.registration.id,
+      cwd: "/workspace",
+    });
+    const open = harness.inputs.find((input) => input.type === "session.open")!;
+    const sessionId = open.sessionId;
+    const readiness = (turnId: string, ready: boolean) =>
+      harness.emit({ type: "session.deferred_prompt", sessionId, turnId, ready });
+    return {
+      harness,
+      session,
+      sessionId,
+      readiness,
+      async close() {
+        await session.close();
+        registry.replace([]);
+      },
+    };
+  }
+
+  const DEFERRED_CAPABILITIES = [
+    ...CAPABILITIES,
+    "prompt.command",
+    "prompt.steer",
+    "prompt.steer_if_deferred",
+  ] as const;
+
+  test("tracks deferred prompt readiness for the turn the provider names", async () => {
+    const { session, readiness, close } = await openDeferredSession({
+      capabilities: [...DEFERRED_CAPABILITIES],
+    });
+    try {
+      expect(session.canSteerDeferredTurn!("turn-1")).toBe(false);
+      readiness("turn-1", true);
+      expect(session.canSteerDeferredTurn!("turn-1")).toBe(true);
+      expect(session.canSteerDeferredTurn!("turn-2")).toBe(false);
+
+      // Another turn's end says nothing about the ready turn.
+      readiness("turn-2", false);
+      expect(session.canSteerDeferredTurn!("turn-1")).toBe(true);
+
+      // The provider publishes false when the turn finishes or is stopped.
+      readiness("turn-1", false);
+      expect(session.canSteerDeferredTurn!("turn-1")).toBe(false);
+
+      readiness("turn-2", true);
+      expect(session.canSteerDeferredTurn!("turn-1")).toBe(false);
+      expect(session.canSteerDeferredTurn!("turn-2")).toBe(true);
+    } finally {
+      await close();
+    }
+    expect(session.canSteerDeferredTurn!("turn-2")).toBe(false);
+  });
+
+  test("drops deferred prompt readiness when the provider closes the session", async () => {
+    const { harness, session, sessionId, readiness, close } = await openDeferredSession({
+      capabilities: [...DEFERRED_CAPABILITIES],
+    });
+    try {
+      readiness("turn-1", true);
+      harness.emit({ type: "session.closed", sessionId });
+      expect(session.canSteerDeferredTurn!("turn-1")).toBe(false);
+      readiness("turn-1", true);
+      expect(session.canSteerDeferredTurn!("turn-1")).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
+  test("ignores deferred prompt readiness without prompt.steer_if_deferred", async () => {
+    const { session, readiness, close } = await openDeferredSession({
+      capabilities: [...CAPABILITIES, "prompt.steer"],
+    });
+    try {
+      readiness("turn-1", true);
+      expect(session.canSteerDeferredTurn!("turn-1")).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
+  test("keeps a late tool update on the turn that started the call", async () => {
+    const { harness, session, sessionId, close } = await openDeferredSession({
+      capabilities: [...CAPABILITIES],
+    });
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+    const turn = (turnId: string, state: "started" | "completed") =>
+      harness.emit({ type: "session.turn", sessionId, turnId, state });
+    const tool = (callId: string, status: "running" | "completed") =>
+      harness.emit({
+        type: "timeline.item",
+        sessionId,
+        item: {
+          type: "tool_call",
+          id: callId,
+          callId,
+          name: "schedule",
+          detail: { type: "unknown", input: null, output: null },
+          status,
+          error: null,
+        },
+      });
+    try {
+      turn("turn-1", "started");
+      tool("during-turn", "running");
+      tool("while-idle", "running");
+      turn("turn-1", "completed");
+      turn("turn-2", "started");
+      // An intermediate and a terminal update arrive during a later turn.
+      tool("during-turn", "running");
+      tool("during-turn", "completed");
+      turn("turn-2", "completed");
+      tool("while-idle", "completed");
+      // A trailing echo stays with its call; a new run of the same id is a new call.
+      tool("during-turn", "completed");
+      turn("turn-3", "started");
+      tool("while-idle", "running");
+
+      const rows = eventsOfType(events, "timeline").map((event, index) => ({
+        seq: index + 1,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        item: event.item,
+        turnId: event.turnId,
+      }));
+      expect(
+        rows.map((row) => [row.item.type === "tool_call" && row.item.callId, row.turnId]),
+      ).toEqual([
+        ["during-turn", "turn-1"],
+        ["while-idle", "turn-1"],
+        ["during-turn", "turn-1"],
+        ["during-turn", "turn-1"],
+        ["while-idle", "turn-1"],
+        ["during-turn", "turn-1"],
+        ["while-idle", "turn-3"],
+      ]);
+      expect(
+        projectTimelineRows({ rows: rows.slice(0, -1), mode: "projected" }).map((entry) => [
+          entry.turnId,
+          entry.item.type === "tool_call" && entry.item.status,
+        ]),
+      ).toEqual([
+        ["turn-1", "completed"],
+        ["turn-1", "completed"],
+      ]);
+    } finally {
+      await close();
+    }
+  });
+
+  test("sends a deferred-only steer as steer_if_deferred and reports a refusal", async () => {
+    let reply: Extract<ProviderEvent, { type: "session.prompt_result" }>["result"] = {
+      type: "steer",
+      turnId: "turn-1",
+    };
+    const { harness, session, close } = await openDeferredSession({
+      capabilities: [...DEFERRED_CAPABILITIES],
+      handleInput: async (input, emit) => {
+        if (input.type !== "session.prompt") return false;
+        emit({
+          type: "session.prompt_result",
+          sessionId: input.sessionId,
+          clientMessageId: input.prompt.clientMessageId,
+          result: reply,
+        });
+        return true;
+      },
+    });
+    const steer = (clientMessageId: string, deferredOnly: boolean) =>
+      session.steerActiveTurn!("/compact now", {
+        expectedTurnId: "turn-1",
+        clientMessageId,
+        deferredOnly,
+      });
+    try {
+      const open = harness.inputs.find((input) => input.type === "session.open")!;
+      harness.emit({
+        type: "session.commands",
+        sessionId: open.sessionId,
+        commands: [{ name: "compact", description: "Compact" }],
+      });
+
+      await expect(steer("deferred", true)).resolves.toEqual({ status: "accepted" });
+      await expect(steer("plain", false)).resolves.toEqual({ status: "accepted" });
+      reply = { type: "failed", error: { message: "the model resumed" } };
+      await expect(steer("refused", true)).resolves.toEqual({ status: "unavailable" });
+
+      const prompts = harness.inputs.flatMap((input) =>
+        input.type === "session.prompt" ? [input.prompt] : [],
+      );
+      // A guarded steer maps input as a new turn does; a plain steer is always a message.
+      expect(prompts).toMatchObject([
+        {
+          clientMessageId: "deferred",
+          delivery: "steer_if_deferred",
+          input: { type: "command", name: "compact", arguments: "now" },
+        },
+        {
+          clientMessageId: "plain",
+          delivery: "steer",
+          input: { type: "message", content: [{ type: "text", text: "/compact now" }] },
+        },
+        { clientMessageId: "refused", delivery: "steer_if_deferred" },
+      ]);
+    } finally {
+      await close();
     }
   });
 

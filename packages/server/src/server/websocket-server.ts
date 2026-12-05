@@ -846,6 +846,7 @@ export class VoiceAssistantWebSocketServer {
           onAccepted,
         ),
       isRunning: (agentId) => agentManager.hasInFlightRun(agentId),
+      canSteerDeferredTurn: (agentId) => agentManager.canSteerDeferredTurn(agentId),
       canSteer: (agentId) => agentManager.canSteer(agentId),
       hasPendingPermission: (agentId) => agentManager.hasPendingPermissions(agentId),
       subscribe: (notify) =>
@@ -879,6 +880,7 @@ export class VoiceAssistantWebSocketServer {
           : await sendPreparedPromptToAgent({
               ...send,
               replaceRunning: batch.replaceRunning,
+              rejectIfArchived: true,
               sessionMode: batch.sessionMode,
               runOptions: { clientMessageId: batch.messageIds[0] },
             });
@@ -2288,6 +2290,7 @@ export class VoiceAssistantWebSocketServer {
       serverId: this.serverId,
       hostname: getHostName(),
       version: this.daemonVersion,
+      forkBuild: "djbclark fork 10",
       ...(machineKind ? { machineKind } : {}),
       sourceId: session.getHostSourceId(),
       permissions: session.getPermissions(),
@@ -2433,6 +2436,8 @@ export class VoiceAssistantWebSocketServer {
         projectRemove: true,
         // COMPAT(projectAdd): added in v0.1.97, drop the gate when floor >= v0.1.97.
         projectAdd: true,
+        // COMPAT(projectPrune): added in v0.18.3, remove gate after 2027-06-01.
+        projectPrune: true,
         // COMPAT(projectList): added in v0.2.4, drop the gate when floor >= v0.2.4.
         projectList: true,
         // COMPAT(projectSuggestions): added in v0.14.1, remove gate after 2027-05-01.
