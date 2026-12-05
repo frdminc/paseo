@@ -163,6 +163,7 @@ import type { DaemonRuntimeConfig } from "./session/daemon/daemon-session.js";
 import { DirectorySyncService } from "./directory-sync/index.js";
 import { OWNER_PERMISSIONS, type DaemonPermission } from "./authorization/index.js";
 import type { OrderingService } from "./ordering/index.js";
+import { deriveOrderingDeviceKey } from "./ordering/session.js";
 import type { WorkspaceLabelService } from "./workspace-labels/index.js";
 import {
   APPLICATION_SOCKET_LEASE_CHECK_INTERVAL_MS,
@@ -542,6 +543,8 @@ interface SocketSessionOptions {
   principalId: string;
   sourceId?: string;
   clientId: string;
+  /** Durable ordering device identity; see {@link deriveOrderingDeviceKey}. */
+  orderingDeviceKey?: string;
   appVersion: string | null;
   clientCapabilities: Record<string, unknown> | null;
   permissions: readonly DaemonPermission[];
@@ -1729,6 +1732,7 @@ export class VoiceAssistantWebSocketServer {
   private createSessionConnection(params: {
     ws: WebSocketLike;
     clientId: string;
+    orderingDeviceKey?: string;
     clientType: WSHelloMessage["clientType"];
     clientInfo: NonNullable<WSHelloMessage["clientInfo"]> | null;
     servesHostLink: boolean;
@@ -1742,6 +1746,7 @@ export class VoiceAssistantWebSocketServer {
     const {
       ws,
       clientId,
+      orderingDeviceKey,
       clientType,
       clientInfo,
       servesHostLink,
@@ -1757,6 +1762,7 @@ export class VoiceAssistantWebSocketServer {
     const session = this.createSocketSession({
       principalId: admission.principalId,
       clientId,
+      orderingDeviceKey,
       appVersion,
       clientCapabilities,
       permissions: admission.permissions,
@@ -2104,6 +2110,12 @@ export class VoiceAssistantWebSocketServer {
     const connection = this.createSessionConnection({
       ws,
       clientId,
+      orderingDeviceKey: deriveOrderingDeviceKey({
+        principalId: admitted.principalId,
+        clientId,
+        routed: message.routed === true,
+        producer: message.producer,
+      }),
       clientType: message.clientType,
       clientInfo: message.clientInfo ?? null,
       servesHostLink: message.hostLink === true,

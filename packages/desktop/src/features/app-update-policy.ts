@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import path from "node:path";
 
 // Downstream builds (forks) ship this empty-ish file in the signed bundle, so the
@@ -10,11 +10,14 @@ export const APP_UPDATES_DISABLED_ENV = "PASEO_DISABLE_APP_UPDATES";
 export function areAppUpdatesDisabled(input: {
   resourcesPath: string | undefined;
   env: NodeJS.ProcessEnv;
-  fileExists?: (filePath: string) => boolean;
 }): boolean {
   const flag = input.env[APP_UPDATES_DISABLED_ENV];
   if (flag === "1" || flag === "true") return true;
   if (!input.resourcesPath) return false;
-  const fileExists = input.fileExists ?? existsSync;
-  return fileExists(path.join(input.resourcesPath, APP_UPDATES_DISABLED_MARKER));
+  const markerPath = path.join(input.resourcesPath, APP_UPDATES_DISABLED_MARKER);
+  try {
+    return lstatSync(markerPath, { throwIfNoEntry: false })?.isFile() ?? false;
+  } catch {
+    return false;
+  }
 }

@@ -34,6 +34,7 @@ export class ConnectedHostSession {
     private readonly routed: () => boolean,
     private readonly originSessionId: string,
     private readonly bufferedAmount: (source: object) => number | null,
+    private readonly deviceId?: string,
   ) {}
   binary(frame: HostRouteFrame, source: object): void {
     const route = this.routes.get(frame.routeId);
@@ -207,6 +208,7 @@ export class ConnectedHostSession {
         scopeId: message.scopeId,
         sourceId: this.actor.sourceId,
         originSessionId: this.originSessionId,
+        deviceId: this.deviceId,
         permissions: this.permissions(),
         signal: owner.signal,
         frame: async (data) => {

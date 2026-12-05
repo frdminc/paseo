@@ -65,6 +65,10 @@ export const OrderListResponseSchema = z.object({
     subscriptionId: z.string().optional(),
     records: z.array(OrderRecordSchema),
     deviceRevision: z.number().int().nonnegative().optional(),
+    // COMPAT(orderingIdentity): added after v0.19.2, remove optional parsing after 2027-06-01.
+    // Opaque digest of the principal that owns these records. Clients drop pending moves made
+    // under a different or unknown identity when a connection is replaced.
+    identity: z.string().min(1).max(128).optional(),
   }),
 });
 export const OrderSetResponseSchema = z.object({

@@ -556,6 +556,8 @@ export interface SessionOptions {
   routed?: boolean;
   browserToolsBroker?: BrowserToolsBroker | null;
   clientId: string;
+  /** Durable ordering device identity when it differs from the transient `clientId`. */
+  orderingDeviceKey?: string;
   permissions: readonly DaemonPermission[];
   appVersion?: string | null;
   clientCapabilities?: Record<string, unknown> | null;
@@ -1135,7 +1137,7 @@ export class Session {
       ordering: options.ordering,
       delivery: this.delivery,
       emit: (message) => this.emit(message),
-      clientId: options.clientId,
+      clientId: options.orderingDeviceKey ?? options.clientId,
       supportsSidebar: () => this.supports(CLIENT_CAPS.sharedOrderingSidebar),
     });
     this.filesystem = filesystem ?? nodeSessionFileSystem;
@@ -10903,6 +10905,7 @@ function createHostSession(options: SessionOptions, session: Session): Connected
     () => session.isRouted(),
     session.getSessionId(),
     () => options.getConnectedHostBufferedAmount?.() ?? 0,
+    options.clientId,
   );
 }
 

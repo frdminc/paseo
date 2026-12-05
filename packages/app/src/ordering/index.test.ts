@@ -44,6 +44,7 @@ class FakeClient implements Client {
   records: OrderRecord[] | null = null;
   permissions: ServerInfoStatusPayload["permissions"] = ["workspace.read", "workspace.manage"];
   targetCalls = 0;
+  identity: string | undefined = "principal-1";
   allowedPinned: string[] | null = null;
   receive: (message: SessionOutboundMessage) => void = () => {};
   getLastServerInfoMessage(): ServerInfoStatusPayload {
@@ -61,6 +62,7 @@ class FakeClient implements Client {
       Promise.resolve({
         requestId: "r",
         deviceRevision: 0,
+        ...(this.identity === undefined ? {} : { identity: this.identity }),
         records: this.records ?? [
           {
             scope: { kind: "workspaces" as const, projectId: "p" },
@@ -1659,4 +1661,86 @@ test("turning off syncSidebarNavOrder keeps sidebar moves local while workspace 
   await expect
     .poll(async () => (await loadAppSettingsFromStorage()).sidebarNavItems.map((i) => i.key))
     .toEqual(["new-workspace", "schedules", "history", "search"]);
+});
+
+async function movePinnedWhileFirstConnectionIsStuck(
+  first: FakeClient,
+  second: FakeClient,
+): Promise<{ release: () => void }> {
+  let release = () => {};
+  first.orderGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await sharedOrdering.connect({
+    serverId: host,
+    client: first,
+    supported: true,
+    directoryReady: true,
+  });
+  useSidebarOrderStore.getState().setPinnedWorkspaceOrder({
+    keys: [`${host}:b`, `${host}:a`],
+    gesture: { userInitiated: true, movedKey: `${host}:b` },
+  });
+  await expect.poll(() => first.calls.length).toBe(1);
+  await sharedOrdering.connect({
+    serverId: host,
+    client: second,
+    supported: true,
+    directoryReady: true,
+  });
+  return { release };
+}
+
+test("a replacement connection under another identity cancels pending moves and ignores the old reply", async () => {
+  const first = new FakeClient();
+  const second = new FakeClient();
+  second.identity = "principal-2";
+  useSessionStore.getState().initializeSession(host, null);
+  populate();
+  useSessionStore.getState().setHasHydratedWorkspaces(host, true);
+  const errors: OrderError[] = [];
+  const releaseErrors = observeOrderErrors((error) => errors.push(error));
+  try {
+    const { release } = await movePinnedWhileFirstConnectionIsStuck(first, second);
+    expect(errors).toEqual([{ kind: "failed" }]);
+    release();
+    await first.orderGate;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(second.calls).toEqual([]);
+    expect(useSidebarOrderStore.getState().pinnedWorkspaceOrder).toEqual([
+      `${host}:a`,
+      `${host}:b`,
+    ]);
+  } finally {
+    releaseErrors();
+  }
+});
+
+test("a replacement connection under an unknown identity cannot replay pending moves", async () => {
+  const first = new FakeClient();
+  const second = new FakeClient();
+  second.identity = undefined;
+  useSessionStore.getState().initializeSession(host, null);
+  populate();
+  useSessionStore.getState().setHasHydratedWorkspaces(host, true);
+  try {
+    const { release } = await movePinnedWhileFirstConnectionIsStuck(first, second);
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(second.calls).toEqual([]);
+  } finally {
+    first.orderGate = Promise.resolve();
+  }
+});
+
+test("a replacement connection under the same identity replays the pending move", async () => {
+  const first = new FakeClient();
+  const second = new FakeClient();
+  useSessionStore.getState().initializeSession(host, null);
+  populate();
+  useSessionStore.getState().setHasHydratedWorkspaces(host, true);
+  const { release } = await movePinnedWhileFirstConnectionIsStuck(first, second);
+  release();
+  await expect.poll(() => second.calls.length).toBe(1);
+  expect(second.calls[0]).toMatchObject({ scope: { kind: "pinned" }, order: ["b", "a"] });
 });

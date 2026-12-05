@@ -1,6 +1,36 @@
+import { createHash } from "node:crypto";
 import type { SessionInboundMessage, SessionOutboundMessage } from "../messages.js";
 import type { SessionDelivery } from "../session/owned-subscriptions/index.js";
 import type { OrderingService } from "./index.js";
+
+/**
+ * The key ordering uses to lease durable device state. A direct client is its own `clientId`. A
+ * routed hello carries a transient clientId (it names one route of one origin session), so a
+ * restarting origin would otherwise mint a new durable device each time. When the origin supplies
+ * the stable device id of the app behind the route, key by that, partitioned by the authenticated
+ * principal and the origin's server and source, so one origin cannot name another's devices.
+ */
+export function deriveOrderingDeviceKey(input: {
+  principalId: string;
+  clientId: string;
+  routed: boolean;
+  producer?: { serverId: string; sourceId: string; deviceId?: string };
+}): string {
+  const producer = input.producer;
+  if (!input.routed || !producer?.deviceId) return input.clientId;
+  return `route-device-${createHash("sha256")
+    .update(
+      JSON.stringify([input.principalId, producer.serverId, producer.sourceId, producer.deviceId]),
+    )
+    .digest("hex")}`;
+}
+
+/** Opaque, stable name for the principal behind a connection; never the principal id itself. */
+export function deriveOrderingIdentity(principalId: string): string {
+  return createHash("sha256")
+    .update(JSON.stringify(["ordering-identity", principalId]))
+    .digest("hex");
+}
 
 export interface OrderingSessionInput {
   service: OrderingService;
@@ -26,7 +56,10 @@ export function createOrderingSession(input: CreateOrderingSessionInput): Orderi
 }
 export class OrderingSession {
   private readonly leases = new WeakMap<object, ReturnType<OrderingService["lease"]>>();
-  constructor(private readonly input: OrderingSessionInput) {}
+  private readonly identity: string;
+  constructor(private readonly input: OrderingSessionInput) {
+    this.identity = deriveOrderingIdentity(input.principalId);
+  }
   attach(source: object): void {
     if (this.leases.has(source)) return;
     this.leases.set(
@@ -117,6 +150,7 @@ export class OrderingSession {
         payload: {
           requestId: request.requestId,
           records: filterRecords(this.input.service.list(this.input.principalId)),
+          identity: this.identity,
           deviceRevision: this.input.service.deviceRevision(this.lease()),
         },
       });
@@ -140,6 +174,7 @@ export class OrderingSession {
         requestId: request.requestId,
         subscriptionId: owner.responseId,
         records: filterRecords(subscription.records),
+        identity: this.identity,
         deviceRevision: this.input.service.deviceRevision(this.lease()),
       },
     });

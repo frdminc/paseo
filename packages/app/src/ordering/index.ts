@@ -47,6 +47,8 @@ interface HostOrdering {
   deviceRevision: number | null;
   inventory: string | null;
   syncing: Promise<void> | null;
+  /** Set when this connection replaced one whose replica may hold pending moves. */
+  verifyIdentity: boolean;
 }
 
 export interface ConnectOrderingInput {
@@ -97,6 +99,8 @@ function completeSidebarBefore(
 
 class SharedOrderingController {
   private readonly replicas = new Map<string, OrderReplica>();
+  /** Identity each replica last synced under; `undefined` for a daemon that names none. */
+  private readonly replicaIdentities = new Map<string, string | undefined>();
   private readonly beforeTabsByIntent = new WeakMap<
     Extract<OrderIntent, { kind: "tabs" }>,
     string[]
@@ -230,6 +234,7 @@ class SharedOrderingController {
       deviceRevision: null,
       inventory: null,
       syncing: null,
+      verifyIdentity: this.replicaIdentities.has(input.serverId),
     };
     const hydration = orderingSettingsReady()
       ? Promise.resolve()
@@ -256,6 +261,7 @@ class SharedOrderingController {
         if (snapshot.deviceRevision === undefined)
           throw new Error("Ordering target revision is missing");
         host.deviceRevision = snapshot.deviceRevision;
+        this.fenceIdentity(input.serverId, host, snapshot.identity);
         this.recordSidebarSnapshot(input.serverId, snapshot.records);
         replica.snapshot(snapshot.records);
         this.syncInventories();
@@ -275,6 +281,25 @@ class SharedOrderingController {
       },
     });
     await host.ready;
+  }
+
+  /**
+   * Pending moves belong to the identity that made them. A replacement connection (a transport
+   * failover, for one) may authenticate as another principal, and an older daemon names none, so
+   * the moves survive only when both sides name the same identity.
+   */
+  private fenceIdentity(serverId: string, host: HostOrdering, identity: string | undefined): void {
+    if (host.verifyIdentity) {
+      host.verifyIdentity = false;
+      const previous = this.replicaIdentities.get(serverId);
+      if (
+        (previous === undefined || previous !== identity || identity === undefined) &&
+        host.replica.cancelPending()
+      ) {
+        reportOrderError({ kind: "failed" });
+      }
+    }
+    this.replicaIdentities.set(serverId, identity);
   }
 
   private updatePermissions(serverId: string, host: HostOrdering): void {
@@ -497,6 +522,8 @@ class SharedOrderingController {
           if (!host.canWrite || permissionGeneration !== host.permissionGeneration)
             throw new Error("Ordering permissions changed");
           const result = await host.client.setOrder(input);
+          // A reply from a replaced connection speaks for another identity; never apply it.
+          if (this.hosts.get(serverId) !== host) throw new Error("Ordering connection changed");
           if (result.accepted && result.record.scope.kind === "sidebar") {
             this.recordSidebarUpdate(serverId, input.scope, result.record);
           }

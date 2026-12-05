@@ -6281,7 +6281,12 @@ test("ordering preferences isolate real sessions by admission principal and deny
     await other.handleMessage({ type: "ui.order.list.request", requestId: "other-list" });
     expect(otherMessages).toContainEqual({
       type: "ui.order.list.response",
-      payload: { requestId: "other-list", records: [], deviceRevision: 0 },
+      payload: {
+        requestId: "other-list",
+        records: [],
+        deviceRevision: 0,
+        identity: expect.any(String),
+      },
     });
     await other.handleMessage({
       type: "ui.order.devices.forget.request",

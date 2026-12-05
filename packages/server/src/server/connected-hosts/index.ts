@@ -412,6 +412,8 @@ export class ConnectedHosts {
     scopeId: string;
     sourceId: string;
     originSessionId: string;
+    /** Stable id of the app behind this route; absent for non-app callers. */
+    deviceId?: string;
     permissions: readonly DaemonPermission[];
     signal: AbortSignal;
     frame(data: string | Uint8Array): void | Promise<void>;
@@ -568,7 +570,11 @@ export class ConnectedHosts {
               ...hello,
               clientId,
               routed: true,
-              producer: { serverId: this.self.serverId, sourceId: input.sourceId },
+              producer: {
+                serverId: this.self.serverId,
+                sourceId: input.sourceId,
+                ...(input.deviceId ? { deviceId: input.deviceId } : {}),
+              },
               sessionPermissions: input.permissions,
               auth: undefined,
             }),

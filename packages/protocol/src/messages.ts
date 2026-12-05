@@ -9072,7 +9072,14 @@ export const WSHelloMessageSchema = z.object({
   routed: z.boolean().optional(),
   hostLink: z.boolean().optional(),
   producer: z
-    .object({ serverId: z.string().min(1).max(256), sourceId: z.string().min(1).max(1024) })
+    .object({
+      serverId: z.string().min(1).max(256),
+      sourceId: z.string().min(1).max(1024),
+      // COMPAT(routedOrderingDevice): added after v0.19.2, remove optional parsing after 2027-06-01.
+      // The origin's stable device id for the app behind a routed link. Older origins omit it and
+      // older destinations ignore it; a destination then keys ordering devices by the transient clientId.
+      deviceId: z.string().min(1).max(1024).optional(),
+    })
     .optional(),
   clientId: z.string().min(1),
   clientType: WSClientTypeSchema,

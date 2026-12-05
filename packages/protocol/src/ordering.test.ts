@@ -1,4 +1,5 @@
 import { expect, test } from "vitest";
+import { WSHelloMessageSchema } from "./messages.js";
 import {
   applySharedOrder,
   orderScopeKey,
@@ -81,4 +82,34 @@ test("sidebar scopes validate header/footer sections and produce distinct scope 
   expect(orderScopeKey({ kind: "sidebar", section: "header" })).not.toBe(
     orderScopeKey({ kind: "sidebar", section: "footer" }),
   );
+});
+
+test("list responses and routed hellos stay compatible without the isolation fields", () => {
+  const base = { requestId: "r", records: [] };
+  expect(
+    OrderListResponseSchema.parse({ type: "ui.order.list.response", payload: base }).payload,
+  ).not.toHaveProperty("identity");
+  expect(
+    OrderListResponseSchema.parse({
+      type: "ui.order.list.response",
+      payload: { ...base, identity: "abc" },
+    }).payload.identity,
+  ).toBe("abc");
+  const hello = {
+    type: "hello",
+    clientId: "c",
+    clientType: "cli",
+    protocolVersion: 1,
+    routed: true,
+  };
+  expect(
+    WSHelloMessageSchema.parse({ ...hello, producer: { serverId: "a", sourceId: "owner" } })
+      .producer,
+  ).toEqual({ serverId: "a", sourceId: "owner" });
+  expect(
+    WSHelloMessageSchema.parse({
+      ...hello,
+      producer: { serverId: "a", sourceId: "owner", deviceId: "d" },
+    }).producer?.deviceId,
+  ).toBe("d");
 });

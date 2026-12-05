@@ -5,6 +5,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { z } from "zod";
 import { InactiveOrderScopeError, OrderingService } from "./index.js";
 import { createOrderingRuntime } from "./runtime.js";
+import { deriveOrderingDeviceKey, deriveOrderingIdentity } from "./session.js";
 
 const homes: string[] = [];
 afterEach(async () => {
@@ -1428,5 +1429,91 @@ test("runtime validates sidebar bounds, duplicate rejection, control characters,
     ).rejects.toThrow("exceeds maximum of 256 items");
   } finally {
     await runtime.dispose();
+  }
+});
+
+const routedDevice = (clientId: string, overrides: { deviceId?: string; serverId?: string } = {}) =>
+  deriveOrderingDeviceKey({
+    principalId: "owner",
+    clientId,
+    routed: true,
+    producer: {
+      serverId: overrides.serverId ?? "origin-a",
+      sourceId: "owner",
+      deviceId: "deviceId" in overrides ? overrides.deviceId : "app-1",
+    },
+  });
+
+test("ordering device keys are stable across origin restarts and isolated by principal, origin and device", () => {
+  expect(routedDevice("route-1")).toBe(routedDevice("route-2"));
+  expect(routedDevice("route-1")).not.toBe(routedDevice("route-1", { deviceId: "app-2" }));
+  expect(routedDevice("route-1")).not.toBe(routedDevice("route-1", { serverId: "origin-b" }));
+  expect(
+    deriveOrderingDeviceKey({
+      principalId: "other",
+      clientId: "route-1",
+      routed: true,
+      producer: { serverId: "origin-a", sourceId: "owner", deviceId: "app-1" },
+    }),
+  ).not.toBe(routedDevice("route-1"));
+  // Without a stable device id, or when not routed, the transient clientId is the key.
+  expect(routedDevice("route-1", { deviceId: undefined })).toBe("route-1");
+  expect(
+    deriveOrderingDeviceKey({
+      principalId: "owner",
+      clientId: "direct-1",
+      routed: false,
+      producer: { serverId: "origin-a", sourceId: "owner", deviceId: "app-1" },
+    }),
+  ).toBe("direct-1");
+});
+
+test("ordering identity is stable per principal and does not expose the principal id", () => {
+  expect(deriveOrderingIdentity("owner")).toBe(deriveOrderingIdentity("owner"));
+  expect(deriveOrderingIdentity("owner")).not.toBe(deriveOrderingIdentity("other"));
+  expect(deriveOrderingIdentity("owner")).not.toContain("owner");
+});
+
+test("a routed device that reconnects after an origin restart reuses its inventory so the last target can be released", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const scope = { kind: "tabs", workspaceId: "w" } as const;
+    const run = async (keyFor: (clientId: string) => string) => {
+      const { ordering } = await service();
+      const lease = (clientId: string) =>
+        ordering.lease({ principalId: "owner", clientId: keyFor(clientId) });
+      const first = lease("route-before-restart");
+      await ordering.setTargets({
+        device: first,
+        expectedRevision: 0,
+        workspaces: [{ workspaceId: "w", targets: ["tab_1", "tab_2"] }],
+      });
+      await ordering.set({
+        principalId: "owner",
+        device: first,
+        scope,
+        expectedRevision: 0,
+        order: ["tab_1", "tab_2"],
+      });
+      // The origin restarts while this host stays up: the route closes, then reopens under a new id.
+      ordering.releaseSource(first);
+      const second = lease("route-after-restart");
+      await ordering.setTargets({
+        device: second,
+        expectedRevision: ordering.deviceRevision(second),
+        workspaces: [{ workspaceId: "w", targets: ["tab_2"] }],
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      await ordering.flush();
+      return { first, second, list: ordering.list("owner") };
+    };
+    const stable = await run(routedDevice);
+    expect(stable.second.clientId).toBe(stable.first.clientId);
+    expect(stable.list).toEqual([{ scope, revision: 2, order: ["tab_2"] }]);
+    // The transient route id alone strands the old device's claim on tab_1.
+    const transient = await run((clientId) => clientId);
+    expect(transient.list[0]?.order).toEqual(["tab_1", "tab_2"]);
+  } finally {
+    vi.useRealTimers();
   }
 });

@@ -1,26 +1,44 @@
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
-import { areAppUpdatesDisabled } from "./app-update-policy.js";
-
-const resourcesPath = path.join("/Applications", "Paseo.app", "Contents", "Resources");
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { APP_UPDATES_DISABLED_MARKER, areAppUpdatesDisabled } from "./app-update-policy.js";
 
 describe("areAppUpdatesDisabled", () => {
-  it("stays enabled with no marker and no env flag", () => {
-    expect(areAppUpdatesDisabled({ resourcesPath, env: {}, fileExists: () => false })).toBe(false);
+  let resourcesPath: string;
+  let markerPath: string;
+
+  beforeEach(() => {
+    resourcesPath = mkdtempSync(path.join(os.tmpdir(), "paseo-update-policy-"));
+    markerPath = path.join(resourcesPath, APP_UPDATES_DISABLED_MARKER);
   });
 
-  it("disables updates when the marker ships in the bundle", () => {
-    const seen: string[] = [];
-    const disabled = areAppUpdatesDisabled({
-      resourcesPath,
-      env: {},
-      fileExists: (filePath) => {
-        seen.push(filePath);
-        return true;
-      },
-    });
-    expect(disabled).toBe(true);
-    expect(seen).toEqual([path.join(resourcesPath, "disable-app-updates")]);
+  afterEach(() => {
+    rmSync(resourcesPath, { recursive: true, force: true });
+  });
+
+  it("stays enabled with no marker and no env flag", () => {
+    expect(areAppUpdatesDisabled({ resourcesPath, env: {} })).toBe(false);
+  });
+
+  it("disables updates when a regular marker file ships in the bundle", () => {
+    writeFileSync(markerPath, "");
+    expect(areAppUpdatesDisabled({ resourcesPath, env: {} })).toBe(true);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "keeps updates enabled when the marker is a symlink to a file",
+    () => {
+      const target = path.join(resourcesPath, "marker-target");
+      writeFileSync(target, "");
+      symlinkSync(target, markerPath, "file");
+      expect(areAppUpdatesDisabled({ resourcesPath, env: {} })).toBe(false);
+    },
+  );
+
+  it("keeps updates enabled when the marker is a directory", () => {
+    mkdirSync(markerPath);
+    expect(areAppUpdatesDisabled({ resourcesPath, env: {} })).toBe(false);
   });
 
   it("stays enabled when there is no resources path (unpackaged)", () => {
@@ -28,22 +46,14 @@ describe("areAppUpdatesDisabled", () => {
   });
 
   it("disables updates from the env flag", () => {
-    expect(
-      areAppUpdatesDisabled({
-        resourcesPath,
-        env: { PASEO_DISABLE_APP_UPDATES: "1" },
-        fileExists: () => false,
-      }),
-    ).toBe(true);
+    expect(areAppUpdatesDisabled({ resourcesPath, env: { PASEO_DISABLE_APP_UPDATES: "1" } })).toBe(
+      true,
+    );
   });
 
   it("ignores other env values", () => {
-    expect(
-      areAppUpdatesDisabled({
-        resourcesPath,
-        env: { PASEO_DISABLE_APP_UPDATES: "0" },
-        fileExists: () => false,
-      }),
-    ).toBe(false);
+    expect(areAppUpdatesDisabled({ resourcesPath, env: { PASEO_DISABLE_APP_UPDATES: "0" } })).toBe(
+      false,
+    );
   });
 });

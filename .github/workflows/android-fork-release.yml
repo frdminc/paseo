@@ -1,16 +1,15 @@
-name: Android Fork Release
+name: Paseo Fork Release
 
-# Sideload build of the `fork` app variant (package sh.paseo.fork) for Obtainium.
-# See docs/android.md "Fork builds (sideload)". Never edit android-apk-release.yml
-# for this: that workflow is upstream's EAS release and is left untouched.
+# Publish the fork APK (Obtainium) and notarized Apple Silicon Mac ZIP together.
+# The historical tag pattern keeps existing Obtainium subscriptions working.
+# Upstream's Android and desktop workflows are intentionally left untouched.
 #
 # Two entry points:
 #   * workflow_dispatch: a PROOF build re-signed with a throwaway key generated in
 #     the job; short-lived artifact only, never installed, no tag, no release.
 #   * tag `fork-android-vVERSION-rBUILD` (e.g. fork-android-v0.17.0-beta.1-r1): the
-#     RELEASE. It builds once without secrets, then the `release` job (environment
-#     `android-release`, required reviewer, tag-only deployment policy) signs with
-#     the escrowed release key, checks the signer digest, and publishes one APK.
+#     RELEASE. Protected signing jobs verify both installers; the finalizer will
+#     not publish either one without the complete same-source release.
 #
 # The tag pattern matches none of upstream's workflows (`v*`, `desktop-v*`,
 # `android-v*`). A plain `v*` tag on the fork would fire upstream's desktop,
@@ -63,6 +62,10 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # Only protected tags in the canonical fork are eligible for signing.
+          test "$GITHUB_REPOSITORY" = frdminc/paseo
+          [[ "$GITHUB_REF_PROTECTED" = true ]] \
+            || { echo '::error::Protect fork-android-v* release tags before cutting a release'; exit 1; }
           # The tag must sit on a commit that is already on main.
           git fetch --no-tags origin main
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
@@ -136,7 +139,7 @@ jobs:
         if: github.ref_type == 'tag' && github.event_name == 'push'
         uses: actions/upload-artifact@v4
         with:
-          name: android-fork-debugsigned-DO-NOT-INSTALL
+          name: android-fork-debugsigned-DO-NOT-INSTALL-${{ github.run_attempt }}
           path: packages/app/android/app/build/outputs/apk/release/app-release.apk
           retention-days: 1
           if-no-files-found: error
@@ -236,28 +239,29 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
-  release:
-    name: Sign with the release key and publish
+  sign-android:
+    name: Sign and verify Android
     needs: build
-    if: github.ref_type == 'tag' && github.event_name == 'push'
+    if: github.ref_type == 'tag' && github.event_name == 'push' && github.ref_protected && github.repository == 'frdminc/paseo'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: android-release
     permissions:
-      contents: write
+      contents: read
     env:
       ASSET: ${{ needs.build.outputs.asset }}
       EXPECTED_CODE: ${{ needs.build.outputs.expected_version_code }}
       EXPECTED_NAME: ${{ needs.build.outputs.version_name }}
-      PACKAGE_VERSION: ${{ needs.build.outputs.package_version }}
-      TAG: ${{ github.ref_name }}
-      GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
       # No setup-java here: this job holds the release key, and the runner image already
       # ships a JDK for apksigner. Actions in this job are pinned to a commit.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: android-fork-debugsigned-DO-NOT-INSTALL
+          name: android-fork-debugsigned-DO-NOT-INSTALL-${{ github.run_attempt }}
           path: unsigned
 
       - name: Sign with the release key and check the signer
@@ -288,7 +292,6 @@ jobs:
           [ "$actual" = "$(printf '%s' "$EXPECTED_SHA256" | tr 'A-F' 'a-f')" ] \
             || { echo "::error::signer digest differs from the expected release key"; exit 1; }
           echo "signer sha256: $actual"
-          echo "SIGNER_SHA256=$actual" >> "$GITHUB_ENV"
 
       - name: Verify package, label and version of the signed APK
         run: |
@@ -299,26 +302,206 @@ jobs:
           grep -q "application-label:'Paseo Fork'" <<<"$badging" || { echo "::error::label is not Paseo Fork"; exit 1; }
           grep -q "versionCode='$EXPECTED_CODE' versionName='$EXPECTED_NAME'" <<<"$badging" \
             || { echo "::error::versionCode/versionName differ from $EXPECTED_CODE / $EXPECTED_NAME"; exit 1; }
-          sha256sum "$APK" > out/SHA256SUMS
+          node scripts/fork-release-assets.mjs record android "$APK"
 
-      - name: Publish the GitHub release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fork-android-signed-${{ github.run_attempt }}
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
+
+  build-macos:
+    name: Build, sign and verify macOS (arm64)
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && github.repository == 'frdminc/paseo'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    environment: macos-fork-release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the release source before signing
+        shell: bash
         run: |
           set -euo pipefail
-          colon="$(printf '%s' "$SIGNER_SHA256" | tr 'a-f' 'A-F' | fold -w2 | paste -sd: -)"
-          {
-            echo "Paseo Fork (Android sideload build), upstream version $PACKAGE_VERSION."
-            echo
-            echo "Package: sh.paseo.fork"
-            echo "Signing certificate SHA-256: $colon"
-            echo "Lowercase: $SIGNER_SHA256"
-            echo
-            echo "Verify before the first install: apksigner verify --print-certs $ASSET"
-            echo "Obtainium: add https://github.com/${GITHUB_REPOSITORY} and set the APK filter to arm64-v8a\.apk\$"
-          } > notes.md
-          # A prerelease version (x.y.z-beta.N) must be a GitHub prerelease, or Obtainium's
-          # beta and stable channels collapse into one (ShizukuTendCF #407).
-          PRE=()
-          case "$PACKAGE_VERSION" in *-*) PRE=(--prerelease) ;; esac
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Paseo Fork $PACKAGE_VERSION (build ${TAG##*-r})" \
-            --notes-file notes.md "${PRE[@]}" "out/$ASSET" out/SHA256SUMS
+          git fetch --no-tags origin main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          test "$(uname -m)" = arm64
+          version="$(node -p 'require("./packages/desktop/package.json").version')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]
+          [[ "$GITHUB_REF_NAME" =~ ^fork-android-v(.+)-r([1-9][0-9]?)$ ]]
+          test "$version" = "${BASH_REMATCH[1]}"
+          echo "MAC_ASSET=paseo-fork-v$version-r${BASH_REMATCH[2]}-macos-arm64.zip" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Prepare packaged sources without signing credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/npm-retry.mjs ci
+          npm run build:app-deps:clean
+          (cd packages/app && PASEO_WEB_PLATFORM=electron npm exec --offline -- expo export --platform web)
+          node scripts/precompress-assets.mjs packages/app/dist
+          npm run build:server:clean
+          npm run build:main --workspace=@getpaseo/desktop
+
+      - name: Sign and notarize with the protected fork environment
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.MACOS_FORK_CERTIFICATE }}
+          CSC_KEY_PASSWORD: ${{ secrets.MACOS_FORK_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.MACOS_FORK_APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.MACOS_FORK_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.MACOS_FORK_TEAM_ID }}
+          EP_GH_IGNORE_TIME: "true"
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          set -euo pipefail
+          for variable in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+            if [[ -z "${!variable}" ]]; then
+              echo "::error::Missing $variable in the protected macos-fork-release environment"
+              exit 1
+            fi
+          done
+          export PASEO_REAL_XCRUN="$(command -v xcrun)"
+          xcrun_bin="$(mktemp -d)"
+          trap 'rm -rf "$xcrun_bin"' EXIT
+          cp scripts/macos-xcrun-retry.sh "$xcrun_bin/xcrun"
+          chmod +x "$xcrun_bin/xcrun"
+          export PATH="$xcrun_bin:$PATH"
+          (cd packages/desktop && npm exec --offline -- electron-builder --config electron-builder.yml --publish never --mac --arm64 --dir)
+
+      - name: Package, then validate the exact ZIP to be released
+        shell: bash
+        env:
+          EXPECTED_TEAM: ${{ vars.MACOS_FORK_TEAM_ID }}
+          PASEO_DESKTOP_SMOKE_ARTIFACT_DIR: ${{ runner.temp }}/fork-macos-smoke
+        run: |
+          set -euo pipefail
+          app=packages/desktop/release/mac-arm64/Paseo.app
+          mkdir -p out
+          ditto -c -k --sequesterRsrc --keepParent "$app" "out/$MAC_ASSET"
+          extracted="$(mktemp -d)"
+          trap 'rm -rf "$extracted"' EXIT
+          ditto -x -k "out/$MAC_ASSET" "$extracted"
+          app="$extracted/Paseo.app"
+          test "$(lipo -archs "$app/Contents/MacOS/Paseo")" = arm64
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" = sh.paseo.desktop
+          expected_version="$(node -p 'require("./packages/desktop/package.json").version')"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$expected_version"
+          codesign --verify --deep --strict "$app"
+          codesign -dv --verbose=4 "$app" 2>&1 | grep -Fx "TeamIdentifier=$EXPECTED_TEAM"
+          xcrun stapler validate "$app"
+          spctl --assess --type execute --verbose=2 "$app"
+          node packages/desktop/e2e/packaged-app-smoke.js --app "$app"
+          node scripts/fork-release-assets.mjs record macos "out/$MAC_ASSET"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fork-macos-signed-${{ github.run_attempt }}
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Publish the complete fork release
+    needs: [build, sign-android, build-macos]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && github.repository == 'frdminc/paseo'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      ASSET: ${{ needs.build.outputs.asset }}
+      PACKAGE_VERSION: ${{ needs.build.outputs.package_version }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fork-android-signed-${{ github.run_attempt }}
+          path: android
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fork-macos-signed-${{ github.run_attempt }}
+          path: macos
+
+      - name: Verify same-source assets, upload to a draft, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mac_asset="paseo-fork-v$PACKAGE_VERSION-r${TAG##*-r}-macos-arm64.zip"
+          mkdir out
+          node scripts/fork-release-assets.mjs assemble "android/$ASSET" "macos/$mac_asset" out
+          verify_tag() {
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          }
+          verify_tag
+          # GitHub can have multiple drafts for the same tag. Keep the exact ID and
+          # private lookup token returned by this create; never promote by tag/name.
+          find_matching_releases() {
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq ".[] | select(.tag_name == \"$TAG\") | .id"
+          }
+          existing="$(find_matching_releases)"
+          test -z "$existing" \
+            || { echo "::error::Release $TAG already exists. Inspect it before retrying."; exit 1; }
+          prerelease=false
+          case "$PACKAGE_VERSION" in *-*) prerelease=true ;; esac
+          cat > notes.md <<EOF
+          Paseo Fork $PACKAGE_VERSION (build ${TAG##*-r}).
+
+          Android sideload (sh.paseo.fork): $ASSET. Verify the signer with apksigner verify --print-certs; see docs/android.md for the pinned certificate. Obtainium APK filter: arm64-v8a\\.apk\\$
+          macOS (Apple Silicon, 13+): $mac_asset. Verify SHA256SUMS before extracting it. This manual installer does not configure a fork updater feed.
+          Source: $GITHUB_SHA. Integrity and build provenance: fork-release-manifest.json.
+          EOF
+          draft="$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
+            --raw-field "tag_name=$TAG" --raw-field "target_commitish=$GITHUB_SHA" \
+            --raw-field "name=Paseo Fork $PACKAGE_VERSION (build ${TAG##*-r})" \
+            --raw-field "body=$(cat notes.md)" --field draft=true --field "prerelease=$prerelease")"
+          draft_id="$(jq -er --arg tag "$TAG" 'select(.draft == true and .tag_name == $tag) | .id | numbers' <<< "$draft")"
+          draft_url="$(jq -er '.html_url | strings' <<< "$draft")"
+          [[ "$draft_url" =~ ^https://github.com/$GITHUB_REPOSITORY/releases/tag/(untagged-[0-9a-f]+)$ ]] \
+            || { echo "::error::GitHub did not return an unambiguous draft locator"; exit 1; }
+          draft_lookup="${BASH_REMATCH[1]}"
+          draft_path="repos/$GITHUB_REPOSITORY/releases/$draft_id"
+          assets=("$ASSET" "$mac_asset" SHA256SUMS fork-release-manifest.json)
+          mkdir staged
+          for asset in "${assets[@]}"; do
+            for attempt in 1 2 3; do
+              # A failed upload can still have reached GitHub. Never clobber an
+              # asset. Reconcile an ambiguous upload from this exact draft.
+              gh release upload "$draft_lookup" "out/$asset" --repo "$GITHUB_REPOSITORY" || true
+              if gh release download "$draft_lookup" --repo "$GITHUB_REPOSITORY" \
+                --pattern "$asset" --dir staged; then
+                cmp "out/$asset" "staged/$asset"
+                break
+              fi
+              test "$attempt" -lt 3
+              sleep "$((attempt * 5))"
+            done
+          done
+          expected="$(printf '%s\n' "${assets[@]}" | LC_ALL=C sort)"
+          actual="$(gh api --paginate "$draft_path/assets?per_page=100" --jq '.[] | select(.state == "uploaded") | .name' | LC_ALL=C sort)"
+          test "$actual" = "$expected"
+          test "$(gh api --paginate "$draft_path/assets?per_page=100" --jq '.[] | .id' | wc -l | tr -d ' ')" -eq "${#assets[@]}"
+          test "$(gh api "$draft_path" --jq '.draft')" = true
+          test "$(find_matching_releases)" = "$draft_id"
+          verify_tag
+          gh api --method PATCH "$draft_path" --field draft=false --field "prerelease=$prerelease" \
+            --jq 'select(.draft == false) | .id' | grep -Fx "$draft_id"
