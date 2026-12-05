@@ -4336,7 +4336,7 @@ describe("send_agent_prompt MCP tool", () => {
         for (const prompt of ["First queued prompt", "Second queued prompt"]) {
           const response = await invokeToolWithParsedInput(
             tool,
-            { agentId: recipient.id, prompt },
+            { agentId: recipient.id, prompt, activeTurnBehavior: "queue" },
             false,
           );
           expect(response.structuredContent).toMatchObject({ deliveryStatus: "queued" });
@@ -4347,6 +4347,7 @@ describe("send_agent_prompt MCP tool", () => {
         }
         expect(records.size).toBe(3);
 
+        expect(client.sessions.flatMap((session) => session.prompts)).toEqual([]);
         expect(delivery.hasPending(recipient.id)).toBe(true);
         const { archivedAt } = await manager.archiveAgent(recipient.id);
         const drained = delivery.waitForDispatch(recipient.id, AbortSignal.timeout(5_000));

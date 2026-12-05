@@ -2686,12 +2686,13 @@ test("a pre-write host budget rejection leaves sibling routes connected", async 
 }, 30000);
 
 test.each([false, true])(
-  "remote prompt to a closed agent (archived=%s) reports its new turn instead of stale closure",
+  "remote prompt to a closed agent (archived=%s) respects its archive state",
   { timeout: 30000 },
   async (archived) => {
     const parentPrompts: string[] = [];
     const started = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
+    let targetRuns = 0;
     const a = await daemon({
       agentClients: createTestAgentClients({
         onStartTurn: (prompt) => parentPrompts.push(String(prompt)),
@@ -2699,7 +2700,10 @@ test.each([false, true])(
     });
     const b = await daemon({
       agentClients: createTestAgentClients({
-        onStartTurn: () => started.resolve(),
+        onStartTurn: () => {
+          targetRuns++;
+          started.resolve();
+        },
         beforeTurnComplete: () => finish.promise,
       }),
     });
@@ -2724,7 +2728,8 @@ test.each([false, true])(
     });
     if (archived) await child.archive();
     else await b.daemon.agentManager.closeAgent(child.id);
-    expect((await destination.client.fetchAgent(child.id))?.agent.status).toBe("closed");
+    const closed = (await destination.client.fetchAgent(child.id))?.agent;
+    expect(closed?.status).toBe("closed");
     const mcp = new Client({ name: "closed-target-caller", version: "1" });
     await mcp.connect(
       new StreamableHTTPClientTransport(
@@ -2736,6 +2741,20 @@ test.each([false, true])(
       name: "send_agent_prompt",
       arguments: { serverId: remoteId, agentId: child.id, prompt: "Finish the new task" },
     });
+    if (archived) {
+      expect(closed?.archivedAt).toEqual(expect.any(String));
+      expect(result).toMatchObject({
+        isError: true,
+        content: [{ type: "text", text: expect.stringContaining(`Agent ${child.id} is archived`) }],
+      });
+      expect((await destination.client.fetchAgent(child.id))?.agent).toMatchObject({
+        status: "closed",
+        archivedAt: closed?.archivedAt,
+      });
+      expect(targetRuns).toBe(0);
+      expect(parentPrompts).toEqual([]);
+      return;
+    }
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({ deliveryStatus: "queued", status: "closed" });
     await started.promise;
