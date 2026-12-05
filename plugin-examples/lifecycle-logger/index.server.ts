@@ -11,10 +11,6 @@ export default function contribute(server: PluginServerContext) {
     logHook("workspace.create.after", event);
   });
 
-  server.addHook("workspace.update.after", async (event) => {
-    logHook("workspace.update.after", event);
-  });
-
   server.addHook("workspace.archive.after", async (event) => {
     logHook("workspace.archive.after", event);
   });
@@ -35,10 +31,6 @@ export default function contribute(server: PluginServerContext) {
 
   server.addHook("agent.create.after", async (event) => {
     logHook("agent.create.after", event);
-  });
-
-  server.addHook("agent.update.after", async (event) => {
-    logHook("agent.update.after", event);
   });
 
   server.addHook("agent.close.after", async (event) => {

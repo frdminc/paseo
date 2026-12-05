@@ -16,9 +16,8 @@ import path from "node:path";
 import pino from "pino";
 import { setImmediate as waitForImmediate } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { describe, expect, onTestFinished, test, vi } from "vitest";
+import { describe, expect, onTestFinished, test } from "vitest";
 
-import { parseAgentMessage } from "../../agent-messages/envelope.js";
 import type { AgentSession, AgentSessionConfig, AgentStreamEvent } from "../../agent-sdk-types.js";
 import { PiProviderOptionsSchema, PiRpcAgentClient, PiRpcAgentSession } from "./agent.js";
 import { PiCliRuntime } from "./cli-runtime.js";
@@ -205,7 +204,9 @@ async function createSession(
   events: SessionEvents;
 }> {
   const client = createClient(pi, usagePollScheduler);
-  const session = (await client.createSession(createConfig())) as PiRpcAgentSession;
+  const session = (await client.createSession(createConfig(), {
+    approveProjectResources: true,
+  })) as PiRpcAgentSession;
   const events = new SessionEvents(session);
   return { pi, session, events };
 }
@@ -226,15 +227,42 @@ test("forwards launch-context env to the Pi process launch", async () => {
   await session.close();
 });
 
+test("approves project-local Pi resources for trusted interactive sessions", async () => {
+  const pi = new FakePi();
+  const client = createClient(pi);
+  const session = await client.createSession(createConfig(), {
+    approveProjectResources: true,
+  });
+
+  expect(pi.recordedLaunches[0]?.argv).toContain("--approve");
+
+  await session.close();
+});
+
+test("does not approve project-local Pi resources for untrusted interactive sessions", async () => {
+  const pi = new FakePi();
+  const client = createClient(pi);
+  const session = await client.createSession(createConfig(), {
+    approveProjectResources: false,
+  });
+
+  expect(pi.recordedLaunches[0]?.argv).not.toContain("--approve");
+
+  await session.close();
+});
+
 test("starts internal Pi agents without persisting a native session", async () => {
   const pi = new FakePi();
   const client = createClient(pi);
-  const session = await client.createSession(createConfig({ internal: true }));
+  const session = await client.createSession(createConfig({ internal: true }), {
+    approveProjectResources: true,
+  });
 
   expect(pi.recordedLaunches[0]).toMatchObject({
     noSession: true,
     argv: expect.arrayContaining(["--no-session"]),
   });
+  expect(pi.recordedLaunches[0]?.argv).not.toContain("--approve");
 
   await session.close();
 });
@@ -915,659 +943,6 @@ describe("PiRpcAgentSession", () => {
     ]);
   });
 
-  test("steers a user denial reason before cancelling and records null clientMessageId", async () => {
-    const { pi, session, events } = await createSession();
-    const fakeSession = pi.latestSession();
-
-    await session.startTurn("write file", { clientMessageId: "client-initial-1" });
-    fakeSession.emit({ type: "agent_start" });
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-deny-reason",
-      method: "select",
-      title: "Allow write?",
-      options: ["Yes", "No"],
-    });
-    await events.nextPermissionRequest();
-
-    let releaseSteer!: () => void;
-    fakeSession.steerCompletion = new Promise<void>((resolve) => {
-      releaseSteer = resolve;
-    });
-
-    const respondPromise = session.respondToPermission("ui-deny-reason", {
-      behavior: "deny",
-      message: "  use a scratch path instead  ",
-    });
-    await waitForImmediate();
-
-    // Cancel must wait until steer settles so Pi does not advance the turn first.
-    const expectedSteer =
-      "Permission response denial reason (supplied via permission response, not typed in chat): use a scratch path instead";
-    expect(fakeSession.steerCalls).toEqual([{ message: expectedSteer, imageCount: 0 }]);
-    expect(fakeSession.extensionUiResponses).toEqual([]);
-
-    releaseSteer();
-    await respondPromise;
-
-    expect(fakeSession.rpcCallOrder).toEqual(["steer", "extension_ui_response"]);
-    expect(fakeSession.extensionUiResponses).toEqual([
-      { id: "ui-deny-reason", response: { cancelled: true } },
-    ]);
-    await expect(events.nextPermissionResolution()).resolves.toMatchObject({
-      requestId: "ui-deny-reason",
-      resolution: { behavior: "deny", message: "  use a scratch path instead  " },
-    });
-
-    fakeSession.finishSubmittedUserMessage({
-      id: "entry-deny-steer",
-      parentId: null,
-      text: expectedSteer,
-    });
-    expect(events.timelineItems()).toContainEqual({
-      type: "user_message",
-      text: expectedSteer,
-      messageId: "entry-deny-steer",
-    });
-  });
-
-  test("caps long denial reasons and wraps agent-originated denial reasons in an agent-message envelope", async () => {
-    const { pi, session, events } = await createSession();
-    const fakeSession = pi.latestSession();
-
-    await session.startTurn("write file", { clientMessageId: "client-initial-2" });
-    fakeSession.emit({ type: "agent_start" });
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-long-deny",
-      method: "confirm",
-      title: "Allow?",
-    });
-    await session.respondToPermission("ui-long-deny", {
-      behavior: "deny",
-      message: "z".repeat(3000),
-    });
-
-    expect(fakeSession.steerCalls).toHaveLength(1);
-    const cappedSteer = fakeSession.steerCalls[0]?.message ?? "";
-    expect(cappedSteer).toContain(`${"z".repeat(2048)}... [truncated]`);
-    expect(cappedSteer).not.toContain("z".repeat(2049));
-
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-agent-deny",
-      method: "confirm",
-      title: "Allow?",
-    });
-    await session.respondToPermission(
-      "ui-agent-deny",
-      { behavior: "deny", message: "keep changes in your own worktree" },
-      { callerAgentId: "lead-agent-9", callerAgentTitle: "Coordinator" },
-    );
-
-    expect(fakeSession.steerCalls).toHaveLength(2);
-    const agentSteer = fakeSession.steerCalls[1]?.message ?? "";
-    const parsed = parseAgentMessage(agentSteer);
-    expect(parsed).toMatchObject({
-      source: { kind: "agent-message", agentId: "lead-agent-9", title: "Coordinator" },
-      text: "Permission response denial reason (supplied via permission response, not typed in chat): keep changes in your own worktree",
-    });
-
-    fakeSession.finishSubmittedUserMessage({
-      id: "entry-agent-deny-steer",
-      parentId: null,
-      text: agentSteer,
-    });
-    expect(events.timelineItems()).toContainEqual({
-      type: "user_message",
-      text: agentSteer,
-      messageId: "entry-agent-deny-steer",
-    });
-  });
-
-  test("skips denial steer for fixed Paseo messages, blank messages, interrupt, and allow", async () => {
-    const { pi, session } = await createSession();
-    const fakeSession = pi.latestSession();
-    await session.startTurn("work");
-    fakeSession.emit({ type: "agent_start" });
-
-    const skippedDenials = [
-      { behavior: "deny" as const },
-      { behavior: "deny" as const, message: "   " },
-      { behavior: "deny" as const, message: "Denied by user" },
-      { behavior: "deny" as const, message: "Dismissed by user" },
-      { behavior: "deny" as const, message: "Permission request denied" },
-      { behavior: "deny" as const, message: "Permission request canceled" },
-      { behavior: "deny" as const, message: "Interrupted" },
-      { behavior: "deny" as const, message: "Removed by rewind" },
-      {
-        behavior: "deny" as const,
-        message: "The user answered with a message instead of approving. Their message follows.",
-      },
-      { behavior: "deny" as const, message: "stop right now", interrupt: true },
-    ];
-
-    for (const [index, response] of skippedDenials.entries()) {
-      const id = `ui-skip-${index}`;
-      fakeSession.emit({
-        type: "extension_ui_request",
-        id,
-        method: "confirm",
-        title: "Continue?",
-      });
-      await session.respondToPermission(id, response);
-    }
-
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-allow",
-      method: "select",
-      title: "Pick",
-      options: ["Yes", "No"],
-    });
-    await session.respondToPermission("ui-allow", { behavior: "allow", selectedActionId: "Yes" });
-
-    expect(fakeSession.steerCalls).toEqual([]);
-    expect(fakeSession.extensionUiResponses).toHaveLength(skippedDenials.length + 1);
-  });
-
-  test("swallows Unknown command: steer and logs other steer failures while still cancelling", async () => {
-    const pi = new FakePi();
-    const logger = pino({ level: "silent" });
-    const warnSpy = vi.spyOn(logger, "warn");
-    const client = new PiRpcAgentClient({ logger, runtime: pi });
-    const session = await client.createSession(createConfig());
-    const fakeSession = pi.latestSession();
-    await session.startTurn("work");
-    fakeSession.emit({ type: "agent_start" });
-
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-legacy-pi",
-      method: "confirm",
-      title: "Continue?",
-    });
-    fakeSession.steerError = new Error("Unknown command: steer");
-    await session.respondToPermission("ui-legacy-pi", {
-      behavior: "deny",
-      message: "prefer read-only check",
-    });
-
-    expect(warnSpy).not.toHaveBeenCalled();
-    expect(fakeSession.extensionUiResponses).toEqual([
-      { id: "ui-legacy-pi", response: { cancelled: true } },
-    ]);
-
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-steer-error",
-      method: "confirm",
-      title: "Continue?",
-    });
-    fakeSession.steerError = new Error("Pi RPC socket closed");
-    await session.respondToPermission("ui-steer-error", {
-      behavior: "deny",
-      message: "do not overwrite fixtures",
-    });
-
-    expect(warnSpy).toHaveBeenCalledTimes(1);
-    expect(fakeSession.extensionUiResponses).toEqual([
-      { id: "ui-legacy-pi", response: { cancelled: true } },
-      { id: "ui-steer-error", response: { cancelled: true } },
-    ]);
-    await session.close();
-  });
-
-  test("steers a denial reason only when a live agent loop or active tool call is running", async () => {
-    const { pi, session } = await createSession();
-    const fakeSession = pi.latestSession();
-
-    // No turn at all: cancel without steering.
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-idle",
-      method: "confirm",
-      title: "Continue?",
-    });
-    await session.respondToPermission("ui-idle", {
-      behavior: "deny",
-      message: "not while idle",
-    });
-
-    // startTurn set activeTurnId, but no agent_start/turn_start/tool call has started yet
-    // (e.g. a slash or extension command prompt): cancel without steering.
-    await session.startTurn("/ext-command");
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-no-agent-start",
-      method: "confirm",
-      title: "Continue?",
-    });
-    await session.respondToPermission("ui-no-agent-start", {
-      behavior: "deny",
-      message: "command dialog denied",
-    });
-
-    expect(fakeSession.steerCalls).toEqual([]);
-    expect(fakeSession.extensionUiResponses).toEqual([
-      { id: "ui-idle", response: { cancelled: true } },
-      { id: "ui-no-agent-start", response: { cancelled: true } },
-    ]);
-
-    // Once a tool execution is active, steering is enabled even without agent_start.
-    fakeSession.emit({
-      type: "tool_execution_start",
-      toolCallId: "tool-1",
-      toolName: "bash",
-      args: { command: "rm -rf /tmp/x" },
-    });
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-tool-active",
-      method: "confirm",
-      title: "Allow bash?",
-    });
-    await session.respondToPermission("ui-tool-active", {
-      behavior: "deny",
-      message: "use ls instead",
-    });
-
-    expect(fakeSession.steerCalls).toHaveLength(1);
-    expect(fakeSession.steerCalls[0]?.message).toContain("use ls instead");
-    expect(fakeSession.extensionUiResponses).toEqual([
-      { id: "ui-idle", response: { cancelled: true } },
-      { id: "ui-no-agent-start", response: { cancelled: true } },
-      { id: "ui-tool-active", response: { cancelled: true } },
-    ]);
-  });
-
-  test("preserves active tool calls and denial steering when startTurn queues a follow-up during an autonomous run", async () => {
-    const { pi, session, events } = await createSession();
-    const fakeSession = pi.latestSession();
-
-    // Autonomous Pi run starts and launches a bash tool call.
-    fakeSession.emit({ type: "agent_start" });
-    fakeSession.emit({
-      type: "tool_execution_start",
-      toolCallId: "tool-auto-1",
-      toolName: "bash",
-      args: { command: "rm -rf /tmp/auto" },
-    });
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-auto-1",
-      method: "confirm",
-      title: "Allow bash?",
-    });
-
-    // A follow-up startTurn arrives while the autonomous run and tool call are still live.
-    await session.startTurn("follow-up prompt", { clientMessageId: "client-followup-1" });
-
-    await session.respondToPermission("ui-auto-1", {
-      behavior: "deny",
-      message: "keep /tmp/auto intact",
-    });
-
-    expect(fakeSession.steerCalls).toHaveLength(1);
-    expect(fakeSession.steerCalls[0]?.message).toContain("keep /tmp/auto intact");
-    expect(fakeSession.extensionUiResponses).toEqual([
-      { id: "ui-auto-1", response: { cancelled: true } },
-    ]);
-
-    // Echoing the denial steer must NOT hijack the queued follow-up prompt's clientMessageId.
-    const denialText = fakeSession.steerCalls[0]?.message ?? "";
-    fakeSession.finishSubmittedUserMessage({
-      id: "entry-auto-denial",
-      parentId: null,
-      text: denialText,
-    });
-    expect(events.events).toContainEqual(
-      expect.objectContaining({
-        type: "timeline",
-        item: {
-          type: "user_message",
-          text: denialText,
-          messageId: "entry-auto-denial",
-        },
-      }),
-    );
-
-    // Completing the in-flight tool call preserves its original args/detail.
-    fakeSession.emit({
-      type: "tool_execution_end",
-      toolCallId: "tool-auto-1",
-      toolName: "bash",
-      result: { content: [{ type: "text", text: "cancelled" }] },
-      isError: true,
-    });
-    expect(events.events).toContainEqual(
-      expect.objectContaining({
-        type: "timeline",
-        item: expect.objectContaining({
-          type: "tool_call",
-          callId: "tool-auto-1",
-          status: "failed",
-          detail: expect.objectContaining({
-            type: "shell",
-            command: "rm -rf /tmp/auto",
-          }),
-        }),
-      }),
-    );
-
-    await session.close();
-  });
-
-  test("bounds denial-reason steer with a 5 s timeout, keeps the denial row visible after timeout, and splices out on definitive rejection", async () => {
-    const pi = new FakePi();
-    const logger = pino({ level: "silent" });
-    const warnSpy = vi.spyOn(logger, "warn");
-    const client = new PiRpcAgentClient({ logger, runtime: pi });
-    const session = await client.createSession(createConfig());
-    const events: AgentStreamEvent[] = [];
-    session.subscribe((event) => {
-      events.push(event);
-    });
-    const fakeSession = pi.latestSession();
-
-    await session.startTurn("work", { clientMessageId: "client-initial-timeout" });
-    fakeSession.emit({ type: "agent_start" });
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-steer-timeout",
-      method: "confirm",
-      title: "Continue?",
-    });
-    fakeSession.steerError = new Error("Pi RPC request 'steer' timed out after 5000ms");
-
-    await session.respondToPermission("ui-steer-timeout", {
-      behavior: "deny",
-      message: "do not proceed",
-    });
-
-    expect(fakeSession.steerTimeouts).toEqual([5_000]);
-    expect(warnSpy).toHaveBeenCalledTimes(1);
-    expect(fakeSession.extensionUiResponses).toEqual([
-      { id: "ui-steer-timeout", response: { cancelled: true } },
-    ]);
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "permission_resolved",
-        requestId: "ui-steer-timeout",
-        resolution: { behavior: "deny", message: "do not proceed" },
-      }),
-    );
-
-    // Pi may still read the timed-out steer from stdin; the marker must emit without
-    // inheriting the original prompt's clientMessageId so the denial row stays visible.
-    const timedOutSteerText = fakeSession.steerCalls[0]?.message ?? "";
-    fakeSession.finishSubmittedUserMessage({
-      id: "entry-after-timeout",
-      parentId: null,
-      text: timedOutSteerText,
-    });
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "timeline",
-        item: {
-          type: "user_message",
-          text: timedOutSteerText,
-          messageId: "entry-after-timeout",
-        },
-      }),
-    );
-
-    // Definitive rejection ("Unknown command: steer") splices the entry back out so
-    // pendingSteerSubmissions does not block idle runtime eviction.
-    fakeSession.finishTurn();
-    fakeSession.emit({ type: "agent_start" });
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-definitive-reject",
-      method: "confirm",
-      title: "Continue?",
-    });
-    fakeSession.steerError = new Error("Unknown command: steer");
-    await session.respondToPermission("ui-definitive-reject", {
-      behavior: "deny",
-      message: "legacy pi cannot steer",
-    });
-    await expect(session.canStopRuntime()).resolves.toBe(true);
-    await session.close();
-  });
-
-  test("does not steer a denial reason when the session is closed", async () => {
-    const { pi, session } = await createSession();
-    const fakeSession = pi.latestSession();
-
-    await session.startTurn("work");
-    fakeSession.emit({ type: "agent_start" });
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-closed",
-      method: "confirm",
-      title: "Continue?",
-    });
-    await session.close();
-
-    await session.respondToPermission("ui-closed", {
-      behavior: "deny",
-      message: "session already closed",
-    });
-
-    expect(fakeSession.steerCalls).toEqual([]);
-    expect(fakeSession.extensionUiResponses).toEqual([
-      { id: "ui-closed", response: { cancelled: true } },
-    ]);
-  });
-
-  test("does not steer a denial reason when the runtime is dead", async () => {
-    const { pi, session } = await createSession();
-    const fakeSession = pi.latestSession();
-
-    fakeSession.emit({
-      type: "tool_execution_start",
-      toolCallId: "tool-dead-1",
-      toolName: "bash",
-      args: { command: "echo hi" },
-    });
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-dead",
-      method: "confirm",
-      title: "Continue?",
-    });
-    fakeSession.emit({ type: "process_exit", error: "exited unexpectedly" });
-
-    await session.respondToPermission("ui-dead", {
-      behavior: "deny",
-      message: "runtime already dead",
-    });
-
-    expect(fakeSession.steerCalls).toEqual([]);
-    expect(fakeSession.extensionUiResponses).toEqual([
-      { id: "ui-dead", response: { cancelled: true } },
-    ]);
-  });
-
-  test("does not record pendingSteerSubmissions when the turn ends during denial-reason steer", async () => {
-    const { pi, session } = await createSession();
-    const fakeSession = pi.latestSession();
-
-    await session.startTurn("work");
-    fakeSession.emit({ type: "agent_start" });
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-turn-ended",
-      method: "confirm",
-      title: "Continue?",
-    });
-
-    let releaseSteer!: () => void;
-    fakeSession.steerCompletion = new Promise<void>((resolve) => {
-      releaseSteer = resolve;
-    });
-
-    const respondPromise = session.respondToPermission("ui-turn-ended", {
-      behavior: "deny",
-      message: "use another command",
-    });
-    await waitForImmediate();
-
-    // Turn settles while steer is still awaiting acknowledgement.
-    fakeSession.finishTurn();
-    releaseSteer();
-    await respondPromise;
-
-    expect(fakeSession.steerCalls).toHaveLength(1);
-    expect(fakeSession.extensionUiResponses).toEqual([
-      { id: "ui-turn-ended", response: { cancelled: true } },
-    ]);
-    // A stray push into pendingSteerSubmissions would permanently block idle eviction.
-    await expect(session.canStopRuntime()).resolves.toBe(true);
-  });
-
-  test("clears activeToolCalls on turn end and interrupt so later denials do not steer or block canStopRuntime", async () => {
-    const { pi, session } = await createSession();
-    const fakeSession = pi.latestSession();
-
-    // Tool starts without tool_execution_end, then the turn completes.
-    await session.startTurn("run tool");
-    fakeSession.emit({ type: "agent_start" });
-    fakeSession.emit({
-      type: "tool_execution_start",
-      toolCallId: "tool-unended-1",
-      toolName: "bash",
-      args: { command: "echo hi" },
-    });
-    fakeSession.finishTurn();
-
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-after-turn-end",
-      method: "confirm",
-      title: "Continue?",
-    });
-    await session.respondToPermission("ui-after-turn-end", {
-      behavior: "deny",
-      message: "turn already finished",
-    });
-
-    expect(fakeSession.steerCalls).toEqual([]);
-    expect(fakeSession.extensionUiResponses).toEqual([
-      { id: "ui-after-turn-end", response: { cancelled: true } },
-    ]);
-    await expect(session.canStopRuntime()).resolves.toBe(true);
-
-    // Tool starts without tool_execution_end, then the turn is interrupted.
-    await session.startTurn("run second tool");
-    fakeSession.emit({ type: "agent_start" });
-    fakeSession.emit({
-      type: "tool_execution_start",
-      toolCallId: "tool-unended-2",
-      toolName: "bash",
-      args: { command: "sleep 10" },
-    });
-    await session.interrupt();
-
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-after-interrupt",
-      method: "confirm",
-      title: "Continue?",
-    });
-    await session.respondToPermission("ui-after-interrupt", {
-      behavior: "deny",
-      message: "turn already interrupted",
-    });
-
-    expect(fakeSession.steerCalls).toEqual([]);
-    expect(fakeSession.extensionUiResponses).toEqual([
-      { id: "ui-after-turn-end", response: { cancelled: true } },
-      { id: "ui-after-interrupt", response: { cancelled: true } },
-    ]);
-    await expect(session.canStopRuntime()).resolves.toBe(true);
-  });
-
-  test("clears activeToolCalls when prompt RPC rejects so later denials do not steer", async () => {
-    const { pi, session } = await createSession();
-    const fakeSession = pi.latestSession();
-
-    fakeSession.holdNextPrompt();
-    await session.startTurn("run tool");
-    fakeSession.emit({ type: "agent_start" });
-    fakeSession.emit({
-      type: "tool_execution_start",
-      toolCallId: "tool-prompt-fail",
-      toolName: "bash",
-      args: { command: "echo hi" },
-    });
-    await fakeSession.failHeldPrompt(new Error("Pi RPC request 'prompt' aborted"));
-
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-after-prompt-fail",
-      method: "confirm",
-      title: "Continue?",
-    });
-    await session.respondToPermission("ui-after-prompt-fail", {
-      behavior: "deny",
-      message: "prompt already failed",
-    });
-
-    expect(fakeSession.steerCalls).toEqual([]);
-    expect(fakeSession.extensionUiResponses).toEqual([
-      { id: "ui-after-prompt-fail", response: { cancelled: true } },
-    ]);
-    await expect(session.canStopRuntime()).resolves.toBe(true);
-  });
-
-  test("matches a denial-steer user entry marker arriving while steer is still awaited", async () => {
-    const { pi, session, events } = await createSession();
-    const fakeSession = pi.latestSession();
-
-    await session.startTurn("write file", { clientMessageId: "client-initial-in-flight" });
-    fakeSession.emit({ type: "agent_start" });
-    fakeSession.emit({
-      type: "extension_ui_request",
-      id: "ui-in-flight-marker",
-      method: "confirm",
-      title: "Allow?",
-    });
-
-    let releaseSteer!: () => void;
-    fakeSession.steerCompletion = new Promise<void>((resolve) => {
-      releaseSteer = resolve;
-    });
-
-    const respondPromise = session.respondToPermission("ui-in-flight-marker", {
-      behavior: "deny",
-      message: "marker arrived before steer ack",
-    });
-    await waitForImmediate();
-
-    const steerText = fakeSession.steerCalls[0]?.message ?? "";
-    expect(steerText).toContain("marker arrived before steer ack");
-    // Deliver PASEO_SUBMITTED_USER_ENTRY before steer() resolves.
-    fakeSession.finishSubmittedUserMessage({
-      id: "entry-during-await",
-      parentId: null,
-      text: steerText,
-    });
-
-    expect(events.timelineItems()).toContainEqual({
-      type: "user_message",
-      text: steerText,
-      messageId: "entry-during-await",
-    });
-
-    releaseSteer();
-    await respondPromise;
-    expect(fakeSession.extensionUiResponses).toEqual([
-      { id: "ui-in-flight-marker", response: { cancelled: true } },
-    ]);
-  });
-
   test("surfaces Pi fire-and-forget notify requests as timeline notifications", async () => {
     const { pi, session, events } = await createSession();
     const fakeSession = pi.latestSession();
@@ -2153,12 +1528,16 @@ describe("PiRpcAgentSession", () => {
   test("uses the Pi entry attached to a submitted prompt after resuming old history", async () => {
     const pi = new FakePi();
     const client = createClient(pi);
-    const session = (await client.resumeSession({
-      provider: "pi",
-      sessionId: "pi-session-1",
-      nativeHandle: "/tmp/native-pi-session",
-      metadata: { cwd: "/workspace/project" },
-    })) as PiRpcAgentSession;
+    const session = (await client.resumeSession(
+      {
+        provider: "pi",
+        sessionId: "pi-session-1",
+        nativeHandle: "/tmp/native-pi-session",
+        metadata: { cwd: "/workspace/project" },
+      },
+      undefined,
+      { approveProjectResources: true },
+    )) as PiRpcAgentSession;
     const events = new SessionEvents(session);
     const fakeSession = pi.latestSession();
     fakeSession.treeUserEntries = [{ id: "entry-old", parentId: null, text: "old prompt" }];
@@ -2252,6 +1631,87 @@ describe("PiRpcAgentSession", () => {
       },
       { type: "turn_completed" },
     ]);
+  });
+
+  test("keeps the turn open when an extension sends context before Pi answers the prompt", async () => {
+    const { pi, session, events } = await createSession();
+    const fakeSession = pi.latestSession();
+
+    // Pi answers `prompt` after before_agent_start, where extensions inject hidden context.
+    fakeSession.holdNextPrompt();
+    const { turnId } = await session.startTurn("hello", { clientMessageId: "client-hello" });
+    fakeSession.emit({
+      type: "message_end",
+      message: {
+        role: "custom",
+        customType: "project-context",
+        content: [{ type: "text", text: "Hidden context" }],
+        display: false,
+      },
+    });
+    // Pi writes its answer and agent_start back to back.
+    const answered = fakeSession.answerHeldPrompt();
+    fakeSession.emit({ type: "agent_start" });
+    fakeSession.emit({ type: "turn_start" });
+    await answered;
+    fakeSession.finishSubmittedUserMessage({ id: "entry-hello", parentId: null, text: "hello" });
+
+    expect(events.turnCompletedEvents()).toHaveLength(0);
+    expect(events.timelineItems()).toEqual([
+      {
+        type: "user_message",
+        text: "hello",
+        messageId: "entry-hello",
+        clientMessageId: "client-hello",
+      },
+    ]);
+
+    fakeSession.finishTurn();
+    expect(await events.nextTurnCompletion()).toMatchObject({ type: "turn_completed", turnId });
+    expect(events.turnCompletedEvents()).toHaveLength(1);
+    await session.close();
+  });
+
+  test("keeps the turn open when Pi has answered the prompt and is still starting the run", async () => {
+    const { pi, session, events } = await createSession();
+    const fakeSession = pi.latestSession();
+
+    fakeSession.holdNextPrompt();
+    const { turnId } = await session.startTurn("hello");
+    fakeSession.emit({
+      type: "message_end",
+      message: {
+        role: "custom",
+        content: [{ type: "text", text: "Hidden context" }],
+        display: false,
+      },
+    });
+    fakeSession.state = { ...fakeSession.state, isStreaming: true };
+    await fakeSession.answerHeldPrompt();
+    await flushTurnScheduling();
+    expect(events.turnCompletedEvents()).toHaveLength(0);
+
+    fakeSession.emit({ type: "agent_start" });
+    fakeSession.finishTurn();
+    expect(await events.nextTurnCompletion()).toMatchObject({ type: "turn_completed", turnId });
+    await session.close();
+  });
+
+  test("completes a prompt an extension handled with a custom message once Pi answers it", async () => {
+    const { pi, session, events } = await createSession();
+    const fakeSession = pi.latestSession();
+
+    fakeSession.holdNextPrompt();
+    const { turnId } = await session.startTurn("show status");
+    fakeSession.emit({
+      type: "message_end",
+      message: { role: "custom", content: [{ type: "text", text: "Extension output" }] },
+    });
+    expect(events.turnCompletedEvents()).toHaveLength(0);
+
+    await fakeSession.answerHeldPrompt();
+    expect(await events.nextTurnCompletion()).toMatchObject({ type: "turn_completed", turnId });
+    await session.close();
   });
 
   test("settles an autonomous turn triggered by a Pi extension custom message", async () => {
@@ -2718,7 +2178,7 @@ describe("PiRpcAgentSession", () => {
         },
       },
       {},
-      { env: { RESUME_PROBE: "expected" } },
+      { env: { RESUME_PROBE: "expected" }, approveProjectResources: true },
     );
 
     expect(session.usageSession?.()).toMatchObject({
@@ -2739,6 +2199,7 @@ describe("PiRpcAgentSession", () => {
       "pi",
       "--mode",
       "rpc",
+      "--approve",
       "--thinking",
       "high",
       "--session",
@@ -2984,6 +2445,24 @@ describe("PiRpcAgentSession", () => {
     await expect(session.getRuntimeInfo()).resolves.toMatchObject({ thinkingOptionId: "high" });
   });
 
+  test("does not approve persisted Pi sessions when the workspace is untrusted", async () => {
+    const pi = new FakePi();
+    const client = createClient(pi);
+
+    await client.resumeSession(
+      {
+        provider: "pi",
+        sessionId: "pi-session-untrusted",
+        nativeHandle: "/tmp/native-pi-untrusted",
+        metadata: { cwd: "/workspace/untrusted" },
+      },
+      undefined,
+      { approveProjectResources: false },
+    );
+
+    expect(pi.recordedLaunches[0]?.argv).not.toContain("--approve");
+  });
+
   test("reports the persisted Pi entry attached to the submitted message", async () => {
     const pi = new FakePi();
     const client = createClient(pi);
@@ -3076,6 +2555,7 @@ describe("PiRpcAgentSession", () => {
         daemonAppendSystemPrompt: "Daemon prompt",
         pluginAppendSystemPrompt: ["Plugin one", "Plugin two"],
       }),
+      { approveProjectResources: true },
     );
 
     const actualLaunch = pi.recordedLaunches[0]!;
@@ -3087,6 +2567,7 @@ describe("PiRpcAgentSession", () => {
       "pi",
       "--mode",
       "rpc",
+      "--approve",
       "--extension",
       actualLaunch.extensionPaths[0],
     ]);
@@ -3120,6 +2601,7 @@ describe("PiRpcAgentSession", () => {
         daemonAppendSystemPrompt: "Daemon prompt",
         pluginAppendSystemPrompt: ["Plugin one", "Plugin two"],
       },
+      { approveProjectResources: true },
     );
 
     expect(pi.recordedLaunches).toHaveLength(1);
@@ -3133,6 +2615,7 @@ describe("PiRpcAgentSession", () => {
       "pi",
       "--mode",
       "rpc",
+      "--approve",
       "--thinking",
       "high",
       "--session",
@@ -3369,6 +2852,23 @@ describe("PiRpcAgentSession", () => {
         imageCount: 1,
       },
     ]);
+  });
+
+  test("requests session reload when settings change after Stop retires Pi", async () => {
+    const { pi, session } = await createSession();
+    try {
+      await session.startTurn("hello");
+      pi.latestSession().emit({ type: "process_exit", error: "Pi stopped", stopTimedOut: true });
+
+      await expect(session.setModel("openai/gpt-4o")).rejects.toThrow(
+        /after its process was stopped/,
+      );
+      await expect(session.setThinkingOption("high")).rejects.toThrow(
+        /after its process was stopped/,
+      );
+    } finally {
+      await session.close();
+    }
   });
 
   test("fails the active turn when the Pi process exits mid-turn", async () => {
@@ -4165,7 +3665,11 @@ describe("PiRpcAgentClient", () => {
 
     const imported = await client.importSession(
       { providerHandleId: sessionFile, cwd },
-      { config: createConfig({ cwd }), storedConfig: createConfig({ cwd }) },
+      {
+        config: createConfig({ cwd }),
+        storedConfig: createConfig({ cwd }),
+        launchContext: { approveProjectResources: true },
+      },
     );
 
     const actualLaunch = pi.recordedLaunches[0]!;
@@ -4174,6 +3678,7 @@ describe("PiRpcAgentClient", () => {
       "pi",
       "--mode",
       "rpc",
+      "--approve",
       "--thinking",
       "high",
       "--session",
@@ -4224,6 +3729,7 @@ describe("PiRpcAgentClient", () => {
       modes: [],
     });
     expect(pi.recordedLaunches[0]).toMatchObject({ cwd: "/workspace/with-extension" });
+    expect(pi.recordedLaunches[0]?.argv).not.toContain("--approve");
   });
 
   test("marks the model Pi resolves from its own settings as the catalog default", async () => {
@@ -4914,6 +4420,7 @@ describe("PiRpcAgentClient", () => {
     );
 
     expect(pi.recordedLaunches).toHaveLength(2);
+    expect(pi.recordedLaunches[0]?.argv).not.toContain("--approve");
     const actualLaunch = pi.recordedLaunches[1]!;
     expect(actualLaunch.extensionPaths).toHaveLength(1);
     expect(actualLaunch.argv).toEqual([

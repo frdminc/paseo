@@ -24,8 +24,6 @@ interface ExplorerSidebarDockProps extends Pick<
   | "onCopyResumeCommand"
   | "onCopyAgentId"
   | "onCopyTerminalId"
-  | "onCopyTabLink"
-  | "canCopyTabLink"
   | "onReloadAgent"
   | "onRenameTab"
   | "onCreateNewTab"
@@ -41,7 +39,7 @@ interface ExplorerSidebarDockProps extends Pick<
   normalizedWorkspaceId: string;
   isWorkspaceFocused: boolean;
   paneFocusSuspended: boolean;
-  closingTabIds: Set<string>;
+  closingTabIds: ReadonlySet<string>;
   onSelectTab: (paneId: string, tabId: string) => void;
   onCloseTab: (tabId: string) => Promise<void> | void;
   onReorderTabsInPane: (input: PaneTabOrderInput) => void;
@@ -69,8 +67,6 @@ export function ExplorerSidebarDock({
   onCopyResumeCommand,
   onCopyAgentId,
   onCopyTerminalId,
-  onCopyTabLink,
-  canCopyTabLink,
   onReloadAgent,
   onRenameTab,
   onCloseTabsToLeft,
@@ -139,8 +135,6 @@ export function ExplorerSidebarDock({
                 onCopyResumeCommand={onCopyResumeCommand}
                 onCopyAgentId={onCopyAgentId}
                 onCopyTerminalId={onCopyTerminalId}
-                onCopyTabLink={onCopyTabLink}
-                canCopyTabLink={canCopyTabLink}
                 onReloadAgent={onReloadAgent}
                 onRenameTab={onRenameTab}
                 onCloseTabsToLeft={handleCloseTabsToLeft}

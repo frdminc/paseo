@@ -20,6 +20,7 @@ import {
   type RuntimeUpdateInfo,
 } from "./app-update-service.js";
 import { createAppUpdatePacing } from "./app-update-pacing.js";
+import { areAppUpdatesDisabled } from "./app-update-policy.js";
 import {
   rolloutBucket,
   type AppReleaseChannel,
@@ -390,9 +391,16 @@ const appUpdatePacing = createAppUpdatePacing({
   },
 });
 
+function appUpdatesEnabled(): boolean {
+  return (
+    app.isPackaged &&
+    !areAppUpdatesDisabled({ resourcesPath: process.resourcesPath, env: process.env })
+  );
+}
+
 const appUpdateService = createAppUpdateService({
   runtime: new ElectronAppUpdateRuntime(),
-  isPackaged: () => app.isPackaged,
+  isPackaged: appUpdatesEnabled,
   now: () => Date.now(),
   bucket: async (version) => rolloutBucket(await getStagingUserId(), version),
   pacing: appUpdatePacing,
@@ -427,7 +435,7 @@ const appUpdateService = createAppUpdateService({
  * update cooldown. Call once when the app is ready. Never rejects.
  */
 export function startAppUpdatePacing(): Promise<void> {
-  if (!app.isPackaged) return Promise.resolve();
+  if (!appUpdatesEnabled()) return Promise.resolve();
   return appUpdatePacing.start();
 }
 

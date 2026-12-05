@@ -2,10 +2,10 @@ import { Text } from "react-native";
 import {
   forwardRef,
   useCallback,
+  useContext,
   useMemo,
   useState,
   type ComponentProps,
-  type KeyboardEvent,
   type MouseEvent,
 } from "react";
 import type {
@@ -24,6 +24,8 @@ import { useStableEvent } from "@/hooks/use-stable-event";
 import { useOpenLinkMenu } from "./link-menu";
 import { MermaidFence } from "./fence/mermaid";
 import { isRecognizedLink, markdownLinkSource } from "./source";
+import { PENDING_MARKDOWN_LINK } from "./streaming";
+import { MarkdownStreamingContext } from "./streaming-context";
 import { WebBlockquote } from "./quote-block.web";
 
 const ThemedCodeBlock = withUnistyles(HighlightedCodeBlock);
@@ -43,7 +45,26 @@ function WebCodeBlock({ code, language }: CodeBlockRendererProps) {
 // The library styles links inline, so a stylesheet :hover rule cannot underline them.
 const LINK_HOVER_STYLE = { textDecoration: "underline" } as const;
 
-function WebLink({ link, anchorProps, children }: LinkRendererProps) {
+function PendingWebLink({
+  anchorProps,
+  children,
+}: Pick<LinkRendererProps, "anchorProps" | "children">) {
+  const style = useMemo(
+    () => ({ ...anchorProps.style, overflowWrap: "anywhere" as const }),
+    [anchorProps.style],
+  );
+  return <span style={style}>{children}</span>;
+}
+
+function WebLink(props: LinkRendererProps) {
+  const streaming = useContext(MarkdownStreamingContext);
+  if (streaming && props.link.url === PENDING_MARKDOWN_LINK) {
+    return <PendingWebLink anchorProps={props.anchorProps}>{props.children}</PendingWebLink>;
+  }
+  return <InteractiveWebLink {...props} />;
+}
+
+function InteractiveWebLink({ link, anchorProps, children }: LinkRendererProps) {
   const forgeShorthand = useForgeShorthand();
   // A forge reference like `#12` carries its web URL so hover, copy and new-tab opens work.
   const forgeUrl = link.sourceType === "text" ? forgeShorthand?.resolve(link.url) : null;
@@ -78,28 +99,10 @@ function WebLink({ link, anchorProps, children }: LinkRendererProps) {
     event.preventDefault();
     event.stopPropagation();
   });
-  const resolvedHref = forgeUrl ?? anchorProps.href;
-  const isPaseoSchemeHref =
-    typeof resolvedHref === "string" && /^paseo:/i.test(resolvedHref.trim());
-  const anchorOnClick = copyAnchorProps.onClick;
-  const anchorOnKeyDown = copyAnchorProps.onKeyDown;
-  const handlePaseoKeyDown = useCallback(
-    (event: KeyboardEvent<HTMLAnchorElement>) => {
-      anchorOnKeyDown?.(event);
-      if (!event.defaultPrevented && event.key === "Enter") {
-        event.preventDefault();
-        anchorOnClick?.(event as unknown as MouseEvent<HTMLAnchorElement>);
-      }
-    },
-    [anchorOnClick, anchorOnKeyDown],
-  );
   const anchor = (
     <a
       {...copyAnchorProps}
-      href={isPaseoSchemeHref ? undefined : resolvedHref}
-      role={isPaseoSchemeHref ? "link" : copyAnchorProps.role}
-      tabIndex={isPaseoSchemeHref ? 0 : copyAnchorProps.tabIndex}
-      onKeyDown={isPaseoSchemeHref ? handlePaseoKeyDown : anchorOnKeyDown}
+      href={forgeUrl ?? anchorProps.href}
       style={anchorStyle}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}

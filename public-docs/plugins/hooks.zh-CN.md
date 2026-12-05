@@ -51,14 +51,12 @@ Paseo 只观察返回的 Promise，因此独立任务没有错误报告，也没
 | ------------------------- | ---- | ------------------------------------------------------ | ----------------------------------------------------------------------- |
 | `workspace.create.before` | 是   | `{ request }`                                          | 整个创建请求                                                            |
 | `workspace.create.after`  | 否   | `{ workspace }`                                        |                                                                         |
-| `workspace.update.after`  | 否   | `{ workspaceId, previousTitle, title, source }`        |                                                                         |
 | `workspace.archive.after` | 否   | `{ workspace }`                                        |                                                                         |
 | `worktree.create.before`  | 是   | `{ request }`                                          | 创建选项和目标路径                                                      |
 | `worktree.create.after`   | 是   | `{ worktree }`                                         | worktree 中的文件；抛出错误中止创建                                     |
 | `agent.create.before`     | 是   | `{ request: { config, env?, metadata, workspaceId } }` | 除 `cwd` 外的已保存配置；`env`；`metadata`                              |
 | `agent.create.after`      | 否   | `{ agent }`                                            |                                                                         |
 | `agent.open.before`       | 是   | `{ request }`                                          | 仅用于启动的 `env`、`appendSystemPrompt`、`tools`、`mcpServers`、`wrap` |
-| `agent.update.after`      | 否   | `{ agentId, previousTitle, title, source }`            |                                                                         |
 | `agent.close.after`       | 否   | `{ agent }`                                            |                                                                         |
 | `agent.archive.after`     | 否   | `{ agent, archivedAt }`                                |                                                                         |
 | `agent.turn.before`       | 否   | `{ agent, turnId }`                                    |                                                                         |
@@ -88,6 +86,7 @@ interface PluginHookWorkspace {
   cwd: string;
   name: string | null;
   archivedAt: string | null;
+  readonly untrusted: boolean;
   metadata: Record<string, JsonValue>;
 }
 
@@ -100,6 +99,7 @@ type PluginTurnOutcome =
 | 字段         | 结构 / 含义                                                                              |
 | ------------ | ---------------------------------------------------------------------------------------- |
 | `background` | [后台 Agent](#background-agents) 为 `true`                                               |
+| `untrusted`  | 工作区或 worktree 来自不受信任的来源（例如 fork 变更请求）时为 `true`                    |
 | `turnId`     | Provider 报告的 `string` 或 `null`；在会话恢复后仍保持唯一                               |
 | `timeline`   | 已弃用，始终为 `[]`；通过 SDK 获取历史。                                                 |
 | `request`    | SDK 的 `AgentPermissionRequest`；`kind` 为 `tool`、`plan`、`question`、`mode` 或 `other` |
@@ -188,22 +188,6 @@ server.addHook("workspace.archive.after", async ({ workspace }) => {
 });
 ```
 
-## workspace.update.after 和 agent.update.after {#workspaceupdateafter-and-agentupdateafter}
-
-从 Paseo 0.18.3 起可用。已有标题或标题设置者的变更保存后，这两个钩子触发。创建工作区或 Agent 不会触发它们，标签、元数据等其他更新也不会。
-
-```ts
-server.addHook("workspace.update.after", async ({ workspaceId, previousTitle, title, source }) => {
-  console.log(workspaceId, previousTitle, title, source);
-});
-
-server.addHook("agent.update.after", async ({ agentId, previousTitle, title, source }) => {
-  console.log(agentId, previousTitle, title, source);
-});
-```
-
-在应用中重命名时 `source` 为 `"user"`；来自 CLI、Agent 工具、插件和自动生成的标题时为 `"automation"`。没有标题时，`title` 和 `previousTitle` 为 `null`。不保证处理函数按标题变更的顺序完成。
-
 ## worktree.create.before {#worktreecreatebefore}
 
 为新 worktree 选择路径和创建选项。通过应用、CLI、MCP 或创建 Agent 新建 worktree 时，Paseo 在 `git worktree add` 之前等待此钩子。钩子收到 `{ request }`，返回完整的替换请求，或返回 `undefined` 保持原值。抛出错误、返回无效数据或超过 30 秒会终止创建，错误包含插件和钩子名称。
@@ -246,7 +230,7 @@ Paseo 解析父目录中的符号链接并验证返回的路径。路径必须�
 
 ## worktree.create.after {#worktreecreateafter}
 
-新的 git worktree 在磁盘上创建后，Paseo 会等待此钩子，然后才注册工作区、运行 setup、打开终端或启动 Agent。收到 `{ worktree: { path, branch, sourceCheckout } }`，分别是 worktree 绝对路径、分支名、来源 checkout 目录。此时还没有工作区 id。无需返回数据，直接写入 worktree 即可。抛出错误或超过 30 秒会中止创建并删除新 worktree。
+新的 git worktree 在磁盘上创建后，Paseo 会等待此钩子，然后才注册工作区、运行 setup、打开终端或启动 Agent。收到 `{ worktree: { path, branch, sourceCheckout, untrusted } }`，分别是 worktree 绝对路径、分支名、来源 checkout 目录，以及该 worktree 是否来自不受信任的来源（例如 fork 变更请求）。此时还没有工作区 id。无需返回数据，直接写入 worktree 即可。当 `worktree.untrusted` 为 `true` 时，跳过复制密钥或运行仓库内定义的自动化逻辑。抛出错误或超过 30 秒会中止创建并删除新 worktree。
 
 此钩子覆盖新建分支、检出分支和检出 PR。恢复缺失的已归档 worktree 使用独立路径，不触发此钩子。
 
@@ -254,6 +238,7 @@ Paseo 解析父目录中的符号链接并验证返回的路径。路径必须�
 import { copyFile } from "node:fs/promises";
 
 server.addHook("worktree.create.after", async ({ worktree }) => {
+  if (worktree.untrusted) return;
   await copyFile(`${worktree.sourceCheckout}/.env`, `${worktree.path}/.env`);
 });
 ```

@@ -29,24 +29,6 @@ the titlebar row. Production builds leave the variable unset and show no label.
 
 `npm run dev` is only a shorthand for `npm run dev:server`. Keep `127.0.0.1:6767` for the packaged app and production-style `~/.paseo` state.
 
-## Copy UI text on web and desktop
-
-Hold Shift and drag across text to copy the visible selection automatically as
-plain text. This also works on labels, file entries, tabs and question options;
-the gesture does not activate their controls. Release Shift during a drag if
-needed: copying happens when you release the mouse. A Shift-click without a drag
-does nothing. Ordinary selection and Cmd/Ctrl+C keep their existing behavior.
-
-Inputs, terminal surfaces, dedicated code editors, embedded browser content and
-window controls keep their own interactions. You get the plain text the browser
-serializes for the selected range, without the Markdown that Cmd/Ctrl+C keeps in
-assistant messages. It can include text behind an ellipsis, visually hidden text and small labels such as a Copy button
-inside the range. Text that is not mounted, such as virtualized rows scrolled
-out of view, is not included. This gesture requires a mouse and
-does not change selection on native iOS or Android. Clipboard access requires
-HTTPS, localhost or Electron. A failed write leaves the selection available for
-manual copying and displays an error.
-
 ## Nix desktop package
 
 The flake exposes `packages.<system>.desktop` on Linux and macOS:
@@ -458,15 +440,13 @@ that reads what it needs from `process.env` and invoke it as
 
 Every `scripts` entry with `"type": "service"` receives these environment variables:
 
-| Variable                    | Value                                                                                                                     |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `PASEO_SERVICE_<NAME>_URL`  | Proxied URL for a declared peer service. Prefer this for peer discovery; it survives peer restarts.                       |
-| `PASEO_SERVICE_<NAME>_PORT` | Raw ephemeral port for a declared peer service. Use only as a bypass escape hatch; it can go stale if that peer restarts. |
-| `PASEO_URL`                 | Self alias for `PASEO_SERVICE_<SELF>_URL`.                                                                                |
-| `PASEO_PORT`                | Self alias for `PASEO_SERVICE_<SELF>_PORT`.                                                                               |
-| `HOST`                      | Bind host for the service process.                                                                                        |
-
-Service proxy hostnames use the double-dash shape: `web--feature-auth--project.localhost` or, on the default branch, `web--project.localhost`. Optional public aliases use the same leftmost label under the configured public base host.
+| Variable                    | Value                                                            |
+| --------------------------- | ---------------------------------------------------------------- |
+| `PASEO_SERVICE_<NAME>_URL`  | Local `http://localhost:<port>` URL for a declared peer service. |
+| `PASEO_SERVICE_<NAME>_PORT` | Allocated port for a declared peer service.                      |
+| `PASEO_URL`                 | Self alias for `PASEO_SERVICE_<SELF>_URL`.                       |
+| `PASEO_PORT`                | Self alias for `PASEO_SERVICE_<SELF>_PORT`.                      |
+| `HOST`                      | Bind host for the service process.                               |
 
 `<NAME>` is normalized from the script name by uppercasing it, replacing each run of non-`A-Z0-9` characters with `_`, and trimming leading or trailing `_`. For example, `app-server` and `app.server` both normalize to `APP_SERVER`; that collision fails at spawn time with an actionable error.
 
@@ -523,7 +503,7 @@ Or persist it in `config.json`:
 }
 ```
 
-When enabled, opening the daemon HTTP origin (for example `http://localhost:6767/`) serves the web app. The same HTTP server continues to serve `/api/*`, `/mcp/*`, `/public/*`, the WebSocket upgrade, and service-proxy routes. Static files load without daemon bearer auth; API and WebSocket calls still enforce auth.
+When enabled, opening the daemon HTTP origin (for example `http://localhost:6767/`) serves the web app. The same HTTP server continues to serve `/api/*`, `/mcp/*`, `/public/*`, and the WebSocket upgrade. Static files load without daemon bearer auth; API and WebSocket calls still enforce auth.
 
 The served app auto-bootstraps a connection to the same origin, so opening `http://localhost:6767/` directly usually skips the Add Host step.
 

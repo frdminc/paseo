@@ -9,7 +9,5 @@ export function Markdown({ children }: MarkdownProps) {
   if (!children) return null;
 
   const client = runtimeClient?.readFile ? runtimeClient : null;
-  return (
-    <MarkdownRenderer text={children} allowPaseoLinks {...(serverId ? { serverId, client } : {})} />
-  );
+  return <MarkdownRenderer text={children} {...(serverId ? { serverId, client } : {})} />;
 }

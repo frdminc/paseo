@@ -20,7 +20,6 @@ import {
   ArrowLeftToLine,
   ArrowRightToLine,
   Copy,
-  Link2,
   Pencil,
   RotateCw,
   Columns2,
@@ -97,6 +96,7 @@ import {
   useHorizontalScrollBoundary,
 } from "@/components/ui/horizontal-scroll-boundary";
 import { useSessionStore } from "@/stores/session-store";
+import { usePostRestoreRevealHold } from "@/screens/workspace/post-restore-reveal-holds";
 
 const DROPDOWN_WIDTH = 220;
 const DEFAULT_INLINE_ADD_BUTTON_RESERVED_WIDTH = 36;
@@ -131,7 +131,6 @@ const AGENT_TOOLTIP_TITLE_MAX_LENGTH = 140;
 const ThemedLoadingSpinner = withUnistyles(LoadingSpinner);
 const ThemedX = withUnistyles(X);
 const ThemedCopy = withUnistyles(Copy);
-const ThemedLink2 = withUnistyles(Link2);
 
 const ThemedRotateCw = withUnistyles(RotateCw);
 const ThemedArrowLeftToLine = withUnistyles(ArrowLeftToLine);
@@ -432,8 +431,6 @@ function TabContextMenuItem({
     switch (entry.icon) {
       case "copy":
         return <ThemedCopy size={16} uniProps={mutedColorMapping} />;
-      case "link":
-        return <ThemedLink2 size={16} uniProps={mutedColorMapping} />;
       case "rotate-cw":
         return <ThemedRotateCw size={16} uniProps={mutedColorMapping} />;
       case "arrow-left-to-line":
@@ -550,8 +547,6 @@ export interface WorkspaceDesktopTabsRowProps {
   onCopyResumeCommand: (agentId: string) => Promise<void> | void;
   onCopyAgentId: (agentId: string) => Promise<void> | void;
   onCopyTerminalId: (terminalId: string) => Promise<void> | void;
-  onCopyTabLink?: (tab: WorkspaceTabDescriptor) => Promise<void> | void;
-  canCopyTabLink?: (tab: WorkspaceTabDescriptor) => boolean;
   onReloadAgent: (agentId: string) => Promise<void> | void;
   onRenameTab: (tab: WorkspaceTabDescriptor) => void;
   onCloseTabsToLeft: (tabId: string) => Promise<void> | void;
@@ -667,6 +662,13 @@ function useMiddleClickClose(onClose: () => void) {
     const node = ref.current as unknown as HTMLElement | null;
     if (!node) return;
 
+    function handleMouseUp(event: MouseEvent) {
+      // Chromium can paste the Linux primary selection after auxclick moves focus.
+      if (event.button === 1) {
+        event.preventDefault();
+      }
+    }
+
     function handleAuxClick(event: MouseEvent) {
       if (event.button === 1) {
         event.preventDefault();
@@ -674,8 +676,12 @@ function useMiddleClickClose(onClose: () => void) {
       }
     }
 
+    node.addEventListener("mouseup", handleMouseUp);
     node.addEventListener("auxclick", handleAuxClick);
-    return () => node.removeEventListener("auxclick", handleAuxClick);
+    return () => {
+      node.removeEventListener("mouseup", handleMouseUp);
+      node.removeEventListener("auxclick", handleAuxClick);
+    };
   }, [onClose]);
 
   return ref;
@@ -1068,6 +1074,7 @@ export function WorkspaceDesktopTabsRow(props: WorkspaceDesktopTabsRowProps) {
       }),
     [presentations, props.tabs],
   );
+  usePostRestoreRevealHold(resolvedTabs.length < props.tabs.length);
 
   return (
     <>
@@ -1100,8 +1107,6 @@ function ResolvedWorkspaceDesktopTabsRow({
   onCopyResumeCommand,
   onCopyAgentId,
   onCopyTerminalId,
-  onCopyTabLink,
-  canCopyTabLink,
   onReloadAgent,
   onRenameTab,
   onCloseTabsToLeft,
@@ -1187,7 +1192,6 @@ function ResolvedWorkspaceDesktopTabsRow({
       copyResumeCommand: t("workspace.tabs.menu.copyResumeCommand"),
       copyAgentId: t("workspace.tabs.menu.copyAgentId"),
       copyTerminalId: t("workspace.tabs.menu.copyTerminalId"),
-      copyLink: t("workspace.tabs.menu.copyLink"),
       rename: t("workspace.tabs.menu.rename"),
       closeAbove: t("workspace.tabs.menu.closeAbove"),
       closeBelow: t("workspace.tabs.menu.closeBelow"),
@@ -1254,6 +1258,7 @@ function ResolvedWorkspaceDesktopTabsRow({
   useLayoutEffect(() => {
     publishMeasuredTrack();
   }, [publishMeasuredTrack]);
+  usePostRestoreRevealHold(tabs.length > 0 && trackSnapshot?.signature !== tabLabelSignature);
 
   const handleTabLabelLayout = useCallback(
     (key: string, label: string, event: LayoutChangeEvent) => {
@@ -1364,8 +1369,6 @@ function ResolvedWorkspaceDesktopTabsRow({
           onCopyResumeCommand={onCopyResumeCommand}
           onCopyAgentId={onCopyAgentId}
           onCopyTerminalId={onCopyTerminalId}
-          onCopyTabLink={onCopyTabLink}
-          canCopyTabLink={canCopyTabLink}
           onReloadAgent={onReloadAgent}
           onRenameTab={onRenameTab}
           onCloseTabsToLeft={onCloseTabsToLeft}
@@ -1398,8 +1401,6 @@ function ResolvedWorkspaceDesktopTabsRow({
       onCloseTabsToRight,
       onCopyAgentId,
       onCopyTerminalId,
-      onCopyTabLink,
-      canCopyTabLink,
       onCopyResumeCommand,
       onNavigateTab,
       onReloadAgent,
@@ -1524,8 +1525,6 @@ function ResolvedDesktopTabChip({
   onCopyResumeCommand,
   onCopyAgentId,
   onCopyTerminalId,
-  onCopyTabLink,
-  canCopyTabLink,
   onReloadAgent,
   onRenameTab,
   onCloseTabsToLeft,
@@ -1553,8 +1552,6 @@ function ResolvedDesktopTabChip({
   onCopyResumeCommand: (agentId: string) => Promise<void> | void;
   onCopyAgentId: (agentId: string) => Promise<void> | void;
   onCopyTerminalId: (terminalId: string) => Promise<void> | void;
-  onCopyTabLink?: (tab: WorkspaceTabDescriptor) => Promise<void> | void;
-  canCopyTabLink?: (tab: WorkspaceTabDescriptor) => boolean;
   onReloadAgent: (agentId: string) => Promise<void> | void;
   onRenameTab: (tab: WorkspaceTabDescriptor) => void;
   onCloseTabsToLeft: (tabId: string) => Promise<void> | void;
@@ -1583,8 +1580,6 @@ function ResolvedDesktopTabChip({
         onCopyResumeCommand,
         onCopyAgentId,
         onCopyTerminalId,
-        onCopyTabLink,
-        canCopyTabLink,
         onReloadAgent,
         onRenameTab,
         onCloseTab,
@@ -1602,8 +1597,6 @@ function ResolvedDesktopTabChip({
       onCloseTabsToRight,
       onCopyAgentId,
       onCopyTerminalId,
-      onCopyTabLink,
-      canCopyTabLink,
       onCopyResumeCommand,
       labels,
       onReloadAgent,

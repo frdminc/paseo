@@ -12,7 +12,6 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { Session } from "./session.js";
 import type { SessionOptions } from "./session.js";
-import type { SessionInboundMessage } from "./messages.js";
 import { OWNER_PERMISSIONS } from "./authorization/index.js";
 import { createTestPaseoDaemon } from "./test-utils/paseo-daemon.js";
 import { asInternals, createStub } from "./test-utils/class-mocks.js";
@@ -21,7 +20,10 @@ import { createProviderSnapshotManagerStub } from "./test-utils/session-stubs.js
 interface SessionInternals {
   archiveAgentForClose(agentId: string): Promise<{ archivedAt: string }>;
   handleUpdateAgentRequest(
-    msg: Extract<SessionInboundMessage, { type: "update_agent_request" }>,
+    agentId: string,
+    title: string,
+    labels: Record<string, string>,
+    requestId: string,
   ): Promise<unknown>;
 }
 
@@ -79,14 +81,11 @@ describe("snapshot mutation ownership boundary", () => {
       attentionReason: null,
       attentionTimestamp: null,
     };
-    const archiveSnapshot = vi.fn(async (_agentId: string, archivedAt: string) => {
+    const archiveAgentForClient = vi.fn(async (_agentId: string) => {
+      const archivedAt = new Date().toISOString();
       storedRecord.archivedAt = archivedAt;
       storedRecord.updatedAt = archivedAt;
-      return {
-        ...storedRecord,
-        archivedAt,
-        updatedAt: archivedAt,
-      };
+      return { archivedAt };
     });
     const updateAgentMetadata = vi.fn(async () => undefined);
     const directStorageWrite = vi.fn(async () => {
@@ -126,7 +125,7 @@ describe("snapshot mutation ownership boundary", () => {
           subscribe: () => () => {},
           listAgents: () => [],
           getAgent: () => null,
-          archiveSnapshot,
+          archiveAgentForClient,
           updateAgentMetadata,
         }),
         agentStorage: createStub<SessionOptions["agentStorage"]>({
@@ -166,16 +165,15 @@ describe("snapshot mutation ownership boundary", () => {
     );
 
     const archiveResult = await session.archiveAgentForClose("agent-1");
-    expect(archiveSnapshot).toHaveBeenCalledTimes(1);
+    expect(archiveAgentForClient).toHaveBeenCalledExactlyOnceWith("agent-1");
     expect(archiveResult.archivedAt).toBeTruthy();
 
-    await session.handleUpdateAgentRequest({
-      type: "update_agent_request",
-      agentId: "agent-1",
-      name: "Renamed agent",
-      labels: { lane: "phase-1a" },
-      requestId: "req-1",
-    });
+    await session.handleUpdateAgentRequest(
+      "agent-1",
+      "Renamed agent",
+      { lane: "phase-1a" },
+      "req-1",
+    );
     expect(updateAgentMetadata).toHaveBeenCalledWith("agent-1", {
       title: "Renamed agent",
       labels: { lane: "phase-1a" },

@@ -53,12 +53,11 @@ export interface PiRuntimeSession {
   steer(
     message: string,
     images?: Array<{ type: "image"; data: string; mimeType: string }>,
-    timeoutMs?: number | null,
   ): Promise<void>;
-  clearQueue(): Promise<void>;
+  clearQueue(canRetire?: () => boolean): Promise<void>;
   compact(customInstructions?: string): Promise<void>;
   setAutoCompaction(enabled: boolean): Promise<void>;
-  abort(): Promise<void>;
+  abort(canRetire?: () => boolean): Promise<void>;
   getState(): Promise<PiSessionState>;
   getHistory(): Promise<PiTranscript>;
   getAvailableModels(timeoutMs?: number | null): Promise<PiModel[]>;

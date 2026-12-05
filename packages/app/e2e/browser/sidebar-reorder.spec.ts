@@ -7,7 +7,6 @@ import {
 } from "../support/helpers/sidebar";
 import type { Locator, Page, TestInfo } from "@playwright/test";
 import { expect, test } from "../support/fixtures";
-import { shiftDragText } from "../support/helpers/selection-copy";
 import { gotoAppShell } from "../support/helpers/app";
 import { projectEquivalenceViewKey } from "../support/helpers/project-view-key";
 import { getServerId } from "../support/helpers/server-id";
@@ -88,7 +87,6 @@ async function dragWithoutReordering(rows: Locator): Promise<void> {
 
 test("projects and pinned chats reorder while ordinary workspaces stay newest first", async ({
   page,
-  context,
 }) => {
   const firstProject = await seedWorkspace({ repoPrefix: "sidebar-reorder-first-" });
   const secondProject = await seedWorkspace({ repoPrefix: "sidebar-reorder-second-" });
@@ -123,18 +121,6 @@ test("projects and pinned chats reorder while ordinary workspaces stay newest fi
     await expect
       .poll(() => rowTestIds(ordinaryRows))
       .toEqual([secondWorkspaceTestId, firstWorkspaceTestId]);
-    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-    const locationBeforeCopy = page.url();
-    const orderBeforeCopy = await rowTestIds(ordinaryRows);
-    await shiftDragText(page, ordinaryRows.getByText("Second workspace", { exact: true }), {
-      start: "Second",
-      end: "workspace",
-    });
-    await expect
-      .poll(() => page.evaluate(() => navigator.clipboard.readText()))
-      .toBe("Second workspace");
-    expect(page.url()).toBe(locationBeforeCopy);
-    expect(await rowTestIds(ordinaryRows)).toEqual(orderBeforeCopy);
     await dragWithoutReordering(ordinaryRows);
 
     await firstProject.client.setWorkspacePinned(firstProject.workspaceId, true);
@@ -367,18 +353,12 @@ async function selectWorkspaceSort(
   // Dnd-kit's pointer sensor deliberately suppresses clicks for 50ms after a drop.
   // Open through the trigger's keyboard interaction, including immediately after a drag.
   await page.getByLabel("Display preferences", { exact: true }).press("Enter");
+  await page.getByRole("menuitem", { name: /^Sort/ }).press("Enter");
+  await page.getByRole("menuitem", { name, exact: true }).press("Enter");
   if (options?.compact) {
-    await page.getByRole("menuitem", { name: /^Sort/ }).press("Enter");
-    await page.getByRole("menuitem", { name, exact: true }).press("Enter");
     await tapSheetBackdrop(page);
     await expect(page.getByRole("button", { name: "Bottom sheet backdrop" })).toHaveCount(0);
-    return;
   }
-  // On the desktop popover an Enter sent straight after the Sort flyout opens raced the flyout's
-  // own first-row focus in CI and picked Manual instead of the row asked for. A click picks the
-  // row under the pointer whatever has focus.
-  await page.getByRole("menuitem", { name: /^Sort/ }).click();
-  await page.getByRole("menuitem", { name, exact: true }).click();
 }
 
 async function reconnectSidebar(page: Page): Promise<void> {
@@ -614,62 +594,6 @@ test("compact groups retain active overflow and reveal the current ordered rows"
     await fixture.seed.cleanup();
   }
 });
-
-async function expectStickyWorkspacesHeader(scroll: Locator) {
-  const header = scroll.getByTestId("sidebar-workspaces-section-header");
-  const pinned = scroll.getByTestId("sidebar-pinned-section");
-  await scroll.evaluate((element) => {
-    element.scrollTop = 0;
-  });
-  const start = await visibleBoundingBox(header);
-  const pinnedStart = await visibleBoundingBox(pinned);
-  expect(start.y).toBeGreaterThanOrEqual(pinnedStart.y + pinnedStart.height);
-
-  const viewport = await visibleBoundingBox(scroll);
-  await scroll.evaluate((element) => {
-    element.scrollTop = element.scrollHeight;
-  });
-  await expect
-    .poll(() => scroll.evaluate((element) => element.scrollTop))
-    .toBeGreaterThan(start.y - viewport.y);
-  await expect
-    .poll(async () => Math.abs((await visibleBoundingBox(header)).y - viewport.y))
-    .toBeLessThanOrEqual(1);
-  await expect(pinned).not.toBeInViewport();
-
-  await header.getByTestId("sidebar-display-preferences-menu").click();
-  await expect(scroll.page().getByRole("menuitem", { name: /^Grouping/ })).toBeVisible();
-}
-
-for (const compact of [false, true]) {
-  test.describe(compact ? "Compact sidebar" : "Wide sidebar", () => {
-    test.use({ viewport: { width: compact ? 390 : 1280, height: 540 }, hasTouch: compact });
-
-    test("keeps the Workspaces header and Display menu reachable while scrolling", async ({
-      page,
-    }) => {
-      const { seed } = await seedCompactProject();
-      try {
-        await seed.client.setWorkspacePinned(seed.workspaceId, true);
-        await gotoAppShell(page);
-        if (compact) await openMobileAgentSidebar(page);
-        await waitForSidebarHydration(page);
-
-        const projectScroll = page.getByTestId("sidebar-project-workspace-list-scroll");
-        await revealWorkspaces(compactProjectRows(page, seed).group, "Show more");
-        await expectStickyWorkspacesHeader(projectScroll);
-        await page.getByTestId("sidebar-display-grouping").click();
-        await page.getByTestId("sidebar-grouping-status").click();
-
-        const statusScroll = page.getByTestId("sidebar-status-list-scroll");
-        await revealWorkspaces(page.getByTestId("sidebar-status-group-rows-done"), "Show more");
-        await expectStickyWorkspacesHeader(statusScroll);
-      } finally {
-        await seed.cleanup();
-      }
-    });
-  });
-}
 
 async function restorePreBetaOrder(page: Page, projectKey: string, workspaceKeys: string[]) {
   await page.evaluate(

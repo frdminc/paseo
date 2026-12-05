@@ -27,12 +27,16 @@ import { sendPreparedPromptToAgent, startAgentRun } from "./agent-prompt.js";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { describe, expect, test } from "vitest";
 import { createTestLogger } from "../../test-utils/test-logger.js";
-import type { AgentClient, AgentStreamEvent } from "./agent-sdk-types.js";
+import {
+  RewindNotAppliedError,
+  type AgentClient,
+  type AgentStreamEvent,
+} from "./agent-sdk-types.js";
 import { toStoredAgentRecord } from "./agent-projections.js";
 import { AgentManager } from "./agent-manager.js";
 import { buildProviderRegistry } from "./provider-registry.js";
 import { ProviderOverrideSchema } from "@getpaseo/protocol/provider-config";
-import { PluginAgentClientRegistry } from "./plugin-provider.js";
+import { attachProviderConnectionLifecycle, PluginAgentClientRegistry } from "./plugin-provider.js";
 import { projectTimelineRows } from "./timeline-projection.js";
 import { ToolPolicyUnsupportedError } from "./provider-options.js";
 import { runProviderRefreshWithDeadline } from "./provider-refresh-deadline.js";
@@ -41,7 +45,7 @@ import {
   StaleProviderSessionError,
 } from "./stale-provider-session-error.js";
 
-test("long concurrent plugin and child streams retain text-sized history and release it on archive", () => {
+test("long concurrent plugin and child streams retain text-sized history through archive and release it on delete", () => {
   const fixture = fileURLToPath(new URL("./test-utils/plugin-stream-memory.ts", import.meta.url));
   const output = execFileSync(
     process.execPath,
@@ -51,8 +55,12 @@ test("long concurrent plugin and child streams retain text-sized history and rel
       timeout: 20_000,
     },
   );
-  const memory = JSON.parse(output) as { retained: number; closed: number };
+  const memory = JSON.parse(output) as { retained: number; archived: number; closed: number };
   expect(memory.retained).toBeLessThan(24 * 1024 * 1024);
+  // Archiving closes the runtimes and keeps the stored history; it adds nothing.
+  expect(memory.archived).toBeLessThanOrEqual(memory.retained);
+  // Deleting the agents releases their histories and their children's.
+  expect(memory.closed).toBeLessThan(memory.archived);
   expect(memory.closed).toBeLessThan(6 * 1024 * 1024);
 });
 
@@ -320,6 +328,464 @@ test("preserves skills in a plugin session's command list", async () => {
   }
 });
 
+test("native archive and restore report completion for a capable plugin", async () => {
+  const harness = createProviderHarness({
+    capabilities: [...CAPABILITIES, "session.archive", "session.unarchive"],
+    async handleInput(input, emit) {
+      if (input.type !== "session.archive" && input.type !== "session.unarchive") return false;
+      emit({ type: "request.completed", requestId: input.requestId });
+      return true;
+    },
+  });
+  const registry = new PluginAgentClientRegistry(createTestLogger());
+  registry.replace([harness.registration]);
+  const client = registry.clients()[harness.registration.id]!;
+  const handle = {
+    provider: harness.registration.id,
+    sessionId: 'plugin:{"version":1,"data":{"token":"saved"}}',
+  };
+  try {
+    await expect(client.archiveNativeSession!(handle)).resolves.toBe(true);
+    await expect(client.unarchiveNativeSession!(handle)).resolves.toBe(true);
+    expect(harness.inputs.map((input) => input.type)).toEqual([
+      "session.archive",
+      "session.unarchive",
+    ]);
+  } finally {
+    await registry.shutdown();
+  }
+});
+
+test.each([false, true])(
+  "native archive abort keeps restore and open fenced (request.cancel capability %s)",
+  async (supportsCancel) => {
+    const archiveStarted = Promise.withResolvers<string>();
+    const restoreStarted = Promise.withResolvers<string>();
+    const harness = createProviderHarness({
+      capabilities: [
+        ...CAPABILITIES,
+        "session.archive",
+        "session.unarchive",
+        ...(supportsCancel ? ["request.cancel" as const] : []),
+      ],
+      async handleInput(input) {
+        if (input.type === "session.archive") {
+          archiveStarted.resolve(input.requestId);
+          return true;
+        }
+        if (input.type === "session.unarchive") {
+          restoreStarted.resolve(input.requestId);
+          return true;
+        }
+        return false;
+      },
+    });
+    const registry = new PluginAgentClientRegistry(createTestLogger());
+    registry.replace([harness.registration]);
+    const client = registry.clients()[harness.registration.id]!;
+    const handle = {
+      provider: harness.registration.id,
+      sessionId: 'plugin:{"version":1,"data":{"token":"saved","other":1}}',
+    };
+    const reorderedHandle = {
+      ...handle,
+      sessionId: 'plugin:{"data":{"other":1,"token":"saved"},"version":1}',
+    };
+    const controller = new AbortController();
+    const archive = client.archiveNativeSession!(handle, { signal: controller.signal });
+    let retryArchive: Promise<boolean | void> | undefined;
+    let restore: Promise<boolean | void> | undefined;
+    let opening: ReturnType<typeof client.resumeSession> | undefined;
+    try {
+      const requestId = await archiveStarted.promise;
+      const error = new Error("Archive deadline elapsed");
+      controller.abort(error);
+      await expect(archive).rejects.toBe(error);
+
+      retryArchive = client.archiveNativeSession!(reorderedHandle);
+      void retryArchive.catch(() => undefined);
+      const restoreAbort = new AbortController();
+      const blocked = client.unarchiveNativeSession!(reorderedHandle, {
+        signal: restoreAbort.signal,
+      });
+      const blockedRejection = expect(blocked).rejects.toThrow("Restore deadline elapsed");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      restoreAbort.abort(new Error("Restore deadline elapsed"));
+      await blockedRejection;
+
+      restore = client.unarchiveNativeSession!(reorderedHandle);
+      void restore.catch(() => undefined);
+      opening = client.resumeSession(reorderedHandle, { cwd: tmpdir() });
+      void opening.catch(() => undefined);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(harness.inputs.map((input) => input.type)).toEqual(["session.archive"]);
+
+      harness.emit({ type: "request.completed", requestId });
+      await expect(retryArchive).resolves.toBe(true);
+      const restoreRequestId = await restoreStarted.promise;
+      expect(harness.inputs.map((input) => input.type)).toEqual([
+        "session.archive",
+        "session.unarchive",
+      ]);
+      harness.emit({ type: "request.completed", requestId: restoreRequestId });
+      await expect(restore).resolves.toBe(true);
+      const session = await opening;
+      expect(harness.inputs.map((input) => input.type)).toEqual([
+        "session.archive",
+        "session.unarchive",
+        "session.open",
+      ]);
+      await session.close();
+    } finally {
+      await registry.shutdown();
+      await Promise.allSettled([archive, retryArchive, restore, opening]);
+    }
+  },
+);
+
+test.each(["terminal reply", "connection retirement"] as const)(
+  "a replacement client keeps the native fence until %s",
+  async (settlement) => {
+    const archiveStarted = Promise.withResolvers<string>();
+    const restoreStarted = Promise.withResolvers<string>();
+    const closeStarted = Promise.withResolvers<void>();
+    const finishClose = Promise.withResolvers<void>();
+    const capabilities = [
+      ...CAPABILITIES,
+      "session.archive",
+      "session.unarchive",
+      "request.cancel",
+    ] as const;
+    const older = createProviderHarness({
+      capabilities,
+      async handleInput(input) {
+        if (input.type !== "session.archive") return false;
+        archiveStarted.resolve(input.requestId);
+        return true;
+      },
+    });
+    const newer = createProviderHarness({
+      capabilities,
+      async handleInput(input) {
+        if (input.type !== "session.unarchive") return false;
+        restoreStarted.resolve(input.requestId);
+        return true;
+      },
+    });
+    let connected = false;
+    const registration: ProviderRegistration = {
+      ...older.registration,
+      async connect(options) {
+        if (connected) return newer.registration.connect(options);
+        connected = true;
+        const connection = await older.registration.connect(options);
+        return {
+          ...connection,
+          async close() {
+            closeStarted.resolve();
+            await finishClose.promise;
+            await connection.close();
+          },
+        };
+      },
+    };
+    const logger = createTestLogger();
+    const registry = new PluginAgentClientRegistry(logger);
+    registry.replace([registration]);
+    const { id } = registration;
+    const client1 = registry.definitions()[id]!.createClient(logger, {});
+    const handle = {
+      provider: id,
+      sessionId: 'plugin:{"version":1,"data":{"token":"saved"}}',
+    };
+    const controller = new AbortController();
+    const archive = client1.archiveNativeSession!(handle, { signal: controller.signal });
+    let restore: Promise<boolean | void> | undefined;
+    let opening: ReturnType<AgentClient["resumeSession"]> | undefined;
+    try {
+      const requestId = await archiveStarted.promise;
+      controller.abort(new Error("Archive deadline elapsed"));
+      await expect(archive).rejects.toThrow("Archive deadline elapsed");
+
+      if (settlement === "connection retirement") {
+        registry.replace([newer.registration]);
+        await closeStarted.promise;
+      }
+      const client2 = registry.definitions()[id]!.createClient(logger, {});
+      expect(await client2.isAvailable()).toBe(true);
+      const abortRestore = new AbortController();
+      const canceledRestore = client2.unarchiveNativeSession!(handle, {
+        signal: abortRestore.signal,
+      });
+      const rejectedRestore = expect(canceledRestore).rejects.toThrow("Restore deadline elapsed");
+      restore = client2.unarchiveNativeSession!(handle);
+      void restore.catch(() => undefined);
+      opening = client2.resumeSession(handle, { cwd: tmpdir() });
+      void opening.catch(() => undefined);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      abortRestore.abort(new Error("Restore deadline elapsed"));
+      await rejectedRestore;
+      expect(older.inputs.map((input) => input.type)).toEqual(["session.archive"]);
+      expect(newer.inputs).toEqual([]);
+
+      if (settlement === "terminal reply") {
+        older.emit({ type: "request.completed", requestId });
+      } else {
+        finishClose.resolve();
+      }
+      const restoreRequestId = await restoreStarted.promise;
+      expect(newer.inputs.map((input) => input.type)).toEqual(["session.unarchive"]);
+      newer.emit({ type: "request.completed", requestId: restoreRequestId });
+      await expect(restore).resolves.toBe(true);
+      const session = await opening;
+      expect(newer.inputs.map((input) => input.type)).toEqual([
+        "session.unarchive",
+        "session.open",
+      ]);
+      await session.close();
+    } finally {
+      finishClose.resolve();
+      await registry.shutdown();
+      await Promise.allSettled([archive, restore, opening]);
+    }
+  },
+);
+
+test("connection closing rejects catalog and keeps an accepted native write fenced until retired", async () => {
+  const capabilities = [...CAPABILITIES, "session.archive", "session.unarchive"] as const;
+  const older = createProviderHarness({
+    capabilities,
+    async handleInput(input) {
+      return input.type === "session.archive" || input.type === "catalog";
+    },
+  });
+  const newer = createProviderHarness({
+    capabilities,
+    async handleInput(input, emit) {
+      if (input.type !== "session.unarchive") return false;
+      emit({ type: "request.completed", requestId: input.requestId });
+      return true;
+    },
+  });
+  const closing = new Set<(error?: Error) => void>();
+  const retired = new Set<(error?: Error) => void>();
+  let connections = 0;
+  const registration: ProviderRegistration = {
+    ...older.registration,
+    async connect(options) {
+      if (++connections > 1) return newer.registration.connect(options);
+      return attachProviderConnectionLifecycle(await older.registration.connect(options), {
+        onClosing(listener) {
+          closing.add(listener);
+          return () => closing.delete(listener);
+        },
+        onRetired(listener) {
+          retired.add(listener);
+          return () => retired.delete(listener);
+        },
+      });
+    },
+  };
+  const logger = createTestLogger();
+  const registry = new PluginAgentClientRegistry(logger);
+  registry.replace([registration]);
+  const client = registry.clients()[registration.id]!;
+  const handle = {
+    provider: registration.id,
+    sessionId: 'plugin:{"version":1,"data":{"token":"saved"}}',
+  };
+  const error = new Error("Provider protocol error");
+  const archiveSettled = vi.fn();
+  const archive = client.archiveNativeSession!(handle);
+  void archive.then(archiveSettled, archiveSettled);
+  const catalog = client.fetchCatalog({ scope: "global" });
+  void catalog.catch(() => undefined);
+  let restore: Promise<boolean | void> | undefined;
+  let opening: ReturnType<AgentClient["resumeSession"]> | undefined;
+  try {
+    await expect
+      .poll(() => older.inputs.map((input) => input.type))
+      .toEqual(expect.arrayContaining(["session.archive", "catalog"]));
+    for (const listener of closing) listener(error);
+    await expect(catalog).rejects.toThrow("Provider protocol error");
+
+    restore = client.unarchiveNativeSession!(handle);
+    void restore.catch(() => undefined);
+    opening = client.resumeSession(handle, { cwd: tmpdir() });
+    void opening.catch(() => undefined);
+    await expect.poll(() => connections).toBe(2);
+    expect(archiveSettled).not.toHaveBeenCalled();
+    expect(newer.inputs).toEqual([]);
+
+    for (const listener of retired) listener(error);
+    await expect(archive).rejects.toThrow("Provider protocol error");
+    await expect(restore).resolves.toBe(true);
+    const session = await opening;
+    expect(newer.inputs.map((input) => input.type)).toEqual(["session.unarchive", "session.open"]);
+    expect(closing.size).toBe(0);
+    expect(retired.size).toBe(0);
+    await session.close();
+  } finally {
+    await registry.shutdown();
+    await Promise.allSettled([archive, catalog, restore, opening]);
+  }
+});
+
+function manualProviderLifecycle() {
+  const closing = new Set<(error?: Error) => void>();
+  const retired = new Set<(error?: Error) => void>();
+  return {
+    attach(connection: ProviderConnection) {
+      return attachProviderConnectionLifecycle(connection, {
+        onClosing(listener) {
+          closing.add(listener);
+          return () => closing.delete(listener);
+        },
+        onRetired(listener) {
+          retired.add(listener);
+          return () => retired.delete(listener);
+        },
+      });
+    },
+    begin(error: Error) {
+      for (const listener of closing) listener(error);
+    },
+    retire(error: Error) {
+      for (const listener of retired) listener(error);
+    },
+  };
+}
+
+test.each(["bare", "lifecycle"] as const)(
+  "a rejected %s connection close still leaves the shared native write fenced",
+  async (kind) => {
+    const capabilities = [...CAPABILITIES, "session.archive", "session.unarchive"] as const;
+    const older = createProviderHarness({
+      capabilities,
+      async handleInput(input) {
+        return input.type === "session.archive";
+      },
+    });
+    const newer = createProviderHarness({
+      capabilities,
+      async handleInput(input, emit) {
+        if (input.type !== "session.unarchive") return false;
+        emit({ type: "request.completed", requestId: input.requestId });
+        return true;
+      },
+    });
+    const lifecycle = manualProviderLifecycle();
+    const error = new Error("Provider close failed");
+    let connected = false;
+    const registration: ProviderRegistration = {
+      ...older.registration,
+      async connect(options) {
+        if (connected) return newer.registration.connect(options);
+        connected = true;
+        const original = await older.registration.connect(options);
+        const connection = {
+          ...original,
+          async close() {
+            await original.close();
+            throw error;
+          },
+        };
+        return kind === "lifecycle" ? lifecycle.attach(connection) : connection;
+      },
+    };
+    const logger = createTestLogger();
+    const registry = new PluginAgentClientRegistry(logger);
+    registry.replace([registration]);
+    const definition = registry.definitions()[registration.id]!;
+    const first = definition.createClient(logger, {});
+    const replacement = definition.createClient(logger, {});
+    const handle = {
+      provider: registration.id,
+      sessionId: 'plugin:{"version":1,"data":{"token":"saved"}}',
+    };
+    const archiveAbort = new AbortController();
+    const archive = first.archiveNativeSession!(handle, { signal: archiveAbort.signal });
+    void archive.catch(() => undefined);
+    try {
+      await expect.poll(() => older.inputs.map((input) => input.type)).toEqual(["session.archive"]);
+      await expect(first.shutdown!()).rejects.toBe(error);
+      archiveAbort.abort(new Error("Caller stopped waiting"));
+      await expect(archive).rejects.toThrow("Caller stopped waiting");
+
+      expect(await replacement.isAvailable()).toBe(true);
+      const restoreAbort = new AbortController();
+      const restore = replacement.unarchiveNativeSession!(handle, { signal: restoreAbort.signal });
+      const rejected = expect(restore).rejects.toThrow("Still fenced");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      restoreAbort.abort(new Error("Still fenced"));
+      await rejected;
+      expect(newer.inputs).toEqual([]);
+
+      if (kind === "lifecycle") {
+        lifecycle.retire(error);
+        await expect(replacement.unarchiveNativeSession!(handle)).resolves.toBe(true);
+        expect(newer.inputs.map((input) => input.type)).toEqual(["session.unarchive"]);
+      }
+    } finally {
+      archiveAbort.abort();
+      await registry.shutdown().catch(() => undefined);
+    }
+  },
+);
+
+test("retried session close waits for its original connection even after replacement", async () => {
+  const older = createProviderHarness({
+    async handleInput(input, emit) {
+      if (input.type !== "session.close") return false;
+      emit({
+        type: "request.failed",
+        requestId: input.requestId,
+        error: { message: "Session close refused" },
+      });
+      return true;
+    },
+  });
+  const newer = createProviderHarness();
+  const lifecycle = manualProviderLifecycle();
+  let connected = false;
+  const registration: ProviderRegistration = {
+    ...older.registration,
+    async connect(options) {
+      if (connected) return newer.registration.connect(options);
+      connected = true;
+      return lifecycle.attach(await older.registration.connect(options));
+    },
+  };
+  const logger = createTestLogger();
+  const registry = new PluginAgentClientRegistry(logger);
+  registry.replace([registration]);
+  const client = registry.clients()[registration.id]!;
+  const error = new Error("Original connection failed");
+  try {
+    const session = await client.createSession({ provider: registration.id, cwd: tmpdir() });
+    await expect(session.close()).rejects.toThrow("Session close refused");
+    lifecycle.begin(error);
+    expect(await client.isAvailable()).toBe(true);
+
+    const settled = vi.fn();
+    const first = session.close();
+    const second = session.close();
+    void first.then(settled, settled);
+    void second.then(settled, settled);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(settled).not.toHaveBeenCalled();
+    expect(newer.inputs).toEqual([]);
+
+    lifecycle.retire(error);
+    await Promise.all([first, second]);
+    expect(older.inputs.filter((input) => input.type === "session.close")).toHaveLength(1);
+    expect(newer.inputs).toEqual([]);
+  } finally {
+    lifecycle.retire(error);
+    await registry.shutdown();
+  }
+});
+
 function createRewindProviderHarness(
   options: {
     reuseAnswerId?: boolean;
@@ -443,7 +909,7 @@ async function withRewindAgent(
     manager: AgentManager;
     agentId: string;
     nativeMessages: string[];
-    messages: () => string[];
+    messages: () => Promise<string[]>;
   }) => Promise<void>,
   options: Parameters<typeof createRewindProviderHarness>[0] = {},
 ) {
@@ -461,17 +927,15 @@ async function withRewindAgent(
     undefined,
     { workspaceId: undefined },
   );
-  const messages = () =>
-    manager
-      .getTimeline(agent.id)
-      .flatMap((item) =>
-        item.type === "user_message" || item.type === "assistant_message" ? [item.text] : [],
-      );
+  const messages = async () =>
+    (await manager.getTimeline(agent.id)).flatMap((item) =>
+      item.type === "user_message" || item.type === "assistant_message" ? [item.text] : [],
+    );
   try {
     await manager.runAgent(agent.id, "A", { clientMessageId: "client-A" });
     await manager.runAgent(agent.id, "B", { clientMessageId: "client-B" });
     await manager.runAgent(agent.id, "C", { clientMessageId: "client-C" });
-    expect(messages()).toEqual(["A", "Reply A", "B", "Reply B", "C", "Reply C"]);
+    expect(await messages()).toEqual(["A", "Reply A", "B", "Reply B", "C", "Reply C"]);
     await run({ manager, agentId: agent.id, nativeMessages: harness.nativeMessages, messages });
   } finally {
     await manager.closeAgent(agent.id);
@@ -481,11 +945,11 @@ async function withRewindAgent(
 
 test("conversation rewind discards withdrawn plugin turns before and after a replacement prompt", async () => {
   await withRewindAgent(async ({ manager, agentId, nativeMessages, messages }) => {
-    await manager.rewind(agentId, "user-B", "conversation");
-    const afterRewind = messages();
+    await manager.rewind(agentId, "client-B", "conversation");
+    const afterRewind = await messages();
     expect(nativeMessages).toEqual(["A"]);
     await manager.runAgent(agentId, "D", { clientMessageId: "client-D" });
-    const afterReplacement = messages();
+    const afterReplacement = await messages();
     expect(nativeMessages).toEqual(["A", "D"]);
     expect({ afterRewind, afterReplacement }).toEqual({
       afterRewind: ["A", "Reply A"],
@@ -496,11 +960,20 @@ test("conversation rewind discards withdrawn plugin turns before and after a rep
 
 test("file-only plugin rewind preserves the conversation before and after a replacement prompt", async () => {
   await withRewindAgent(async ({ manager, agentId, nativeMessages, messages }) => {
-    await manager.rewind(agentId, "user-B", "files");
+    await manager.rewind(agentId, "client-B", "files");
     expect(nativeMessages).toEqual(["A", "B", "C"]);
-    expect(messages()).toEqual(["A", "Reply A", "B", "Reply B", "C", "Reply C"]);
+    expect(await messages()).toEqual(["A", "Reply A", "B", "Reply B", "C", "Reply C"]);
     await manager.runAgent(agentId, "D", { clientMessageId: "client-D" });
-    expect(messages()).toEqual(["A", "Reply A", "B", "Reply B", "C", "Reply C", "D", "Reply D"]);
+    expect(await messages()).toEqual([
+      "A",
+      "Reply A",
+      "B",
+      "Reply B",
+      "C",
+      "Reply C",
+      "D",
+      "Reply D",
+    ]);
   });
 });
 
@@ -844,18 +1317,24 @@ test("failed plugin rewind replay blocks prompts until retry without repeating n
   );
 });
 
-test("retrying a failed plugin rewind replay replaces the manager timeline before prompting", async () => {
+test("a failed plugin rewind replay blocks prompts until reload reopens the rewound session", async () => {
   let failReplay = true;
   await withRewindAgent(
     async ({ manager, agentId, messages }) => {
-      await expect(manager.rewind(agentId, "user-B", "conversation")).rejects.toThrow(
+      // The native revert committed at target, then reopening the session for replay failed.
+      await expect(manager.rewind(agentId, "client-B", "conversation")).rejects.toThrow(
         "replay failed",
       );
+      expect(await messages()).toEqual(["A", "Reply A"]);
       await expect(manager.runAgent(agentId, "D")).rejects.toThrow("Retry the rewind or reload");
-      await manager.rewind(agentId, "user-B", "conversation");
-      expect(messages()).toEqual(["A", "Reply A"]);
+      await manager.reloadAgentSession(agentId);
       await manager.runAgent(agentId, "D");
-      expect(messages()).toEqual(["A", "Reply A", "D", "Reply D"]);
+      expect((await messages()).filter((text) => !text.startsWith("[System Error]"))).toEqual([
+        "A",
+        "Reply A",
+        "D",
+        "Reply D",
+      ]);
     },
     {
       handleInput: async (input, emit) => {
@@ -877,12 +1356,11 @@ test("reload after failed plugin rewind replay resumes the committed fork", asyn
   let failReplay = true;
   await withRewindAgent(
     async ({ manager, agentId, messages }) => {
-      await expect(manager.rewind(agentId, "user-B", "conversation")).rejects.toThrow(
+      await expect(manager.rewind(agentId, "client-B", "conversation")).rejects.toThrow(
         "replay failed",
       );
       await manager.reloadAgentSession(agentId, undefined, { rehydrateFromDisk: true });
-      await manager.hydrateTimelineFromProvider(agentId, { force: true });
-      expect(messages()).toEqual(["A", "Reply A"]);
+      expect(await messages()).toEqual(["A", "Reply A"]);
     },
     {
       forkOnRevert: true,
@@ -891,6 +1369,47 @@ test("reload after failed plugin rewind replay resumes the committed fork", asyn
           emit({ type: "request.completed", requestId: input.requestId });
           return true;
         }
+        if (input.type !== "session.open" || input.history !== "replay" || !failReplay)
+          return false;
+        failReplay = false;
+        emit({
+          type: "request.failed",
+          requestId: input.requestId,
+          error: { message: "replay failed" },
+        });
+        return true;
+      },
+    },
+  );
+});
+
+test("rewinding a plugin agent to its first prompt empties the chat and accepts the next prompt", async () => {
+  await withRewindAgent(async ({ manager, agentId, messages }) => {
+    await manager.rewind(agentId, "client-A", "conversation");
+    expect(await messages()).toEqual([]);
+    await manager.runAgent(agentId, "D");
+    expect(await messages()).toEqual(["D", "Reply D"]);
+  });
+});
+
+test("a failed replay after rewinding the first prompt still recovers on reload", async () => {
+  let failReplay = true;
+  await withRewindAgent(
+    async ({ manager, agentId, messages }) => {
+      await expect(manager.rewind(agentId, "client-A", "conversation")).rejects.toThrow(
+        "replay failed",
+      );
+      expect(await messages()).toEqual([]);
+      await expect(manager.runAgent(agentId, "D")).rejects.toThrow("Retry the rewind or reload");
+      await manager.reloadAgentSession(agentId);
+      await manager.runAgent(agentId, "D");
+      expect((await messages()).filter((text) => !text.startsWith("[System Error]"))).toEqual([
+        "D",
+        "Reply D",
+      ]);
+    },
+    {
+      handleInput: async (input, emit) => {
         if (input.type !== "session.open" || input.history !== "replay" || !failReplay)
           return false;
         failReplay = false;
@@ -1780,7 +2299,7 @@ describe("PluginAgentClientRegistry", () => {
           state: "completed",
         });
         await nextTurn();
-        const [child] = manager.listProviderSubagents(agent.id);
+        const [child] = await manager.listProviderSubagents(agent.id);
         expect(child).toMatchObject({
           id: "reusable-child",
           title: "Plugin child",
@@ -1794,7 +2313,7 @@ describe("PluginAgentClientRegistry", () => {
           state: "started",
         });
         await nextTurn();
-        expect(manager.listProviderSubagents(agent.id)).toMatchObject([
+        expect(await manager.listProviderSubagents(agent.id)).toMatchObject([
           { id: child.id, title: child.title, status: "running" },
         ]);
 
@@ -1805,12 +2324,12 @@ describe("PluginAgentClientRegistry", () => {
           state: outcome,
         });
         await nextTurn();
-        expect(manager.listProviderSubagents(agent.id)).toMatchObject([
+        expect(await manager.listProviderSubagents(agent.id)).toMatchObject([
           { id: child.id, title: child.title, status: outcome },
         ]);
         harness.emit({ type: "session.closed", sessionId: "reusable-child" });
         await nextTurn();
-        expect(manager.listProviderSubagents(agent.id)).toMatchObject([
+        expect(await manager.listProviderSubagents(agent.id)).toMatchObject([
           { id: child.id, title: child.title, status: outcome },
         ]);
       } finally {
@@ -1987,8 +2506,8 @@ describe("PluginAgentClientRegistry", () => {
       sessionId: 'plugin:{"version":1,"data":{"token":"root"}}',
       metadata: { pluginProviderPersistence: { version: 1, data: { token: "root" } } },
     };
-    await expect(client.archiveNativeSession?.(persistence)).resolves.toBeUndefined();
-    await expect(client.unarchiveNativeSession?.(persistence)).resolves.toBeUndefined();
+    await expect(client.archiveNativeSession?.(persistence)).resolves.toBe(false);
+    await expect(client.unarchiveNativeSession?.(persistence)).resolves.toBe(false);
     expect(harness.inputs).toEqual([]);
     await registry.shutdown();
   });
@@ -2631,6 +3150,79 @@ describe("PluginAgentClientRegistry", () => {
     });
     try {
       expect(session.steerActiveTurn).toBeUndefined();
+    } finally {
+      await session.close();
+      registry.replace([]);
+    }
+  });
+});
+
+describe("plugin conversation rewind", () => {
+  async function openRevertableSession(reply: "request.completed" | "request.failed") {
+    const harness = createProviderHarness({
+      capabilities: [...CAPABILITIES, "session.revert.conversation"],
+      openChildren: (sessionId, emit) => {
+        emit({
+          type: "timeline.item",
+          sessionId,
+          item: { type: "user_message", id: "prompt-b", text: "B", revertToken: "before-b" },
+        });
+      },
+      handleInput: async (input, emit) => {
+        if (input.type !== "session.revert") return false;
+        emit(
+          reply === "request.completed"
+            ? { type: "request.completed", requestId: input.requestId }
+            : { type: "request.failed", requestId: input.requestId, error: { message: "Busy" } },
+        );
+        return true;
+      },
+    });
+    const registry = new PluginAgentClientRegistry(createTestLogger());
+    registry.replace([harness.registration]);
+    const session = await registry.clients()[harness.registration.id]!.createSession({
+      provider: harness.registration.id,
+      cwd: "/workspace",
+    });
+    return { harness, registry, session };
+  }
+
+  // Completing `session.revert` guarantees the plugin rewound to the supplied revert token.
+  test("a completed revert reports an exact cut at the target", async () => {
+    const { harness, registry, session } = await openRevertableSession("request.completed");
+    try {
+      await expect(session.revertConversation!({ messageId: "prompt-b" })).resolves.toEqual({
+        kind: "at_target",
+      });
+      expect(harness.inputs.filter((input) => input.type === "session.revert")).toEqual([
+        expect.objectContaining({ token: "before-b", scope: "conversation" }),
+      ]);
+    } finally {
+      await session.close();
+      registry.replace([]);
+    }
+  });
+
+  // A failed request may still have removed messages.
+  test("a failed revert leaves the outcome unknown", async () => {
+    const { registry, session } = await openRevertableSession("request.failed");
+    try {
+      const rewind = session.revertConversation!({ messageId: "prompt-b" });
+      await expect(rewind).rejects.toThrow("Busy");
+      await expect(rewind).rejects.not.toBeInstanceOf(RewindNotAppliedError);
+    } finally {
+      await session.close();
+      registry.replace([]);
+    }
+  });
+
+  test("a message without a revert token is not sent to the plugin", async () => {
+    const { harness, registry, session } = await openRevertableSession("request.completed");
+    try {
+      await expect(session.revertConversation!({ messageId: "unknown" })).rejects.toBeInstanceOf(
+        RewindNotAppliedError,
+      );
+      expect(harness.inputs.filter((input) => input.type === "session.revert")).toEqual([]);
     } finally {
       await session.close();
       registry.replace([]);
@@ -4460,7 +5052,7 @@ test("plugin provider receives only { type, data, mimeType } for uploaded images
       expect(JSON.stringify(promptInput)).not.toContain("uploadedImage");
     }
 
-    const timeline = manager.getTimeline(agent.id);
+    const timeline = await manager.getTimeline(agent.id);
     const firstUser = timeline.find(
       (item) => item.type === "user_message" && item.clientMessageId === "client-img-1",
     );

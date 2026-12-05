@@ -503,48 +503,6 @@ describe("workspace registries", () => {
     expect(await workspaceRegistry.listAll()).toEqual([]);
   });
 
-  test("reports saved workspace title changes and nothing else", async () => {
-    await workspaceRegistry.initialize();
-    const changes: unknown[] = [];
-    workspaceRegistry.subscribeToTitleChanges((change) => changes.push(change));
-    const record = createPersistedWorkspaceRecord({
-      workspaceId: "workspace-titles",
-      projectId: "project-one",
-      cwd: "/tmp/repo",
-      kind: "local_checkout",
-      displayName: "main",
-      title: "First",
-      createdAt: "2026-03-01T00:00:00.000Z",
-      updatedAt: "2026-03-01T00:00:00.000Z",
-    });
-    await workspaceRegistry.upsert(record);
-    await workspaceRegistry.update("workspace-titles", (existing) => ({
-      ...existing,
-      pinnedAt: "2026-03-02T00:00:00.000Z",
-    }));
-    await workspaceRegistry.update("workspace-titles", (existing) => ({
-      ...existing,
-      title: "Second",
-      titleSource: "user",
-    }));
-    await workspaceRegistry.upsert({ ...record, title: "Third", titleSource: "automation" });
-
-    expect(changes).toEqual([
-      {
-        workspaceId: "workspace-titles",
-        previousTitle: "First",
-        title: "Second",
-        source: "user",
-      },
-      {
-        workspaceId: "workspace-titles",
-        previousTitle: "Second",
-        title: "Third",
-        source: "automation",
-      },
-    ]);
-  });
-
   test("preserves the first workspace archive and reports whether a queued archive applied", async () => {
     await workspaceRegistry.initialize();
     await workspaceRegistry.upsert(

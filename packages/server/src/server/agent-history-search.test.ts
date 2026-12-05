@@ -5,7 +5,6 @@ import {
 } from "./agent-history-search.js";
 
 function candidate(input: {
-  id?: string;
   title?: string | null;
   workspaceName?: string | null;
   branch?: string | null;
@@ -15,7 +14,7 @@ function candidate(input: {
   const branch = input.branch ?? null;
   return {
     agent: {
-      id: input.id ?? input.title ?? "agent",
+      id: input.title ?? "agent",
       title: input.title ?? null,
       updatedAt: input.updatedAt ?? "2026-08-07T00:00:00.000Z",
     },
@@ -96,21 +95,5 @@ describe("matchesAgentHistoryQuery", () => {
 
   it("keeps candidates for a blank query", () => {
     expect(matchesAgentHistoryQuery("   ", candidate({ title: "anything" }))).toBe(true);
-  });
-
-  it("matches archived agents by exact agent ID prefix (4+ chars), substring (6+ chars), or full UUID without fuzzy false positives", () => {
-    const entry = candidate({
-      id: "54b15a51-dead-4222-cafe-444455556666",
-      title: "Unrelated title",
-      workspaceName: "Unrelated workspace",
-    });
-    expect(matchesAgentHistoryQuery("54b1", entry)).toBe(true);
-    expect(matchesAgentHistoryQuery("54b15a51", entry)).toBe(true);
-    expect(matchesAgentHistoryQuery("4222-cafe", entry)).toBe(true);
-    expect(matchesAgentHistoryQuery("54b15a51-dead-4222-cafe-444455556666", entry)).toBe(true);
-    // Prefix < 4 chars and substring < 6 chars (including common English hex words) must not match.
-    for (const query of ["54b", "5a51", "add", "bed", "dead", "face", "cafe", "9999aaaa"]) {
-      expect(matchesAgentHistoryQuery(query, entry)).toBe(false);
-    }
   });
 });

@@ -3,16 +3,30 @@ import {
   ChunkedTransportProtocolError,
 } from "@getpaseo/protocol/chunked-transport";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
-import { createAgentMessageDelivery } from "./agent/agent-messages/index.js";
-import { PendingInboxStore } from "./agent/agent-messages/pending-inbox-store.js";
+import {
+  createAgentMessageDelivery,
+  createMemoryAgentMessageQueueStore,
+  type AgentMessageDelivery,
+  type AgentMessageQueueStore,
+} from "./agent/agent-messages/index.js";
+import { createAgentQueueBackend, type AgentQueueBackend } from "./session/agent-queue-source.js";
 import {
   sendPreparedPromptToAgent,
   waitForAgentRunStartWithTimeout,
+  waitForQueuedRunStart,
 } from "./agent/agent-prompt.js";
+import { runQueuedProviderSwitch } from "./agent/provider-switch-turn.js";
+import { loadAgentHistory } from "./agent/agent-loading.js";
 import { createToolHosts } from "./agent/host-operations/index.js";
 import { HOST_ROUTE_OPCODE } from "@getpaseo/protocol/binary-frames/index";
 import { DaemonLinkEndpoint, VirtualHostSocket } from "./connected-hosts/index.js";
 import { ConnectedHosts } from "./connected-hosts/index.js";
+import {
+  buildConnectedClientsSnapshot,
+  createConnectedClientsNotifier,
+  type ConnectedClientIdentity,
+  type ConnectedClientRecord,
+} from "./connected-clients.js";
 import type { TunnelManager } from "./tunnels/index.js";
 import { stat } from "node:fs/promises";
 import {
@@ -22,7 +36,7 @@ import {
 import type { CreationSnapshot } from "@getpaseo/protocol/messages";
 import { CreationService } from "./creation/index.js";
 import { MessageReceipts } from "./message-receipts/index.js";
-import { WebSocket, WebSocketServer, type PerMessageDeflateOptions } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import type { IncomingMessage, Server as HTTPServer } from "http";
 import { join } from "path";
 import { getCachedHostMachineKind } from "./host-machine-kind.js";
@@ -57,10 +71,6 @@ import {
   wrapSessionMessage,
 } from "./messages.js";
 import { NetworkTunnelService } from "./network-tunnel/index.js";
-import {
-  NETWORK_TUNNEL_HEADER_BYTES,
-  NETWORK_TUNNEL_MAX_DATA_PAYLOAD_BYTES,
-} from "@getpaseo/protocol/network-tunnel";
 import { asUint8Array, decodeBinaryFrame } from "@getpaseo/protocol/binary-frames/index";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
 import { MAX_WEBSOCKET_MESSAGE_BYTES } from "@getpaseo/protocol/websocket-message-limit";
@@ -86,6 +96,12 @@ function resolveWorkspaceArchiveOperations(
 ): WorkspaceArchiveOperations {
   return operations ?? new WorkspaceArchiveOperations();
 }
+
+function resolveAgentMessageQueueStore(
+  store: AgentMessageQueueStore | undefined,
+): AgentMessageQueueStore {
+  return store ?? createMemoryAgentMessageQueueStore();
+}
 import type { HubExecutionAgents } from "./hub/daemon-executions.js";
 import type { AgentProvider } from "./agent/agent-sdk-types.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
@@ -106,7 +122,6 @@ import {
   type PushNotificationSender,
 } from "./push/index.js";
 import type { ScriptHealthState } from "./script-health-monitor.js";
-import type { ServiceProxySubsystem } from "./service-proxy.js";
 import type { WorkspaceScriptRuntimeStore } from "./workspace-script-runtime-store.js";
 import type { SpeechReadinessSnapshot, SpeechService } from "./speech/speech-runtime.js";
 import type { VoiceCallerContext, VoiceSpeakHandler } from "./voice-types.js";
@@ -162,37 +177,6 @@ import {
 const WS_CLOSE_DAEMON_AUTH_FAILED = 4401;
 // Give clients intermediate messages that count as progress during large transfers.
 const DIRECT_WEBSOCKET_FRAME_BYTES = 512 * 1024;
-// Bound direct WebSocket frames (including inflated permessage-deflate payloads)
-// until hello admission completes, preventing pre-auth 100 MiB decompression bombs.
-const PRE_HELLO_MAX_WEBSOCKET_MESSAGE_BYTES = 64 * 1024;
-
-interface InternalWebSocketLimits {
-  _receiver?: { _maxPayload?: number };
-  _extensions?: Record<string, { _maxPayload?: number } | undefined>;
-}
-
-function setDirectWebSocketMaxPayload(ws: WebSocketLike, maxPayload: number): void {
-  const internal = ws as unknown as InternalWebSocketLimits;
-  if (internal._receiver && typeof internal._receiver._maxPayload === "number") {
-    internal._receiver._maxPayload = maxPayload;
-  }
-  const deflate = internal._extensions?.["permessage-deflate"];
-  if (deflate && typeof deflate._maxPayload === "number") {
-    deflate._maxPayload = maxPayload;
-  }
-}
-
-// Compress large JSON/timeline frames over direct WebSockets while skipping
-// tiny pings/keystrokes and resetting zlib dictionaries per message.
-export const WEBSOCKET_PER_MESSAGE_DEFLATE_OPTIONS: PerMessageDeflateOptions = {
-  threshold: 1024,
-  zlibDeflateOptions: {
-    level: 3,
-  },
-  clientNoContextTakeover: true,
-  serverNoContextTakeover: true,
-  concurrencyLimit: 10,
-};
 
 export interface ExternalSocketMetadata {
   transport: "relay" | "hub";
@@ -530,8 +514,14 @@ interface SessionConnectionBase {
   principalId: string;
   sessionKey: string;
   clientId: string;
+  clientType: WSHelloMessage["clientType"];
+  clientInfo: NonNullable<WSHelloMessage["clientInfo"]> | null;
   appVersion: string | null;
   clientCapabilities: Record<string, unknown> | null;
+  connectedAt: string;
+  viaSessionId: string | null;
+  servesHostLink: boolean;
+  lastIdentity: ConnectedClientIdentity | null;
   connectionLogger: pino.Logger;
   sockets: Set<WebSocketLike>;
 }
@@ -564,6 +554,8 @@ interface SocketSessionOptions {
   onLifecycleIntent?: (intent: SessionLifecycleIntent) => void;
   hubExecutionAgents?: HubExecutionAgents;
   hubRelationships?: HubRelationshipManagement;
+  listConnectedClients?: SessionOptions["listConnectedClients"];
+  observeConnectedClients?: SessionOptions["observeConnectedClients"];
 }
 
 interface ClosePhysicalSocketParams {
@@ -640,9 +632,9 @@ export class VoiceAssistantWebSocketServer {
   private readonly networkTunnel = new NetworkTunnelService();
   private readonly handedOffTunnelSockets = new WeakSet<WebSocketLike>();
   private readonly pendingConnections: Map<WebSocketLike, PendingConnection> = new Map();
-  private readonly directSockets = new WeakSet<WebSocketLike>();
   private readonly sessions: Map<WebSocketLike, SessionConnection> = new Map();
   private readonly socketLocalEndpoints = new WeakMap<object, string>();
+  private readonly socketViaSessionIds = new WeakMap<WebSocketLike, string>();
   private readonly socketIdentities: Map<WebSocketLike, WebSocketConnectionIdentity> = new Map();
   private readonly externalSessionsByKey: Map<string, ReconnectableSessionConnection> = new Map();
   private readonly pluginSocketIds = new WeakMap<WebSocketLike, string>();
@@ -653,7 +645,9 @@ export class VoiceAssistantWebSocketServer {
   private readonly agentManager: AgentManager;
   private readonly agentStorage: AgentStorage;
   private readonly messageReceipts: MessageReceipts;
-  readonly agentMessages: ReturnType<typeof createAgentMessageDelivery>;
+  readonly agentMessages: AgentMessageDelivery;
+  /** Synced agent queues. Callers evict an agent's partition when it is archived or deleted. */
+  readonly agentQueue: AgentQueueBackend;
   private readonly creationService: CreationService;
   private readonly projectRegistry: ProjectRegistry;
   private readonly workspaceRegistry: WorkspaceRegistry;
@@ -668,6 +662,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly downloadTokenStore: DownloadTokenStore;
   private readonly paseoHome: string;
   private readonly connectedHosts: ConnectedHosts;
+  private readonly connectedClientsNotifier = createConnectedClientsNotifier();
 
   toolHosts() {
     return createToolHosts(this.connectedHosts);
@@ -683,12 +678,12 @@ export class VoiceAssistantWebSocketServer {
   private readonly mcpBaseUrl: string | null;
   private speech!: SpeechService | null;
   private terminalManager!: TerminalManager | null;
-  private serviceProxy!: ServiceProxySubsystem | null;
   private scriptRuntimeStore!: WorkspaceScriptRuntimeStore | null;
   private getDaemonTcpPort!: (() => number | null) | null;
   private getDaemonTcpHost!: (() => string | null) | null;
-  private serviceProxyPublicBaseUrl!: string | null;
-  private resolveScriptHealth!: ((hostname: string) => ScriptHealthState | null) | null;
+  private resolveScriptHealth!:
+    | ((workspaceId: string, scriptName: string) => ScriptHealthState | null)
+    | null;
   private dictation!: {
     finalTimeoutMs?: number;
   } | null;
@@ -768,7 +763,6 @@ export class VoiceAssistantWebSocketServer {
     workspaceRegistry?: WorkspaceRegistry,
     scheduleService?: ScheduleService,
     checkoutDiffManager?: CheckoutDiffManager,
-    serviceProxy?: ServiceProxySubsystem | null,
     scriptRuntimeStore?: WorkspaceScriptRuntimeStore | null,
     onBranchChanged?: (
       workspaceId: string,
@@ -777,13 +771,12 @@ export class VoiceAssistantWebSocketServer {
     ) => void,
     getDaemonTcpPort?: () => number | null,
     getDaemonTcpHost?: () => string | null,
-    resolveScriptHealth?: (hostname: string) => ScriptHealthState | null,
+    resolveScriptHealth?: (workspaceId: string, scriptName: string) => ScriptHealthState | null,
     workspaceGitService?: WorkspaceGitService,
     github?: ForgeService,
     pushNotificationSender?: PushNotificationSender,
     providerSnapshotManager?: ProviderSnapshotManager,
     daemonRuntimeConfig?: DaemonRuntimeConfig,
-    serviceProxyPublicBaseUrl?: string | null,
     browserToolsBroker?: BrowserToolsBroker | null,
     hubRelationships?: HubRelationshipManagement | null,
     workspaceSetupRuntime: WorkspaceSetupRuntime = new WorkspaceSetupRuntime(),
@@ -793,6 +786,7 @@ export class VoiceAssistantWebSocketServer {
     workspaceArchiveOperations?: WorkspaceArchiveOperations,
     pushNotifications?: PushNotifications,
     tunnelManager?: TunnelManager | null,
+    agentMessageQueueStore?: AgentMessageQueueStore,
     orderingService?: OrderingService,
   ) {
     this.logger = logger.child({ module: "websocket-server" });
@@ -816,11 +810,32 @@ export class VoiceAssistantWebSocketServer {
     this.agentManager = agentManager;
     this.agentStorage = agentStorage;
     this.agentMessages = createAgentMessageDelivery({
-      pendingInboxStore: new PendingInboxStore(join(paseoHome, "agent-messages"), (err, message) =>
-        this.logger.warn({ err }, message),
-      ),
-      startPaused: wsConfig.startPaused,
-      isArchived: async (agentId) => Boolean((await agentStorage.get(agentId))?.archivedAt),
+      store: resolveAgentMessageQueueStore(agentMessageQueueStore),
+      paseoHome,
+      recipientStatus: async (agentId) => {
+        const record = await agentStorage.get(agentId);
+        if (!record) return "deleted";
+        return record.archivedAt ? "archived" : "active";
+      },
+      readHistory: async (agentId) => {
+        // Saved history is read without opening the provider, so it also reads when the
+        // provider cannot be opened.
+        await loadAgentHistory(agentId, {
+          agentManager,
+          agentStorage,
+          logger: this.logger,
+          purpose: "history",
+        });
+        return agentManager.getTimeline(agentId);
+      },
+      onDelivered: async ({ recipientId, id, fingerprint }) => {
+        if (fingerprint)
+          await this.messageReceipts.complete({
+            agentId: recipientId,
+            messageId: id,
+            fingerprint,
+          });
+      },
       tryRunOutOfBand: (request, onAccepted) =>
         agentManager.tryRunOutOfBand(
           request.recipientId,
@@ -845,10 +860,8 @@ export class VoiceAssistantWebSocketServer {
           { replayState: false },
         ),
       onStop: (notify) => agentManager.onStop(notify),
-      completeReceipt: (key) => this.messageReceipts.complete(key),
-      discardReceipt: (key, incarnation) => this.messageReceipts.discard(key, incarnation),
       dispatch: async (batch) => {
-        const dispatch = await sendPreparedPromptToAgent({
+        const send = {
           agentManager,
           agentStorage,
           agentId: batch.recipientId,
@@ -857,15 +870,25 @@ export class VoiceAssistantWebSocketServer {
           activeTurnBehavior: batch.activeTurnBehavior,
           idleOnly: batch.idleOnly,
           admit: batch.admit,
-          sessionMode: batch.sessionMode,
           clearPendingPermissions: batch.clearPendingPermissions,
           unarchive: batch.unarchive,
-          rejectIfArchived: true,
-          runOptions: { clientMessageId: batch.messageIds[0] },
           logger: this.logger,
-        });
+        };
+        const dispatch = batch.providerSwitch
+          ? await runQueuedProviderSwitch({
+              ...send,
+              providerSwitch: batch.providerSwitch,
+              messageId: batch.messageIds[0]!,
+            })
+          : await sendPreparedPromptToAgent({
+              ...send,
+              replaceRunning: batch.replaceRunning,
+              rejectIfArchived: true,
+              sessionMode: batch.sessionMode,
+              runOptions: { clientMessageId: batch.messageIds[0] },
+            });
         if (dispatch.disposition === "turn_started")
-          await waitForAgentRunStartWithTimeout(agentManager, batch.recipientId, dispatch.started);
+          await waitForQueuedRunStart(agentManager, batch.recipientId, dispatch.started);
         return dispatch.disposition;
       },
       awaitStart: (agentId, started) =>
@@ -873,8 +896,13 @@ export class VoiceAssistantWebSocketServer {
       onError: (err, batch) =>
         this.logger.error(
           { err, agentId: batch.recipientId, messageIds: batch.messageIds },
-          "Agent message batch dispatch failed",
+          "Agent message delivery failed",
         ),
+    });
+    this.agentQueue = createAgentQueueBackend({
+      agentMessages: this.agentMessages,
+      onError: (err, { agentId }) =>
+        this.logger.error({ err, agentId }, "Failed to emit agent queue update"),
     });
     this.messageReceipts = new MessageReceipts(join(paseoHome, "agent-requests"));
     this.creationService = new CreationService(
@@ -905,7 +933,11 @@ export class VoiceAssistantWebSocketServer {
     this.workspaceAutoName = workspaceAutoName;
     this.downloadTokenStore = downloadTokenStore;
     this.paseoHome = paseoHome;
-    this.connectedHosts = new ConnectedHosts(paseoHome, { serverId, label: getHostName() });
+    this.connectedHosts = new ConnectedHosts(paseoHome, {
+      serverId,
+      label: getHostName(),
+      version: this.daemonVersion,
+    });
     this.passwordHash = auth?.password;
     this.daemonConfigStore = daemonConfigStore;
     this.mcpBaseUrl = mcpBaseUrl;
@@ -914,12 +946,10 @@ export class VoiceAssistantWebSocketServer {
       terminalManager,
       dictation,
       onLifecycleIntent,
-      serviceProxy,
       scriptRuntimeStore,
       onBranchChanged,
       getDaemonTcpPort,
       getDaemonTcpHost,
-      serviceProxyPublicBaseUrl,
       resolveScriptHealth,
     });
     if (!providerSnapshotManager) {
@@ -973,15 +1003,15 @@ export class VoiceAssistantWebSocketServer {
     terminalManager: TerminalManager | null | undefined;
     dictation: { finalTimeoutMs?: number } | undefined;
     onLifecycleIntent: ((intent: SessionLifecycleIntent) => void) | undefined;
-    serviceProxy: ServiceProxySubsystem | null | undefined;
     scriptRuntimeStore: WorkspaceScriptRuntimeStore | null | undefined;
     onBranchChanged:
       | ((workspaceId: string, oldBranch: string | null, newBranch: string | null) => void)
       | undefined;
     getDaemonTcpPort: (() => number | null) | undefined;
     getDaemonTcpHost: (() => string | null) | undefined;
-    serviceProxyPublicBaseUrl: string | null | undefined;
-    resolveScriptHealth: ((hostname: string) => ScriptHealthState | null) | undefined;
+    resolveScriptHealth:
+      | ((workspaceId: string, scriptName: string) => ScriptHealthState | null)
+      | undefined;
   }): void {
     this.speech = params.speech ?? null;
     this.terminalManager = params.terminalManager ?? null;
@@ -1011,12 +1041,10 @@ export class VoiceAssistantWebSocketServer {
     }
     this.dictation = params.dictation ?? null;
     this.onLifecycleIntent = params.onLifecycleIntent ?? null;
-    this.serviceProxy = params.serviceProxy ?? null;
     this.scriptRuntimeStore = params.scriptRuntimeStore ?? null;
     this.onBranchChanged = params.onBranchChanged ?? null;
     this.getDaemonTcpPort = params.getDaemonTcpPort ?? null;
     this.getDaemonTcpHost = params.getDaemonTcpHost ?? null;
-    this.serviceProxyPublicBaseUrl = params.serviceProxyPublicBaseUrl ?? null;
     this.resolveScriptHealth = params.resolveScriptHealth ?? null;
   }
 
@@ -1029,8 +1057,7 @@ export class VoiceAssistantWebSocketServer {
     const wss = new WebSocketServer({
       server,
       path: "/ws",
-      maxPayload: PRE_HELLO_MAX_WEBSOCKET_MESSAGE_BYTES,
-      perMessageDeflate: WEBSOCKET_PER_MESSAGE_DEFLATE_OPTIONS,
+      maxPayload: MAX_WEBSOCKET_MESSAGE_BYTES,
       handleProtocols: (protocols) => selectWebSocketProtocol(protocols, password),
       verifyClient: ({ req }, callback) => {
         this.verifyWsUpgrade(
@@ -1043,7 +1070,6 @@ export class VoiceAssistantWebSocketServer {
     });
     wss.on("connection", (ws, request) => {
       const socket = Object.assign(ws, { maxFrameBytes: DIRECT_WEBSOCKET_FRAME_BYTES });
-      this.directSockets.add(socket);
       void this.attachAuthenticatedSocket(socket, request, password);
     });
     return wss;
@@ -1292,29 +1318,11 @@ export class VoiceAssistantWebSocketServer {
         for (const socket of connection.sockets) this.sendToClient(socket, message);
       }
     }
+    this.connectedClientsNotifier.notify();
   }
 
   public prepareForShutdown(): void {
     this.connectionLifecycle = "stopping";
-  }
-
-  public async restorePendingAgentMessages(): Promise<void> {
-    const agents = new Map(
-      (await this.agentStorage.listActive({ includeArchived: true })).map(({ id, archivedAt }) => [
-        id,
-        Boolean(archivedAt),
-      ]),
-    );
-    // Cold archived agents without timeline evidence keep their ambiguous receipts.
-    await this.agentMessages.recoverArchivedReceipts(
-      (agentId) => agents.get(agentId) === true,
-      (agentId) => this.agentManager.getDeliveredPeerMessageIds(agentId),
-    );
-    this.agentMessages.resumePending((agentId, unarchive) => {
-      if (agents.has(agentId)) return unarchive || agents.get(agentId) === false;
-      this.logger.warn({ agentId }, "Dropping pending messages for unavailable agent");
-      return false;
-    });
   }
 
   public beginAcceptingConnections(): void {
@@ -1326,6 +1334,8 @@ export class VoiceAssistantWebSocketServer {
   public async close(): Promise<void> {
     this.prepareForShutdown();
     this.networkTunnel.close();
+    this.agentQueue.close();
+    this.connectedClientsNotifier.close();
     await this.agentMessages.close();
     await this.connectedHosts.close();
     this.unsubscribeSpeechReadiness?.();
@@ -1719,14 +1729,29 @@ export class VoiceAssistantWebSocketServer {
   private createSessionConnection(params: {
     ws: WebSocketLike;
     clientId: string;
+    clientType: WSHelloMessage["clientType"];
+    clientInfo: NonNullable<WSHelloMessage["clientInfo"]> | null;
+    servesHostLink: boolean;
     appVersion: string | null;
     clientCapabilities: Record<string, unknown> | null;
     connectionLogger: pino.Logger;
     lifecycle: { kind: "reconnectable" } | { kind: "ephemeral-plugin"; pluginId: string };
     admission: SessionAdmission;
+    identity: WebSocketConnectionIdentity;
   }): SessionConnection {
-    const { ws, clientId, appVersion, clientCapabilities, connectionLogger, lifecycle, admission } =
-      params;
+    const {
+      ws,
+      clientId,
+      clientType,
+      clientInfo,
+      servesHostLink,
+      appVersion,
+      clientCapabilities,
+      connectionLogger,
+      lifecycle,
+      admission,
+      identity,
+    } = params;
     let connection: SessionConnection | null = null;
 
     const session = this.createSocketSession({
@@ -1740,6 +1765,9 @@ export class VoiceAssistantWebSocketServer {
           ? `plugin:${lifecycle.pluginId}`
           : admission.principalId,
       connectionLogger,
+      listConnectedClients: (options) =>
+        this.listConnectedClientsForSession(connection?.session ?? null, options),
+      observeConnectedClients: (listener) => this.connectedClientsNotifier.observe(listener),
       onMessage: (msg) => {
         if (!connection) {
           return;
@@ -1793,8 +1821,14 @@ export class VoiceAssistantWebSocketServer {
       hubExecutionAgents: admission.hubExecutionAgents,
       sessionKey: sessionConnectionKey(admission.principalId, clientId),
       clientId,
+      clientType,
+      clientInfo,
+      servesHostLink,
       appVersion,
       clientCapabilities,
+      connectedAt: new Date().toISOString(),
+      viaSessionId: this.socketViaSessionIds.get(ws) ?? null,
+      lastIdentity: this.toConnectedClientIdentity(ws, identity),
       connectionLogger,
       sockets: new Set([ws]),
     };
@@ -1856,6 +1890,7 @@ export class VoiceAssistantWebSocketServer {
       agentStorage: this.agentStorage,
       messageReceipts: this.messageReceipts,
       agentMessages: this.agentMessages,
+      agentQueue: this.agentQueue,
       creationService: this.creationService,
       projectRegistry: this.projectRegistry,
       workspaceRegistry: this.workspaceRegistry,
@@ -1883,7 +1918,6 @@ export class VoiceAssistantWebSocketServer {
       providerSnapshotManager: this.providerSnapshotManager,
       hubExecutionAgents: options.hubExecutionAgents,
       hubRelationships: options.hubRelationships,
-      serviceProxy: this.serviceProxy ?? undefined,
       scriptRuntimeStore: this.scriptRuntimeStore ?? undefined,
       workspaceSetupObservation: this.workspaceSetupObservation,
       workspaceSetupRuntime: this.workspaceSetupRuntime,
@@ -1891,7 +1925,6 @@ export class VoiceAssistantWebSocketServer {
       onBranchChanged: this.onBranchChanged ?? undefined,
       getDaemonTcpPort: this.getDaemonTcpPort ?? undefined,
       getDaemonTcpHost: this.getDaemonTcpHost ?? undefined,
-      serviceProxyPublicBaseUrl: this.serviceProxyPublicBaseUrl,
       resolveScriptHealth: this.resolveScriptHealth ?? undefined,
       voice: {
         turnDetection: () => this.speech?.resolveTurnDetection() ?? null,
@@ -1925,6 +1958,70 @@ export class VoiceAssistantWebSocketServer {
       daemonVersion: this.daemonVersion,
       daemonRuntimeConfig: this.daemonRuntimeConfig,
       getWebSocketRuntimeMetrics: () => this.lastRuntimeMetricsSnapshot,
+      listConnectedClients: options.listConnectedClients,
+      observeConnectedClients: options.observeConnectedClients,
+    });
+  }
+
+  private toConnectedClientIdentity(
+    ws: WebSocketLike,
+    identity: WebSocketConnectionIdentity | undefined,
+  ): ConnectedClientIdentity | null {
+    if (!identity) return null;
+    const localEndpoint = this.socketLocalEndpoints.get(ws);
+    return {
+      transport: identity.transport,
+      peer: identity.peer,
+      ...(identity.userAgent ? { userAgent: identity.userAgent } : {}),
+      ...(localEndpoint ? { localEndpoint } : {}),
+    };
+  }
+
+  private listConnectedClientsForSession(
+    callerSession: Session | null,
+    options?: { includeInternal?: boolean },
+  ) {
+    const allConnections = new Set<SessionConnection>([
+      ...this.sessions.values(),
+      ...this.externalSessionsByKey.values(),
+    ]);
+
+    const records: ConnectedClientRecord[] = [];
+    for (const connection of allConnections) {
+      let servesHostLink = connection.servesHostLink;
+      let identity = connection.lastIdentity;
+      let liveViaSessionId: string | null = null;
+      for (const socket of connection.sockets) {
+        if (this.hostLinks.has(socket)) servesHostLink = true;
+        if (!liveViaSessionId) {
+          liveViaSessionId = this.socketViaSessionIds.get(socket) ?? null;
+        }
+        const current = this.toConnectedClientIdentity(socket, this.socketIdentities.get(socket));
+        if (current) identity = current;
+      }
+      const viaSessionId = connection.sockets.size > 0 ? liveViaSessionId : connection.viaSessionId;
+      records.push({
+        sessionId: connection.session.getSessionId(),
+        principalId: connection.principalId,
+        clientType: connection.clientType,
+        clientInfo: connection.clientInfo,
+        appVersion: connection.appVersion,
+        permissions: connection.session.getPermissions(),
+        connectedAt: connection.connectedAt,
+        socketCount: connection.sockets.size,
+        isCurrentSession: callerSession !== null && connection.session === callerSession,
+        isEphemeralPlugin: connection.lifecycle === "ephemeral-plugin",
+        pluginId: connection.lifecycle === "ephemeral-plugin" ? connection.pluginId : null,
+        viaSessionId,
+        servesHostLink,
+        identity,
+      });
+    }
+
+    return buildConnectedClientsSnapshot(records, {
+      includeInternal: options?.includeInternal === true,
+      isTailscaleEndpoint: (localEndpoint) =>
+        this.daemonRuntimeConfig?.isTailscaleEndpoint?.(localEndpoint) === true,
     });
   }
 
@@ -1962,11 +2059,7 @@ export class VoiceAssistantWebSocketServer {
     }
 
     pending.authenticating = true;
-    if (pending.admission) {
-      this.raiseDirectWebSocketMaxPayload(ws);
-    } else if (!(await this.admitHelloAndRaisePayloadLimit(ws, message, pending))) {
-      return;
-    }
+    if (!pending.admission && !(await this.admitPendingHello(ws, message, pending))) return;
 
     const clientId = message.clientId.trim();
     if (clientId.length === 0) {
@@ -1993,15 +2086,7 @@ export class VoiceAssistantWebSocketServer {
     }
 
     this.clearPendingConnection(ws);
-    let admitted = pending.admission;
-    if (!admitted) throw new Error("Admitted hello has no session admission");
-    if (message.sessionPermissions)
-      admitted = {
-        ...admitted,
-        permissions: admitted.permissions.filter((permission) =>
-          message.sessionPermissions!.includes(permission),
-        ),
-      };
+    const admitted = applySessionPermissionCeiling(pending.admission, message.sessionPermissions);
     pending.admission = admitted;
     pending.identity.clientId = clientId;
     if (message.appVersion) {
@@ -2019,11 +2104,15 @@ export class VoiceAssistantWebSocketServer {
     const connection = this.createSessionConnection({
       ws,
       clientId,
+      clientType: message.clientType,
+      clientInfo: message.clientInfo ?? null,
+      servesHostLink: message.hostLink === true,
       appVersion: message.appVersion ?? null,
       clientCapabilities: message.capabilities ?? null,
       connectionLogger,
       lifecycle: pluginId ? { kind: "ephemeral-plugin", pluginId } : { kind: "reconnectable" },
       admission: admitted,
+      identity: pending.identity,
     });
     connection.permissionCeiling = message.sessionPermissions;
     connection.session.setRouted(message.routed === true);
@@ -2034,6 +2123,7 @@ export class VoiceAssistantWebSocketServer {
     }
     pending.identity.sessionId = connection.session.getSessionId();
     this.sendHelloResponse(ws, connection.session, message);
+    this.connectedClientsNotifier.notify();
     connection.connectionLogger.info(
       {
         ...toConnectionLogFields(pending.identity),
@@ -2067,32 +2157,6 @@ export class VoiceAssistantWebSocketServer {
         }
       }
     });
-  }
-
-  private raiseDirectWebSocketMaxPayload(ws: WebSocketLike): void {
-    if (this.directSockets.has(ws)) {
-      setDirectWebSocketMaxPayload(ws, MAX_WEBSOCKET_MESSAGE_BYTES);
-    }
-  }
-
-  private async admitHelloAndRaisePayloadLimit(
-    ws: WebSocketLike,
-    message: WSHelloMessage,
-    pending: PendingConnection,
-  ): Promise<boolean> {
-    const isDirect = this.directSockets.has(ws);
-    const pausable = isDirect ? (ws as { pause?: () => void; resume?: () => void }) : null;
-    pausable?.pause?.();
-    let admitted = false;
-    try {
-      admitted = await this.admitPendingHello(ws, message, pending);
-      return admitted;
-    } finally {
-      if (admitted) {
-        this.raiseDirectWebSocketMaxPayload(ws);
-      }
-      pausable?.resume?.();
-    }
   }
 
   private async admitPendingHello(
@@ -2173,6 +2237,11 @@ export class VoiceAssistantWebSocketServer {
       this.hostLinks.delete(socket);
     }
     existing.permissionCeiling = message.sessionPermissions;
+    existing.clientType = message.clientType;
+    if (message.clientInfo) existing.clientInfo = message.clientInfo;
+    if (message.hostLink) existing.servesHostLink = true;
+    existing.viaSessionId = this.socketViaSessionIds.get(ws) ?? null;
+    existing.lastIdentity = this.toConnectedClientIdentity(ws, pending.identity);
     existing.session.setPermissions(pending.admission!.permissions);
     existing.session.setRouted(message.routed === true);
     this.assignHostSource(existing, message, pending.admission!.principalId);
@@ -2196,6 +2265,7 @@ export class VoiceAssistantWebSocketServer {
     this.sessions.set(ws, existing);
     pending.identity.sessionId = existing.session.getSessionId();
     this.sendHelloResponse(ws, existing.session, message);
+    this.connectedClientsNotifier.notify();
     pending.connectionLogger.info(
       {
         ...toConnectionLogFields(pending.identity),
@@ -2229,13 +2299,12 @@ export class VoiceAssistantWebSocketServer {
       serverId: this.serverId,
       hostname: getHostName(),
       version: this.daemonVersion,
+      forkBuild: "djbclark fork 10",
       ...(machineKind ? { machineKind } : {}),
       sourceId: session.getHostSourceId(),
       permissions: session.getPermissions(),
       // COMPAT(desktopManaged): added in v0.1.X, remove optional parsing after 2027-01-16.
       desktopManaged: this.daemonRuntimeConfig?.desktopManaged === true,
-      // COMPAT(forkBuild): added in djbclark fork 3 (v0.17.4), optional fork build marker for runtime capability checks.
-      forkBuild: "djbclark fork 9",
       ...(this.serverCapabilities ? { capabilities: this.serverCapabilities } : {}),
       features: {
         connectedHosts: true,
@@ -2244,6 +2313,8 @@ export class VoiceAssistantWebSocketServer {
         relayProtectedSecurity: true,
         usageSetting: true,
         usageSources: true,
+        // COMPAT(daemonToolsConfig): added in v0.18.2, remove gate after 2027-06-01.
+        daemonToolsConfig: true,
         providerInstallation: true,
         ownedSubscriptions: true,
         providerOptionControls: true,
@@ -2306,6 +2377,8 @@ export class VoiceAssistantWebSocketServer {
         ...(this.advertiseDaemonStatusRpc && this.daemonRuntimeConfig?.setTailscaleEnabled
           ? { tailscale: true }
           : {}),
+        // COMPAT(connectedClients): added in v0.19.0, remove gate after 2027-06-01.
+        connectedClients: true,
         // COMPAT(speechSettings): added in v0.12.0, remove gate after 2027-04-18.
         speechSettings: true,
         // COMPAT(relayConfig): added in v0.2.6, remove gate after 2027-01-31.
@@ -2322,6 +2395,8 @@ export class VoiceAssistantWebSocketServer {
         pluginSourceUpdates: true,
         // COMPAT(pluginRegistry): added in v0.16.0, remove gate after 2027-05-15.
         pluginRegistry: true,
+        // COMPAT(pluginRegistryScorecards): added in v0.18.2, remove gate after 2027-06-01.
+        pluginRegistryScorecards: true,
         pluginLogs: true,
         // COMPAT(pluginThemes): added in v0.5.0, remove gate after 2027-08-20.
         pluginThemes: true,
@@ -2333,6 +2408,8 @@ export class VoiceAssistantWebSocketServer {
         pluginNotifications: true,
         // COMPAT(tunnelProviders): added in v0.18.0, remove gate after 2027-06-01.
         ...(this.tunnelManager ? { tunnelProviders: true } : {}),
+        // COMPAT(workspaceScriptTunnels): added in v0.19.0, remove gate after 2027-06-01.
+        ...(this.tunnelManager ? { workspaceScriptTunnels: true } : {}),
         // COMPAT(usageReportUpdates): added in v0.18.2, remove gate after 2027-05-27.
         usageReportUpdates: true,
         // COMPAT(skillManagement): added in v0.4.0, remove gate after 2027-08-16.
@@ -2355,6 +2432,10 @@ export class VoiceAssistantWebSocketServer {
         workspaceTerminals: true,
         // COMPAT(rewind): added in v0.1.X, drop the gate when floor >= v0.1.X.
         rewind: true,
+        // COMPAT(timelineRewindOperations): added in v0.18.0, remove gate after 2027-05-25.
+        timelineRewindOperations: true,
+        // COMPAT(providerSwitching): added in v0.18.0, remove gate after 2027-05-25.
+        providerSwitching: true,
         // COMPAT(agentTimelinePromptIndex): added in v0.2.X, drop the gate when floor >= v0.2.X.
         agentTimelinePromptIndex: true,
         // COMPAT(agentHistorySearch): added in v0.3.0, remove gate after 2027-02-07.
@@ -2455,6 +2536,8 @@ export class VoiceAssistantWebSocketServer {
         agentActiveTurnBehaviors: true,
         // COMPAT(nonAgentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
         nonAgentMessageQueue: true,
+        // COMPAT(agentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
+        agentMessageQueue: true,
         // COMPAT(stableProjectIdentity): added in v0.1.109, remove gate after 2027-01-15.
         stableProjectIdentity: true,
         // COMPAT(workspaceScriptManagement): added in v0.1.105, remove gate after 2027-01-10.
@@ -2474,12 +2557,12 @@ export class VoiceAssistantWebSocketServer {
         agentConfigApply: true,
         // COMPAT(networkTunnel): added in v0.17.6, remove gate after 2027-05-26.
         networkTunnel: true,
+        // COMPAT(routedNetworkTunnel): added in v0.18.3, remove gate after 2027-06-01.
+        routedNetworkTunnel: true,
         // COMPAT(providerShownModels): added in v0.18.1, remove gate after 2027-05-28.
         providerShownModels: true,
         // COMPAT(uploadedImageAttachments): added in v0.18.2, remove gate after 2027-06-01.
         uploadedImageAttachments: true,
-        // COMPAT(acpElicitationForms): added in djbclark fork 3 (v0.17.4), remove gate after 2027-05-25 once daemon floor supports ACP elicitation forms.
-        acpElicitationForms: true,
       },
     };
   }
@@ -2617,6 +2700,7 @@ export class VoiceAssistantWebSocketServer {
     connection.sockets.delete(ws);
     connection.session.clearAgentTimelineSubscription(ws);
     this.socketIdentities.delete(ws);
+    this.connectedClientsNotifier.notify();
 
     if (connection.sockets.size === 0) {
       if (connection.lifecycle === "ephemeral-plugin") {
@@ -2706,6 +2790,7 @@ export class VoiceAssistantWebSocketServer {
       logMessage,
     );
     await connection.session.cleanup();
+    this.connectedClientsNotifier.notify();
   }
 
   private handleInvalidInboundMessage(args: {
@@ -2864,7 +2949,13 @@ export class VoiceAssistantWebSocketServer {
       return;
     }
 
-    if (!redeemed.permissions.includes("workspace.write")) {
+    // A socket admitted before its first frame (a routed host channel or a Hub
+    // socket) also carries the authority ceiling it was admitted with.
+    const admittedCeiling = pending.admission?.permissions ?? null;
+    if (
+      !redeemed.permissions.includes("workspace.write") ||
+      (admittedCeiling && !admittedCeiling.includes("workspace.write"))
+    ) {
       pending.connectionLogger.warn(
         { principalId: redeemed.principalId },
         "Rejected tunnel_hello lacking workspace.write permission",
@@ -2875,16 +2966,6 @@ export class VoiceAssistantWebSocketServer {
         "Principal is not authorized to open network tunnels",
       );
       return;
-    }
-
-    // Raise the pre-hello cap for admitted direct tunnel sockets to the exact
-    // maximum legal tunnel frame size (header + max data payload) before handing
-    // off to TunnelSession.
-    if (this.directSockets.has(ws)) {
-      setDirectWebSocketMaxPayload(
-        ws,
-        NETWORK_TUNNEL_HEADER_BYTES + NETWORK_TUNNEL_MAX_DATA_PAYLOAD_BYTES,
-      );
     }
 
     // Mark handed off synchronously before attaching TunnelSession so subsequent
@@ -3029,13 +3110,18 @@ export class VoiceAssistantWebSocketServer {
         routed: () => connection.session.isRouted(),
         bufferedAmount: () => this.socketBufferedAmount(ws),
         delivery: connection.session.delivery,
-        admit: (socket, permissions) =>
-          this.attachSocket(socket, undefined, undefined, false, {
+        admit: (socket, permissions) => {
+          this.socketViaSessionIds.set(socket, connection.session.getSessionId());
+          return this.attachSocket(socket, undefined, undefined, false, {
             principalId: connection.principalId,
             permissions,
-          }),
+          });
+        },
+        onChannelsChanged: () => this.connectedClientsNotifier.notify(),
       });
       this.hostLinks.set(ws, link);
+      connection.servesHostLink = true;
+      this.connectedClientsNotifier.notify();
     }
     return link;
   }
@@ -3045,8 +3131,11 @@ export class VoiceAssistantWebSocketServer {
     activeConnection: SessionConnection,
     message: Extract<WSInboundMessage, { type: "session" }>,
   ): Promise<void> {
-    const link = this.hostLink(ws, activeConnection);
-    if (link.handles(message.message)) {
+    const link =
+      message.message.type === "hosts.link.open.request" || this.hostLinks.has(ws)
+        ? this.hostLink(ws, activeConnection)
+        : null;
+    if (link?.handles(message.message)) {
       await activeConnection.session.delivery.request(ws, message.message, () =>
         link.dispatch(message.message),
       );
@@ -3079,7 +3168,6 @@ export class VoiceAssistantWebSocketServer {
       activeConnection.connectionLogger.warn(
         {
           requestType: message.message.type,
-          ...getPluginRpcLogFields(message.message),
           durationMs: Math.round(durationMs),
           inflightRequests: activeConnection.session.getRuntimeMetrics().inflightRequests,
         },
@@ -3603,6 +3691,20 @@ function isHandshakeMessage(message: WSInboundMessage): boolean {
   return message.type === "hello" || message.type === "tunnel_hello";
 }
 
+function applySessionPermissionCeiling(
+  admission: SessionAdmission | null,
+  sessionPermissions: readonly DaemonPermission[] | undefined,
+): SessionAdmission {
+  if (!admission) throw new Error("Admitted hello has no session admission");
+  if (!sessionPermissions) return admission;
+  return {
+    ...admission,
+    permissions: admission.permissions.filter((permission) =>
+      sessionPermissions.includes(permission),
+    ),
+  };
+}
+
 function sessionConnectionKey(principalId: string, clientId: string): string {
   return JSON.stringify([principalId, clientId]);
 }
@@ -3733,15 +3835,13 @@ function defaultPortForOriginProtocol(protocol: string): string | null {
   return null;
 }
 
+const CANONICAL_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "0:0:0:0:0:0:0:1"]);
+
+// Only canonical loopback hosts are interchangeable; *.localhost subdomains and
+// sibling 127.x.y.z addresses remain distinct origins.
 function isLoopbackAlias(hostname: string): boolean {
   const normalized = stripIpv6Brackets(hostname).toLowerCase();
-  if (normalized === "localhost" || normalized.endsWith(".localhost")) {
-    return true;
-  }
-  if (normalized === "::1" || normalized === "0:0:0:0:0:0:0:1") {
-    return true;
-  }
-  return /^127(?:\.\d{1,3}){3}$/.test(normalized);
+  return CANONICAL_LOOPBACK_HOSTS.has(normalized);
 }
 
 /**
@@ -3826,19 +3926,6 @@ function stringifyCloseReason(reason: unknown): string | null {
   }
   const text = String(reason);
   return text.length > 0 ? text : null;
-}
-
-/** Every plugin RPC shares one request type; name the plugin and method so a slow one can be found. */
-function getPluginRpcLogFields(
-  message: Extract<WSInboundMessage, { type: "session" }>["message"],
-): { pluginId: string; method: string } | null {
-  if (
-    message.type === "plugin.rpc.invoke.request" ||
-    message.type === "plugin.rpc.subscribe.request"
-  ) {
-    return { pluginId: message.pluginId, method: message.method };
-  }
-  return null;
 }
 
 function getControlRpcLogInfo(

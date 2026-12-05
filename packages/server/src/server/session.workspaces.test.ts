@@ -146,7 +146,8 @@ interface SessionTestAccess {
       preferredId?: string,
       extras?: unknown,
     ): Promise<unknown>;
-    hydrateTimelineFromProvider(agentId: string): Promise<unknown>;
+    hasStoredHistory(agentId: string): Promise<boolean>;
+    reconcileProviderHistory(agentId: string): Promise<unknown>;
     getTimeline(agentId: string): readonly unknown[];
     setTitle(agentId: string, title: string): Promise<unknown>;
   };
@@ -172,7 +173,6 @@ interface SessionTestAccess {
   handleArchiveAgentRequest(agentId: string, requestId: string): Promise<unknown>;
   handleMessage(message: unknown, source?: object): Promise<unknown>;
   handleCreatePaseoWorktreeRequest(params: unknown): Promise<unknown>;
-  agentDirectory: { listCandidates(...args: unknown[]): Promise<unknown[]> };
   listAgentPayloads(...args: unknown[]): Promise<unknown[]>;
   listFetchWorkspacesEntries(params: unknown): Promise<ListFetchResult>;
   listFetchAgentsEntries(params: unknown): Promise<ListFetchResult>;
@@ -362,7 +362,6 @@ function makeManagedAgent(input: {
     inFlightPermissionResponses: new Set(),
     pendingReplacement: false,
     persistence: null,
-    historyPrimed: true,
     lastUserMessageAt: null,
     attention: {
       requiresAttention: false,
@@ -1770,7 +1769,7 @@ test("archive emits an authoritative agent_update upsert for subscribed clients"
         subscribe: () => () => {},
         listAgents: () => [],
         getAgent: () => null,
-        archiveAgent: async () => {
+        archiveAgentForClient: async () => {
           const archivedAt = new Date().toISOString();
           Object.assign(archivedRecord, {
             archivedAt,
@@ -1778,11 +1777,6 @@ test("archive emits an authoritative agent_update upsert for subscribed clients"
           });
           return { archivedAt };
         },
-        archiveSnapshot: async (_agentId: string, archivedAt: string) => {
-          Object.assign(archivedRecord, { archivedAt, updatedAt: archivedAt });
-          return archivedRecord;
-        },
-        clearAgentAttention: async () => {},
         notifyAgentState: () => {},
       }),
       agentStorage: asAgentStorage({
@@ -2061,7 +2055,7 @@ test("workspace mark unread selects a finished cross-workspace child with scoped
     projectStored: (record) =>
       buildStoredAgentPayload(record, ["codex"], (_provider, own) => own ?? {}),
     isProviderVisible: () => true,
-    registeredProviders: () => ["codex"],
+    isStoredProviderAvailable: () => true,
   });
   session.listAgentPayloads = (filter) =>
     directory.list(filter as Parameters<AgentDirectory["list"]>[0]);
@@ -2206,7 +2200,7 @@ test("close_items_request archives agents and kills terminals in one batch", asy
     archivedAt: null,
   };
   const killTerminal = vi.fn();
-  const cancelAgentRun = vi.fn(async () => ({ status: "settled" as const }));
+  const archiveAgentForClient = vi.fn(async () => ({ archivedAt }));
   const session = asTestSession(
     new Session({
       workspaceRuntimeStore: createWorkspaceRuntimeStore(),
@@ -2224,10 +2218,7 @@ test("close_items_request archives agents and kills terminals in one batch", asy
         subscribe: () => () => {},
         listAgents: () => [],
         getAgent: (agentId: string) => (agentId === "agent-1" ? { id: agentId } : null),
-        hasInFlightRun: (agentId: string) => agentId === "agent-1",
-        cancelAgentRun,
-        archiveAgent: async () => ({ archivedAt }),
-        clearAgentAttention: async () => {},
+        archiveAgentForClient,
         notifyAgentState: () => {},
       }),
       agentStorage: asAgentStorage({
@@ -2325,7 +2316,7 @@ test("close_items_request archives agents and kills terminals in one batch", asy
     requestId: "req-close-items",
   });
 
-  expect(cancelAgentRun).toHaveBeenCalledWith("agent-1");
+  expect(archiveAgentForClient).toHaveBeenCalledWith("agent-1");
   expect(killTerminal).toHaveBeenCalledWith("term-1");
   expect(emitted.find((message) => message.type === "close_items_response")?.payload).toEqual({
     agents: [{ agentId: "agent-1", archivedAt }],
@@ -2399,25 +2390,24 @@ test("close_items_request archives stored agents that are not currently loaded",
         subscribe: () => () => {},
         listAgents: () => [],
         getAgent: (agentId: string) => (agentId === "agent-live" ? { id: agentId } : null),
-        hasInFlightRun: () => false,
-        archiveAgent: async (agentId: string) => {
-          if (agentId !== "agent-live") {
-            throw new Error(`Unexpected live archive: ${agentId}`);
+        archiveAgentForClient: async (agentId: string) => {
+          if (agentId === "agent-live") {
+            liveRecord.archivedAt = liveArchivedAt;
+            liveRecord.updatedAt = liveArchivedAt;
+            return { archivedAt: liveArchivedAt };
           }
-          liveRecord.archivedAt = liveArchivedAt;
-          liveRecord.updatedAt = liveArchivedAt;
-          return { archivedAt: liveArchivedAt };
-        },
-        archiveSnapshot: async (_agentId: string, archivedAt: string) => {
+          if (agentId !== storedAgentId) {
+            throw new Error(`Unexpected archive: ${agentId}`);
+          }
+          const archivedAt = new Date().toISOString();
           storedRecord.archivedAt = archivedAt;
           storedRecord.updatedAt = archivedAt;
           storedRecord.status = "completed";
           storedRecord.requiresAttention = false;
           storedRecord.attentionReason = null;
           storedRecord.attentionTimestamp = null;
-          return storedRecord;
+          return { archivedAt };
         },
-        clearAgentAttention: async () => {},
         notifyAgentState: () => {},
       }),
       agentStorage: asAgentStorage({
@@ -2566,14 +2556,12 @@ test("close_items_request continues after an archive failure", async () => {
         listAgents: () => [],
         getAgent: (agentId: string) =>
           agentId === "agent-bad" || agentId === "agent-good" ? { id: agentId } : null,
-        hasInFlightRun: () => false,
-        archiveAgent: async (agentId: string) => {
+        archiveAgentForClient: async (agentId: string) => {
           if (agentId === "agent-bad") {
             throw new Error("archive failed");
           }
           return { archivedAt };
         },
-        clearAgentAttention: async () => {},
         notifyAgentState: () => {},
       }),
       agentStorage: asAgentStorage({
@@ -2862,7 +2850,7 @@ test("active-scoped fetch_agents includes only unarchived agents in active works
     archivedWorkspace,
     workspaceInArchivedProject,
   ];
-  session.agentDirectory.listCandidates = async () => [
+  session.listAgentPayloads = async () => [
     makeAgent({
       id: "agent-active",
       cwd: "/tmp/active",
@@ -2960,7 +2948,7 @@ test("active-scoped fetch_agents pages within active scope instead of global his
     activeTwo,
     archivedWorkspace,
   ];
-  session.agentDirectory.listCandidates = async () => [
+  session.listAgentPayloads = async () => [
     makeAgent({
       id: "active-one",
       cwd: "/tmp/pages/one",
@@ -3045,7 +3033,7 @@ test("legacy unscoped fetch_agents keeps global workspace behavior", async () =>
     [activeWorkspace, archivedWorkspace].find(
       (workspace) => workspace.workspaceId === workspaceId,
     ) ?? null;
-  session.agentDirectory.listCandidates = async () => [
+  session.listAgentPayloads = async () => [
     makeAgent({
       id: "legacy-active",
       cwd: activeCwd,
@@ -3104,7 +3092,7 @@ test("fetch_agent_history_request pages archived historical rows separately", as
     workspace,
   ];
   session.workspaceRegistry.get = async () => workspace;
-  session.agentDirectory.listCandidates = async () => [
+  session.listAgentPayloads = async () => [
     {
       ...makeAgent({
         id: "history-archived",
@@ -3174,7 +3162,7 @@ test("fetch_agent_history_request filters across history and paginates chronolog
     workspace,
   ];
   session.workspaceRegistry.get = async () => workspace;
-  session.agentDirectory.listCandidates = async () => [
+  session.listAgentPayloads = async () => [
     // Search keeps chronological order, skipping unrelated rows between pages.
     {
       ...makeAgent({
@@ -3262,7 +3250,7 @@ test("fetch_agent_history_request rejects a malformed search cursor", async () =
     workspace,
   ];
   session.workspaceRegistry.get = async () => workspace;
-  session.agentDirectory.listCandidates = async () => [
+  session.listAgentPayloads = async () => [
     {
       ...makeAgent({
         id: "match",
@@ -3335,7 +3323,7 @@ test("fetch_agent_history_request skips rows whose workspace project record is m
   session.workspaceRegistry.get = async (workspaceId: string) =>
     [stableWorkspace, orphanWorkspace].find((workspace) => workspace.workspaceId === workspaceId) ??
     null;
-  session.agentDirectory.listCandidates = async () => [
+  session.listAgentPayloads = async () => [
     makeAgent({
       id: "history-orphan",
       cwd: orphanCwd,
@@ -5579,7 +5567,8 @@ test("refresh_agent_request leaves workspace archival independent when its direc
   session.agentManager.getAgent = () => managed;
   session.interruptAgentIfRunning = async () => undefined;
   session.agentManager.reloadAgentSession = async () => managed;
-  session.agentManager.hydrateTimelineFromProvider = async () => undefined;
+  session.agentManager.hasStoredHistory = async () => true;
+  session.agentManager.reconcileProviderHistory = async () => ({ kind: "unchanged" });
   session.agentManager.getTimeline = () => [];
   session.agentUpdates.forwardLiveAgent = async () => undefined;
 
@@ -5678,7 +5667,8 @@ test("refresh_agent_request leaves workspace archival independent when its direc
   session.agentManager.getAgent = () => managed;
   session.interruptAgentIfRunning = async () => undefined;
   session.agentManager.reloadAgentSession = async () => managed;
-  session.agentManager.hydrateTimelineFromProvider = async () => undefined;
+  session.agentManager.hasStoredHistory = async () => true;
+  session.agentManager.reconcileProviderHistory = async () => ({ kind: "unchanged" });
   session.agentManager.getTimeline = () => [];
   session.agentUpdates.forwardLiveAgent = async () => undefined;
 
@@ -5770,7 +5760,8 @@ test("refresh_agent_request does not recreate or unarchive a deleted worktree", 
   session.agentManager.getAgent = () => managed;
   session.interruptAgentIfRunning = async () => undefined;
   session.agentManager.reloadAgentSession = async () => managed;
-  session.agentManager.hydrateTimelineFromProvider = async () => undefined;
+  session.agentManager.hasStoredHistory = async () => true;
+  session.agentManager.reconcileProviderHistory = async () => ({ kind: "unchanged" });
   session.agentManager.getTimeline = () => [];
   session.agentUpdates.forwardLiveAgent = async () => undefined;
 
@@ -5870,7 +5861,8 @@ test("refresh_agent_request does not inspect an archived worktree branch", async
   session.agentManager.getAgent = () => managed;
   session.interruptAgentIfRunning = async () => undefined;
   session.agentManager.reloadAgentSession = async () => managed;
-  session.agentManager.hydrateTimelineFromProvider = async () => undefined;
+  session.agentManager.hasStoredHistory = async () => true;
+  session.agentManager.reconcileProviderHistory = async () => ({ kind: "unchanged" });
   session.agentManager.getTimeline = () => [];
   session.agentUpdates.forwardLiveAgent = async () => undefined;
 
@@ -6000,7 +5992,8 @@ test("legacy refresh_agent_request restores a real deleted worktree", async () =
   session.agentManager.getAgent = () => managed;
   session.interruptAgentIfRunning = async () => undefined;
   session.agentManager.reloadAgentSession = async () => managed;
-  session.agentManager.hydrateTimelineFromProvider = async () => undefined;
+  session.agentManager.hasStoredHistory = async () => true;
+  session.agentManager.reconcileProviderHistory = async () => ({ kind: "unchanged" });
   session.agentManager.getTimeline = () => [];
   session.agentUpdates.forwardLiveAgent = async () => undefined;
 
@@ -8643,67 +8636,6 @@ test("workspace.title.set.request with whitespace-only title clears the title", 
     error: null,
   });
   expect(workspaces.get(workspace.workspaceId)?.title).toBeNull();
-});
-
-test("workspace.title.set.request protects a title the user set", async () => {
-  const emitted: SessionOutboundMessage[] = [];
-  const session = asTestSession(
-    createSessionForWorkspaceTests({ onMessage: (message) => emitted.push(message) }),
-  );
-  const workspace = createPersistedWorkspaceRecord({
-    workspaceId: "ws-1",
-    projectId: "proj-1",
-    cwd: REPO_CWD,
-    kind: "local_checkout",
-    displayName: "main",
-    title: "My name",
-    titleSource: "user",
-    createdAt: "2026-03-01T12:00:00.000Z",
-    updatedAt: "2026-03-01T12:00:00.000Z",
-  });
-  const workspaces = new Map([[workspace.workspaceId, workspace]]);
-  session.workspaceRegistry.listAll = session.workspaceRegistry.listActive = async () =>
-    Array.from(workspaces.values());
-  session.workspaceRegistry.get = async (id: string) => workspaces.get(id) ?? null;
-  session.workspaceRegistry.update = async (id, updater) => {
-    const existing = workspaces.get(id);
-    if (!existing) return null;
-    const updated = updater(existing);
-    workspaces.set(id, updated);
-    return updated;
-  };
-  const rename = async (
-    requestId: string,
-    write: { titleSource?: "user" | "automation"; allowOverwriteUserTitle?: boolean },
-  ) => {
-    emitted.length = 0;
-    await session.handleMessage({
-      type: "workspace.title.set.request",
-      workspaceId: workspace.workspaceId,
-      title: requestId,
-      requestId,
-      ...write,
-    });
-    return findByType(emitted, "workspace.title.set.response")?.payload;
-  };
-
-  // A client that sends no source counts as automation.
-  expect(await rename("unattributed", {})).toMatchObject({
-    accepted: false,
-    errorCode: "title_locked",
-  });
-  expect(workspaces.get("ws-1")).toEqual(workspace);
-
-  expect(await rename("by-user", { titleSource: "user" })).toMatchObject({ accepted: true });
-  expect(await rename("forced", { allowOverwriteUserTitle: true })).toMatchObject({
-    accepted: true,
-  });
-  expect(workspaces.get("ws-1")).toMatchObject({ title: "forced", titleSource: "automation" });
-  expect(workspaces.get("ws-1")?.nameHistory?.map((entry) => entry.name)).toEqual([
-    "My name",
-    "by-user",
-    "forced",
-  ]);
 });
 
 test("workspace.title.set.request returns accepted=false when workspace is not found", async () => {

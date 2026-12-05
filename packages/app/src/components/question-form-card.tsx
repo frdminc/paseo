@@ -148,7 +148,7 @@ function QuestionOptionRow({
           <MarkdownRenderer text={option.label} compact muted={!isSelected} selectable={false} />
           {option.description ? (
             <View testID="question-form-option-description">
-              <MarkdownRenderer text={option.description} compact muted allowPaseoLinks />
+              <MarkdownRenderer text={option.description} compact muted />
             </View>
           ) : null}
           {option.preview ? (
@@ -575,11 +575,7 @@ export function QuestionFormCard({
       />
       <View style={styles.questionHeader}>
         <View testID="question-form-current-question" style={styles.questionText}>
-          <MarkdownRenderer
-            text={questions[resolvedActiveQuestionIndex].question}
-            compact
-            allowPaseoLinks
-          />
+          <MarkdownRenderer text={questions[resolvedActiveQuestionIndex].question} compact />
         </View>
       </View>
 

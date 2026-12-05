@@ -2,6 +2,7 @@ import type { WorkspaceCreateRequest } from "@getpaseo/protocol/messages";
 import { expect, type Page } from "@playwright/test";
 import { daemonWsRoutePattern } from "./daemon-port";
 import { gotoAppShell } from "./app";
+import { approveClientPluginsInUi } from "./plugin-execution-approval";
 import { gotoWorkspace } from "./launcher";
 import { fillComposerDraft } from "./composer";
 import { createAgentTabFromMenu } from "./workspace-tabs";
@@ -146,8 +147,14 @@ export async function createCreationScenario(page: Page) {
   const evictionWorkspaceIds = new Set<string>();
   return {
     cleanup: project.cleanup,
-    async openWorkspaceForm(isolation: "local" | "worktree") {
+    async openWorkspaceForm(
+      isolation: "local" | "worktree",
+      options?: { approvePlugins?: readonly string[] },
+    ) {
       await gotoAppShell(page);
+      if (options?.approvePlugins?.length) {
+        await approveClientPluginsInUi(page, options.approvePlugins);
+      }
       await waitForSidebarHydration(page);
       await openNewWorkspaceComposer(page, project);
       await selectWorkspaceIsolation(page, isolation);
@@ -298,14 +305,7 @@ export async function createCreationScenario(page: Page) {
         });
       }
       await expect(workspaceDeckEntryLocator(page, getServerId(), workspaceId)).toHaveCount(0);
-      // Lower deck-retention caps create fewer eviction workspaces than the sidebar collapse limit.
-      if (
-        !(await page
-          .getByTestId(`sidebar-workspace-row-${getServerId()}:${workspaceId}`)
-          .isVisible())
-      ) {
-        await revealSidebarProjectWorkspaces(page, project.projectKey);
-      }
+      await revealSidebarProjectWorkspaces(page, project.projectKey);
       await switchWorkspaceViaSidebar({ page, serverId: getServerId(), workspaceId });
       await page
         .getByTestId(draftTestId!)

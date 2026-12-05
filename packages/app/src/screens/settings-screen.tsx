@@ -3,7 +3,7 @@ import { registerRouteLeaveGuard } from "@/navigation/route-leave-guard";
 import { AppearanceText as Text } from "@/appearance/text";
 import { useHardwareKeyboardPresent } from "@/keyboard";
 import { useAddHost } from "@/hosts/add-host";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentType, ReactNode } from "react";
 import { Alert, Pressable, ScrollView, View, type PressableStateCallbackType } from "react-native";
 import { useNavigation, useRouter } from "expo-router";
@@ -38,11 +38,12 @@ import {
   Laptop,
 } from "lucide-react-native";
 import { DropdownTrigger } from "@/components/ui/dropdown-trigger";
-import { ComboboxTrigger } from "@/components/ui/combobox-trigger";
+import { ComboboxTrigger, type ComboboxTriggerState } from "@/components/ui/combobox-trigger";
 import { SidebarHeaderRow } from "@/components/sidebar/sidebar-header-row";
 import { HostPicker as SharedHostPicker } from "@/components/hosts/host-picker";
-import { HostStatusDot } from "@/components/host-status-dot";
-import { SettingsSection } from "@/components/settings/headings/settings-section";
+import { HostStatusIcon } from "@/hosts/host-status-icon";
+import type { SurfaceBackdrop } from "@/styles/surface-backdrop";
+import { SettingsCard, SettingsRow, SettingsSection, SettingsSwitch } from "@/components/settings";
 import { AppearanceSection } from "@/screens/settings/appearance/appearance-section";
 import { OpenLocationSection } from "@/screens/settings/open-location/open-location-section";
 import { TerminalSection } from "@/screens/settings/terminal/terminal-section";
@@ -55,9 +56,7 @@ import {
   type AppSettings,
   type Settings as EffectiveSettings,
 } from "@/hooks/use-settings";
-import { useAgentProfiles } from "@/agent-profiles";
-import { AgentSkillsSection } from "@/agent-skills";
-import { useHostRuntimeIsConnected, useHosts } from "@/runtime/host-runtime";
+import { useHosts } from "@/runtime/host-runtime";
 import {
   orderHostsLocalFirst,
   resolveActiveHostServerId,
@@ -71,8 +70,9 @@ import { PageLayout } from "@/components/page-layout";
 import { KeyboardShortcutsSection } from "@/screens/settings/keyboard-shortcuts-section";
 import { EditorSection } from "@/screens/settings/editor-section";
 import { FilesSection } from "@/screens/settings/files-section";
+import { AdaptiveModalSheet, type SheetHeader } from "@/components/adaptive-modal-sheet";
 import { Button } from "@/components/ui/button";
-import { SearchField } from "@/components/ui/search-field";
+import { Switch } from "@/components/ui/switch";
 import { CommunityLinks } from "@/components/community-links";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "@/components/ui/dropdown-menu";
@@ -98,23 +98,23 @@ import {
   type AppLanguage,
   type SupportedLocale,
 } from "@/i18n/locales";
+import { PairDeviceHeaderAction } from "@/devices";
 import {
   HostDevicesPage,
-  HostToolsConfigSection,
   HostToolsPage,
   HostAgentProfilesPage,
   HostDaemonPage,
-  HostDaemonSearchPage,
-  HostWorkspacesArchiveSection,
   HostWorkspacesPage,
   HostProvidersPage,
   HostUsagePage,
-  HostTerminalAgentsSection,
-  HostTerminalProfilesSection,
   HostTerminalsPage,
 } from "@/screens/settings/host-page";
-import { MetadataGenerationPage } from "@/screens/settings/metadata-generation-page";
 import { ClientHostDetailPage, ClientHostsSection } from "@/screens/settings/client-hosts-page";
+import {
+  pluginExecutionApprovals,
+  usePluginExecutionApprovalBypass,
+  usePluginExecutionBypassDisableUnsaved,
+} from "@/plugins/execution-approval";
 import {
   PluginGalleryMenu,
   PluginGalleryPage,
@@ -130,7 +130,7 @@ import {
   SETTINGS_DESKTOP_SIDEBAR_WIDTH,
   useIsCompactFormFactor,
 } from "@/constants/layout";
-import { density, densityIconBox, densityIconSize } from "@/styles/density";
+import { density, densityIconSize } from "@/styles/density";
 import { useLocalDaemonServerId } from "@/hooks/use-is-local-daemon";
 import {
   type EnableBuiltInDaemonOption,
@@ -140,32 +140,9 @@ import {
   buildClientHostSettingsRoute,
   buildSettingsHostSectionRoute,
   buildSettingsSectionRoute,
-  isHostSectionSlug,
   type HostSectionSlug,
   type SettingsSectionSlug,
 } from "@/utils/host-routes";
-import { getKeyboardShortcutSearchText } from "@/keyboard/keyboard-shortcuts";
-import {
-  BROWSER_TOOLS_TITLE,
-  BROWSER_TOOLS_WARNING,
-} from "@/screens/settings/browser-tools-config";
-import {
-  buildSettingsSearchIndex,
-  createSettingsSearchContent,
-  getSettingsSearchTextIndex,
-  type SettingsSearchIndexEntry,
-  type SettingsSearchSectionSource,
-} from "@/screens/settings/settings-search-index";
-import { SETTINGS_CONTENT_TRANSLATION_KEYS } from "@/screens/settings/settings-search-source.generated";
-import {
-  TERMINAL_AGENTS_TITLE,
-  TERMINAL_AGENT_HOOKS_HINT,
-  TERMINAL_AGENT_HOOKS_TITLE,
-} from "@/screens/settings/terminal-agents-copy";
-import {
-  AUTO_ARCHIVE_MERGED_WORKSPACES_HINT,
-  AUTO_ARCHIVE_MERGED_WORKSPACES_TITLE,
-} from "@/screens/settings/workspaces-copy";
 import {
   selectSettingsHost,
   useSettingsHostSelection,
@@ -179,156 +156,46 @@ import { useOpenOnboarding } from "@/onboarding";
 // View model
 // ---------------------------------------------------------------------------
 
-interface SidebarSectionItem extends SettingsSearchSectionSource {
+interface SidebarSectionItem {
   id: SettingsSectionSlug;
+  labelKey: string;
   icon: ComponentType<{ size: number; color: string; strokeWidth?: number }>;
   desktopOnly?: boolean;
   webOnly?: boolean;
   hardwareKeyboardOnly?: boolean;
+  /** The page body, for pages that need nothing from the settings screen. */
+  Content?: ComponentType;
 }
 
 const SIDEBAR_SECTION_ITEMS: SidebarSectionItem[] = [
-  {
-    id: "general",
-    labelKey: "settings.sections.general",
-    icon: Settings,
-    searchGroups: [
-      {
-        id: "general",
-        titleKey: "settings.general.title",
-        translationPrefixes: ["settings.general.language", "settings.general.setup"],
-      },
-      {
-        id: "general.integrations",
-        titleKey: "settings.sections.integrations",
-        desktopOnly: true,
-        translationPrefixes: SETTINGS_CONTENT_TRANSLATION_KEYS.IntegrationsSection,
-      },
-    ],
-  },
-  {
-    id: "hosts",
-    labelKey: "settings.sections.hosts",
-    icon: Laptop,
-    searchGroups: [
-      {
-        translationPrefixes: [
-          "settings.sections.hosts",
-          "settings.clientHosts.title",
-          "settings.clientHosts.info",
-          "settings.addHost",
-          "settings.enableBuiltInDaemon",
-        ],
-      },
-    ],
-  },
+  { id: "general", labelKey: "settings.sections.general", icon: Settings },
+  { id: "hosts", labelKey: "settings.sections.hosts", icon: Laptop },
   {
     id: "appearance",
     labelKey: "settings.sections.appearance",
     icon: Palette,
-    Content: createSettingsSearchContent(AppearanceSection, "AppearanceSection"),
+    Content: AppearanceSection,
   },
   {
     id: "sidebar",
     labelKey: "settings.sections.sidebar",
     icon: PanelLeft,
-    Content: createSettingsSearchContent(SidebarNavSection, "SidebarNavSection"),
+    Content: SidebarNavSection,
   },
-  {
-    id: "chat",
-    labelKey: "settings.sections.chatAndPanes",
-    icon: MessageSquare,
-    searchGroups: [
-      {
-        id: "chat.sending",
-        titleKey: "settings.general.sending",
-        translationPrefixes: [
-          "settings.general.sending",
-          "settings.general.sendShortcut",
-          "settings.general.defaultSend",
-        ],
-      },
-      {
-        id: "chat.messages",
-        titleKey: "settings.sections.chat",
-        translationPrefixes: SETTINGS_CONTENT_TRANSLATION_KEYS.ChatSection,
-      },
-      {
-        id: "chat.open-location",
-        titleKey: "settings.layout.openInSidePane.title",
-        desktopOnly: true,
-        translationPrefixes: ["settings.layout.openInSidePane"],
-      },
-      {
-        id: "chat.editor",
-        titleKey: "settings.sections.editor",
-        webOnly: true,
-        translationPrefixes: SETTINGS_CONTENT_TRANSLATION_KEYS.EditorSection,
-      },
-      {
-        id: "chat.terminal",
-        titleKey: "settings.sections.terminal",
-        translationPrefixes: SETTINGS_CONTENT_TRANSLATION_KEYS.TerminalSection,
-      },
-      {
-        id: "chat.files",
-        titleKey: "settings.sections.files",
-        translationPrefixes: SETTINGS_CONTENT_TRANSLATION_KEYS.FilesSection,
-      },
-      {
-        id: "chat.browser",
-        titleKey: "settings.sections.browser",
-        desktopOnly: true,
-        translationPrefixes: SETTINGS_CONTENT_TRANSLATION_KEYS.BrowserDataSection,
-      },
-    ],
-  },
+  { id: "chat", labelKey: "settings.sections.chatAndPanes", icon: MessageSquare },
   {
     id: "shortcuts",
     labelKey: "settings.sections.shortcuts",
     icon: Keyboard,
     hardwareKeyboardOnly: true,
-    Content: createSettingsSearchContent(
-      KeyboardShortcutsSection,
-      "KeyboardShortcutsSection",
-      getKeyboardShortcutSearchText,
-    ),
+    Content: KeyboardShortcutsSection,
   },
   {
     id: "notifications",
     labelKey: "settings.sections.notifications",
     icon: Bell,
-    searchGroups: [
-      {
-        id: "notifications.device",
-        titleKey: "settings.sections.notifications",
-        translationPrefixes: SETTINGS_CONTENT_TRANSLATION_KEYS.NotificationsSection,
-      },
-      {
-        id: "notifications.permissions",
-        titleKey: "settings.sections.permissions",
-        desktopOnly: true,
-        translationPrefixes: SETTINGS_CONTENT_TRANSLATION_KEYS.DesktopPermissionsSection,
-      },
-    ],
   },
-  {
-    id: "about",
-    labelKey: "settings.sections.about",
-    icon: Info,
-    searchGroups: [
-      {
-        id: "about.info",
-        titleKey: "settings.about.title",
-        translationPrefixes: ["settings.about"],
-      },
-      {
-        id: "about.diagnostics",
-        titleKey: "settings.diagnostics.title",
-        translationPrefixes: ["settings.diagnostics"],
-      },
-    ],
-  },
+  { id: "about", labelKey: "settings.sections.about", icon: Info },
 ];
 
 function isSectionAvailable(
@@ -340,292 +207,25 @@ function isSectionAvailable(
   return (!item.desktopOnly || isDesktopApp) && (!item.webOnly || isWeb);
 }
 
-interface HostSectionItem extends SettingsSearchSectionSource {
+interface HostSectionItem {
   id: HostSectionSlug;
+  labelKey: string;
   icon: ComponentType<{ size: number; color: string; strokeWidth?: number }>;
 }
 
 const HOST_SECTION_ITEMS: HostSectionItem[] = [
-  {
-    id: "providers",
-    labelKey: "settings.hostSections.providers",
-    icon: Boxes,
-    searchGroups: [
-      { translationPrefixes: ["settings.providers", "settings.hostSections.providers"] },
-    ],
-  },
-  {
-    id: "agent-profiles",
-    labelKey: "settings.hostSections.agentProfiles",
-    icon: Layers,
-    searchGroups: [
-      {
-        titleKey: "settings.host.agentProfiles.sectionTitle",
-        translationPrefixes: ["settings.host.agentProfiles", "settings.hostSections.agentProfiles"],
-      },
-    ],
-  },
-  {
-    id: "tools",
-    labelKey: "settings.hostSections.tools",
-    icon: Sparkles,
-    searchGroups: [
-      {
-        id: "tools.config",
-        titleKey: "settings.host.tools.toolsTitle",
-        translationPrefixes: [
-          "settings.host.tools",
-          "settings.host.orchestration.systemPrompt",
-          "settings.host.orchestration.enableTools",
-        ],
-        getSearchText: () => `${BROWSER_TOOLS_TITLE} ${BROWSER_TOOLS_WARNING}`,
-      },
-      {
-        id: "tools.skills",
-        titleKey: "settings.host.skills.sectionTitle",
-        translationPrefixes: ["settings.host.skills"],
-      },
-    ],
-  },
-  {
-    id: "projects",
-    labelKey: "settings.projects",
-    icon: FolderOpen,
-    searchGroups: [{ translationPrefixes: ["settings.projects"] }],
-  },
-  {
-    id: "workspaces",
-    labelKey: "settings.hostSections.workspaces",
-    icon: FolderGit2,
-    searchGroups: [
-      {
-        id: "workspaces.archive",
-        titleKey: "settings.hostSections.workspaces",
-        translationPrefixes: ["settings.host.workspaces"],
-        getSearchText: () =>
-          `${AUTO_ARCHIVE_MERGED_WORKSPACES_TITLE} ${AUTO_ARCHIVE_MERGED_WORKSPACES_HINT}`,
-      },
-      {
-        id: "workspaces.metadata",
-        titleKey: "settings.metadataGeneration.title",
-        translationPrefixes: ["settings.metadataGeneration"],
-      },
-    ],
-  },
-  {
-    id: "voice",
-    labelKey: "settings.hostSections.voice",
-    icon: Mic,
-    searchGroups: [{ translationPrefixes: ["settings.voice"] }],
-  },
-  {
-    id: "usage",
-    labelKey: "settings.hostSections.usage",
-    icon: Gauge,
-    searchGroups: [{ translationPrefixes: ["providerUsage"] }],
-  },
-  {
-    id: "terminals",
-    labelKey: "settings.hostSections.terminals",
-    icon: SquareTerminal,
-    searchGroups: [
-      {
-        id: "terminals.agents",
-        titleKey: "settings.hostSections.terminals",
-        translationPrefixes: [],
-        getSearchText: () =>
-          `${TERMINAL_AGENTS_TITLE} ${TERMINAL_AGENT_HOOKS_TITLE} ${TERMINAL_AGENT_HOOKS_HINT}`,
-      },
-      {
-        id: "terminals.profiles",
-        titleKey: "settings.host.terminalProfiles.sectionTitle",
-        translationPrefixes: ["settings.host.terminalProfiles"],
-      },
-    ],
-  },
-  {
-    id: "plugins",
-    labelKey: "settings.hostSections.plugins",
-    icon: Blocks,
-    searchGroups: [
-      {
-        // The plugin gallery has its own search and navigation surface.
-        resultMode: "sidebar-only",
-        translationPrefixes: ["settings.plugins"],
-      },
-    ],
-  },
-  {
-    id: "devices",
-    labelKey: "devices.title",
-    icon: Smartphone,
-    searchGroups: [{ translationPrefixes: ["devices", "settings.host.pairDevices"] }],
-  },
-  {
-    id: "daemon",
-    labelKey: "settings.hostSections.daemon",
-    icon: Server,
-    searchGroups: [
-      {
-        id: "daemon.runtime",
-        titleKey: "settings.hostSections.daemon",
-        translationPrefixes: [
-          "settings.host.daemon.runtimeTitle",
-          "settings.host.daemon.update",
-          "settings.host.agents.resumeOnStartup.title",
-          "settings.host.agents.idleRuntimeCleanup.title",
-          "desktop.daemon",
-        ],
-      },
-      {
-        id: "daemon.danger",
-        titleKey: "settings.host.daemon.dangerZone",
-        translationPrefixes: [
-          "settings.host.daemon.dangerZone",
-          "settings.host.daemon.restart.title",
-          "settings.host.daemon.restart.hint",
-          "settings.host.daemon.restart.closeTerminals",
-          "settings.host.daemon.restart.closeTerminalsHint",
-        ],
-      },
-    ],
-  },
+  { id: "providers", labelKey: "settings.hostSections.providers", icon: Boxes },
+  { id: "agent-profiles", labelKey: "settings.hostSections.agentProfiles", icon: Layers },
+  { id: "tools", labelKey: "settings.hostSections.tools", icon: Sparkles },
+  { id: "projects", labelKey: "settings.projects", icon: FolderOpen },
+  { id: "workspaces", labelKey: "settings.hostSections.workspaces", icon: FolderGit2 },
+  { id: "voice", labelKey: "settings.hostSections.voice", icon: Mic },
+  { id: "usage", labelKey: "settings.hostSections.usage", icon: Gauge },
+  { id: "terminals", labelKey: "settings.hostSections.terminals", icon: SquareTerminal },
+  { id: "plugins", labelKey: "settings.hostSections.plugins", icon: Blocks },
+  { id: "devices", labelKey: "devices.title", icon: Smartphone },
+  { id: "daemon", labelKey: "settings.hostSections.daemon", icon: Server },
 ];
-
-const SETTINGS_SEARCH_INDEX = buildSettingsSearchIndex([
-  ...SIDEBAR_SECTION_ITEMS,
-  ...HOST_SECTION_ITEMS,
-]);
-
-function resolveSettingsSearchResults({
-  query,
-  searchTextById,
-  isDesktopApp,
-  hardwareKeyboardPresent,
-  hasHosts,
-}: {
-  query: string;
-  searchTextById: ReadonlyMap<string, string>;
-  isDesktopApp: boolean;
-  hardwareKeyboardPresent: boolean;
-  hasHosts: boolean;
-}): SettingsSearchIndexEntry[] {
-  const normalizedQuery = query.trim().toLocaleLowerCase();
-  if (!normalizedQuery) return [];
-  const availableSections = new Set<string>(
-    SIDEBAR_SECTION_ITEMS.filter((item) =>
-      isSectionAvailable(item, isDesktopApp, hardwareKeyboardPresent),
-    ).map((item) => item.id),
-  );
-  if (hasHosts) {
-    for (const item of HOST_SECTION_ITEMS) availableSections.add(item.id);
-  }
-  return SETTINGS_SEARCH_INDEX.filter((entry) => {
-    if (!availableSections.has(entry.section)) return false;
-    if (entry.desktopOnly && !isDesktopApp) return false;
-    if (entry.webOnly && !isWeb) return false;
-    return (searchTextById.get(entry.id) ?? "").includes(normalizedQuery);
-  });
-}
-
-function AgentProfilesSearchResultCard({
-  serverId,
-  onOpen,
-}: {
-  serverId: string;
-  onOpen: () => void;
-}) {
-  const { t } = useTranslation();
-  const isConnected = useHostRuntimeIsConnected(serverId);
-  const { profiles, isSupported } = useAgentProfiles(serverId);
-
-  let description: string;
-  if (!isConnected) {
-    description = t("settings.host.agentProfiles.unavailable");
-  } else if (!isSupported) {
-    description = t("settings.host.agentProfiles.unsupported");
-  } else if (profiles === null) {
-    description = t("common.loading");
-  } else if (profiles.length > 0) {
-    description = profiles.map((profile) => profile.name).join(", ");
-  } else {
-    description = t("settings.host.agentProfiles.emptyState");
-  }
-
-  return (
-    <SettingsSection title={t("settings.host.agentProfiles.sectionTitle")}>
-      <View style={settingsStyles.card}>
-        <View style={settingsStyles.row}>
-          <View style={settingsStyles.rowContent}>
-            <Text style={settingsStyles.rowHint}>{description}</Text>
-          </View>
-          <Button variant="secondary" onPress={onOpen}>
-            {t("settings.plugins.screens.open")}
-          </Button>
-        </View>
-      </View>
-    </SettingsSection>
-  );
-}
-
-function HostMetadataSearchResult({ serverId }: { serverId: string }) {
-  const { t } = useTranslation();
-  const isConnected = useHostRuntimeIsConnected(serverId);
-  if (!isConnected) {
-    return (
-      <SettingsSection title={t("settings.metadataGeneration.title")}>
-        <View style={settingsStyles.card}>
-          <View style={settingsStyles.row}>
-            <Text style={settingsStyles.rowHint}>{t("settings.host.workspaces.unavailable")}</Text>
-          </View>
-        </View>
-      </SettingsSection>
-    );
-  }
-  return <MetadataGenerationPage serverId={serverId} />;
-}
-
-const STATIC_SEARCH_COMPONENTS: Partial<Record<string, ComponentType>> = {
-  "general.integrations": IntegrationsSection,
-  "chat.sending": SendingSection,
-  "chat.messages": ChatSection,
-  "chat.open-location": OpenLocationSection,
-  "chat.editor": EditorSection,
-  "chat.terminal": TerminalSection,
-  "chat.files": FilesSection,
-  "chat.browser": BrowserDataSection,
-  "notifications.device": NotificationsSection,
-  "notifications.permissions": DesktopPermissionsSection,
-};
-
-function renderHostSearchEntry(
-  entry: SettingsSearchIndexEntry & { section: HostSectionSlug },
-  serverId: string,
-  onOpenAgentProfiles: () => void,
-): ReactNode {
-  if (entry.section === "agent-profiles") {
-    return <AgentProfilesSearchResultCard serverId={serverId} onOpen={onOpenAgentProfiles} />;
-  }
-  if (entry.id === "tools.config") return <HostToolsConfigSection serverId={serverId} />;
-  if (entry.id === "tools.skills") return <AgentSkillsSection serverId={serverId} />;
-  if (entry.id === "workspaces.archive") {
-    return <HostWorkspacesArchiveSection serverId={serverId} />;
-  }
-  if (entry.id === "workspaces.metadata") {
-    return <HostMetadataSearchResult serverId={serverId} />;
-  }
-  if (entry.id === "terminals.agents") return <HostTerminalAgentsSection serverId={serverId} />;
-  if (entry.id === "terminals.profiles") {
-    return <HostTerminalProfilesSection serverId={serverId} />;
-  }
-  if (entry.id === "daemon.runtime") {
-    return <HostDaemonSearchPage serverId={serverId} group="runtime" />;
-  }
-  if (entry.id === "daemon.danger") {
-    return <HostDaemonSearchPage serverId={serverId} group="danger" />;
-  }
-  return renderHostSettingsContent({ kind: "host", serverId, section: entry.section });
-}
 
 function renderHostSettingsContent(view: Extract<SettingsView, { kind: "host" }>): ReactNode {
   switch (view.section) {
@@ -735,7 +335,7 @@ function GeneralSection({ settings, handleLanguageChange }: GeneralSectionProps)
     : settings.language;
   return (
     <SettingsSection title={t("settings.general.title")}>
-      <View style={settingsStyles.card}>
+      <SettingsCard>
         <View style={settingsStyles.row}>
           <View style={settingsStyles.rowContent}>
             <Text style={settingsStyles.rowTitle}>{t("settings.general.language.label")}</Text>
@@ -759,7 +359,8 @@ function GeneralSection({ settings, handleLanguageChange }: GeneralSectionProps)
           </DropdownMenu>
         </View>
         {isNative ? null : <ShowSetupAgainRow />}
-      </View>
+        <PluginExecutionBypassRow />
+      </SettingsCard>
     </SettingsSection>
   );
 }
@@ -768,7 +369,7 @@ function ShowSetupAgainRow() {
   const { t } = useTranslation();
   const openOnboarding = useOpenOnboarding();
   return (
-    <View style={[settingsStyles.row, settingsStyles.rowBorder]}>
+    <View style={settingsStyles.row}>
       <View style={settingsStyles.rowContent}>
         <Text style={settingsStyles.rowTitle}>{t("settings.general.setup.label")}</Text>
         <Text style={settingsStyles.rowHint}>{t("settings.general.setup.description")}</Text>
@@ -777,6 +378,134 @@ function ShowSetupAgainRow() {
         {t("settings.general.setup.action")}
       </Button>
     </View>
+  );
+}
+
+function PluginExecutionBypassRow() {
+  const { t } = useTranslation();
+  const bypass = usePluginExecutionApprovalBypass();
+  const disableUnsaved = usePluginExecutionBypassDisableUnsaved();
+  const [confirming, setConfirming] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const persistBypass = useCallback(
+    async (enabled: boolean) => {
+      setSaving(true);
+      setSaveError(null);
+      try {
+        await pluginExecutionApprovals.setBypassEnabled(enabled);
+      } catch {
+        if (!mountedRef.current) return;
+        setSaveError(t("common.errors.unableToSave"));
+      } finally {
+        if (mountedRef.current) {
+          setSaving(false);
+        }
+      }
+    },
+    [t],
+  );
+
+  const handleChange = useCallback(
+    (enabled: boolean) => {
+      if (enabled) {
+        setConfirming(true);
+        return;
+      }
+      void persistBypass(false);
+    },
+    [persistBypass],
+  );
+
+  const handleCancel = useCallback(() => {
+    setConfirming(false);
+  }, []);
+
+  const handleConfirm = useCallback(() => {
+    setConfirming(false);
+    void persistBypass(true);
+  }, [persistBypass]);
+
+  const handleRetryDisable = useCallback(() => {
+    void persistBypass(false);
+  }, [persistBypass]);
+
+  const confirmHeader = useMemo<SheetHeader>(
+    () => ({ title: t("settings.general.pluginExecutionBypass.confirmTitle") }),
+    [t],
+  );
+
+  const label = t("settings.general.pluginExecutionBypass.label");
+  const hint = t("settings.general.pluginExecutionBypass.description");
+  const visibleError = saveError ?? (disableUnsaved ? t("common.errors.unableToSave") : undefined);
+
+  return (
+    <>
+      {disableUnsaved ? (
+        <SettingsRow
+          label={label}
+          hint={hint}
+          error={visibleError}
+          testID="settings-plugin-execution-bypass-row"
+        >
+          <View style={styles.bypassControls}>
+            <Button variant="outline" onPress={handleRetryDisable} disabled={saving}>
+              {t("common.actions.retry")}
+            </Button>
+            <Switch
+              value={bypass}
+              onValueChange={handleChange}
+              disabled={saving}
+              accessibilityLabel={label}
+            />
+          </View>
+        </SettingsRow>
+      ) : (
+        <SettingsSwitch
+          label={label}
+          hint={hint}
+          value={bypass}
+          onValueChange={handleChange}
+          disabled={saving}
+          error={visibleError}
+          testID="settings-plugin-execution-bypass-row"
+        />
+      )}
+      {confirming ? (
+        <AdaptiveModalSheet
+          header={confirmHeader}
+          visible
+          onClose={handleCancel}
+          testID="plugin-execution-bypass-confirm-modal"
+        >
+          <Text style={styles.confirmText}>
+            {t("settings.general.pluginExecutionBypass.confirmMessage")}
+          </Text>
+          <View style={styles.confirmActions}>
+            <Button variant="secondary" style={FLEX_1_STYLE} onPress={handleCancel}>
+              {t("common.actions.cancel")}
+            </Button>
+            <Button
+              variant="destructive"
+              style={FLEX_1_STYLE}
+              onPress={handleConfirm}
+              testID="plugin-execution-bypass-confirm"
+            >
+              {t("settings.general.pluginExecutionBypass.confirmAction")}
+            </Button>
+          </View>
+        </AdaptiveModalSheet>
+      ) : null}
+    </>
   );
 }
 
@@ -836,15 +565,9 @@ interface AboutSectionProps {
   appVersionText: string;
   isDesktopApp: boolean;
   diagnostics: DiagnosticsSectionProps;
-  includeExtras?: boolean;
 }
 
-function AboutSection({
-  appVersionText,
-  isDesktopApp,
-  diagnostics,
-  includeExtras = true,
-}: AboutSectionProps) {
+function AboutSection({ appVersionText, isDesktopApp, diagnostics }: AboutSectionProps) {
   const { t } = useTranslation();
   return (
     <>
@@ -861,14 +584,10 @@ function AboutSection({
           {isDesktopApp ? <DesktopAppUpdateRow /> : null}
         </View>
       </SettingsSection>
-      {includeExtras ? (
-        <>
-          <DiagnosticsSection {...diagnostics} />
-          <View style={styles.aboutCommunity}>
-            <CommunityLinks />
-          </View>
-        </>
-      ) : null}
+      <DiagnosticsSection {...diagnostics} />
+      <View style={styles.aboutCommunity}>
+        <CommunityLinks />
+      </View>
     </>
   );
 }
@@ -1252,6 +971,7 @@ interface HostPickerProps {
   onSelectHost: (serverId: string) => void;
   onAddHost: () => void;
   enableBuiltInDaemonOption: EnableBuiltInDaemonOption;
+  layout: "desktop" | "mobile";
 }
 
 /**
@@ -1267,6 +987,7 @@ function HostPicker({
   onSelectHost,
   onAddHost,
   enableBuiltInDaemonOption,
+  layout,
 }: HostPickerProps) {
   const { t } = useTranslation();
   const [isOpen, setIsOpen] = useState(false);
@@ -1286,6 +1007,35 @@ function HostPicker({
       pressed && sidebarStyles.itemPressed,
     ],
     [],
+  );
+  const renderTriggerContent = useCallback(
+    ({ hovered, pressed }: ComboboxTriggerState) => {
+      let backdrop: SurfaceBackdrop;
+      if (pressed) {
+        backdrop = "surface2";
+      } else if (hovered) {
+        backdrop = "surfaceSidebarHover";
+      } else {
+        backdrop = layout === "mobile" ? "surface1" : "surfaceSidebar";
+      }
+      return (
+        <>
+          {activeHost ? (
+            <HostStatusIcon
+              serverId={activeHost.serverId}
+              size="md"
+              density
+              strokeWidth={SIDEBAR_ICON_STROKE_WIDTH}
+              backdrop={backdrop}
+            />
+          ) : null}
+          <Text style={sidebarStyles.pickerTriggerLabel} numberOfLines={1}>
+            {activeHost?.label ?? t("settings.groups.host")}
+          </Text>
+        </>
+      );
+    },
+    [activeHost, layout, t],
   );
 
   return (
@@ -1316,14 +1066,7 @@ function HostPicker({
         accessibilityLabel={t("settings.hostPicker.switchHost")}
         testID="settings-host-picker"
       >
-        {activeHost ? (
-          <View style={sidebarStyles.pickerTriggerDot}>
-            <HostStatusDot serverId={activeHost.serverId} />
-          </View>
-        ) : null}
-        <Text style={sidebarStyles.pickerTriggerLabel} numberOfLines={1}>
-          {activeHost?.label ?? t("settings.groups.host")}
-        </Text>
+        {renderTriggerContent}
       </ComboboxTrigger>
     </SharedHostPicker>
   );
@@ -1339,28 +1082,6 @@ function SidebarGroup({ label, children }: { label?: string; children: ReactNode
   );
 }
 
-interface SettingsSearchResultsProps {
-  results: SettingsSearchIndexEntry[];
-  renderEntry: (entry: SettingsSearchIndexEntry) => ReactNode;
-}
-
-function SettingsSearchResults({ results, renderEntry }: SettingsSearchResultsProps) {
-  const { t } = useTranslation();
-  const visibleResults = results.filter((entry) => entry.resultMode !== "sidebar-only");
-
-  return (
-    <View testID="settings-search-results">
-      {visibleResults.length > 0 ? (
-        visibleResults.map((entry) => <Fragment key={entry.id}>{renderEntry(entry)}</Fragment>)
-      ) : (
-        <SettingsSection title={t("settings.title")}>
-          <Text style={styles.searchNoResults}>{t("common.empty.noResults")}</Text>
-        </SettingsSection>
-      )}
-    </View>
-  );
-}
-
 interface SettingsSidebarProps {
   view: SettingsView;
   onSelectSection: (section: SettingsSectionSlug) => void;
@@ -1370,9 +1091,6 @@ interface SettingsSidebarProps {
   onBackToWorkspace: () => void;
   activeHostServerId: string | null;
   layout: "desktop" | "mobile";
-  searchInput: string;
-  searchResults: SettingsSearchIndexEntry[];
-  onSearchInputChange: (value: string) => void;
 }
 
 function SettingsSidebar({
@@ -1384,9 +1102,6 @@ function SettingsSidebar({
   onBackToWorkspace,
   activeHostServerId,
   layout,
-  searchInput,
-  searchResults,
-  onSearchInputChange,
 }: SettingsSidebarProps) {
   const { theme, rt } = useUnistyles();
   const { t } = useTranslation();
@@ -1400,19 +1115,6 @@ function SettingsSidebar({
   const items = SIDEBAR_SECTION_ITEMS.filter((item) =>
     isSectionAvailable(item, isDesktopApp, hardwareKeyboardPresent),
   );
-  const searchResultIds = useMemo(
-    () => new Set(searchResults.map((entry) => entry.section)),
-    [searchResults],
-  );
-  const visibleItems = searchInput.trim()
-    ? items.filter((item) => searchResultIds.has(item.id))
-    : items;
-  const visibleHostItems = searchInput.trim()
-    ? HOST_SECTION_ITEMS.filter((item) => searchResultIds.has(item.id))
-    : HOST_SECTION_ITEMS;
-  const showAppGroup = !searchInput.trim() || visibleItems.length > 0;
-  const showHostGroup = hasHosts && (!searchInput.trim() || visibleHostItems.length > 0);
-  const showAddHostGroup = !hasHosts && !searchInput.trim();
   const insets = useSafeAreaInsets();
   const isDesktop = layout === "desktop";
   const sidebarScroll = useSettingsSidebarScroll(isDesktop);
@@ -1438,32 +1140,19 @@ function SettingsSidebar({
 
   const sidebarBody = (
     <>
-      <View style={sidebarStyles.searchWrap}>
-        <SearchField
-          value={searchInput}
-          onChangeText={onSearchInputChange}
-          placeholder={t("common.placeholders.search")}
-          accessibilityLabel={t("common.actions.search")}
-          clearAccessibilityLabel={t("sessions.actions.clearSearch")}
-          testID="settings-search"
-          clearTestID="settings-search-clear"
-        />
-      </View>
-      {showAppGroup ? (
-        <SidebarGroup label={t("settings.groups.app")}>
-          {visibleItems.map((item) => (
-            <SidebarSectionButton
-              key={item.id}
-              itemId={item.id}
-              label={t(item.labelKey)}
-              icon={item.icon}
-              isSelected={selectedSectionId === item.id}
-              onSelect={onSelectSection}
-            />
-          ))}
-        </SidebarGroup>
-      ) : null}
-      {showHostGroup ? (
+      <SidebarGroup label={t("settings.groups.app")}>
+        {items.map((item) => (
+          <SidebarSectionButton
+            key={item.id}
+            itemId={item.id}
+            label={t(item.labelKey)}
+            icon={item.icon}
+            isSelected={selectedSectionId === item.id}
+            onSelect={onSelectSection}
+          />
+        ))}
+      </SidebarGroup>
+      {hasHosts ? (
         <SidebarGroup label={t("settings.groups.host")}>
           <HostPicker
             activeServerId={activeHostServerId}
@@ -1471,8 +1160,9 @@ function SettingsSidebar({
             onSelectHost={onSelectHost}
             onAddHost={onAddHost}
             enableBuiltInDaemonOption={enableBuiltInDaemonOption}
+            layout={layout}
           />
-          {visibleHostItems.map((item) => (
+          {HOST_SECTION_ITEMS.map((item) => (
             <SidebarHostSectionButton
               key={item.id}
               itemId={item.id}
@@ -1483,8 +1173,7 @@ function SettingsSidebar({
             />
           ))}
         </SidebarGroup>
-      ) : null}
-      {showAddHostGroup ? (
+      ) : (
         <SidebarGroup>
           <Pressable
             accessibilityRole="button"
@@ -1521,7 +1210,7 @@ function SettingsSidebar({
             </Pressable>
           ) : null}
         </SidebarGroup>
-      ) : null}
+      )}
     </>
   );
 
@@ -1641,7 +1330,6 @@ function useSettingsBeforeLeaveGuard() {
 function SettingsDetailPane({
   view,
   isCompactLayout,
-  isDesktopSearchActive,
   detailTitle,
   detailActions,
   detailWidth,
@@ -1651,7 +1339,6 @@ function SettingsDetailPane({
 }: {
   view: SettingsView;
   isCompactLayout: boolean;
-  isDesktopSearchActive: boolean;
   detailTitle: string | undefined;
   detailActions: React.ReactNode;
   detailWidth: React.ComponentProps<typeof PageLayout>["width"];
@@ -1659,10 +1346,8 @@ function SettingsDetailPane({
   onRegisterBeforeLeave: (guard: SettingsBeforeLeaveGuard | null) => void;
   content: React.ReactNode;
 }) {
-  const isStandaloneAgentProfilesView =
-    !isDesktopSearchActive && view.kind === "host" && view.section === "agent-profiles";
+  const isStandaloneAgentProfilesView = view.kind === "host" && view.section === "agent-profiles";
   const pageTitle =
-    !isDesktopSearchActive &&
     !isCompactLayout &&
     (view.kind === "project" || view.kind === "provider" || view.kind === "clientHost")
       ? undefined
@@ -1708,10 +1393,9 @@ export interface SettingsScreenProps {
 
 export default function SettingsScreen({ view }: SettingsScreenProps) {
   const router = useRouter();
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const voiceAudioEngine = useVoiceAudioEngineOptional();
   const { settings, isLoading: settingsLoading, updateSettings } = useAppSettings();
-  const [settingsSearchInput, setSettingsSearchInput] = useState("");
   const [isPlaybackTestRunning, setIsPlaybackTestRunning] = useState(false);
   const [playbackTestResult, setPlaybackTestResult] = useState<string | null>(null);
   const isDesktopApp = isElectronRuntime();
@@ -1726,27 +1410,6 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
   const localServerId = useLocalDaemonServerId();
   const sortedHosts = useSortedHosts(hosts, localServerId);
   const selectedSettingsHostServerId = useSettingsHostSelection();
-  const searchTextById = useMemo(
-    () => getSettingsSearchTextIndex(SETTINGS_SEARCH_INDEX, i18n.language, t),
-    [i18n.language, t],
-  );
-  const settingsSearchResults = useMemo(
-    () =>
-      resolveSettingsSearchResults({
-        query: settingsSearchInput,
-        searchTextById,
-        isDesktopApp,
-        hardwareKeyboardPresent,
-        hasHosts: sortedHosts.length > 0,
-      }),
-    [
-      hardwareKeyboardPresent,
-      isDesktopApp,
-      searchTextById,
-      settingsSearchInput,
-      sortedHosts.length,
-    ],
-  );
 
   // The host the four sections scope to: the host on the active view, otherwise
   // the picker choice, otherwise the connected local daemon, otherwise the first host.
@@ -1834,16 +1497,12 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
   const handleSelectSection = useCallback(
     (section: SettingsSectionSlug) => {
       if (view.kind === "section" && view.section === section) {
-        if (settingsSearchInput.trim()) setSettingsSearchInput("");
         return;
       }
       const target = buildSettingsSectionRoute(section);
-      guardNavigation(() => {
-        setSettingsSearchInput("");
-        navigateRoute(target);
-      });
+      guardNavigation(() => navigateRoute(target));
     },
-    [guardNavigation, navigateRoute, settingsSearchInput, view],
+    [guardNavigation, navigateRoute, view],
   );
 
   // Picker: choose the host for host-section rows. If the user is already on a
@@ -1885,16 +1544,12 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
         view.serverId === activeHostServerId &&
         view.section === section
       ) {
-        if (settingsSearchInput.trim()) setSettingsSearchInput("");
         return;
       }
       const target = buildSettingsHostSectionRoute(activeHostServerId, section);
-      guardNavigation(() => {
-        setSettingsSearchInput("");
-        navigateRoute(target);
-      });
+      guardNavigation(() => navigateRoute(target));
     },
-    [activeHostServerId, guardNavigation, handleAddHost, navigateRoute, settingsSearchInput, view],
+    [activeHostServerId, guardNavigation, handleAddHost, navigateRoute, view],
   );
 
   const handleSelectClientHost = useCallback(
@@ -1960,21 +1615,16 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
     return undefined;
   })();
 
-  const isDesktopSearchActive = !isCompactLayout && settingsSearchInput.trim().length > 0;
-  const effectiveDetailTitle = isDesktopSearchActive ? t("settings.searchResults") : detailTitle;
-
   const pluginGalleryServerId =
-    !isDesktopSearchActive && view.kind === "host" && view.section === "plugins"
-      ? view.serverId
-      : null;
-  const detailActions = useMemo(
-    () =>
-      pluginGalleryServerId ? <PluginGalleryMenu serverId={pluginGalleryServerId} /> : undefined,
-    [pluginGalleryServerId],
-  );
+    view.kind === "host" && view.section === "plugins" ? view.serverId : null;
+  const devicesServerId = view.kind === "host" && view.section === "devices" ? view.serverId : null;
+  const detailActions = useMemo(() => {
+    if (pluginGalleryServerId) return <PluginGalleryMenu serverId={pluginGalleryServerId} />;
+    if (devicesServerId) return <PairDeviceHeaderAction serverId={devicesServerId} />;
+    return undefined;
+  }, [devicesServerId, pluginGalleryServerId]);
   // The gallery and a plugin's page share one width, so opening a plugin keeps the page edges put.
-  const detailWidth =
-    !isDesktopSearchActive && (pluginGalleryServerId || pluginPage) ? "wide" : "default";
+  const detailWidth = pluginGalleryServerId || pluginPage ? "wide" : "default";
 
   const aboutDiagnostics = useMemo(
     () => ({
@@ -1986,95 +1636,7 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
     [handlePlaybackTest, isPlaybackTestRunning, playbackTestResult, voiceAudioEngine],
   );
 
-  const handleDesktopSearchInputChange = useCallback(
-    (nextValue: string) => {
-      if (!settingsSearchInput.trim() && nextValue.trim()) {
-        guardNavigation(() => setSettingsSearchInput(nextValue));
-        return;
-      }
-      setSettingsSearchInput(nextValue);
-    },
-    [guardNavigation, settingsSearchInput],
-  );
-
-  const handleOpenAgentProfilesFromSearch = useCallback(() => {
-    setSettingsSearchInput("");
-    handleSelectHostSection("agent-profiles");
-  }, [handleSelectHostSection]);
-
-  const renderSettingsSearchEntry = useCallback(
-    (entry: SettingsSearchIndexEntry): ReactNode => {
-      const hostSection = isHostSectionSlug(entry.section) ? entry.section : null;
-      if (hostSection) {
-        if (!activeHostServerId) return null;
-        return renderHostSearchEntry(
-          { ...entry, section: hostSection },
-          activeHostServerId,
-          handleOpenAgentProfilesFromSearch,
-        );
-      }
-      if (entry.section === "shortcuts") {
-        return <KeyboardShortcutsSection searchQuery={settingsSearchInput} />;
-      }
-      const StaticComponent = STATIC_SEARCH_COMPONENTS[entry.id];
-      if (StaticComponent) {
-        return <StaticComponent />;
-      }
-      switch (entry.id) {
-        case "general":
-          return <GeneralSection settings={settings} handleLanguageChange={handleLanguageChange} />;
-        case "hosts":
-          return (
-            <ClientHostsSection
-              onSelectHost={handleSelectClientHost}
-              onAddHost={handleAddHost}
-              enableBuiltInDaemonOption={enableBuiltInDaemonOption}
-            />
-          );
-        case "about.info":
-          return (
-            <AboutSection
-              appVersionText={appVersionText}
-              isDesktopApp={isDesktopApp}
-              diagnostics={aboutDiagnostics}
-              includeExtras={false}
-            />
-          );
-        case "about.diagnostics":
-          return (
-            <DiagnosticsSection
-              voiceAudioEngine={voiceAudioEngine}
-              isPlaybackTestRunning={isPlaybackTestRunning}
-              playbackTestResult={playbackTestResult}
-              handlePlaybackTest={handlePlaybackTest}
-            />
-          );
-        default: {
-          const item = SIDEBAR_SECTION_ITEMS.find((candidate) => candidate.id === entry.section);
-          return item?.Content ? <item.Content.component /> : null;
-        }
-      }
-    },
-    [
-      aboutDiagnostics,
-      activeHostServerId,
-      appVersionText,
-      enableBuiltInDaemonOption,
-      handleAddHost,
-      handleLanguageChange,
-      handleOpenAgentProfilesFromSearch,
-      handlePlaybackTest,
-      handleSelectClientHost,
-      isDesktopApp,
-      isPlaybackTestRunning,
-      playbackTestResult,
-      settings,
-      settingsSearchInput,
-      voiceAudioEngine,
-    ],
-  );
-
-  const sectionContent: ReactNode = (() => {
+  const content: ReactNode = (() => {
     if (pluginPage)
       return (
         <PluginPage
@@ -2161,24 +1723,11 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
             />
           );
         default:
-          return item.Content ? <item.Content.component /> : null;
+          return item.Content ? <item.Content /> : null;
       }
     }
     return null;
   })();
-
-  const content: ReactNode = useMemo(
-    () =>
-      isDesktopSearchActive ? (
-        <SettingsSearchResults
-          results={settingsSearchResults}
-          renderEntry={renderSettingsSearchEntry}
-        />
-      ) : (
-        sectionContent
-      ),
-    [isDesktopSearchActive, renderSettingsSearchEntry, sectionContent, settingsSearchResults],
-  );
 
   if (settingsLoading) {
     return (
@@ -2203,9 +1752,6 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
             onBackToWorkspace={handleBackToWorkspace}
             activeHostServerId={activeHostServerId}
             layout="mobile"
-            searchInput={settingsSearchInput}
-            searchResults={settingsSearchResults}
-            onSearchInputChange={handleDesktopSearchInputChange}
           />
         </ScrollView>
       </View>
@@ -2229,17 +1775,13 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
               onBackToWorkspace={handleBackToWorkspace}
               activeHostServerId={activeHostServerId}
               layout="desktop"
-              searchInput={settingsSearchInput}
-              searchResults={settingsSearchResults}
-              onSearchInputChange={handleDesktopSearchInputChange}
             />
           </WindowChromeRegion>
         )}
         <SettingsDetailPane
           view={view}
           isCompactLayout={isCompactLayout}
-          isDesktopSearchActive={isDesktopSearchActive}
-          detailTitle={effectiveDetailTitle}
+          detailTitle={detailTitle}
           detailActions={detailActions}
           detailWidth={detailWidth}
           onBack={handleBackFromDetail}
@@ -2313,12 +1855,24 @@ const styles = StyleSheet.create((theme) => ({
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.base,
   },
-  searchNoResults: {
+  confirmText: {
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.base,
-    paddingVertical: theme.spacing[4],
+  },
+  confirmActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[2],
+    marginTop: theme.spacing[4],
+  },
+  bypassControls: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[2],
   },
 }));
+
+const FLEX_1_STYLE = { flex: 1 } as const;
 
 const desktopStyles = StyleSheet.create({
   row: {
@@ -2352,11 +1906,6 @@ const sidebarStyles = StyleSheet.create((theme) => ({
   mobileContainer: {
     paddingVertical: theme.spacing[2],
     paddingHorizontal: theme.spacing[2],
-  },
-  searchWrap: {
-    paddingHorizontal: theme.spacing[2],
-    paddingTop: theme.spacing[2],
-    paddingBottom: theme.spacing[1],
   },
   // Compact values draw each group as an island of tiles; desktop keeps a plain list.
   // Use vertical margin rather than padding so trailing empty group padding cannot
@@ -2423,12 +1972,5 @@ const sidebarStyles = StyleSheet.create((theme) => ({
     fontSize: { xs: theme.fontSize.lg, md: theme.fontSize.base },
     color: theme.colors.foreground,
     fontWeight: theme.fontWeight.normal,
-  },
-  // Match the setting items' icon footprint so the host label aligns with them.
-  pickerTriggerDot: {
-    width: densityIconBox("md"),
-    height: densityIconBox("md"),
-    alignItems: "center",
-    justifyContent: "center",
   },
 }));

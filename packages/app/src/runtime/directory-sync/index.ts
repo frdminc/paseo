@@ -5,7 +5,7 @@ import type {
   FetchAgentsEntry,
   FetchAgentsOptions,
 } from "@getpaseo/client/internal/daemon-client";
-import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
+import type { AgentSnapshotPayload, SessionOutboundMessage } from "@getpaseo/protocol/messages";
 import { fetchAgentTimelineOnce } from "@/timeline/fetch-agent-timeline-once";
 import {
   normalizeProjectDescriptor,
@@ -48,6 +48,17 @@ const WORKSPACE_DELTA_BATCH_FALLBACK_MS = 16;
 
 interface WorkspaceDeltaFlushHandle {
   cancel: () => void;
+}
+
+function isReply(message: SessionOutboundMessage): boolean {
+  if (!("payload" in message)) return false;
+  const payload: unknown = message.payload;
+  return (
+    typeof payload === "object" &&
+    payload !== null &&
+    "requestId" in payload &&
+    typeof payload.requestId === "string"
+  );
 }
 
 function scheduleWorkspaceDeltaFlush(callback: () => void): WorkspaceDeltaFlushHandle {
@@ -206,11 +217,11 @@ export class DirectorySync {
     delta: WorkspaceDirectoryDelta;
   }> = [];
   private workspaceDeltaFlush: WorkspaceDeltaFlushHandle | null = null;
+  private stopObservingReplies: (() => void) | null = null;
 
   constructor(
     private readonly serverId: string,
     private readonly callbacks: {
-      onAgentStoppedRunning: (agentId: string) => void;
       markAgentLoading: () => void;
       markAgentReady: () => void;
       markAgentError: (error: string) => void;
@@ -219,7 +230,7 @@ export class DirectorySync {
   ) {
     const persist = (mutations: readonly DirectoryReplicaMutation[]) =>
       this.checkpoints?.commitDirectoryMutations(this.serverId, mutations);
-    this.agents = new AgentDirectoryReplica(serverId, callbacks.onAgentStoppedRunning, persist);
+    this.agents = new AgentDirectoryReplica(serverId, persist);
     this.workspaces = new WorkspaceDirectoryReplica(serverId);
   }
 
@@ -237,12 +248,15 @@ export class DirectorySync {
     this.flushAbortedTransactions();
     this.releaseSubscriptions();
     this.releaseScriptStatusEvents();
+    this.stopObservingReplies?.();
+    this.stopObservingReplies = null;
     workspaceLabels.disconnect(this.serverId);
     sharedOrdering.disconnect(this.serverId);
     this.orderingDirectoryReady = false;
     this.connection = connection;
     this.abortPendingSessionWaits();
     if (!connection.client || connection.status !== "online") return true;
+    this.stopObservingReplies = this.applyWorkspaceUpdatesBeforeReplies(connection.client);
     if (this.scriptStatusDemand.size > 0) this.observeScriptStatusEvents();
     // Reattach labels here because route-only demand can satisfy the epoch before full demand requests them.
     void this.connectWorkspaceLabels().catch(() => undefined);
@@ -298,6 +312,8 @@ export class DirectorySync {
   }
 
   dispose(): void {
+    this.stopObservingReplies?.();
+    this.stopObservingReplies = null;
     this.cancelPendingWorkspaceDeltas();
     this.flushAbortedTransactions();
     this.abortPendingSessionWaits();
@@ -360,6 +376,16 @@ export class DirectorySync {
     }
     this.flushPendingWorkspaceDeltas();
     this.applyWorkspaceDeltas([{ source, delta }]);
+  }
+
+  /**
+   * The host sends a workspace update before the reply to the request that caused it, so a
+   * caller reading the store after its reply must see the update. Buffered updates end at a reply.
+   */
+  private applyWorkspaceUpdatesBeforeReplies(client: DaemonClient): () => void {
+    return client.subscribeRawMessages((message) => {
+      if (isReply(message)) this.flushPendingWorkspaceDeltas();
+    });
   }
 
   private flushPendingWorkspaceDeltas(): void {

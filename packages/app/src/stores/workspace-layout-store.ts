@@ -48,6 +48,9 @@ import {
   removeTabFromTree,
   reorderFocusedPaneTabsInLayout,
   reorderPaneTabsInLayout,
+  resolveGroupSizes,
+  resolveMainSplitTree,
+  resolveRequestedSplitSizes,
   setPaneHiddenInLayout,
   setTabStateInLayout,
   selectTabInPaneInLayout,
@@ -94,6 +97,8 @@ export {
   normalizeLayout,
   removePaneFromTree,
   removeTabFromTree,
+  resolveGroupSizes,
+  resolveMainSplitTree,
   stripEphemeralTabsFromLayout,
 };
 export type {
@@ -208,6 +213,8 @@ interface WorkspaceLayoutStore {
       tabId: string;
       targetPaneId: string;
       position: "left" | "right" | "top" | "bottom";
+      /** The new pane's share of the space the target is drawn with. */
+      newPaneShare?: number;
     },
   ) => string | null;
   splitPaneEmpty: (
@@ -215,6 +222,10 @@ interface WorkspaceLayoutStore {
     input: {
       targetPaneId: string;
       position: "left" | "right" | "top" | "bottom";
+      /** The new pane's share of the space the target is drawn with. */
+      newPaneShare?: number;
+      /** False keeps keyboard focus on the pane that has it. */
+      focus?: boolean;
     },
   ) => string | null;
   moveTabToPane: (workspaceKey: string, tabId: string, toPaneId: string) => void;
@@ -697,6 +708,42 @@ function withoutFocusRestoration(
   return { focusRestorationByWorkspace };
 }
 
+/** Records the sizes of a split that asked for a share, so the canvas draws them. */
+function withRequestedSplitSizes(
+  state: Pick<WorkspaceLayoutStore, "splitSizesByWorkspace">,
+  workspaceKey: string,
+  split: {
+    before: SplitNode;
+    after: SplitNode;
+    explorerSidebarPaneId: string | null;
+    targetPaneId: string;
+    newPaneId: string | null;
+    newPaneShare: number | undefined;
+  },
+): Pick<WorkspaceLayoutStore, "splitSizesByWorkspace"> | null {
+  const { newPaneId, newPaneShare, targetPaneId, explorerSidebarPaneId } = split;
+  if (newPaneId === null || newPaneShare === undefined) return null;
+  const explicitSizes = state.splitSizesByWorkspace[workspaceKey];
+  const requested = resolveRequestedSplitSizes({
+    before: resolveMainSplitTree(split.before, explorerSidebarPaneId),
+    after: resolveMainSplitTree(split.after, explorerSidebarPaneId),
+    explicitSizes,
+    targetPaneId,
+    newPaneId,
+    newPaneShare,
+  });
+  if (!requested) return null;
+  return {
+    splitSizesByWorkspace: {
+      ...state.splitSizesByWorkspace,
+      [workspaceKey]: {
+        ...explicitSizes,
+        [requested.groupId]: clampNormalizedSizes(requested.sizes),
+      },
+    },
+  };
+}
+
 function withUpdatedWorkspaceLayout(
   state: Pick<WorkspaceLayoutStore, "layoutByWorkspace" | "paneTabFocusHistoryByWorkspace">,
   workspaceKey: string,
@@ -1120,16 +1167,12 @@ export function createWorkspaceLayoutStore(
         panelRevisionByWorkspace: {},
         pendingOpenByWorkspace: {},
         deferOpenTab: (input) => {
-          set((state) => {
-            const next = { ...state.pendingOpenByWorkspace, [input.workspaceKey]: input };
-            const keys = Object.keys(next);
-            if (keys.length > 16) {
-              for (const staleKey of keys.slice(0, keys.length - 16)) {
-                delete next[staleKey];
-              }
-            }
-            return { pendingOpenByWorkspace: next };
-          });
+          set((state) => ({
+            pendingOpenByWorkspace: {
+              ...state.pendingOpenByWorkspace,
+              [input.workspaceKey]: input,
+            },
+          }));
           return null;
         },
         consumePendingOpen: (workspaceKey) => {
@@ -1881,6 +1924,14 @@ export function createWorkspaceLayoutStore(
           set((state) => ({
             ...withoutFocusRestoration(state, normalizedWorkspaceKey),
             ...withUpdatedWorkspaceLayout(state, normalizedWorkspaceKey, result.layout),
+            ...withRequestedSplitSizes(state, normalizedWorkspaceKey, {
+              before: currentLayout.root,
+              after: result.layout.root,
+              explorerSidebarPaneId,
+              targetPaneId: normalizedTargetPaneId,
+              newPaneId: result.paneId,
+              newPaneShare: input.newPaneShare,
+            }),
           }));
 
           return result.paneId;
@@ -1911,10 +1962,22 @@ export function createWorkspaceLayoutStore(
           if (!result) {
             return null;
           }
+          const nextLayout =
+            input.focus === false
+              ? { ...result.layout, focusedPaneId: currentLayout.focusedPaneId }
+              : result.layout;
 
           set((state) => ({
             ...withoutFocusRestoration(state, normalizedWorkspaceKey),
-            ...withUpdatedWorkspaceLayout(state, normalizedWorkspaceKey, result.layout),
+            ...withUpdatedWorkspaceLayout(state, normalizedWorkspaceKey, nextLayout),
+            ...withRequestedSplitSizes(state, normalizedWorkspaceKey, {
+              before: currentLayout.root,
+              after: nextLayout.root,
+              explorerSidebarPaneId,
+              targetPaneId: normalizedTargetPaneId,
+              newPaneId: result.paneId,
+              newPaneShare: input.newPaneShare,
+            }),
           }));
 
           return result.paneId;

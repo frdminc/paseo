@@ -4,7 +4,11 @@ import pino from "pino";
 import { afterEach, expect, test, vi } from "vitest";
 import { createChangeRequestWatches } from "./index.js";
 import { AgentBackgroundWorkStore } from "../background-work/index.js";
-import { createAgentMessageDelivery, parseAgentMessages } from "../agent-messages/index.js";
+import {
+  createAgentMessageDelivery,
+  createMemoryAgentMessageQueueStore,
+  parseAgentMessages,
+} from "../agent-messages/index.js";
 import type { ChangeRequestRouter } from "../../../services/change-request-router.js";
 import type {
   ChangeRequestSnapshot,
@@ -47,6 +51,7 @@ function createHarness(
   const listeners = new Set<(id: string) => void>();
   const resolveCalls: string[] = [];
   const messages = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
     isRunning: (id) => busy.has(id),
     subscribe(listener) {
       listeners.add(listener);
@@ -189,10 +194,10 @@ test.each([false, true])(
       await h.watches.start();
       await h.watches.subscribe("parent", url);
       h.busy.add("parent");
-      const report = h.messages.enqueue({
+      const report = await h.messages.enqueue({
         recipientId: "parent",
         source: { kind: "agent-message", agentId: "child" },
-        prompt: "Child report",
+        text: "Child report",
       });
       await h.observations.get(url)!.snapshot({
         ...initial,
@@ -540,31 +545,5 @@ test("watches multiple forges concurrently with forge-native descriptions and cu
   } finally {
     await h.close();
     await rm(home, { recursive: true, force: true });
-  }
-});
-
-test("a refused digest does not cost later recipients theirs, and is queued on retry", async () => {
-  const home = await createTestHome();
-  const h = createHarness(home);
-  try {
-    await h.watches.start();
-    await h.watches.subscribe("first", url);
-    await h.watches.subscribe("second", url);
-    const enqueue = h.messages.enqueue.bind(h.messages);
-    let refusals = 1;
-    vi.spyOn(h.messages, "enqueue").mockImplementation((message) => {
-      if (message.recipientId === "first" && refusals-- > 0) throw new Error("disk full");
-      return enqueue(message);
-    });
-    vi.useFakeTimers();
-    await h.observations.get(url)!.snapshot({ ...initial, state: "merged" });
-    await vi.advanceTimersByTimeAsync(32_000);
-    expect(h.turns.map((turn) => turn.recipientId)).toEqual(["second"]);
-    await vi.advanceTimersByTimeAsync(32_000);
-    expect(h.turns.map((turn) => turn.recipientId)).toEqual(["second", "first"]);
-    expect(h.turns[1]!.prompt).toContain(url);
-  } finally {
-    vi.useRealTimers();
-    await h.close();
   }
 });

@@ -1,4 +1,3 @@
-import { getAgentStatusPriority } from "@getpaseo/protocol/agent-state-bucket";
 import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 import type { AgentSnapshotPayload } from "../messages.js";
 import type { WorkspaceRegistry } from "../workspace-registry.js";
@@ -17,47 +16,6 @@ import type { AgentStorage, StoredAgentRecord } from "./agent-storage.js";
  */
 export type BackgroundVisibility = boolean | "workspaces";
 
-interface AgentDirectoryFilter {
-  workspaceIds?: Iterable<string>;
-  /** Include parent chains by ID for workspace root classification. */
-  includeAncestors?: boolean;
-  labels?: Record<string, string>;
-  includeArchived?: boolean;
-  includeBackground?: BackgroundVisibility;
-  includeUnavailablePersisted?: boolean;
-}
-
-export type AgentDirectoryCandidate =
-  | AgentSnapshotPayload
-  | {
-      stored: StoredAgentRecord;
-      snapshot(): AgentSnapshotPayload;
-    };
-
-export function candidateSnapshot(candidate: AgentDirectoryCandidate): AgentSnapshotPayload {
-  return "stored" in candidate ? candidate.snapshot() : candidate;
-}
-
-export function candidateStatusPriority(candidate: AgentDirectoryCandidate): number {
-  if ("stored" in candidate && candidate.stored.archivedAt) {
-    // Archived snapshots have no pending permissions or live background work.
-    const record = candidate.stored;
-    return getAgentStatusPriority({
-      status: record.lastStatus,
-      requiresAttention: record.requiresAttention,
-      attentionReason: record.attentionReason,
-    });
-  }
-  const agent = candidateSnapshot(candidate);
-  return getAgentStatusPriority({
-    status: agent.status,
-    requiresAttention: agent.requiresAttention,
-    attentionReason: agent.attentionReason,
-    pendingPermissionCount: agent.pendingPermissions?.length ?? 0,
-    backgroundWork: agent.backgroundWork,
-  });
-}
-
 interface DiscoverableAgent {
   workspaceId?: string;
   internal?: boolean;
@@ -75,12 +33,9 @@ export class AgentDirectory {
       >;
       workspaces: Pick<WorkspaceRegistry, "get">;
       projectLive(agent: ManagedAgent): Promise<AgentSnapshotPayload>;
-      projectStored(
-        record: StoredAgentRecord,
-        providers: ReadonlySet<string>,
-      ): AgentSnapshotPayload;
+      projectStored(record: StoredAgentRecord): AgentSnapshotPayload;
       isProviderVisible(provider: string): boolean;
-      registeredProviders(): readonly string[];
+      isStoredProviderAvailable(record: StoredAgentRecord): boolean;
     },
   ) {}
 
@@ -139,11 +94,15 @@ export class AgentDirectory {
     }
   }
 
-  async list(filter?: AgentDirectoryFilter): Promise<AgentSnapshotPayload[]> {
-    return (await this.listCandidates(filter)).map(candidateSnapshot);
-  }
-
-  async listCandidates(filter?: AgentDirectoryFilter): Promise<AgentDirectoryCandidate[]> {
+  async list(filter?: {
+    workspaceIds?: Iterable<string>;
+    /** Include parent chains by ID for workspace root classification. */
+    includeAncestors?: boolean;
+    labels?: Record<string, string>;
+    includeArchived?: boolean;
+    includeBackground?: BackgroundVisibility;
+    includeUnavailablePersisted?: boolean;
+  }): Promise<AgentSnapshotPayload[]> {
     const requested = filter?.workspaceIds ? new Set(filter.workspaceIds) : null;
     const live = this.deps.manager.listAgents();
     const liveIds = new Set(live.map((agent) => agent.id));
@@ -159,14 +118,13 @@ export class AgentDirectory {
       await this.appendAncestors(live, selectedLive, records);
     }
 
+    const workspaceIds = new Set(
+      [...selectedLive, ...records].flatMap((agent) =>
+        agent.workspaceId ? [agent.workspaceId] : [],
+      ),
+    );
     const backgroundWorkspaceIds = new Set<string>();
     if (visibility !== true) {
-      const workspaceIds = new Set<string>();
-      for (const agents of [selectedLive, records]) {
-        for (const agent of agents) {
-          if (agent.workspaceId) workspaceIds.add(agent.workspaceId);
-        }
-      }
       for (const id of workspaceIds) {
         if ((await this.deps.workspaces.get(id))?.background) backgroundWorkspaceIds.add(id);
       }
@@ -181,29 +139,19 @@ export class AgentDirectory {
         visibility,
       ) &&
       labels.every(([key, value]) => agent.labels?.[key] === value);
-    const providers = new Set(this.deps.registeredProviders());
     const stored = records
+      .filter((record) => !liveIds.has(record.id) && matches(record))
       .filter(
         (record) =>
-          !liveIds.has(record.id) &&
-          matches(record) &&
-          this.deps.isProviderVisible(record.provider),
+          filter?.includeUnavailablePersisted || this.deps.isStoredProviderAvailable(record),
       )
-      .filter((record) => filter?.includeUnavailablePersisted || providers.has(record.provider))
-      .map((record) => {
-        let snapshot: AgentSnapshotPayload | undefined;
-        return {
-          stored: record,
-          snapshot: () => (snapshot ??= this.deps.projectStored(record, providers)),
-        };
-      });
+      .map((record) => this.deps.projectStored(record));
     const active = await Promise.all(
       selectedLive.filter(matches).map((agent) => this.deps.projectLive(agent)),
     );
-    return [
-      ...active.filter((agent) => matches(agent) && this.deps.isProviderVisible(agent.provider)),
-      ...stored,
-    ];
+    return [...active, ...stored]
+      .filter(matches)
+      .filter((agent) => this.deps.isProviderVisible(agent.provider));
   }
 }
 

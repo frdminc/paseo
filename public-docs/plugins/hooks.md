@@ -53,14 +53,12 @@ Paseo only sees the returned promise, so detached work gets no error reporting a
 | ------------------------- | ----- | ------------------------------------------------------ | ---------------------------------------------------------------------- |
 | `workspace.create.before` | yes   | `{ request }`                                          | Entire create request                                                  |
 | `workspace.create.after`  | no    | `{ workspace }`                                        |                                                                        |
-| `workspace.update.after`  | no    | `{ workspaceId, previousTitle, title, source }`        |                                                                        |
 | `workspace.archive.after` | no    | `{ workspace }`                                        |                                                                        |
 | `worktree.create.before`  | yes   | `{ request }`                                          | Creation options and destination                                       |
 | `worktree.create.after`   | yes   | `{ worktree }`                                         | Files in the worktree; throw to abort creation                         |
 | `agent.create.before`     | yes   | `{ request: { config, env?, metadata, workspaceId } }` | Saved config except `cwd`; `env`; `metadata`                           |
 | `agent.create.after`      | no    | `{ agent }`                                            |                                                                        |
 | `agent.open.before`       | yes   | `{ request }`                                          | Launch-only `env`, `appendSystemPrompt`, `tools`, `mcpServers`, `wrap` |
-| `agent.update.after`      | no    | `{ agentId, previousTitle, title, source }`            |                                                                        |
 | `agent.close.after`       | no    | `{ agent }`                                            |                                                                        |
 | `agent.archive.after`     | no    | `{ agent, archivedAt }`                                |                                                                        |
 | `agent.turn.before`       | no    | `{ agent, turnId }`                                    |                                                                        |
@@ -90,6 +88,7 @@ interface PluginHookWorkspace {
   cwd: string;
   name: string | null;
   archivedAt: string | null;
+  readonly untrusted: boolean;
   metadata: Record<string, JsonValue>;
 }
 
@@ -99,14 +98,15 @@ type PluginTurnOutcome =
   | { kind: "canceled"; reason: string };
 ```
 
-| Field        | Shape / meaning                                                                        |
-| ------------ | -------------------------------------------------------------------------------------- |
-| `background` | `true` for a [background agent](#background-agents)                                    |
-| `turnId`     | Provider-reported `string` or `null`; unique across resumed sessions                   |
-| `timeline`   | Deprecated, always `[]`; fetch history with the SDK.                                   |
-| `request`    | SDK `AgentPermissionRequest`; `kind` is `tool`, `plan`, `question`, `mode`, or `other` |
-| `resolution` | SDK `AgentPermissionResponse`                                                          |
-| `archivedAt` | Timestamp string                                                                       |
+| Field        | Shape / meaning                                                                                     |
+| ------------ | --------------------------------------------------------------------------------------------------- |
+| `background` | `true` for a [background agent](#background-agents)                                                 |
+| `untrusted`  | `true` when the workspace or worktree comes from an untrusted source, such as a fork change request |
+| `turnId`     | Provider-reported `string` or `null`; unique across resumed sessions                                |
+| `timeline`   | Deprecated, always `[]`; fetch history with the SDK.                                                |
+| `request`    | SDK `AgentPermissionRequest`; `kind` is `tool`, `plan`, `question`, `mode`, or `other`              |
+| `resolution` | SDK `AgentPermissionResponse`                                                                       |
+| `archivedAt` | Timestamp string                                                                                    |
 
 ## Metadata
 
@@ -191,22 +191,6 @@ server.addHook("workspace.archive.after", async ({ workspace }) => {
 });
 ```
 
-## workspace.update.after and agent.update.after
-
-Available from Paseo 0.18.3. Both fire after a change to an existing title, or to who set it, is saved. Creating a workspace or agent does not fire them, and neither do other updates such as labels or metadata.
-
-```ts
-server.addHook("workspace.update.after", async ({ workspaceId, previousTitle, title, source }) => {
-  console.log(workspaceId, previousTitle, title, source);
-});
-
-server.addHook("agent.update.after", async ({ agentId, previousTitle, title, source }) => {
-  console.log(agentId, previousTitle, title, source);
-});
-```
-
-`source` is `"user"` for a rename in the app and `"automation"` for the CLI, agent tools, plugins and generated titles. `title` and `previousTitle` are `null` when there is none. Handlers are not guaranteed to finish in the order the titles changed.
-
 ## worktree.create.before {#worktreecreatebefore}
 
 Choose the location and creation options for a new worktree. Paseo awaits this hook before `git worktree add`, on creation from the app, CLI, MCP, and agent creation. Receives `{ request }`; return a complete replacement request or `undefined` to keep it. Throwing, invalid returned data, or a 30-second timeout aborts creation with the plugin and hook named in the error.
@@ -249,7 +233,7 @@ Ordering: `worktree.create.before` → worktree manager `create` (or `git worktr
 
 ## worktree.create.after
 
-Paseo waits for this hook after a new git worktree exists and before workspace registration, setup, terminals, or agents. Receives `{ worktree: { path, branch, sourceCheckout } }`: the absolute worktree path, branch name, and source checkout directory. There is no workspace id yet. Return nothing; write files directly into the worktree. Throwing or exceeding 30 seconds aborts creation and removes the new worktree.
+Paseo waits for this hook after a new git worktree exists and before workspace registration, setup, terminals, or agents. Receives `{ worktree: { path, branch, sourceCheckout, untrusted } }`: the absolute worktree path, branch name, source checkout directory, and whether the worktree comes from an untrusted source such as a fork change request. There is no workspace id yet. Return nothing; write files directly into the worktree. Skip copying secrets or running repository-defined automation when `worktree.untrusted` is `true`. Throwing or exceeding 30 seconds aborts creation and removes the new worktree.
 
 This covers branch-off, branch checkout, and PR checkout creation. Restoring a missing archived worktree uses a separate recovery path and does not fire this hook.
 
@@ -257,6 +241,7 @@ This covers branch-off, branch checkout, and PR checkout creation. Restoring a m
 import { copyFile } from "node:fs/promises";
 
 server.addHook("worktree.create.after", async ({ worktree }) => {
+  if (worktree.untrusted) return;
   await copyFile(`${worktree.sourceCheckout}/.env`, `${worktree.path}/.env`);
 });
 ```

@@ -1,8 +1,8 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
-import { MessageReceipts } from "./index.js";
+import { fingerprintRequest, MessageReceipts } from "./index.js";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -77,34 +77,30 @@ test("a send that fails before beforeDispatch can be retried with the same messa
   expect(sends).toBe(1);
 });
 
-test("discard only removes pending receipts with the matching incarnation", async () => {
+test("a send that defers to the queue does not write a completed receipt until complete is called", async () => {
   const { requests, directory } = await fixture();
-  const agentId = "agent";
-  const messageId = "same-key";
-  const key = requests.keyFor(agentId, messageId);
-  const file = path.join(directory, `${key}.json`);
-  let incarnation: string | undefined;
+  let attempts = 0;
+  const request = { prompt: "edit" };
   const input = {
-    agentId,
-    messageId,
-    request: { text: "hello" },
-    send: async (
-      beforeDispatch: () => Promise<void>,
-      _discard: () => Promise<void>,
-      id?: string,
-    ) => {
-      incarnation = id;
-      await beforeDispatch();
-      throw new Error("interrupted");
+    agentId: "agent",
+    messageId: "deferred",
+    request,
+    send: async () => {
+      attempts++;
+      return "queued" as const;
     },
   };
-  await expect(requests.send(input)).rejects.toThrow("interrupted");
-  expect(incarnation).toEqual(expect.any(String));
-  const original = await readFile(file, "utf8");
-  expect(JSON.parse(original)).toMatchObject({ incarnation, state: "pending" });
-  await requests.discard(key);
-  await requests.discard(key, "stale-incarnation");
-  expect(await readFile(file, "utf8")).toBe(original);
-  await requests.discard(key, incarnation);
-  await expect(readFile(file, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  await requests.send(input);
+  // Retrying before delivery completes is not suppressed by a premature completed receipt.
+  await new MessageReceipts(directory).send(input);
+  expect(attempts).toBe(2);
+
+  // Once the queue completes delivery, retries observe the completed receipt.
+  await requests.complete({
+    agentId: "agent",
+    messageId: "deferred",
+    fingerprint: fingerprintRequest(request),
+  });
+  await new MessageReceipts(directory).send(input);
+  expect(attempts).toBe(2);
 });

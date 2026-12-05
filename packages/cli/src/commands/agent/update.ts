@@ -35,7 +35,6 @@ export interface AgentUpdateOptions extends CommandOptions {
   name?: string;
   label?: string[];
   thinking?: string;
-  forceUserTitle?: boolean;
   host?: string;
 }
 
@@ -44,7 +43,6 @@ export type AgentUpdateCommandResult = SingleResult<AgentUpdateResult>;
 export interface AgentMetadataChanges {
   name?: string;
   labels?: Record<string, string>;
-  allowOverwriteUserTitle?: boolean;
 }
 
 interface AgentUpdateServerInfo {
@@ -195,7 +193,6 @@ function parseAgentChanges(options: AgentUpdateOptions): AgentChanges {
     type: "metadata",
     updates: {
       ...(name ? { name } : {}),
-      ...(name && options.forceUserTitle ? { allowOverwriteUserTitle: true } : {}),
       ...(Object.keys(labels).length > 0 ? { labels } : {}),
     },
   };

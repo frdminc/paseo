@@ -18,6 +18,7 @@ import {
   type FollowOutcome,
   type Notice,
 } from "./internal/following.js";
+import { createReportTracker, type ReportTracker } from "./internal/report-tracker.js";
 export { createJsonFinishSubscriptionStore } from "./internal/json-store.js";
 
 export interface FinishSubscription {
@@ -32,11 +33,8 @@ export interface FinishSubscription {
    * subscription then follows the child silently until it settles or the follow limit passes.
    */
   followingSince?: string;
-  /**
-   * The queued prompt this subscription waits on. It reports nothing until that prompt is
-   * dispatched. Absent once accepted.
-   */
-  dispatchMessageId?: string;
+  /** The agent message whose completion this reports. Withdrawing it ends the subscription. */
+  messageId?: string;
 }
 /**
  * Work that will start the child's next turn without a new prompt from the caller.
@@ -52,14 +50,24 @@ export interface FinishObservationSession {
   next(): Promise<FinishObservationResult>;
   close(): Promise<void>;
 }
+/** What finish subscriptions need from message delivery. */
+export type FinishMessages = Pick<
+  AgentMessageDelivery,
+  "dispatchOf" | "enqueue" | "hasPending" | "onEnqueued" | "waitForDispatch"
+>;
+export type FinishObservationReportTracker = Pick<ReportTracker, "onActivity" | "isReported">;
 export interface FinishObservation {
-  open(subscription: FinishSubscription, signal: AbortSignal): Promise<FinishObservationSession>;
+  open(
+    subscription: FinishSubscription,
+    signal: AbortSignal,
+    reportTracker?: FinishObservationReportTracker,
+  ): Promise<FinishObservationSession>;
   /** The child's own pending work. Empty when its host cannot tell, as for remote children. */
   pendingWork(subscription: FinishSubscription): readonly PendingWork[];
 }
 interface Dependencies extends FinishObservation {
   store: FinishSubscriptionStore;
-  messages(): AgentMessageDelivery;
+  messages(): FinishMessages;
   callerIsActive(agentId: string): Promise<boolean>;
   serverId: string;
   logger: Logger;
@@ -81,6 +89,8 @@ export interface FinishSubscriptions {
     input: Omit<FinishSubscription, "id">,
     pendingDispatch?: boolean,
   ): Promise<FinishRegistration>;
+  /** The message was withdrawn before delivery, so there is no completion to report. */
+  withdraw(messageId: string): Promise<void>;
   close(): Promise<void>;
 }
 interface Watch {
@@ -89,11 +99,14 @@ interface Watch {
   decision: Promise<boolean>;
   decide(accepted: boolean): void;
   pending: boolean;
+  reportTracker: ReportTracker;
   task?: Promise<void>;
   /** Decides a followed child's state again; see `createFollowing`. */
   recheck?(): void;
 }
-function key(record: FinishSubscription): string {
+function key(
+  record: Pick<FinishSubscription, "callerAgentId" | "childAgentId" | "serverId">,
+): string {
   return JSON.stringify([record.callerAgentId, record.childAgentId, record.serverId]);
 }
 const DEFAULT_FOLLOW_LIMIT_MS = 24 * 60 * 60_000;
@@ -104,8 +117,29 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
   const watches = new Map<string, Set<Watch>>();
   let closed = false;
   let recovering = true;
+  let unsubscribeEnqueued: (() => void) | undefined;
   const registering = new Map<string, number>();
   let mutations = Promise.resolve();
+  function normalizeServerId(serverId: string | undefined): string | undefined {
+    return serverId === deps.serverId ? undefined : serverId;
+  }
+  function ensureMessageSubscription(): void {
+    if (unsubscribeEnqueued || closed) return;
+    unsubscribeEnqueued = deps.messages().onEnqueued(({ recipientId, source }) => {
+      if (source?.kind !== "agent-message") return;
+      const group = watches.get(
+        key({
+          callerAgentId: recipientId,
+          childAgentId: source.agentId,
+          serverId: normalizeServerId(source.serverId),
+        }),
+      );
+      if (!group) return;
+      for (const watch of group) {
+        if (!watch.pending) watch.reportTracker.markReported();
+      }
+    });
+  }
   function serialize<T>(action: () => Promise<T>): Promise<T> {
     const result = mutations.then(action);
     mutations = result.then(
@@ -119,7 +153,14 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     const decision = new Promise<boolean>((resolve) => {
       decide = resolve;
     });
-    const watch: Watch = { records, controller: new AbortController(), pending, decision, decide };
+    const watch: Watch = {
+      records,
+      controller: new AbortController(),
+      pending,
+      decision,
+      decide,
+      reportTracker: createReportTracker({ remote: Boolean(records[0]!.serverId) }),
+    };
     const group = watches.get(key(records[0]!)) ?? new Set<Watch>();
     group.add(watch);
     watches.set(key(records[0]!), group);
@@ -153,6 +194,48 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
   async function remove(watch: Watch): Promise<void> {
     // Only IDs captured by this observer are eligible; newer registrations survive.
     for (const record of watch.records) await deps.store.remove(record.id);
+  }
+  /** A watch that supersedes its group's older ones once its prompt is dispatched. */
+  function attachPending(record: FinishSubscription): FinishRegistration {
+    const predecessors = [...(watches.get(key(record)) ?? [])];
+    const watch = attach([record], true);
+    const group = watches.get(key(record))!;
+    return {
+      accept() {
+        if (!watch.pending || closed) return;
+        watch.pending = false;
+        for (const prior of predecessors) stop(prior, group);
+        watch.decide(true);
+        void serialize(async () => {
+          for (const prior of predecessors) await remove(prior);
+        }).catch((error) =>
+          deps.logger.error({ err: error }, "Failed to remove superseded finish subscriptions"),
+        );
+      },
+      reject: () =>
+        serialize(async () => {
+          await remove(watch);
+          stop(watch, group);
+        }),
+    };
+  }
+  /** A subscription whose prompt is still queued waits for it, as it did before the restart. */
+  function restore(records: FinishSubscription[]): void {
+    const queued = records.flatMap((record) => {
+      if (record.serverId || !record.messageId) return [];
+      const dispatched = deps.messages().dispatchOf(record.childAgentId, record.messageId);
+      return dispatched ? [{ record, dispatched }] : [];
+    });
+    const accepted = records.filter((record) => !queued.some((entry) => entry.record === record));
+    if (accepted.length) attach(accepted, false);
+    for (const { record, dispatched } of queued) {
+      const registration = attachPending(record);
+      void dispatched
+        .then(registration.accept, registration.reject)
+        .catch((error) =>
+          deps.logger.error({ err: error }, "Failed to remove rejected finish subscription"),
+        );
+    }
   }
   async function delay(signal: AbortSignal, attempt: number): Promise<void> {
     try {
@@ -208,21 +291,18 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     if (result.status === "permission") return "needs permission";
     return result.reason ?? "finished";
   }
-  /** The identity of one thing a subscription reports, stable across a restart. */
-  function noticeKeys(
-    records: readonly FinishSubscription[],
+  /** Interim notices repeat, so each is its own message. */
+  function noticeId(
+    record: FinishSubscription,
     notice: Notice,
-    done: boolean,
-    requestId: string | undefined,
-  ): string[] {
-    let event: string[] = [done ? "terminal" : "following"];
-    if (notice.reason === "needs permission") event = ["permission", requestId ?? ""];
-    return records.map((record) => JSON.stringify(["finish", record.id, ...event]));
+    permissionId: string | undefined,
+  ): string | undefined {
+    if (permissionId) return `${record.id}:permission:${permissionId}`;
+    return notice.pendingWork ? undefined : `${record.id}:final`;
   }
   async function deliver(
-    records: readonly FinishSubscription[],
     record: FinishSubscription,
-    { notice, done }: { notice: Notice; done: boolean },
+    notice: Notice,
     permissions: Set<string>,
     signal: AbortSignal,
   ): Promise<void> {
@@ -235,11 +315,12 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       if (signal.aborted) return;
       if (request && permissions.has(request.id)) continue;
       const title = result?.final?.title ?? record.childAgentId;
-      const receipt = deps.messages().enqueue({
+      const receipt = await deps.messages().enqueue({
         recipientId: record.callerAgentId,
-        // A restart that observes the same event again finds the notice still queued.
-        dedupeKeys: noticeKeys(records, notice, done, request?.id),
-        prompt: formatFinishNotificationBody({
+        // A restart can observe the same outcome again while its notice is still queued.
+        // Naming the notice after the outcome makes that the same message.
+        messageId: noticeId(record, notice, request?.id),
+        text: formatFinishNotificationBody({
           childAgentId: record.childAgentId,
           serverId: record.serverId ?? deps.serverId,
           title,
@@ -256,14 +337,18 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
           title,
           event: finishNotificationEvents[reason],
         },
-        // A finish report never enters a running turn.
-        activeTurnBehavior: "queue",
+        // A finish report steers when the provider supports it and queues until turn end otherwise.
+        activeTurnBehavior: "steer",
         unarchive: false,
       });
+      const acknowledge = () => {
+        if (request) permissions.add(request.id);
+      };
       acknowledgments.push(
-        receipt.dispatched.then(() => {
-          if (request) permissions.add(request.id);
-          return undefined;
+        receipt.dispatched.then(acknowledge, (error) => {
+          // A withdrawn notice was removed on purpose. Sending it again would undo that.
+          if (!(error instanceof DOMException) || error.name !== "AbortError") throw error;
+          acknowledge();
         }),
       );
     }
@@ -319,6 +404,8 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       store: deps.store,
       limitMs: deps.followLimitMs ?? DEFAULT_FOLLOW_LIMIT_MS,
       pendingWork: () => pendingWork(record),
+      reportedToCaller: () => watch.reportTracker.isReported(),
+      onTurnCompleted: () => watch.reportTracker.onActivity({ type: "turn_completed" }),
       reasonFor,
     });
     watch.recheck = following.recheck;
@@ -331,7 +418,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     let warned = false;
     async function observeNext(): Promise<FollowOutcome | undefined> {
       try {
-        observation ??= await deps.open(record, signal);
+        observation ??= await deps.open(record, signal, watch.reportTracker);
         const result = await following.next(abortable(observation.next(), signal), signal);
         remoteFailures = 0;
         return result;
@@ -389,7 +476,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       }
       const { notice, done } = decision;
       if (notice && !current.sent) {
-        await deliver(watch.records, record, { notice, done }, permissions, signal);
+        await deliver(record, notice, permissions, signal);
         signal.throwIfAborted();
         current.sent = true;
       }
@@ -423,78 +510,13 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     }
   }
 
-  /** The dispatch gate of a pending watch: accepting it supersedes `predecessors`. */
-  function registrationFor(
-    watch: Watch,
-    predecessors: readonly Watch[],
-    group: Set<Watch>,
-  ): FinishRegistration {
-    return {
-      accept() {
-        // A superseded watch's records are being removed; writing them again would revive them.
-        if (!watch.pending || watch.controller.signal.aborted || closed) return;
-        watch.pending = false;
-        const gated = watch.records.filter((record) => record.dispatchMessageId !== undefined);
-        // Later writes of these records carry no gate either.
-        for (const record of gated) delete record.dispatchMessageId;
-        for (const prior of predecessors) stop(prior, group);
-        // Nothing to commit: observe at once.
-        if (!gated.length) watch.decide(true);
-        void serialize(async () => {
-          try {
-            for (const record of gated) await deps.store.put({ ...record });
-          } finally {
-            // The observer writes and removes these records, so it starts after this write.
-            watch.decide(true);
-          }
-          for (const prior of predecessors) await remove(prior);
-        }).catch((error) =>
-          deps.logger.error({ err: error }, "Failed to commit an accepted finish subscription"),
-        );
-      },
-      reject: () =>
-        serialize(async () => {
-          await remove(watch);
-          stop(watch, group);
-        }),
-    };
-  }
-  /**
-   * Restore one pair's watches. A record whose prompt is still queued stays pending until that
-   * prompt is dispatched. One whose prompt left the queue is accepted.
-   */
-  function restore(records: FinishSubscription[]): void {
-    const queued = records.flatMap((record) => {
-      if (!record.dispatchMessageId) return [];
-      const prompt = deps.messages().findPending(record.childAgentId, record.dispatchMessageId);
-      return prompt ? [{ record, prompt }] : [];
-    });
-    const accepted = records.filter((record) => !queued.some((entry) => entry.record === record));
-    for (const record of accepted) delete record.dispatchMessageId;
-    const predecessors = accepted.length ? [attach(accepted, false)] : [];
-    for (const { record, prompt } of queued) {
-      const watch = attach([record], true);
-      const group = watches.get(key(record))!;
-      const registration = registrationFor(watch, [...predecessors], group);
-      predecessors.push(watch);
-      void prompt.dispatched.then(
-        () => registration.accept(),
-        () =>
-          registration
-            .reject()
-            .catch((error) =>
-              deps.logger.error({ err: error }, "Failed to remove rejected finish subscription"),
-            ),
-      );
-    }
-  }
-
   return {
     hasPendingForCaller(agentId) {
       return recovering || delegates(agentId);
     },
     start: () =>
       serialize(async () => {
+        ensureMessageSubscription();
         const groups = new Map<string, FinishSubscription[]>();
         for (const record of await deps.store.list()) {
           const records = groups.get(key(record)) ?? [];
@@ -508,17 +530,14 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       registering.set(input.callerAgentId, (registering.get(input.callerAgentId) ?? 0) + 1);
       return serialize(async () => {
         if (closed) throw new Error("Finish subscriptions are closed");
+        ensureMessageSubscription();
         const record: FinishSubscription = {
           ...input,
-          serverId: input.serverId === deps.serverId ? undefined : input.serverId,
+          serverId: normalizeServerId(input.serverId),
           id: randomUUID(),
         };
         await deps.store.put(record);
-        const group = watches.get(key(record)) ?? new Set<Watch>();
-        const predecessors = [...group];
-        const watch = attach([record], true);
-        const actualGroup = watches.get(key(record))!;
-        const registration = registrationFor(watch, predecessors, actualGroup);
+        const registration = attachPending(record);
         if (!pendingDispatch) registration.accept();
         return registration;
       }).finally(() => {
@@ -527,8 +546,26 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         else registering.delete(input.callerAgentId);
       });
     },
+    withdraw: (messageId) =>
+      serialize(async () => {
+        for (const record of await deps.store.list())
+          if (record.messageId === messageId) await deps.store.remove(record.id);
+        for (const group of watches.values())
+          for (const watch of group) {
+            const kept = watch.records.filter((record) => record.messageId !== messageId);
+            if (kept.length === watch.records.length) continue;
+            if (kept.length) {
+              watch.records.splice(0, watch.records.length, ...kept);
+              continue;
+            }
+            stop(watch, group);
+            recheckCallerOf(watch);
+          }
+      }),
     async close() {
       closed = true;
+      unsubscribeEnqueued?.();
+      unsubscribeEnqueued = undefined;
       await mutations;
       for (const group of watches.values())
         for (const watch of group) {

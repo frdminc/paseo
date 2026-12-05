@@ -8,18 +8,13 @@ import { useTranslation } from "react-i18next";
 import { useReplicaQuery } from "@/data/query";
 import { workspaceTerminalsPushRoute } from "@/data/push-router";
 import { getActiveTerminalDefaultColors } from "@/utils/terminal-default-colors";
-import { preloadTerminalPane } from "@/panels/terminal-pane-content";
 import {
   buildTerminalsQueryKey,
   canCreateWorkspaceTerminal,
   collectKnownTerminalIds,
   collectScriptTerminalIds,
   collectStandaloneTerminalIds,
-  createInitialTerminalFocusRefetchGate,
-  isWorkspaceTerminalsHydrated,
   reconcilePendingScriptTerminals,
-  removeTerminalFromPayload,
-  resolveTerminalFocusRefetchTransition,
   type ListTerminalsPayload,
   upsertCreatedTerminalPayload,
 } from "@/screens/workspace/terminals/state";
@@ -107,51 +102,6 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
   });
   const terminals = useMemo(() => query.data?.terminals ?? [], [query.data]);
   const liveTerminalIds = useMemo(() => terminals.map((terminal) => terminal.id), [terminals]);
-
-  // Refetch cached terminal lists whenever a workspace mounts or regains focus (or switches query
-  // keys) with an existing cached `query.isSuccess` snapshot before allowing tab reconciliation to
-  // prune unknown terminal IDs (prevents dropping deep-linked terminals created while unfocused or
-  // evicted, getpaseo/paseo#9378).
-  const queryKeySignature = `${normalizedServerId}\u0000${workspaceDirectory ?? ""}\u0000${normalizedWorkspaceId}`;
-  const [focusGate, setFocusGate] = useState(() =>
-    createInitialTerminalFocusRefetchGate({
-      canCreateNow,
-      queryKeySignature,
-      queryIsSuccess: query.isSuccess,
-    }),
-  );
-  const nextFocusGate = resolveTerminalFocusRefetchTransition({
-    gate: focusGate,
-    canCreateNow,
-    queryKeySignature,
-    queryIsSuccess: query.isSuccess,
-  });
-  if (nextFocusGate !== focusGate) {
-    setFocusGate(nextFocusGate);
-  }
-
-  const pendingFocusToken = nextFocusGate.pendingToken;
-  useEffect(() => {
-    if (!canCreateNow || pendingFocusToken === null) {
-      return;
-    }
-    let cancelled = false;
-    void queryClient.refetchQueries({ queryKey, exact: true }).finally(() => {
-      if (!cancelled) {
-        setFocusGate((current) =>
-          current.pendingToken === pendingFocusToken ? { ...current, pendingToken: null } : current,
-        );
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [canCreateNow, pendingFocusToken, queryClient, queryKey]);
-
-  const terminalsHydrated = isWorkspaceTerminalsHydrated({
-    queryIsSuccess: query.isSuccess,
-    pendingFocusRefetchToken: pendingFocusToken,
-  });
   const [pendingScriptTerminalIds, setPendingScriptTerminalIds] = useState<Map<string, number>>(
     () => new Map(),
   );
@@ -185,7 +135,6 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
       }
       const profile = _input.profile ? resolveTerminalProfileLaunch(_input.profile, "") : undefined;
       const defaultColors = getActiveTerminalDefaultColors();
-      preloadTerminalPane();
       const payload = profile
         ? await client.createTerminal(workspaceDirectory, profile.name, undefined, {
             command: profile.command,
@@ -229,28 +178,18 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
       onTerminalCreateFailed(error instanceof Error ? error.message : String(error));
     },
   });
-  const killMutation = useMutation({
-    mutationFn: async (terminalId: string) => {
-      if (!client) {
-        throw new Error(t("workspace.terminal.hostDisconnected"));
-      }
-      const payload = await client.killTerminal(terminalId);
-      if (!payload.success) {
-        throw new Error("Unable to close terminal");
-      }
-      return payload;
-    },
-  });
-
+  // useMutation returns a new object on every render; depend on its stable
+  // mutate and its pending flag so createTerminal keeps its identity.
+  const { mutate: mutateCreate, isPending: isCreatePending } = createMutation;
   useEffect(() => {
     if (!pendingCreateInput) {
       return;
     }
 
-    if (canCreateNow && !createMutation.isPending) {
+    if (canCreateNow && !isCreatePending) {
       const pendingInput = pendingCreateInput;
       setPendingCreateInput(null);
-      createMutation.mutate(pendingInput);
+      mutateCreate(pendingInput);
       return;
     }
 
@@ -260,21 +199,22 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
     }
   }, [
     canCreateNow,
-    createMutation,
     hasHydratedWorkspaces,
+    isCreatePending,
     isMissingWorkspaceDirectory,
+    mutateCreate,
     onWorkspacePathUnavailable,
     pendingCreateInput,
   ]);
 
   const createTerminal = useCallback(
     (createInput: PendingTerminalCreateInput) => {
-      if (createMutation.isPending || pendingCreateInput) {
+      if (isCreatePending || pendingCreateInput) {
         return;
       }
 
       if (canCreateNow) {
-        createMutation.mutate(createInput);
+        mutateCreate(createInput);
         return;
       }
 
@@ -288,9 +228,10 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
     },
     [
       canCreateNow,
-      createMutation,
       hasHydratedWorkspaces,
+      isCreatePending,
       isMissingWorkspaceDirectory,
+      mutateCreate,
       onTerminalCreateQueued,
       onWorkspacePathUnavailable,
       pendingCreateInput,
@@ -320,36 +261,18 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
     [onScriptTerminalSelected],
   );
 
-  const removeTerminalFromCache = useCallback(
-    (terminalId: string) => {
-      queryClient.setQueryData<ListTerminalsPayload>(
-        queryKey,
-        removeTerminalFromPayload(terminalId),
-      );
-    },
-    [queryClient, queryKey],
-  );
-
-  const invalidateTerminals = useCallback(() => {
-    void queryClient.invalidateQueries({ queryKey });
-  }, [queryClient, queryKey]);
-
   return {
     canCreateNow,
     createMutation,
     createTerminal,
     handleScriptTerminalStarted,
     handleViewScriptTerminal,
-    invalidateTerminals,
-    killMutation,
     knownTerminalIds,
     liveTerminalIds,
     pendingCreateInput,
     query,
     queryKey,
-    removeTerminalFromCache,
     standaloneTerminalIds,
     terminals,
-    terminalsHydrated,
   };
 }

@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { createAgentCommand } from "./index.js";
 import type { AgentProviderNotice } from "@getpaseo/protocol/agent-types";
 import {
   applyAgentChanges,
@@ -105,13 +104,5 @@ describe("toAgentUpdateResult", () => {
       noticeType: null,
       notice: null,
     });
-  });
-});
-
-describe("agent update arguments", () => {
-  it("accepts --force-user-title", () => {
-    const update = createAgentCommand().commands.find((command) => command.name() === "update");
-
-    expect(update?.options.map((option) => option.long)).toContain("--force-user-title");
   });
 });

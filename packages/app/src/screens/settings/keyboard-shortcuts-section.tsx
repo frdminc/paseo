@@ -24,13 +24,12 @@ import { useKeyboardShortcutOverrides } from "@/hooks/use-keyboard-shortcut-over
 import {
   buildKeyboardShortcutHelpSections,
   getBindingIdForAction,
-  getDefaultKeysForAction,
-  isShortcutCaptureComplete,
   normalizeCapturedShortcutCombo,
+  isShortcutCaptureComplete,
+  getDefaultKeysForAction,
   resolveShortcutKeysForAction,
   type KeyboardShortcutHelpRow,
 } from "@/keyboard/keyboard-shortcuts";
-import { filterShortcutHelpSections } from "@/keyboard/shortcut-help-search";
 import {
   comboStringToShortcutKeys,
   heldModifiersFromEvent,
@@ -334,7 +333,7 @@ function ShortcutRow({
   );
 }
 
-export function KeyboardShortcutsSection({ searchQuery = "" }: { searchQuery?: string }) {
+export function KeyboardShortcutsSection() {
   const { t } = useTranslation();
   const hardwareKeyboardPresent = useHardwareKeyboardPresent();
   const [capturingBindingId, setCapturingBindingId] = useState<string | null>(null);
@@ -346,15 +345,8 @@ export function KeyboardShortcutsSection({ searchQuery = "" }: { searchQuery?: s
   const capturing = useKeyboardShortcutsStore((s) => s.capturingShortcut);
 
   const isFocused = useIsFocused();
-  const shortcutOs = getShortcutOs();
-  const isMac = shortcutOs === "mac";
+  const isMac = getShortcutOs() === "mac";
   const sections = buildKeyboardShortcutHelpSections({ isMac, usesDesktopBindings });
-  const visibleSections = filterShortcutHelpSections({
-    sections,
-    query: searchQuery,
-    translate: t,
-    shortcutOs,
-  });
 
   const cancelCapture = useCallback(() => {
     setCapturedCombos([]);
@@ -451,7 +443,7 @@ export function KeyboardShortcutsSection({ searchQuery = "" }: { searchQuery?: s
 
   return (
     <>
-      {visibleSections.map(function (section, sectionIndex) {
+      {sections.map(function (section, sectionIndex) {
         return (
           <SettingsSection
             key={section.id}

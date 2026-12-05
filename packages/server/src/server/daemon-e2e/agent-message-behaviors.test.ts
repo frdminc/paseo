@@ -1,14 +1,10 @@
-import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { createPaseoApi } from "@getpaseo/client";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
-import pino from "pino";
 import { expect, test } from "vitest";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
-import { PendingInboxStore } from "../agent/agent-messages/pending-inbox-store.js";
 import { OpenCodeBridge } from "../agent/providers/opencode/bridge.js";
 import { OpenCodeV2AgentClient } from "../agent/providers/opencode/v2/agent.js";
 import { V2Harness } from "../agent/providers/opencode/test-utils/v2-harness.js";
@@ -76,28 +72,38 @@ async function createWorkingRecipient(options: { olderClient?: boolean } = {}) {
     const sender = await client.createAgent({ provider: "claude", cwd: root });
     await client.sendMessage(recipient.id, "Long work");
     await client.waitForAgentUpsert(recipient.id, (agent) => agent.status === "running");
-    const { paseoHome } = daemon;
-    return { client, runtime, recipient, sender, paseoHome, close };
+    return { client, runtime, recipient, sender, close };
   } catch (error) {
     await close();
     throw error;
   }
 }
 
-test("an agent's message without a behavior waits for the running turn and says how to deliver it now", async () => {
+test("an agent's message without a behavior steers a steering turn and can be overridden to queue", async () => {
   const { client, runtime, recipient, sender, close } = await createWorkingRecipient();
   try {
-    const receipt = await client.sendAgentMessage(recipient.id, "Report when done", {
+    const steered = await client.sendAgentMessage(recipient.id, "Adjust approach", {
       sourceAgentId: sender.id,
     });
-    expect(receipt).toMatchObject({ deliveryStatus: "queued", activeTurnBehavior: "queue" });
-    expect(receipt.guidance).toContain("Queued, not delivered yet.");
-    expect(receipt.guidance).toContain('"steer" (it joins the running turn)');
-    expect(runtime.prompts).toHaveLength(1);
+    expect(steered).toMatchObject({ deliveryStatus: "queued", activeTurnBehavior: "steer" });
+    expect(steered.guidance).toBe(
+      "Steering the running turn. The agent reads your message at its next step and keeps working.",
+    );
+    await expect.poll(() => runtime.prompts.length).toBe(2);
+    expect(runtime.prompts[1]).toContain("Adjust approach");
+
+    const queued = await client.sendAgentMessage(recipient.id, "Report when done", {
+      sourceAgentId: sender.id,
+      activeTurnBehavior: "queue",
+    });
+    expect(queued).toMatchObject({ deliveryStatus: "queued", activeTurnBehavior: "queue" });
+    expect(queued.guidance).toContain("Queued, not delivered yet.");
+    expect(queued.guidance).toContain('"steer" (it joins the running turn)');
+    expect(runtime.prompts).toHaveLength(2);
 
     runtime.finishExecution();
-    await expect.poll(() => runtime.prompts.length, { timeout: 10_000 }).toBe(2);
-    expect(runtime.prompts[1]).toContain("Report when done");
+    await expect.poll(() => runtime.prompts.length, { timeout: 10_000 }).toBe(3);
+    expect(runtime.prompts[2]).toContain("Report when done");
   } finally {
     await close();
   }
@@ -116,40 +122,6 @@ test("an agent's steer joins the running turn at once", async () => {
     );
     await expect.poll(() => runtime.prompts.length).toBe(2);
     expect(runtime.prompts[1]).toContain("Use the other API");
-  } finally {
-    await close();
-  }
-});
-
-test("queued messages that steer the running turn are on disk as handed over before it receives them", async () => {
-  const { client, runtime, recipient, sender, paseoHome, close } = await createWorkingRecipient();
-  try {
-    const inbox = new PendingInboxStore(path.join(paseoHome, "agent-messages"), () => {});
-    // What a crash at each handoff would leave behind.
-    const atHandoff: string[][] = [];
-    runtime.prompt = async (input) => {
-      atHandoff.push(inbox.load().map((row) => row.status ?? "queued"));
-      runtime.prompts.push(input.text);
-    };
-    const fromAgent = { sourceAgentId: sender.id };
-
-    // A queued batch released by an agent's steer.
-    await client.sendAgentMessage(recipient.id, "Waiting report", fromAgent);
-    await client.sendAgentMessage(recipient.id, "Use the other API", {
-      ...fromAgent,
-      activeTurnBehavior: "steer",
-    });
-    await expect.poll(() => runtime.prompts.length).toBe(2);
-    await expect.poll(() => inbox.load()).toEqual([]);
-
-    // A queued message riding a person's steer.
-    await client.sendAgentMessage(recipient.id, "Second report", fromAgent);
-    await client.sendAgentMessage(recipient.id, "Also add tests", { activeTurnBehavior: "steer" });
-    await expect.poll(() => runtime.prompts.length).toBe(3);
-    await expect.poll(() => inbox.load()).toEqual([]);
-
-    expect(runtime.prompts[2]).toContain("Second report");
-    expect(atHandoff).toEqual([["dispatching", "dispatching"], ["dispatching"]]);
   } finally {
     await close();
   }
@@ -244,60 +216,289 @@ test("paseo.agents.ref().send with activeTurnBehavior queue works while running 
   }
 });
 
-test("a daemon boot replays restored messages to active agents and prunes archived and missing ones", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "inbox-boot-"));
-  const logs: Array<{ msg?: string; agentId?: string }> = [];
-  const boot = async () => {
-    const daemon = await createTestPaseoDaemon({
-      paseoHomeRoot: path.join(root, "daemon"),
-      staticDir: path.join(root, "static"),
-      cleanup: false,
-      logger: pino({ level: "warn" }, { write: (line: string) => logs.push(JSON.parse(line)) }),
+/** A Claude recipient running an initial turn, with named turn gates to inspect each mode transition. */
+async function createModeBoundaryRecipient(input: {
+  initialModeId: string;
+  title: string;
+  initialPrompt: string;
+  heldPrompts: readonly string[];
+}) {
+  const artifacts = path.resolve(".artifacts");
+  await mkdir(artifacts, { recursive: true });
+  const root = await mkdtemp(path.join(artifacts, "agent-mode-boundary-"));
+  const executedTurns: Array<{ prompt: string; modeId: string | undefined }> = [];
+  const gates = new Map<string, { promise: Promise<void>; release: () => void }>();
+  for (const prompt of [input.initialPrompt, ...input.heldPrompts]) {
+    let release!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      release = resolve;
     });
-    const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
-    await client.connect();
-    const close = async () => {
-      await client.close();
-      await daemon.close();
-    };
-    return { daemon, client, close };
+    gates.set(prompt, { promise, release });
+  }
+  const daemon = await createTestPaseoDaemon({
+    agentClients: createTestAgentClients({
+      onStartTurn: (prompt, config) => {
+        executedTurns.push({ prompt: String(prompt), modeId: config.modeId });
+      },
+      onInterrupt: () => {
+        for (const gate of gates.values()) {
+          gate.release();
+        }
+      },
+      beforeTurnComplete: async (prompt) => {
+        const text = String(prompt);
+        for (const [needle, gate] of gates) {
+          if (text.includes(needle)) {
+            await gate.promise;
+            return;
+          }
+        }
+      },
+    }),
+    paseoHomeRoot: path.join(root, "daemon"),
+    staticDir: path.join(root, "static"),
+    cleanup: false,
+  });
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  const close = async () => {
+    for (const gate of gates.values()) {
+      gate.release();
+    }
+    await client.close();
+    await daemon.close();
+    await rm(root, { recursive: true, force: true });
   };
-  let running = await boot();
   try {
-    const live = await running.client.createAgent({ provider: "claude", cwd: root });
-    const retired = await running.client.createAgent({ provider: "claude", cwd: root });
-    await running.client.archiveAgent(retired.id);
-    const inbox = new PendingInboxStore(
-      path.join(running.daemon.paseoHome, "agent-messages"),
-      () => {},
-    );
-    await running.close();
-    const missing = randomUUID();
-    inbox.save(
-      [live.id, retired.id, missing].map((recipientId) => ({
-        recipientId,
-        messageId: `for-${recipientId}`,
-        prompt: `restored for ${recipientId}`,
-        activeTurnBehavior: "queue" as const,
-        held: false,
-        admittedAt: new Date().toISOString(),
-      })),
-    );
-
-    running = await boot();
-    await expect.poll(() => inbox.load(), { timeout: 10_000 }).toEqual([]);
-    await running.client.waitForFinish(live.id, 10_000);
-    const timeline = await running.client.fetchAgentTimeline(live.id, {
-      direction: "tail",
-      limit: 50,
+    await client.connect();
+    await client.fetchAgents({ subscribe: {} });
+    const agent = await client.createAgent({
+      provider: "claude",
+      cwd: root,
+      modeId: input.initialModeId,
+      title: input.title,
     });
-    expect(JSON.stringify(timeline.entries)).toContain(`restored for ${live.id}`);
-    const dropped = logs
-      .filter((entry) => entry.msg === "Dropping pending messages for unavailable agent")
-      .map((entry) => entry.agentId);
-    expect(dropped.sort()).toEqual([retired.id, missing].sort());
+    await client.sendMessage(agent.id, input.initialPrompt);
+    await client.waitForAgentUpsert(agent.id, (snapshot) => snapshot.status === "running");
+    const releaseTurn = (prompt: string) => {
+      gates.get(prompt)?.release();
+    };
+    const waitForTurn = async (index: number) => {
+      await expect.poll(() => executedTurns.length, { timeout: 10_000 }).toBe(index + 1);
+      return executedTurns[index];
+    };
+    return { agent, client, releaseTurn, waitForTurn, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+test("a direct broader-mode send while a plan-mode message is queued runs as two separate turns in their respective modes", async () => {
+  const { agent, client, releaseTurn, waitForTurn, close } = await createModeBoundaryRecipient({
+    initialModeId: "default",
+    title: "Mode Boundary Worker",
+    initialPrompt: "Initial work",
+    heldPrompts: ["Edit production files"],
+  });
+  try {
+    const queuedReceipt = await client.sendAgentMessage(agent.id, "Inspect files read-only", {
+      activeTurnBehavior: "queue",
+      sessionMode: "plan",
+    });
+    expect(queuedReceipt).toMatchObject({ deliveryStatus: "queued", activeTurnBehavior: "queue" });
+
+    const directReceipt = await client.sendAgentMessage(agent.id, "Edit production files", {
+      activeTurnBehavior: "interrupt",
+      sessionMode: "bypassPermissions",
+    });
+    expect(directReceipt).toEqual({});
+
+    expect(await waitForTurn(1)).toEqual({
+      prompt: "Edit production files",
+      modeId: "bypassPermissions",
+    });
+    expect((await client.listAgentQueue(agent.id)).items).toMatchObject([
+      { text: "Inspect files read-only", state: "queued" },
+    ]);
+
+    releaseTurn("Edit production files");
+    expect(await waitForTurn(2)).toEqual({
+      prompt: "Inspect files read-only",
+      modeId: "plan",
+    });
+    await client.waitForAgentUpsert(agent.id, (snapshot) => snapshot.status === "idle");
   } finally {
-    await running.close();
+    await close();
+  }
+});
+
+test("a direct bypassPermissions send while an implicit-mode message is queued on a restricted-mode agent runs as two separate turns", async () => {
+  const { agent, client, releaseTurn, waitForTurn, close } = await createModeBoundaryRecipient({
+    initialModeId: "always-ask",
+    title: "Implicit Mode Worker",
+    initialPrompt: "Initial restricted turn",
+    heldPrompts: ["Apply edits in bypass mode"],
+  });
+  try {
+    const queuedReceipt = await client.sendAgentMessage(agent.id, "Queued in existing mode", {
+      activeTurnBehavior: "queue",
+    });
+    expect(queuedReceipt).toMatchObject({ deliveryStatus: "queued", activeTurnBehavior: "queue" });
+
+    const directReceipt = await client.sendAgentMessage(agent.id, "Apply edits in bypass mode", {
+      activeTurnBehavior: "interrupt",
+      sessionMode: "bypassPermissions",
+    });
+    expect(directReceipt).toEqual({});
+
+    expect(await waitForTurn(1)).toEqual({
+      prompt: "Apply edits in bypass mode",
+      modeId: "bypassPermissions",
+    });
+    expect((await client.listAgentQueue(agent.id)).items).toMatchObject([
+      { text: "Queued in existing mode", state: "queued" },
+    ]);
+
+    releaseTurn("Apply edits in bypass mode");
+    expect(await waitForTurn(2)).toEqual({
+      prompt: "Queued in existing mode",
+      modeId: "bypassPermissions",
+    });
+    await client.waitForAgentUpsert(agent.id, (snapshot) => snapshot.status === "idle");
+  } finally {
+    await close();
+  }
+});
+
+test.each(["steer", "interrupt"] as const)(
+  "a human direct %s keeps queued user messages in the host queue and dispatches them after the turn ends",
+  async (behavior) => {
+    const { client, runtime, recipient, close } = await createWorkingRecipient();
+    try {
+      const queuedReceipt = await client.sendAgentMessage(recipient.id, "Queued user follow-up", {
+        activeTurnBehavior: "queue",
+      });
+      expect(queuedReceipt).toMatchObject({
+        deliveryStatus: "queued",
+        activeTurnBehavior: "queue",
+      });
+
+      const directReceipt = await client.sendAgentMessage(recipient.id, "Human direct prompt", {
+        activeTurnBehavior: behavior,
+      });
+      expect(directReceipt).toEqual({});
+
+      await expect.poll(() => runtime.prompts.length, { timeout: 5_000 }).toBe(2);
+      expect(runtime.prompts[1]).toBe("Human direct prompt");
+      expect(runtime.prompts[1]).not.toContain("Queued user follow-up");
+
+      const queueState = await client.listAgentQueue(recipient.id);
+      expect(queueState.items).toHaveLength(1);
+      expect(queueState.items[0]).toMatchObject({
+        text: "Queued user follow-up",
+        state: "queued",
+      });
+
+      runtime.finishExecution();
+      await expect.poll(() => runtime.prompts.length, { timeout: 10_000 }).toBe(3);
+      expect(runtime.prompts[2]).toBe("Queued user follow-up");
+      await expect
+        .poll(async () => (await client.listAgentQueue(recipient.id)).items.length, {
+          timeout: 5_000,
+        })
+        .toBe(0);
+    } finally {
+      await close();
+    }
+  },
+);
+
+test("agent steer falls back to queue on a non-steering provider without interrupting, while explicit interrupt replaces the turn", async () => {
+  const artifacts = path.resolve(".artifacts");
+  await mkdir(artifacts, { recursive: true });
+  const root = await mkdtemp(path.join(artifacts, "agent-non-steering-behavior-"));
+  const runtime = new V2Harness();
+  runtime.autoComplete = false;
+  runtime.api.model.list = async () => ({ location: runtime.info.location, data: [] });
+  runtime.api.provider.list = async () => ({
+    location: runtime.info.location,
+    data: [{ id: "test", name: "Test", activation: "enabled", package: "test" }],
+  });
+  let interrupts = 0;
+  const origInterrupt = runtime.api.session.interrupt;
+  runtime.api.session.interrupt = async (input, options) => {
+    interrupts += 1;
+    return origInterrupt(input, options);
+  };
+  runtime.prompt = async (input) => {
+    runtime.prompts.push(input.text);
+    runtime.startExecution();
+  };
+  const bridge = new OpenCodeBridge({
+    paseoHome: path.join(root, "bridge"),
+    logger: createTestLogger(),
+  });
+  await bridge.start();
+  const opencodeClient = new OpenCodeV2AgentClient({
+    logger: createTestLogger(),
+    runtime: runtime.runtime,
+    bridge,
+  });
+  // Disable mid-turn steering to model an ACP provider without steerActiveTurn.
+  const originalCreateSession = opencodeClient.createSession.bind(opencodeClient);
+  opencodeClient.createSession = async (config) => {
+    const session = await originalCreateSession(config);
+    session.steerActiveTurn = undefined;
+    return session;
+  };
+  const daemon = await createTestPaseoDaemon({
+    agentClients: {
+      ...createTestAgentClients(),
+      opencode: opencodeClient,
+    },
+    paseoHomeRoot: path.join(root, "daemon"),
+    staticDir: path.join(root, "static"),
+    cleanup: false,
+  });
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  try {
+    await client.connect();
+    await client.fetchAgents({ subscribe: {} });
+    const recipient = await client.createAgent({
+      provider: "opencode",
+      cwd: root,
+      title: "ACP-like",
+    });
+    const sender = await client.createAgent({ provider: "claude", cwd: root });
+    await client.sendMessage(recipient.id, "Long initial turn");
+    await client.waitForAgentUpsert(recipient.id, (agent) => agent.status === "running");
+
+    // Default omitted behavior and explicit steer both fall back to queue without interrupting.
+    const defaultSteer = await client.sendAgentMessage(recipient.id, "Default steer note", {
+      sourceAgentId: sender.id,
+    });
+    expect(defaultSteer).toMatchObject({ deliveryStatus: "queued", activeTurnBehavior: "queue" });
+    expect(interrupts).toBe(0);
+    expect(runtime.prompts).toHaveLength(1);
+
+    runtime.finishExecution();
+    await expect.poll(() => runtime.prompts.length, { timeout: 10_000 }).toBe(2);
+    expect(runtime.prompts[1]).toContain("Default steer note");
+    await client.waitForAgentUpsert(recipient.id, (agent) => agent.status === "running");
+
+    // Explicit interrupt still interrupts and starts a new turn.
+    const interrupt = await client.sendAgentMessage(recipient.id, "Urgent stop", {
+      sourceAgentId: sender.id,
+      activeTurnBehavior: "interrupt",
+    });
+    expect(interrupt).toMatchObject({ deliveryStatus: "queued", activeTurnBehavior: "interrupt" });
+    await expect.poll(() => runtime.prompts.length, { timeout: 10_000 }).toBe(3);
+    expect(interrupts).toBeGreaterThanOrEqual(1);
+    expect(runtime.prompts[2]).toContain("Urgent stop");
+  } finally {
+    await client.close();
+    await daemon.close();
+    await bridge.close();
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -1,0 +1,2 @@
+Presence of this file turns off the in-app updater (see src/features/app-update-policy.ts).
+Fork builds install by hand; never from the Paseo UI.

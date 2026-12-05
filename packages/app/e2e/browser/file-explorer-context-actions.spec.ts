@@ -1,4 +1,3 @@
-import { shiftDragText } from "../support/helpers/selection-copy";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, type Page } from "@playwright/test";
@@ -128,13 +127,6 @@ test("creates, renames, copies, and deletes entries through the file explorer", 
   const tree = page.getByTestId("file-explorer-tree-scroll");
   const entry = (name: string) => tree.getByText(name, { exact: true }).first();
   const nameInput = page.getByTestId("file-explorer-name-input");
-  const locationBeforeCopy = page.url();
-  await shiftDragText(page, entry("README.md"), { start: "README", end: ".md" });
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("README.md");
-  expect(page.url()).toBe(locationBeforeCopy);
-  await expect(
-    page.getByTestId("workspace-tabs-row").getByText("README.md", { exact: true }),
-  ).toHaveCount(0);
 
   await page.getByTestId("files-new-folder").click();
   await expect(nameInput).toBeVisible();
@@ -163,14 +155,6 @@ test("creates, renames, copies, and deletes entries through the file explorer", 
     position: { x: emptyAreaBounds!.width / 2, y: emptyAreaBounds!.height - 24 },
   });
   await expect(page.getByTestId("files-empty-area-new-file")).toBeVisible();
-  await shiftDragText(page, page.getByTestId("files-empty-area-new-file"), {
-    start: "New",
-    end: "file",
-  });
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("New file");
-  await expect(page.getByTestId("files-empty-area-new-file")).toBeVisible();
-  await expect(nameInput).toBeHidden();
-
   await page.getByTestId("files-empty-area-new-folder").click();
   await nameInput.fill("folder");
   await nameInput.press("Enter");
@@ -212,14 +196,6 @@ test("creates, renames, copies, and deletes entries through the file explorer", 
   await expect(entry("created.txt")).toHaveCSS("user-select", "none");
   await entry("created.txt").dblclick();
   expect(await page.evaluate(() => window.getSelection()?.toString() ?? "")).toBe("");
-  const fileTab = page.getByTestId("workspace-tab-file_created.txt");
-  await expect(fileTab).toBeVisible();
-  await expect(fileTab).toHaveAttribute("aria-selected", "true");
-  // Tab titles can truncate at this pane width; select a visible substring.
-  await shiftDragText(page, fileTab, { start: "created", end: "created" });
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("created");
-  await expect(fileTab).toBeVisible();
-  await expect(fileTab).toHaveAttribute("aria-selected", "true");
 
   const folderRow = entry("folder").locator(
     "xpath=ancestor::*[starts-with(@data-testid, 'file-explorer-row-')][1]",

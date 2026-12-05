@@ -3,18 +3,21 @@ import { HostObservationError } from "../host-operations/index.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as pause } from "node:timers/promises";
 import { afterEach, describe, expect, test } from "vitest";
 import { formatAgentMessage, parseAgentMessage } from "../agent-messages/envelope.js";
+import {
+  createAgentMessageDelivery,
+  createMemoryAgentMessageQueueStore,
+} from "../agent-messages/index.js";
 import type { WaitForFinishResult } from "@getpaseo/client/internal/daemon-client";
-import { createAgentMessageDelivery, type AgentMessageDelivery } from "../agent-messages/index.js";
-import { PendingInboxStore } from "../agent-messages/pending-inbox-store.js";
 import { buildStoredAgentPayload } from "../agent-projections.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import {
   createFinishSubscriptions,
   createJsonFinishSubscriptionStore,
+  type FinishMessages,
   type FinishObservation,
+  type FinishObservationReportTracker,
   type FinishSubscription,
   type FinishSubscriptions,
   type PendingWork,
@@ -36,13 +39,19 @@ class Observation implements FinishObservation {
     childAgentId: string;
     result: ReturnType<typeof deferred<FinishObservationResult>>;
   }> = [];
+  trackers = new Map<string, FinishObservationReportTracker>();
   permission = deferred<void>();
   opening: Promise<void> = Promise.resolve();
   openedSignals: AbortSignal[] = [];
   /** Work that will start each child's next turn by itself, as the local host reports it. */
   work = new Map<string, PendingWork[]>();
-  async open(record: FinishSubscription, signal: AbortSignal) {
+  async open(
+    record: FinishSubscription,
+    signal: AbortSignal,
+    reportTracker?: FinishObservationReportTracker,
+  ) {
     this.openedSignals.push(signal);
+    if (reportTracker) this.trackers.set(record.childAgentId, reportTracker);
     await this.opening;
     return { next: () => this.wait(record.childAgentId, signal), close: async () => {} };
   }
@@ -63,32 +72,49 @@ class Observation implements FinishObservation {
     return this.permission.promise;
   }
 }
-class Delivery implements AgentMessageDelivery {
-  findPending(): ReturnType<AgentMessageDelivery["findPending"]> {
-    return undefined;
-  }
+class Delivery implements FinishMessages {
   prompts: string[] = [];
+  behaviors: Array<string | undefined> = [];
   /** Prompts as the recipient's provider receives them, inside their envelope. */
   enqueued: string[] = [];
   acknowledgments: Array<ReturnType<typeof deferred<"steered">>> = [];
-  enqueue(message: Parameters<AgentMessageDelivery["enqueue"]>[0]) {
-    this.prompts.push(String(message.prompt));
+  enqueuedListeners = new Set<Parameters<FinishMessages["onEnqueued"]>[0]>();
+  async enqueue(message: Parameters<FinishMessages["enqueue"]>[0]) {
+    this.prompts.push(message.text);
+    this.behaviors.push(message.activeTurnBehavior);
     this.enqueued.push(
       formatAgentMessage({
         id: "notification",
         source: message.source ?? null,
-        text: String(message.prompt),
+        text: message.text,
       }),
     );
     const acknowledgment = deferred<"steered">();
     this.acknowledgments.push(acknowledgment);
+    for (const listener of this.enqueuedListeners)
+      listener({
+        recipientId: message.recipientId,
+        id: message.messageId ?? "notification",
+        source: message.source ?? null,
+      });
     return {
       status: "queued" as const,
       messageId: "notification",
+      activeTurnBehavior: "queue" as const,
+      guidance: "",
       dispatched: acknowledgment.promise,
     };
   }
-  async close() {}
+  dispatchOf() {
+    return undefined;
+  }
+  hasPending() {
+    return false;
+  }
+  onEnqueued(listener: Parameters<FinishMessages["onEnqueued"]>[0]) {
+    this.enqueuedListeners.add(listener);
+    return () => this.enqueuedListeners.delete(listener);
+  }
   async waitForDispatch() {}
 }
 const homes: string[] = [];
@@ -202,55 +228,6 @@ test("restart coalesces predecessor and queued candidate into one settled notifi
   restarted.delivery.acknowledgments[0]!.resolve("steered");
   await expect.poll(async () => (await restarted.store.list()).length).toBe(0);
   expect(restarted.delivery.prompts).toHaveLength(1);
-});
-
-test("a finished follow-up stays removed when another registration delays its commit", async () => {
-  const state = await scenario();
-  const slow = deferred<void>();
-  const put = state.store.put;
-  state.store.put = async (record) => {
-    if (record.childAgentId === "other") await slow.promise;
-    await put(record);
-  };
-  const removed = deferred<void>();
-  const remove = state.store.remove;
-  state.store.remove = async (id) => {
-    await remove(id);
-    removed.resolve();
-  };
-  const followUp = await state.service.register(
-    { ...intent, dispatchMessageId: "queued-prompt" },
-    true,
-  );
-  const other = state.service.register({ ...intent, childAgentId: "other" });
-  followUp.accept();
-  // The child finishes as soon as anything observes it.
-  const finished = (async () => {
-    await until(() => state.observation.waitsFor("child").length === 1);
-    state.observation.waitsFor("child")[0]!.result.resolve(outcome());
-    await until(() => state.delivery.prompts.length === 1);
-    state.delivery.acknowledgments[0]!.resolve("steered");
-  })();
-  // An observer that did not wait for the commit removes its record inside this window.
-  await Promise.race([removed.promise, pause(500)]);
-  slow.resolve();
-  await Promise.all([other, finished, removed.promise]);
-  await state.service.close();
-  expect((await state.store.list()).map((record) => record.childAgentId)).toEqual(["other"]);
-});
-
-test("a superseded registration that is accepted late is not written again", async () => {
-  const state = await scenario();
-  const queued = await state.service.register(
-    { ...intent, dispatchMessageId: "queued-prompt" },
-    true,
-  );
-  await state.service.register(intent);
-  queued.accept();
-  await state.service.close();
-  const records = await state.store.list();
-  expect(records).toHaveLength(1);
-  expect(records[0]).not.toHaveProperty("dispatchMessageId");
 });
 
 test("rejected queued follow-up preserves the predecessor and its buffered finish", async () => {
@@ -863,100 +840,243 @@ describe("a child that ends its turn with work pending", () => {
   });
 });
 
-describe("finish subscriptions with a durable inbox", () => {
-  const finished = { status: "idle", final: null, lastMessage: "done", error: null };
+test("withdrawing a queued message after a restart cancels its completion notice", async () => {
+  const first = await scenario();
+  await first.service.register({ ...intent, messageId: "queued-prompt" });
+  await first.service.close();
 
-  async function boot(home: string, paused = true) {
-    const dispatched: string[][] = [];
-    const delivery = createAgentMessageDelivery({
-      pendingInboxStore: new PendingInboxStore(home, () => {}),
-      startPaused: paused,
-      dispatch: async (request) => {
-        request.admit();
-        dispatched.push([...request.messageIds]);
-        return "turn_started";
-      },
-      onError: () => {},
+  const second = await scenario(first.home);
+  await until(() => second.observation.waits.length === 1);
+  await second.service.withdraw("queued-prompt");
+
+  expect(await second.store.list()).toEqual([]);
+  expect(second.observation.waits[0]!.signal.aborted).toBe(true);
+  expect(second.service.hasPendingForCaller("parent")).toBe(false);
+  expect(second.delivery.prompts).toEqual([]);
+});
+
+test("daemon-level agentMessages.withdraw cancels a pending FinishSubscription via onWithdrawn", async () => {
+  const home = await mkdtemp(join(tmpdir(), "finish-withdraw-"));
+  homes.push(home);
+  const store = createJsonFinishSubscriptionStore(home);
+  const observation = new Observation();
+  const agentMessages = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    isRunning: () => true,
+    dispatch: async () => "turn_started",
+    onError: (error) => {
+      throw error;
+    },
+  });
+  const finishSubscriptions = createFinishSubscriptions({
+    store,
+    messages: () => agentMessages,
+    callerIsActive: async () => true,
+    serverId: "server-1",
+    logger: createTestLogger(),
+    retryDelayMs: 1,
+    open: (record, signal) => observation.open(record, signal),
+    pendingWork: (record) => observation.pendingWork(record),
+  });
+  services.push(finishSubscriptions);
+  const unsubscribeWithdrawn = agentMessages.onWithdrawn(({ id }) =>
+    finishSubscriptions.withdraw(id),
+  );
+
+  try {
+    await finishSubscriptions.start();
+    const messageId = "queued-child-msg";
+    await finishSubscriptions.register({ ...intent, messageId }, true);
+    await agentMessages.enqueue({
+      recipientId: intent.childAgentId,
+      messageId,
+      text: "Investigate failure",
+      source: { kind: "agent-message", agentId: intent.callerAgentId, title: "Parent" },
+      activeTurnBehavior: "queue",
     });
-    const store = createJsonFinishSubscriptionStore(home);
-    const opened: string[] = [];
-    const service = createFinishSubscriptions({
-      store,
-      messages: () => delivery,
-      open: async (subscription) => {
-        opened.push(subscription.childAgentId);
-        let reported = false;
-        return {
-          next: () => {
-            if (reported) return new Promise<never>(() => {});
-            reported = true;
-            return Promise.resolve(finished as unknown as FinishObservationResult);
-          },
-          close: async () => {},
-        };
-      },
-      pendingWork: () => [],
-      callerIsActive: async () => true,
-      serverId: "origin",
-      logger: createTestLogger(),
-      retryDelayMs: 1,
-    });
-    return { delivery, store, service, opened, dispatched };
+
+    expect(await store.list()).toHaveLength(1);
+    expect(finishSubscriptions.hasPendingForCaller(intent.callerAgentId)).toBe(true);
+
+    const withdrawn = await agentMessages.withdraw(intent.childAgentId, messageId);
+    expect(withdrawn.status).toBe("withdrawn");
+
+    await expect.poll(async () => (await store.list()).length).toBe(0);
+    expect(finishSubscriptions.hasPendingForCaller(intent.callerAgentId)).toBe(false);
+    expect(observation.waits).toEqual([]);
+  } finally {
+    unsubscribeWithdrawn();
+    await agentMessages.close();
   }
+});
 
-  const inbox = (home: string) => new PendingInboxStore(home, () => {}).load();
-  const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 50));
+describe("suppressing redundant finished notices after an explicit child report", () => {
+  test("a child that messages its caller and finishes cleanly ends the watch without a finished notice", async () => {
+    const state = await scenario();
+    await state.service.register(intent);
+    await until(() => state.observation.waits.length === 1);
 
-  test("a restart does not queue a finish notice that is already pending", async () => {
-    const home = await mkdtemp(join(tmpdir(), "finish-inbox-"));
-    homes.push(home);
-    const original = await boot(home);
-    await original.service.start();
-    await original.service.register({ callerAgentId: "caller", childAgentId: "child" });
-    await expect.poll(() => inbox(home).length).toBe(1);
-    const [queued] = inbox(home);
-    await original.service.close();
+    await state.delivery.enqueue({
+      recipientId: "parent",
+      text: "Here is the full report.",
+      source: { kind: "agent-message", agentId: "child", title: "Child" },
+    });
+    expect(state.delivery.prompts).toHaveLength(1);
 
-    const restarted = await boot(home);
-    await restarted.service.start();
-    await expect.poll(() => restarted.opened.length).toBe(1);
-    await settle();
-    expect(inbox(home).map((row) => row.messageId)).toEqual([queued!.messageId]);
-    restarted.delivery.resumePending();
-    await expect.poll(async () => (await restarted.store.list()).length).toBe(0);
-    expect(restarted.dispatched).toEqual([[queued!.messageId]]);
-    expect(inbox(home)).toEqual([]);
-    await restarted.service.close();
-    await restarted.delivery.close();
+    state.observation.waits[0]!.result.resolve(outcome("idle", "child", "Sent report to parent."));
+    await expect.poll(async () => (await state.store.list()).length).toBe(0);
+    expect(state.service.hasPendingForCaller("parent")).toBe(false);
+    expect(state.delivery.prompts).toHaveLength(1);
   });
 
-  test("a watch on a queued prompt activates only when the prompt is dispatched", async () => {
-    const home = await mkdtemp(join(tmpdir(), "finish-gate-"));
-    homes.push(home);
-    const original = await boot(home);
-    await original.service.start();
-    await original.service.register(
-      { callerAgentId: "caller", childAgentId: "child", dispatchMessageId: "prompt" },
-      true,
-    );
-    original.delivery.enqueue({ recipientId: "child", messageId: "prompt", prompt: "work" });
-    await original.service.close();
+  test("an error or close after a child message is still delivered", async () => {
+    const state = await scenario();
+    await state.service.register(intent);
+    await until(() => state.observation.waits.length === 1);
 
-    const restarted = await boot(home);
-    await restarted.service.start();
-    await settle();
-    expect(restarted.opened).toEqual([]);
-    expect(inbox(home).map((row) => row.messageId)).toEqual(["prompt"]);
-    expect(restarted.service.hasPendingForCaller("caller")).toBe(true);
+    await state.delivery.enqueue({
+      recipientId: "parent",
+      text: "Partial update",
+      source: { kind: "agent-message", agentId: "child", title: "Child" },
+    });
 
-    restarted.delivery.resumePending();
-    await expect.poll(() => restarted.opened).toEqual(["child"]);
-    // The notice for the caller is queued and delivered, which ends the subscription.
-    await expect
-      .poll(async () => (await restarted.store.list()).length, { timeout: 10_000 })
-      .toBe(0);
-    expect(restarted.dispatched[0]).toEqual(["prompt"]);
-    await restarted.service.close();
-    await restarted.delivery.close();
+    state.observation.waits[0]!.result.resolve(outcome("error", "child", "Crashed afterwards"));
+    await until(() => state.delivery.prompts.length === 2);
+    expect(state.delivery.prompts[1]).toContain("errored");
+    state.delivery.acknowledgments[1]!.resolve("steered");
+    await expect.poll(async () => (await state.store.list()).length).toBe(0);
+  });
+
+  test("a pending follow-up subscription is not marked reported by the previous turn's message", async () => {
+    const state = await scenario();
+    await state.service.register(intent);
+    await until(() => state.observation.waits.length === 1);
+
+    // Parent queued a follow-up prompt whose watch is still waiting for dispatch.
+    const nextTurn = await state.service.register(intent, true);
+
+    // Child finishes turn 1 by reporting to parent.
+    await state.delivery.enqueue({
+      recipientId: "parent",
+      text: "Turn 1 report",
+      source: { kind: "agent-message", agentId: "child", title: "Child" },
+    });
+
+    // Follow-up dispatches and supersedes turn 1's watch.
+    nextTurn.accept();
+    await until(() => state.observation.waits.length === 2);
+
+    // Turn 2 finishes without sending another explicit message: parent must be notified.
+    state.observation.waits[1]!.result.resolve(outcome("idle", "child", "Turn 2 final answer"));
+    await until(() => state.delivery.prompts.length === 2);
+    expect(state.delivery.prompts[1]).toContain("Agent child (Child) finished.");
+    expect(state.delivery.prompts[1]).toContain("Turn 2 final answer");
+  });
+
+  test("a child that reports while pending work remains follows silently and notifies when a later turn finishes", async () => {
+    const state = await scenario();
+    await state.service.register(intent);
+    await until(() => state.observation.waits.length === 1);
+
+    await state.delivery.enqueue({
+      recipientId: "parent",
+      text: "Started the background build",
+      source: { kind: "agent-message", agentId: "child", title: "Child" },
+    });
+    state.observation.work.set("child", ["background work"]);
+    state.observation.waits[0]!.result.resolve(outcome("idle", "child", "Sent update to parent."));
+
+    await until(() => state.observation.waits.length === 2);
+    expect(state.delivery.prompts).toHaveLength(1);
+
+    // Background work wakes the child for a new turn, which clears the prior turn's report.
+    state.observation.trackers.get("child")!.onActivity({ type: "turn_started" });
+    state.observation.work.set("child", []);
+    state.observation.waits[1]!.result.resolve(outcome("idle", "child", "Build passed"));
+
+    await until(() => state.delivery.prompts.length === 2);
+    expect(state.delivery.prompts[1]).toContain("Agent child (Child) finished.");
+    expect(state.delivery.prompts[1]).toContain("Build passed");
+  });
+
+  test("a child that reports while pending work remains ends silently if that work clears without another turn", async () => {
+    const state = await scenario();
+    await state.service.register(intent);
+    await until(() => state.observation.waits.length === 1);
+
+    await state.delivery.enqueue({
+      recipientId: "parent",
+      text: "Done (background server still running)",
+      source: { kind: "agent-message", agentId: "child", title: "Child" },
+    });
+    state.observation.work.set("child", ["background work"]);
+    state.observation.waits[0]!.result.resolve(outcome("idle", "child", "Sent report to parent."));
+    await until(() => state.observation.waits.length === 2);
+
+    state.observation.work.set("child", []);
+    state.observation.waits[1]!.result.resolve({
+      ...outcome("idle", "child", "Sent report to parent."),
+      workChanged: true,
+    });
+    await expect.poll(async () => (await state.store.list()).length).toBe(0);
+    expect(state.delivery.prompts).toHaveLength(1);
+  });
+
+  test("remote child report suppresses redundant finished even when a pre-send tool frame arrives late, and still clears on post-send work", async () => {
+    const state = await scenario();
+    await state.service.register({
+      callerAgentId: "parent",
+      childAgentId: "remote-child",
+      serverId: "remote-host",
+    });
+    await until(() => state.observation.waits.length === 1);
+    const tracker = state.observation.trackers.get("remote-child")!;
+
+    // Remote send_agent_message arrives before earlier observation stream frames drain.
+    await state.delivery.enqueue({
+      recipientId: "parent",
+      text: "Remote report",
+      source: { kind: "agent-message", agentId: "remote-child", serverId: "remote-host" },
+    });
+    // Turn 1's own turn_started arriving late over the observation stream must not clear the report.
+    tracker.onActivity({ type: "turn_started" });
+    tracker.onActivity({ type: "tool_call", callId: "old-read", name: "Read", status: "running" });
+    tracker.onActivity({
+      type: "tool_call",
+      callId: "old-read",
+      name: "Read",
+      status: "completed",
+    });
+    tracker.onActivity({
+      type: "tool_call",
+      callId: "send-1",
+      name: "mcp__paseo__send_agent_prompt",
+      status: "running",
+    });
+    tracker.onActivity({
+      type: "tool_call",
+      callId: "send-1",
+      name: "mcp__paseo__send_agent_prompt",
+      status: "completed",
+    });
+    expect(tracker.isReported()).toBe(true);
+
+    // Subsequent tool work after the send tool clears the mark.
+    tracker.onActivity({ type: "tool_call", callId: "bash-2", name: "Bash", status: "running" });
+    expect(tracker.isReported()).toBe(false);
+
+    state.observation.waits[0]!.result.resolve(outcome("idle", "remote-child", "Done after bash"));
+    await until(() => state.delivery.prompts.length === 2);
+    expect(state.delivery.prompts[1]).toContain("Done after bash");
+  });
+
+  test("finish notifications default to activeTurnBehavior steer", async () => {
+    const state = await scenario();
+    await state.service.register(intent);
+    await until(() => state.observation.waits.length === 1);
+
+    state.observation.waits[0]!.result.resolve(outcome("idle", "child", "All tests passed"));
+    await until(() => state.delivery.prompts.length === 1);
+    expect(state.delivery.behaviors).toEqual(["steer"]);
   });
 });
