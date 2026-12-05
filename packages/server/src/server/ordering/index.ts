@@ -93,6 +93,31 @@ const StateSchema = z.object({
 type State = z.infer<typeof StateSchema>;
 type Device = z.infer<typeof DeviceSchema>;
 
+// Fork 9 keyed a routed device by `route-<sha256 of origin session>`, a transient name that no
+// later connection can lease again. Upgraded daemons key routed devices by `route-device-...` (or
+// the plain clientId when the origin supplies no device identity), so a surviving legacy row would
+// hold its tab targets forever. Direct and modern devices never match this shape.
+const LEGACY_ROUTED_CLIENT_ID = /^route-[0-9a-f]{64}$/;
+
+/**
+ * Drops legacy routed device rows at load. Orders are left alone: the next inventory publish prunes
+ * targets nothing holds, so a closed last target leaves the shared order lazily. The dropped
+ * devices' epochs raise the principal's floor so a stale lease for one cannot be accepted again.
+ */
+function retireLegacyRoutedDevices(state: State): void {
+  const retired = state.devices.filter((device) => LEGACY_ROUTED_CLIENT_ID.test(device.clientId));
+  if (retired.length === 0) return;
+  state.devices = state.devices.filter((device) => !retired.includes(device));
+  for (const device of retired) {
+    let principal = state.principals.find((entry) => entry.principalId === device.principalId);
+    if (!principal) {
+      principal = { principalId: device.principalId, records: [] };
+      state.principals.push(principal);
+    }
+    principal.evictedEpochFloor = Math.max(principal.evictedEpochFloor ?? 0, device.epoch);
+  }
+}
+
 function mergeDeviceWorkspaces(
   workspaces: readonly Device["workspaces"][number][],
 ): Device["workspaces"] {
@@ -196,6 +221,7 @@ export class OrderingService {
           principal.sidebarRecords = [...(principal.sidebarRecords ?? []), ...sidebar];
         }
       }
+      retireLegacyRoutedDevices(parsed);
       this.state = parsed;
     } catch (error) {
       const backupPath = `${this.input.filePath}.corrupt-${Date.now()}`;

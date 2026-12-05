@@ -1517,3 +1517,60 @@ test("a routed device that reconnects after an origin restart reuses its invento
     vi.useRealTimers();
   }
 });
+
+test("fork 9 routed inventory rows are retired on load without touching direct or modern devices", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-order-legacy-"));
+  homes.push(home);
+  const filePath = join(home, "order.json");
+  const scope = { kind: "tabs", workspaceId: "w" } as const;
+  const legacyId = `route-${"ab".repeat(32)}`;
+  const device = (clientId: string, epoch: number, targets: string[]) => ({
+    principalId: "owner",
+    clientId,
+    epoch,
+    revision: 1,
+    workspaces: [{ workspaceId: "w", targets }],
+  });
+  // Shape written by fork 9: the transient route device alone still claims tab_1.
+  await writeFile(
+    filePath,
+    JSON.stringify({
+      principals: [
+        { principalId: "owner", records: [{ scope, revision: 1, order: ["tab_1", "tab_2"] }] },
+      ],
+      devices: [
+        device(legacyId, 4, ["tab_1", "tab_2"]),
+        device("direct-1", 1, ["tab_2"]),
+        device("route-device-modern", 1, ["tab_2"]),
+      ],
+    }),
+  );
+  const ordering = new OrderingService({ filePath, validate: async () => {} });
+  await ordering.initialize();
+  const upgraded = ordering.lease({ principalId: "owner", clientId: "route-device-new" });
+  // The upgraded device closes tab_1; the stale legacy row no longer keeps it.
+  await ordering.setTargets({
+    device: upgraded,
+    expectedRevision: ordering.deviceRevision(upgraded),
+    workspaces: [{ workspaceId: "w", targets: ["tab_2"] }],
+  });
+  expect(ordering.list("owner")).toEqual([{ scope, revision: 2, order: ["tab_2"] }]);
+  // Direct and modern devices keep their claim on tab_2 after this device releases everything.
+  await ordering.setTargets({
+    device: upgraded,
+    expectedRevision: ordering.deviceRevision(upgraded),
+    workspaces: [{ workspaceId: "w", targets: [] }],
+  });
+  expect(ordering.list("owner")).toEqual([{ scope, revision: 2, order: ["tab_2"] }]);
+  // A legacy-shaped key from an older origin still leases and publishes after the upgrade.
+  const olderOrigin = ordering.lease({ principalId: "owner", clientId: legacyId });
+  expect(
+    (
+      await ordering.setTargets({
+        device: olderOrigin,
+        expectedRevision: ordering.deviceRevision(olderOrigin),
+        workspaces: [{ workspaceId: "w", targets: ["tab_2"] }],
+      })
+    ).accepted,
+  ).toBe(true);
+});

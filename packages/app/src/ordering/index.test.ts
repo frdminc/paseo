@@ -1744,3 +1744,57 @@ test("a replacement connection under the same identity replays the pending move"
   await expect.poll(() => second.calls.length).toBe(1);
   expect(second.calls[0]).toMatchObject({ scope: { kind: "pinned" }, order: ["b", "a"] });
 });
+
+test("a replacement connection discards moves queued before the first connection named its identity", async () => {
+  const first = new FakeClient();
+  const second = new FakeClient();
+  second.identity = "principal-2";
+  let resolveFirst = () => {};
+  first.observeOrders = () =>
+    subscriptionFixture(
+      new Promise((resolve) => {
+        resolveFirst = () =>
+          resolve({
+            requestId: "r",
+            deviceRevision: 0,
+            identity: "principal-1",
+            records: [{ scope: { kind: "pinned" as const }, revision: 1, order: ["a", "b"] }],
+          });
+      }),
+      () => () => {},
+    );
+  useSessionStore.getState().initializeSession(host, null);
+  populate();
+  useSessionStore.getState().setHasHydratedWorkspaces(host, true);
+  const errors: OrderError[] = [];
+  const releaseErrors = observeOrderErrors((error) => errors.push(error));
+  try {
+    void sharedOrdering.connect({
+      serverId: host,
+      client: first,
+      supported: true,
+      directoryReady: true,
+    });
+    useSidebarOrderStore.getState().setPinnedWorkspaceOrder({
+      keys: [`${host}:b`, `${host}:a`],
+      gesture: { userInitiated: true, movedKey: `${host}:b` },
+    });
+    await sharedOrdering.connect({
+      serverId: host,
+      client: second,
+      supported: true,
+      directoryReady: true,
+    });
+    resolveFirst();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(errors).toContainEqual({ kind: "failed" });
+    expect(first.calls).toEqual([]);
+    expect(second.calls).toEqual([]);
+    expect(useSidebarOrderStore.getState().pinnedWorkspaceOrder).toEqual([
+      `${host}:a`,
+      `${host}:b`,
+    ]);
+  } finally {
+    releaseErrors();
+  }
+});

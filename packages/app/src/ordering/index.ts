@@ -101,6 +101,8 @@ class SharedOrderingController {
   private readonly replicas = new Map<string, OrderReplica>();
   /** Identity each replica last synced under; `undefined` for a daemon that names none. */
   private readonly replicaIdentities = new Map<string, string | undefined>();
+  /** Servers whose latest connection has not yet reported an ordering snapshot (identity unknown). */
+  private readonly unsnapshotted = new Set<string>();
   private readonly beforeTabsByIntent = new WeakMap<
     Extract<OrderIntent, { kind: "tabs" }>,
     string[]
@@ -214,6 +216,13 @@ class SharedOrderingController {
     else this.readOnly.add(input.serverId);
     const subscription = input.client.observeOrders();
     const replica = this.replica(input.serverId);
+    // Moves queued while a connection has not named its identity belong to that connection. A
+    // replacement cannot tell whose authority they carry, so it discards them. Moves made before any
+    // connection existed are not in this set yet and still wait for the first snapshot.
+    if (this.unsnapshotted.has(input.serverId) && replica.cancelPending()) {
+      reportOrderError({ kind: "failed" });
+    }
+    this.unsnapshotted.add(input.serverId);
     let releasePermissions = () => {};
     // A confirmed read-only connection cannot publish its offline gestures. Unknown permissions retain them.
     if (permissions !== undefined && !canWrite && replica.cancelPending())
@@ -300,6 +309,7 @@ class SharedOrderingController {
       }
     }
     this.replicaIdentities.set(serverId, identity);
+    this.unsnapshotted.delete(serverId);
   }
 
   private updatePermissions(serverId: string, host: HostOrdering): void {
