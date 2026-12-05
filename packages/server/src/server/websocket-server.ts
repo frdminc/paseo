@@ -1833,7 +1833,11 @@ export class VoiceAssistantWebSocketServer {
       session,
       principalId: admission.principalId,
       hubExecutionAgents: admission.hubExecutionAgents,
-      sessionKey: sessionConnectionKey(admission.principalId, clientId),
+      sessionKey: sessionConnectionKey(
+        admission.principalId,
+        clientId,
+        ws instanceof VirtualHostSocket,
+      ),
       clientId,
       clientType,
       clientInfo,
@@ -2106,7 +2110,11 @@ export class VoiceAssistantWebSocketServer {
     if (message.appVersion) {
       pending.identity.appVersion = message.appVersion;
     }
-    const sessionKey = sessionConnectionKey(admitted.principalId, clientId);
+    const sessionKey = sessionConnectionKey(
+      admitted.principalId,
+      clientId,
+      ws instanceof VirtualHostSocket,
+    );
     const existing = pluginId ? undefined : this.externalSessionsByKey.get(sessionKey);
     if (existing) {
       this.resumeSession({ ws, message, pending, existing });
@@ -2121,8 +2129,8 @@ export class VoiceAssistantWebSocketServer {
       ...orderingDeviceFor({
         principalId: admitted.principalId,
         clientId,
-        routed: message.routed === true,
-        producer: message.producer,
+        routed: helloIsRouted(ws, message),
+        producer: helloIsRouted(ws, message) ? message.producer : undefined,
       }),
       clientType: message.clientType,
       clientInfo: message.clientInfo ?? null,
@@ -2135,8 +2143,13 @@ export class VoiceAssistantWebSocketServer {
       identity: pending.identity,
     });
     connection.permissionCeiling = message.sessionPermissions;
-    connection.session.setRouted(message.routed === true);
-    this.assignHostSource(connection, message, admitted.principalId, pluginId);
+    connection.session.setRouted(helloIsRouted(ws, message));
+    this.assignHostSource(
+      connection,
+      { ...message, routed: helloIsRouted(ws, message) },
+      admitted.principalId,
+      pluginId,
+    );
     this.sessions.set(ws, connection);
     if (connection.lifecycle === "reconnectable") {
       this.externalSessionsByKey.set(sessionKey, connection);
@@ -2263,8 +2276,12 @@ export class VoiceAssistantWebSocketServer {
     existing.viaSessionId = this.socketViaSessionIds.get(ws) ?? null;
     existing.lastIdentity = this.toConnectedClientIdentity(ws, pending.identity);
     existing.session.setPermissions(pending.admission!.permissions);
-    existing.session.setRouted(message.routed === true);
-    this.assignHostSource(existing, message, pending.admission!.principalId);
+    existing.session.setRouted(helloIsRouted(ws, message));
+    this.assignHostSource(
+      existing,
+      { ...message, routed: helloIsRouted(ws, message) },
+      pending.admission!.principalId,
+    );
     const newAppVersion = message.appVersion ?? null;
     if (newAppVersion && newAppVersion !== existing.appVersion) {
       existing.appVersion = newAppVersion;
@@ -3735,8 +3752,21 @@ function orderingDeviceFor(input: OrderingDeviceKeyInput): {
   };
 }
 
-function sessionConnectionKey(principalId: string, clientId: string): string {
-  return JSON.stringify([principalId, clientId]);
+/**
+ * Routed provenance is the server's own record of how a socket was admitted: only a socket the
+ * daemon-link endpoint created is a route. A direct client's `routed` and `producer` claims are
+ * ignored, and a direct hello can never resume a routed session or the reverse.
+ */
+export function helloIsRouted(ws: WebSocketLike, message: WSHelloMessage): boolean {
+  return ws instanceof VirtualHostSocket && message.routed === true;
+}
+
+export function sessionConnectionKey(
+  principalId: string,
+  clientId: string,
+  viaLink = false,
+): string {
+  return JSON.stringify(viaLink ? [principalId, clientId, "link"] : [principalId, clientId]);
 }
 
 function toConnectionLogFields(identity: WebSocketConnectionIdentity): Record<string, string> {

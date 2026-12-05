@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { z } from "zod";
-import { InactiveOrderScopeError, OrderingService } from "./index.js";
+import { InactiveOrderScopeError, OrderDeviceForgottenError, OrderingService } from "./index.js";
 import { createOrderingRuntime } from "./runtime.js";
 import { deriveOrderingDeviceKey, deriveOrderingIdentity } from "./session.js";
 
@@ -1601,4 +1601,94 @@ test("a route without a stable device id holds claims only while its lease is ac
     workspaces: [{ workspaceId: "w", targets: ["tab_3"] }],
   });
   expect(ordering.list("owner")).toEqual([{ scope, revision: 3, order: ["tab_3"] }]);
+});
+
+test("a released ephemeral lease cannot finish a queued order write or a target update", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-order-"));
+  homes.push(home);
+  let openGate = () => {};
+  const gate = new Promise<void>((resolve) => {
+    openGate = resolve;
+  });
+  let gated = false;
+  const ordering = new OrderingService({
+    filePath: join(home, "order.json"),
+    validate: async () => {
+      if (gated) await gate;
+    },
+  });
+  await ordering.initialize();
+  const scope = { kind: "tabs", workspaceId: "w" } as const;
+  const stable = ordering.lease({ principalId: "owner", clientId: "route-device-stable" });
+  await ordering.setTargets({
+    device: stable,
+    expectedRevision: 0,
+    workspaces: [{ workspaceId: "w", targets: ["tab_1", "tab_2"] }],
+  });
+  const route = ordering.lease({ principalId: "owner", clientId: "route-old", ephemeral: true });
+  gated = true;
+  const queued = ordering.set({
+    principalId: "owner",
+    device: route,
+    scope,
+    expectedRevision: 0,
+    order: ["tab_2", "tab_1"],
+  });
+  // The older route disconnects while its write waits on scope validation.
+  ordering.releaseSource(route);
+  openGate();
+  await expect(queued).rejects.toBeInstanceOf(OrderDeviceForgottenError);
+  expect(ordering.list("owner")).toEqual([]);
+  await expect(
+    ordering.setTargets({
+      device: route,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["tab_1"] }],
+    }),
+  ).rejects.toBeInstanceOf(OrderDeviceForgottenError);
+});
+
+test("a failed write leaves the ephemeral revision and claims alone and the retry succeeds at the old revision", async () => {
+  let failNext = false;
+  const { ordering } = await service(async (path, value) => {
+    if (failNext) {
+      failNext = false;
+      throw new Error("disk full");
+    }
+    await (await import("node:fs/promises")).writeFile(path, JSON.stringify(value));
+  });
+  const scope = { kind: "tabs", workspaceId: "w" } as const;
+  const stable = ordering.lease({ principalId: "owner", clientId: "route-device-stable" });
+  await ordering.setTargets({
+    device: stable,
+    expectedRevision: 0,
+    workspaces: [{ workspaceId: "w", targets: ["tab_1", "tab_2"] }],
+  });
+  await ordering.set({
+    principalId: "owner",
+    device: stable,
+    scope,
+    expectedRevision: 0,
+    order: ["tab_1", "tab_2"],
+  });
+  const route = ordering.lease({ principalId: "owner", clientId: "route-old", ephemeral: true });
+  failNext = true;
+  await expect(
+    ordering.setTargets({
+      device: route,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["tab_2"] }],
+    }),
+  ).rejects.toThrow("disk full");
+  expect(ordering.deviceRevision(route)).toBe(0);
+  // The rejected claims never became visible, so a durable update cannot prune on their account.
+  expect(ordering.list("owner")).toEqual([{ scope, revision: 1, order: ["tab_1", "tab_2"] }]);
+  expect(
+    await ordering.setTargets({
+      device: route,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["tab_2"] }],
+    }),
+  ).toEqual({ accepted: true, revision: 1 });
+  expect(ordering.deviceRevision(route)).toBe(1);
 });

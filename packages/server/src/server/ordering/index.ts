@@ -163,6 +163,7 @@ export class OrderingService {
   private readonly memoryEpochs = new Map<string, Map<string, number>>();
   private readonly memoryEpochFloors = new Map<string, number>();
   private queue: Promise<void> = Promise.resolve();
+  private stagedEphemeral: { sourceId: string; workspaces: Device["workspaces"] } | null = null;
   /** In-memory claims of routes without a stable device id, keyed by lease source. */
   private readonly ephemeralInventories = new Map<
     string,
@@ -338,6 +339,8 @@ export class OrderingService {
       this.serialize(async () => {
         if (input.device) this.assertLease(input.device);
         await this.input.validate(input);
+        // Validation is asynchronous; the lease may have ended while it ran.
+        if (input.device) this.assertLease(input.device);
         const current = this.records(input.principalId).find(
           (r) => orderScopeKey(r.scope) === orderScopeKey(input.scope),
         ) ?? { scope: input.scope, revision: 0, order: [] };
@@ -481,14 +484,20 @@ export class OrderingService {
       return { accepted: false, revision: entry.revision };
     }
     const active = await this.filterActiveWorkspaces(input.workspaces);
-    if (this.ephemeralInventories.get(sourceId) !== entry) {
-      throw new Error("Order device lease is no longer active");
-    }
-    entry.workspaces = mergeDeviceWorkspaces(active);
-    entry.revision++;
+    if (this.ephemeralInventories.get(sourceId) !== entry) throw new OrderDeviceForgottenError();
+    // Stage the claims for the prune, but publish revision and claims only once the write holds.
+    const staged = mergeDeviceWorkspaces(active);
     const next = structuredClone(this.state);
-    this.pruneTargets(next, entry.principalId);
+    this.stagedEphemeral = { sourceId, workspaces: staged };
+    try {
+      this.pruneTargets(next, entry.principalId);
+    } finally {
+      this.stagedEphemeral = null;
+    }
     await this.commit(next);
+    if (this.ephemeralInventories.get(sourceId) !== entry) throw new OrderDeviceForgottenError();
+    entry.workspaces = staged;
+    entry.revision++;
     return { accepted: true, revision: entry.revision };
   }
   private recomputeRemainingLiveSources(device: OrderDevice): Promise<void> {
@@ -709,6 +718,14 @@ export class OrderingService {
     );
   }
   private assertLease(device: OrderDeviceLease): void {
+    // An ephemeral lease has no durable epoch to fall back on: it is valid only while its live
+    // inventory entry exists, so a released route can never finish a queued write.
+    if (device.ephemeral) {
+      if (device.sourceId === undefined || !this.ephemeralInventories.has(device.sourceId)) {
+        throw new OrderDeviceForgottenError();
+      }
+      return;
+    }
     // Any source tracked in activeSources or inFlightWriteSources was active when leased/enqueued
     // in this daemon run and has not been cleared by forgetDevice.
     if (device.sourceId !== undefined) {
@@ -759,10 +776,15 @@ export class OrderingService {
       .flatMap((d) =>
         d.workspaces.filter((w) => w.workspaceId === workspaceId).flatMap((w) => w.targets),
       );
-    const ephemeral = [...this.ephemeralInventories.values()]
-      .filter((entry) => entry.principalId === principalId)
-      .flatMap((entry) =>
-        entry.workspaces.filter((w) => w.workspaceId === workspaceId).flatMap((w) => w.targets),
+    const ephemeral = [...this.ephemeralInventories]
+      .filter(([, entry]) => entry.principalId === principalId)
+      .flatMap(([sourceId, entry]) =>
+        (this.stagedEphemeral?.sourceId === sourceId
+          ? this.stagedEphemeral.workspaces
+          : entry.workspaces
+        )
+          .filter((w) => w.workspaceId === workspaceId)
+          .flatMap((w) => w.targets),
       );
     return new Set([...durable, ...ephemeral]);
   }
