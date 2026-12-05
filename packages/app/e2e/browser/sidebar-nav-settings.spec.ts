@@ -337,7 +337,7 @@ test("syncs sidebar item order across clients while preserving per-device visibi
     // Client 2 stays in the previously synced order.
     await expectSidebarOrder(compact, ["new-workspace", "schedules", "search"]);
 
-    // Turn off Workspaces and tabs sync on client 1 and verify persistence + Settings search.
+    // Turn off Workspaces and tabs sync on client 1 and verify both switches persist on the Order sync card.
     await openSidebarNavSettings(page);
     await workspacesSyncToggle.click();
     await expect(workspacesSyncToggle).toHaveAttribute("aria-checked", "false");
@@ -351,11 +351,8 @@ test("syncs sidebar item order across clients while preserving per-device visibi
       "false",
     );
 
-    const search = page.getByTestId("settings-search");
-    await expect(search).toBeVisible();
-    await search.fill("Order sync");
     await expect(
-      page.getByTestId("settings-search-results").getByText("Sidebar navigation", { exact: true }),
+      page.getByTestId("sidebar-order-sync-section").getByText("Order sync", { exact: true }),
     ).toBeVisible();
   } finally {
     await contextToClose.close();
