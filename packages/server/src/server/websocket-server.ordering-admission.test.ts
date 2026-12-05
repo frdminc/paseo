@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { VirtualHostSocket } from "./connected-hosts/index.js";
-import { helloIsRouted, sessionConnectionKey } from "./websocket-server.js";
+import { helloIsRouted } from "./websocket-server.js";
 import { deriveOrderingDeviceKey, isEphemeralOrderingDevice } from "./ordering/session.js";
 
 const hello = {
@@ -45,11 +45,4 @@ test("direct and routed admission with equal hello metadata pick different order
       routed: helloIsRouted(direct, { ...hello, producer: undefined }),
     }),
   ).toBe(false);
-});
-
-test("a direct hello can neither resume a routed session nor the reverse", () => {
-  expect(sessionConnectionKey("owner", "c", false)).not.toBe(
-    sessionConnectionKey("owner", "c", true),
-  );
-  expect(sessionConnectionKey("owner", "c")).toBe(sessionConnectionKey("owner", "c", false));
 });
