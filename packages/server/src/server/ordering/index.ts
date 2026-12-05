@@ -42,6 +42,11 @@ export interface OrderingServiceInput {
 export interface OrderDevice {
   principalId: string;
   clientId: string;
+  /**
+   * An authenticated route with no stable device identity. Its inventory lives in memory for the
+   * life of one lease and is never written as a durable device row.
+   */
+  ephemeral?: boolean;
 }
 export interface OrderDeviceLease extends OrderDevice {
   epoch: number;
@@ -92,31 +97,6 @@ const StateSchema = z.object({
 });
 type State = z.infer<typeof StateSchema>;
 type Device = z.infer<typeof DeviceSchema>;
-
-// Fork 9 keyed a routed device by `route-<sha256 of origin session>`, a transient name that no
-// later connection can lease again. Upgraded daemons key routed devices by `route-device-...` (or
-// the plain clientId when the origin supplies no device identity), so a surviving legacy row would
-// hold its tab targets forever. Direct and modern devices never match this shape.
-const LEGACY_ROUTED_CLIENT_ID = /^route-[0-9a-f]{64}$/;
-
-/**
- * Drops legacy routed device rows at load. Orders are left alone: the next inventory publish prunes
- * targets nothing holds, so a closed last target leaves the shared order lazily. The dropped
- * devices' epochs raise the principal's floor so a stale lease for one cannot be accepted again.
- */
-function retireLegacyRoutedDevices(state: State): void {
-  const retired = state.devices.filter((device) => LEGACY_ROUTED_CLIENT_ID.test(device.clientId));
-  if (retired.length === 0) return;
-  state.devices = state.devices.filter((device) => !retired.includes(device));
-  for (const device of retired) {
-    let principal = state.principals.find((entry) => entry.principalId === device.principalId);
-    if (!principal) {
-      principal = { principalId: device.principalId, records: [] };
-      state.principals.push(principal);
-    }
-    principal.evictedEpochFloor = Math.max(principal.evictedEpochFloor ?? 0, device.epoch);
-  }
-}
 
 function mergeDeviceWorkspaces(
   workspaces: readonly Device["workspaces"][number][],
@@ -183,6 +163,11 @@ export class OrderingService {
   private readonly memoryEpochs = new Map<string, Map<string, number>>();
   private readonly memoryEpochFloors = new Map<string, number>();
   private queue: Promise<void> = Promise.resolve();
+  /** In-memory claims of routes without a stable device id, keyed by lease source. */
+  private readonly ephemeralInventories = new Map<
+    string,
+    { principalId: string; workspaces: Device["workspaces"]; revision: number }
+  >();
   private shuttingDown = false;
   private readonly write: typeof writeJsonFileAtomic;
   private readonly renameFile: typeof rename;
@@ -221,7 +206,6 @@ export class OrderingService {
           principal.sidebarRecords = [...(principal.sidebarRecords ?? []), ...sidebar];
         }
       }
-      retireLegacyRoutedDevices(parsed);
       this.state = parsed;
     } catch (error) {
       const backupPath = `${this.input.filePath}.corrupt-${Date.now()}`;
@@ -251,9 +235,17 @@ export class OrderingService {
   lease(device: OrderDevice): OrderDeviceLease {
     const sourceId = randomUUID();
     this.activeSources.set(sourceId, this.deviceKey(device));
+    if (device.ephemeral) {
+      this.ephemeralInventories.set(sourceId, {
+        principalId: device.principalId,
+        workspaces: [],
+        revision: 0,
+      });
+    }
     return {
       principalId: device.principalId,
       clientId: device.clientId,
+      ...(device.ephemeral ? { ephemeral: true } : {}),
       epoch: this.effectiveEpoch(device),
       sourceId,
     };
@@ -261,6 +253,11 @@ export class OrderingService {
   releaseSource(device: OrderDeviceLease): void {
     if (!device.sourceId) return;
     const sourceId = device.sourceId;
+    // An ephemeral route's claims end with its lease; no detach grace and no durable row to retain.
+    if (this.ephemeralInventories.delete(sourceId)) {
+      this.activeSources.delete(sourceId);
+      return;
+    }
     const key = this.deviceKey(device);
     if (this.activeSources.get(sourceId) !== key) return;
     this.activeSources.delete(sourceId);
@@ -321,6 +318,10 @@ export class OrderingService {
     return this.queue;
   }
   deviceRevision(device: OrderDevice): number {
+    if (device.ephemeral) {
+      const sourceId = (device as OrderDeviceLease).sourceId;
+      return (sourceId && this.ephemeralInventories.get(sourceId)?.revision) || 0;
+    }
     return this.device(device)?.revision ?? 0;
   }
   subscribe(input: OrderSubscriptionInput) {
@@ -381,6 +382,7 @@ export class OrderingService {
           input.workspaces,
           "Order target inventory exceeds maximum size",
         );
+        if (input.device.ephemeral) return this.setEphemeralTargets(input);
         const current = this.device(input.device);
         const revision = current?.revision ?? 0;
         if (revision !== input.expectedRevision) return { accepted: false, revision };
@@ -468,6 +470,26 @@ export class OrderingService {
     if (otherLiveWorkspaces.length > 0) return mergeDeviceWorkspaces(otherLiveWorkspaces);
     // Last live source disconnected and expired mid-validation; retain its latest inventory offline.
     return sourceWorkspaces;
+  }
+  private async setEphemeralTargets(
+    input: OrderTargetsInput,
+  ): Promise<{ accepted: boolean; revision: number }> {
+    const sourceId = input.device.sourceId;
+    const entry = sourceId ? this.ephemeralInventories.get(sourceId) : undefined;
+    if (!sourceId || !entry) throw new Error("Order device lease is no longer active");
+    if (entry.revision !== input.expectedRevision) {
+      return { accepted: false, revision: entry.revision };
+    }
+    const active = await this.filterActiveWorkspaces(input.workspaces);
+    if (this.ephemeralInventories.get(sourceId) !== entry) {
+      throw new Error("Order device lease is no longer active");
+    }
+    entry.workspaces = mergeDeviceWorkspaces(active);
+    entry.revision++;
+    const next = structuredClone(this.state);
+    this.pruneTargets(next, entry.principalId);
+    await this.commit(next);
+    return { accepted: true, revision: entry.revision };
   }
   private recomputeRemainingLiveSources(device: OrderDevice): Promise<void> {
     return this.serialize(async () => {
@@ -732,13 +754,17 @@ export class OrderingService {
     else state.devices[index] = device;
   }
   private targets(state: State, principalId: string, workspaceId: string): Set<string> {
-    return new Set(
-      state.devices
-        .filter((d) => d.principalId === principalId)
-        .flatMap((d) =>
-          d.workspaces.filter((w) => w.workspaceId === workspaceId).flatMap((w) => w.targets),
-        ),
-    );
+    const durable = state.devices
+      .filter((d) => d.principalId === principalId)
+      .flatMap((d) =>
+        d.workspaces.filter((w) => w.workspaceId === workspaceId).flatMap((w) => w.targets),
+      );
+    const ephemeral = [...this.ephemeralInventories.values()]
+      .filter((entry) => entry.principalId === principalId)
+      .flatMap((entry) =>
+        entry.workspaces.filter((w) => w.workspaceId === workspaceId).flatMap((w) => w.targets),
+      );
+    return new Set([...durable, ...ephemeral]);
   }
   private pruneTargets(state: State, principalId: string): void {
     const records = this.ensureRecords(state, principalId);

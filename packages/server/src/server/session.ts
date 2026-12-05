@@ -558,6 +558,7 @@ export interface SessionOptions {
   clientId: string;
   /** Durable ordering device identity when it differs from the transient `clientId`. */
   orderingDeviceKey?: string;
+  orderingDeviceEphemeral?: boolean;
   permissions: readonly DaemonPermission[];
   appVersion?: string | null;
   clientCapabilities?: Record<string, unknown> | null;
@@ -1138,6 +1139,7 @@ export class Session {
       delivery: this.delivery,
       emit: (message) => this.emit(message),
       clientId: options.orderingDeviceKey ?? options.clientId,
+      ephemeral: options.orderingDeviceEphemeral,
       supportsSidebar: () => this.supports(CLIENT_CAPS.sharedOrderingSidebar),
     });
     this.filesystem = filesystem ?? nodeSessionFileSystem;

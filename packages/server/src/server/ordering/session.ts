@@ -10,12 +10,7 @@ import type { OrderingService } from "./index.js";
  * the stable device id of the app behind the route, key by that, partitioned by the authenticated
  * principal and the origin's server and source, so one origin cannot name another's devices.
  */
-export function deriveOrderingDeviceKey(input: {
-  principalId: string;
-  clientId: string;
-  routed: boolean;
-  producer?: { serverId: string; sourceId: string; deviceId?: string };
-}): string {
+export function deriveOrderingDeviceKey(input: OrderingDeviceKeyInput): string {
   const producer = input.producer;
   if (!input.routed || !producer?.deviceId) return input.clientId;
   return `route-device-${createHash("sha256")
@@ -23,6 +18,21 @@ export function deriveOrderingDeviceKey(input: {
       JSON.stringify([input.principalId, producer.serverId, producer.sourceId, producer.deviceId]),
     )
     .digest("hex")}`;
+}
+
+/**
+ * A routed hello with no stable device id (an older origin) has only a transient name, so its
+ * inventory must not outlive its lease. Direct clients and stable routes keep durable rows.
+ */
+export function isEphemeralOrderingDevice(input: OrderingDeviceKeyInput): boolean {
+  return input.routed && !input.producer?.deviceId;
+}
+
+export interface OrderingDeviceKeyInput {
+  principalId: string;
+  clientId: string;
+  routed: boolean;
+  producer?: { serverId: string; sourceId: string; deviceId?: string };
 }
 
 /** Opaque, stable name for the principal behind a connection; never the principal id itself. */
@@ -38,6 +48,7 @@ export interface OrderingSessionInput {
   emit: (message: SessionOutboundMessage) => void;
   principalId: string;
   clientId: string;
+  ephemeral?: boolean;
   supportsSidebar?: () => boolean;
 }
 export interface OrderingSessionDependency {
@@ -67,6 +78,7 @@ export class OrderingSession {
       this.input.service.lease({
         principalId: this.input.principalId,
         clientId: this.input.clientId,
+        ...(this.input.ephemeral ? { ephemeral: true } : {}),
       }),
     );
   }

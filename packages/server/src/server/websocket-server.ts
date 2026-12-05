@@ -163,7 +163,11 @@ import type { DaemonRuntimeConfig } from "./session/daemon/daemon-session.js";
 import { DirectorySyncService } from "./directory-sync/index.js";
 import { OWNER_PERMISSIONS, type DaemonPermission } from "./authorization/index.js";
 import type { OrderingService } from "./ordering/index.js";
-import { deriveOrderingDeviceKey } from "./ordering/session.js";
+import {
+  deriveOrderingDeviceKey,
+  isEphemeralOrderingDevice,
+  type OrderingDeviceKeyInput,
+} from "./ordering/session.js";
 import type { WorkspaceLabelService } from "./workspace-labels/index.js";
 import {
   APPLICATION_SOCKET_LEASE_CHECK_INTERVAL_MS,
@@ -545,6 +549,7 @@ interface SocketSessionOptions {
   clientId: string;
   /** Durable ordering device identity; see {@link deriveOrderingDeviceKey}. */
   orderingDeviceKey?: string;
+  orderingDeviceEphemeral?: boolean;
   appVersion: string | null;
   clientCapabilities: Record<string, unknown> | null;
   permissions: readonly DaemonPermission[];
@@ -1733,6 +1738,7 @@ export class VoiceAssistantWebSocketServer {
     ws: WebSocketLike;
     clientId: string;
     orderingDeviceKey?: string;
+    orderingDeviceEphemeral?: boolean;
     clientType: WSHelloMessage["clientType"];
     clientInfo: NonNullable<WSHelloMessage["clientInfo"]> | null;
     servesHostLink: boolean;
@@ -1747,6 +1753,7 @@ export class VoiceAssistantWebSocketServer {
       ws,
       clientId,
       orderingDeviceKey,
+      orderingDeviceEphemeral,
       clientType,
       clientInfo,
       servesHostLink,
@@ -1763,6 +1770,7 @@ export class VoiceAssistantWebSocketServer {
       principalId: admission.principalId,
       clientId,
       orderingDeviceKey,
+      orderingDeviceEphemeral,
       appVersion,
       clientCapabilities,
       permissions: admission.permissions,
@@ -2110,7 +2118,7 @@ export class VoiceAssistantWebSocketServer {
     const connection = this.createSessionConnection({
       ws,
       clientId,
-      orderingDeviceKey: deriveOrderingDeviceKey({
+      ...orderingDeviceFor({
         principalId: admitted.principalId,
         clientId,
         routed: message.routed === true,
@@ -3714,6 +3722,16 @@ function applySessionPermissionCeiling(
     permissions: admission.permissions.filter((permission) =>
       sessionPermissions.includes(permission),
     ),
+  };
+}
+
+function orderingDeviceFor(input: OrderingDeviceKeyInput): {
+  orderingDeviceKey: string;
+  orderingDeviceEphemeral: boolean;
+} {
+  return {
+    orderingDeviceKey: deriveOrderingDeviceKey(input),
+    orderingDeviceEphemeral: isEphemeralOrderingDevice(input),
   };
 }
 

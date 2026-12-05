@@ -1518,20 +1518,12 @@ test("a routed device that reconnects after an origin restart reuses its invento
   }
 });
 
-test("fork 9 routed inventory rows are retired on load without touching direct or modern devices", async () => {
+test("persisted fork 9 rows are preserved, including a direct device with a route-shaped id", async () => {
   const home = await mkdtemp(join(tmpdir(), "paseo-order-legacy-"));
   homes.push(home);
   const filePath = join(home, "order.json");
   const scope = { kind: "tabs", workspaceId: "w" } as const;
-  const legacyId = `route-${"ab".repeat(32)}`;
-  const device = (clientId: string, epoch: number, targets: string[]) => ({
-    principalId: "owner",
-    clientId,
-    epoch,
-    revision: 1,
-    workspaces: [{ workspaceId: "w", targets }],
-  });
-  // Shape written by fork 9: the transient route device alone still claims tab_1.
+  const routeShaped = `route-${"ab".repeat(32)}`;
   await writeFile(
     filePath,
     JSON.stringify({
@@ -1539,38 +1531,74 @@ test("fork 9 routed inventory rows are retired on load without touching direct o
         { principalId: "owner", records: [{ scope, revision: 1, order: ["tab_1", "tab_2"] }] },
       ],
       devices: [
-        device(legacyId, 4, ["tab_1", "tab_2"]),
-        device("direct-1", 1, ["tab_2"]),
-        device("route-device-modern", 1, ["tab_2"]),
+        {
+          principalId: "owner",
+          clientId: routeShaped,
+          epoch: 4,
+          revision: 1,
+          workspaces: [{ workspaceId: "w", targets: ["tab_1"] }],
+        },
       ],
     }),
   );
   const ordering = new OrderingService({ filePath, validate: async () => {} });
   await ordering.initialize();
-  const upgraded = ordering.lease({ principalId: "owner", clientId: "route-device-new" });
-  // The upgraded device closes tab_1; the stale legacy row no longer keeps it.
+  const other = ordering.lease({ principalId: "owner", clientId: "direct-2" });
   await ordering.setTargets({
-    device: upgraded,
-    expectedRevision: ordering.deviceRevision(upgraded),
+    device: other,
+    expectedRevision: 0,
     workspaces: [{ workspaceId: "w", targets: ["tab_2"] }],
   });
-  expect(ordering.list("owner")).toEqual([{ scope, revision: 2, order: ["tab_2"] }]);
-  // Direct and modern devices keep their claim on tab_2 after this device releases everything.
+  // The ambiguous row still holds tab_1: it is valid direct-device data and is never inferred away.
+  expect(ordering.list("owner")).toEqual([{ scope, revision: 1, order: ["tab_1", "tab_2"] }]);
+});
+
+test("a route without a stable device id holds claims only while its lease is active", async () => {
+  const { ordering, home } = await service();
+  const scope = { kind: "tabs", workspaceId: "w" } as const;
+  const route = () =>
+    ordering.lease({ principalId: "owner", clientId: "route-transient", ephemeral: true });
+  const stable = ordering.lease({ principalId: "owner", clientId: "route-device-stable" });
   await ordering.setTargets({
-    device: upgraded,
-    expectedRevision: ordering.deviceRevision(upgraded),
-    workspaces: [{ workspaceId: "w", targets: [] }],
+    device: stable,
+    expectedRevision: 0,
+    workspaces: [{ workspaceId: "w", targets: ["tab_3"] }],
   });
-  expect(ordering.list("owner")).toEqual([{ scope, revision: 2, order: ["tab_2"] }]);
-  // A legacy-shaped key from an older origin still leases and publishes after the upgrade.
-  const olderOrigin = ordering.lease({ principalId: "owner", clientId: legacyId });
-  expect(
-    (
-      await ordering.setTargets({
-        device: olderOrigin,
-        expectedRevision: ordering.deviceRevision(olderOrigin),
-        workspaces: [{ workspaceId: "w", targets: ["tab_2"] }],
-      })
-    ).accepted,
-  ).toBe(true);
+  const before = route();
+  await ordering.setTargets({
+    device: before,
+    expectedRevision: ordering.deviceRevision(before),
+    workspaces: [{ workspaceId: "w", targets: ["tab_1", "tab_2"] }],
+  });
+  await ordering.set({
+    principalId: "owner",
+    device: before,
+    scope,
+    expectedRevision: 0,
+    order: ["tab_1", "tab_2", "tab_3"],
+  });
+  // Nothing about the route is written as a durable device row; stable devices still are.
+  const persisted = JSON.parse(await readFile(join(home, "order.json"), "utf8")) as {
+    devices: { clientId: string }[];
+  };
+  expect(persisted.devices.map((device) => device.clientId)).toEqual(["route-device-stable"]);
+  // An older origin restarts while this host stays up: the route ends, a new one opens.
+  ordering.releaseSource(before);
+  const after = route();
+  expect(ordering.deviceRevision(after)).toBe(0);
+  await ordering.setTargets({
+    device: after,
+    expectedRevision: 0,
+    workspaces: [{ workspaceId: "w", targets: ["tab_2"] }],
+  });
+  // tab_1 was claimed only by the closed route, so it leaves the shared order at once; the stable
+  // device's tab_3 and the live route's tab_2 stay.
+  expect(ordering.list("owner")).toEqual([{ scope, revision: 2, order: ["tab_2", "tab_3"] }]);
+  ordering.releaseSource(after);
+  await ordering.setTargets({
+    device: stable,
+    expectedRevision: ordering.deviceRevision(stable),
+    workspaces: [{ workspaceId: "w", targets: ["tab_3"] }],
+  });
+  expect(ordering.list("owner")).toEqual([{ scope, revision: 3, order: ["tab_3"] }]);
 });
