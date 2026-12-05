@@ -28,8 +28,10 @@ The canonical workflow publishes one signed Android APK, one Developer ID signed
 and notarized Apple Silicon (macOS 13+) ZIP, `SHA256SUMS` and
 `fork-release-manifest.json`. It verifies the exact extracted ZIP's architecture,
 bundle identity, team, signature, stapled ticket, Gatekeeper acceptance and
-packaged smoke test. Both installers must match the protected tag, commit and
-current run attempt. The finalizer uploads to a draft, downloads the four
+packaged smoke test. The extracted app must contain a regular `disable-app-updates`
+marker, and the bundle must be free of `app-update.yml`. Both installers must
+match the protected tag, commit and current run attempt. The finalizer uploads
+to a draft, downloads the four
 assets to verify their bytes and checks the tag again before making it public.
 Beta tags still publish as prereleases. An absent, failing or unverified Mac
 build intentionally blocks Android publication too.

@@ -7,8 +7,8 @@ The package version stays at `0.19.2` for compatibility. About displays `djbclar
 ## Build and verify
 
 - Build macOS desktop locally through the machine's build admission wrapper. Use the fork's development signer on the packaged bundle. Verify the signature, update marker, and absence of `app-update.yml` before archiving. Record the signed archive and ASAR SHA-256, CDHash, and exact source commit for cutover.
-- For Debian, dispatch **Desktop Packages** on the integration ref. Download `paseo-fork-debian-x64` after the run passes. The job extracts the package to check for the marker and absence of updater metadata.
-- Run **Nix** on the integration ref to exercise the checked-in flake and daemon. Fleet NixOS deployment uses the separate, pinned Linux bundle and promotion flow.
+- For Debian, use **Desktop Packages** on the release branch. Download `paseo-fork-debian-x64` after the run passes. The job extracts the package to verify the marker and absence of updater metadata.
+- Build the checked-in Nix flake at the exact reviewed source SHA on Hyades. Fleet NixOS deployment uses a separate CI-built Linux bundle and promotion flow.
 - For Android, dispatch **Android Fork Release** with `fork_build=10` for proof. The signed publication uses `fork-android-v0.19.2-r10` on a commit contained in fork main. The package remains `sh.paseo.fork`. Verify its signing certificate, version code and published checksum for Obtainium.
 
 Check focused tests before publication, including desktop update policy, Android variant identity, agent-message delivery and recovery, and shared ordering. Capture exact build and deployment evidence separately from source preparation.

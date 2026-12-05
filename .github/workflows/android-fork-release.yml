@@ -399,6 +399,16 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" = sh.paseo.desktop
           expected_version="$(node -p 'require("./packages/desktop/package.json").version')"
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$expected_version"
+          marker="$app/Contents/Resources/disable-app-updates"
+          if [[ ! -f "$marker" || -L "$marker" ]]; then
+            echo '::error::The macOS release ZIP must contain a regular disable-app-updates marker'
+            exit 1
+          fi
+          update_feeds=$(find "$app" -name app-update.yml -print)
+          if [[ -n "$update_feeds" ]]; then
+            echo '::error::The macOS release ZIP must not contain app-update.yml'
+            exit 1
+          fi
           codesign --verify --deep --strict "$app"
           codesign -dv --verbose=4 "$app" 2>&1 | grep -Fx "TeamIdentifier=$EXPECTED_TEAM"
           xcrun stapler validate "$app"
