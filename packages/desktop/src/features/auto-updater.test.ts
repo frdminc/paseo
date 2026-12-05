@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { UUID } from "builder-util-runtime";
+import { app } from "electron";
 import { describe, expect, it, vi } from "vitest";
 
 const { autoUpdaterMock, getAllWindowsMock, desktopSettingsMock } = vi.hoisted(() => {
@@ -85,7 +86,21 @@ import {
   runElectronQuitAndInstall,
   shouldInstallAppUpdateOnQuit,
   shouldUseWindowProgressBar,
+  startAppUpdatePacing,
 } from "./auto-updater";
+
+describe("startAppUpdatePacing", () => {
+  it("leaves pacing state untouched when app updates are disabled", async () => {
+    vi.mocked(app.getPath).mockClear();
+    vi.stubEnv("PASEO_DISABLE_APP_UPDATES", "1");
+    try {
+      await startAppUpdatePacing();
+      expect(app.getPath).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
 
 describe("checkForAppUpdate", () => {
   it("treats an unpublished channel manifest as an unavailable update", async () => {

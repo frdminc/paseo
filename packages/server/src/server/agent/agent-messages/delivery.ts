@@ -1207,16 +1207,16 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   async function readRecoveryHistory(
     recipientId: string,
     interrupted: readonly { id: string }[],
-  ): Promise<readonly AgentTimelineItem[]> {
+  ): Promise<readonly AgentTimelineItem[] | null> {
     try {
-      return (await dependencies.readHistory?.(recipientId)) ?? [];
+      return (await dependencies.readHistory?.(recipientId)) ?? null;
     } catch (error) {
       report(
         error,
         recipientId,
         interrupted.map(({ id }) => id),
       );
-      return [];
+      return null;
     }
   }
 
@@ -1237,6 +1237,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   ): Promise<void> {
     if (!interrupted.length) return;
     const history = await readRecoveryHistory(recipientId, interrupted);
+    // Keep dispatch evidence in SQLite until recovery can read the archived history.
+    if (history === null) return;
     const submitted = findSubmitted(history, interrupted);
     const delivered = interrupted.filter(({ id }) => submitted.has(id));
     const recordedIds: string[] = [];
@@ -1260,7 +1262,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   async function reconcile(recipientId: string, interrupted: Admitted[]): Promise<void> {
     const history = await readRecoveryHistory(recipientId, interrupted);
     const queued = interrupted.filter(isQueued);
-    const submitted = findSubmitted(history, queued);
+    const submitted = findSubmitted(history ?? [], queued);
     await complete(
       recipientId,
       queued.filter((message) => submitted.has(message.id)),

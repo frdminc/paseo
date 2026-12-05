@@ -48,6 +48,7 @@ interface DaemonOptions {
   neverAnswers?: boolean;
   refuseStart?: () => boolean;
   history?: Record<string, AgentTimelineItem[]>;
+  readHistory?: Parameters<typeof createAgentMessageDelivery>[0]["readHistory"];
   status?: Record<string, "active" | "archived" | "deleted">;
   onDelivered?: Parameters<typeof createAgentMessageDelivery>[0]["onDelivered"];
 }
@@ -113,7 +114,8 @@ function openDaemon(paseoHome: string, options: DaemonOptions = {}) {
       return () => stopListeners.delete(listener);
     },
     recipientStatus: async (recipientId) => options.status?.[recipientId] ?? "active",
-    readHistory: async (recipientId) => options.history?.[recipientId] ?? [],
+    readHistory:
+      options.readHistory ?? (async (recipientId) => options.history?.[recipientId] ?? []),
     onDelivered: options.onDelivered,
     dispatch: async (request) => {
       if (!request.admit()) throw new Error("The prompt was not admitted");
@@ -324,7 +326,7 @@ test("startup recovers the receipt for a submitted legacy peer message to an arc
   }
 });
 
-test("startup isolates a failed archived peer receipt and recovers it on the next restart", async () => {
+test("startup retains archived peer evidence across history and receipt failures", async () => {
   const home = await createHome();
   const crashed = openDaemon(home, { running: true });
   const recipientId = "archived";
@@ -366,6 +368,28 @@ test("startup isolates a failed archived peer receipt and recovers it on the nex
       });
     }
   };
+  const historyError = new Error("Failed to read archived history");
+  const unreadable = openDaemon(home, {
+    status,
+    running: true,
+    readHistory: async () => {
+      throw historyError;
+    },
+    onDelivered,
+  });
+  try {
+    await unreadable.delivery.start();
+    expect(unreadable.errors).toEqual([historyError]);
+    expect(unreadable.withdrawn).toEqual([]);
+    expect(unreadable.ids()).toEqual([]);
+    expect(unreadable.delivery.hasPending(recipientId)).toBe(false);
+    expect(await unreadable.saved(recipientId)).toEqual(
+      ids.map((id) => ({ id, state: "dispatching", held: false })),
+    );
+  } finally {
+    await unreadable.delivery.close();
+  }
+
   const restarted = openDaemon(home, {
     status,
     history,
@@ -397,6 +421,7 @@ test("startup isolates a failed archived peer receipt and recovers it on the nex
     await retried.delivery.start();
     expect(await hasReceipt("failed")).toBe(true);
     expect(await retried.saved(recipientId)).toEqual([]);
+    expect(retried.withdrawn).toEqual([]);
     expect(retried.errors).toEqual([]);
     await retried.tick();
     expect(retried.ids()).toEqual([]);
