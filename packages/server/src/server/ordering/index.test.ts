@@ -1692,3 +1692,85 @@ test("a failed write leaves the ephemeral revision and claims alone and the retr
   ).toEqual({ accepted: true, revision: 1 });
   expect(ordering.deviceRevision(route)).toBe(1);
 });
+
+test("a write admitted before detach commits once; detach during validation or persistence retires the lease", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-order-"));
+  homes.push(home);
+  let validateGate: Promise<void> | null = null;
+  let writeGate: Promise<void> | null = null;
+  let enteredWrite = () => {};
+  const ordering = new OrderingService({
+    filePath: join(home, "order.json"),
+    validate: async () => {
+      if (validateGate) await validateGate;
+    },
+    write: async (path, value) => {
+      if (writeGate) {
+        enteredWrite();
+        await writeGate;
+      }
+      await writeFile(path, JSON.stringify(value));
+    },
+  });
+  await ordering.initialize();
+  const scope = { kind: "tabs", workspaceId: "w" } as const;
+  const stable = ordering.lease({ principalId: "owner", clientId: "route-device-stable" });
+  await ordering.setTargets({
+    device: stable,
+    expectedRevision: 0,
+    workspaces: [{ workspaceId: "w", targets: ["tab_1", "tab_2"] }],
+  });
+  await ordering.set({
+    principalId: "owner",
+    device: stable,
+    scope,
+    expectedRevision: 0,
+    order: ["tab_1", "tab_2"],
+  });
+  // Persistence pending: the route detaches after admission. The write commits, the result says so,
+  // and the retired inventory is not recreated.
+  const route = ordering.lease({ principalId: "owner", clientId: "route-old", ephemeral: true });
+  let releaseWrite = () => {};
+  writeGate = new Promise<void>((resolve) => {
+    releaseWrite = resolve;
+  });
+  const writeEntered = new Promise<void>((resolve) => {
+    enteredWrite = resolve;
+  });
+  const pending = ordering.setTargets({
+    device: route,
+    expectedRevision: 0,
+    workspaces: [{ workspaceId: "w", targets: ["tab_2"] }],
+  });
+  await writeEntered;
+  ordering.releaseSource(route);
+  releaseWrite();
+  writeGate = null;
+  expect(await pending).toEqual({ accepted: true, revision: 1 });
+  expect(ordering.deviceRevision(route)).toBe(0);
+  await expect(
+    ordering.setTargets({
+      device: route,
+      expectedRevision: 0,
+      workspaces: [{ workspaceId: "w", targets: ["tab_2"] }],
+    }),
+  ).rejects.toBeInstanceOf(OrderDeviceForgottenError);
+  // Validation pending: detach after the write entered validation rejects before any commit.
+  const second = ordering.lease({ principalId: "owner", clientId: "route-old", ephemeral: true });
+  let releaseValidate = () => {};
+  validateGate = new Promise<void>((resolve) => {
+    releaseValidate = resolve;
+  });
+  const queued = ordering.setTargets({
+    device: second,
+    expectedRevision: 0,
+    workspaces: [{ workspaceId: "w", targets: ["tab_1"] }],
+  });
+  await Promise.resolve();
+  ordering.releaseSource(second);
+  releaseValidate();
+  validateGate = null;
+  await expect(queued).rejects.toBeInstanceOf(OrderDeviceForgottenError);
+  // Neither detached write changed the shared order: the stable device still holds both tabs.
+  expect(ordering.list("owner")).toEqual([{ scope, revision: 1, order: ["tab_1", "tab_2"] }]);
+});

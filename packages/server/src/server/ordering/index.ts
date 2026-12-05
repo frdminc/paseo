@@ -494,11 +494,16 @@ export class OrderingService {
     } finally {
       this.stagedEphemeral = null;
     }
+    // Commit boundary: a write admitted while the lease was live may finish after the route detaches.
+    // Its durable effect (the prune and its broadcast) has happened, so report it as committed. The
+    // retired inventory is never recreated, so the released claims stay released.
     await this.commit(next);
-    if (this.ephemeralInventories.get(sourceId) !== entry) throw new OrderDeviceForgottenError();
-    entry.workspaces = staged;
-    entry.revision++;
-    return { accepted: true, revision: entry.revision };
+    const revision = entry.revision + 1;
+    if (this.ephemeralInventories.get(sourceId) === entry) {
+      entry.workspaces = staged;
+      entry.revision = revision;
+    }
+    return { accepted: true, revision };
   }
   private recomputeRemainingLiveSources(device: OrderDevice): Promise<void> {
     return this.serialize(async () => {

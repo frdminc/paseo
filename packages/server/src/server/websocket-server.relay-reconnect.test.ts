@@ -1,3 +1,4 @@
+import { VirtualHostSocket } from "./connected-hosts/index.js";
 import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import { SessionDelivery } from "./session/owned-subscriptions/index.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -1347,5 +1348,71 @@ describe("relay external socket reconnect behavior", () => {
     expect(new TextDecoder().decode(frame.payload ?? new Uint8Array())).toBe("ok");
 
     await server.close();
+  });
+});
+
+describe("ordering device provenance on routed session admission and resume", () => {
+  const sessionKeys = (server: VoiceAssistantWebSocketServer) => [
+    ...asInternals<{ externalSessionsByKey: Map<string, unknown> }>(
+      server,
+    ).externalSessionsByKey.keys(),
+  ];
+  const routedHello = (deviceId?: string) => ({
+    ...createHelloMessage("route-transient"),
+    routed: true,
+    producer: { serverId: "origin", sourceId: "owner", ...(deviceId ? { deviceId } : {}) },
+  });
+  async function admitLink(server: VoiceAssistantWebSocketServer, deviceId?: string) {
+    const frames: unknown[] = [];
+    const socket = new VirtualHostSocket(
+      async (data) => {
+        frames.push(data);
+      },
+      () => {},
+      () => 0,
+      (data) => data,
+    );
+    await server.attachExternalSocket(socket as never, { transport: "relay" });
+    socket.emit("message", JSON.stringify(routedHello(deviceId)));
+    await vi.waitFor(() => expect(frames.length).toBeGreaterThan(0));
+  }
+
+  test("a virtual reconnect resumes only when its admitted ordering device is unchanged", async () => {
+    const server = createServer();
+    try {
+      await admitLink(server, "app-1");
+      expect(sessionKeys(server)).toHaveLength(1);
+      // Unchanged provenance resumes the same session.
+      await admitLink(server, "app-1");
+      expect(sessionKeys(server)).toHaveLength(1);
+      // A different device, or none at all (an ephemeral lifetime), gets a new session.
+      await admitLink(server, "app-2");
+      expect(sessionKeys(server)).toHaveLength(2);
+      await admitLink(server);
+      expect(sessionKeys(server)).toHaveLength(3);
+      await admitLink(server);
+      expect(sessionKeys(server)).toHaveLength(3);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("a direct socket claiming a route never joins a routed session", async () => {
+    const server = createServer();
+    try {
+      await admitLink(server, "app-1");
+      const direct = new MockSocket();
+      await asInternals<WebSocketServerInternals>(server).attachSocket(
+        direct,
+        createDirectRequest(),
+      );
+      direct.emit("message", JSON.stringify(routedHello("app-1")));
+      await vi.waitFor(() => expect(direct.sent.length).toBeGreaterThan(0));
+      const keys = sessionKeys(server);
+      expect(keys).toHaveLength(2);
+      expect(keys.filter((key) => key.includes("link"))).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
   });
 });

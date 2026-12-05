@@ -1836,7 +1836,9 @@ export class VoiceAssistantWebSocketServer {
       sessionKey: sessionConnectionKey(
         admission.principalId,
         clientId,
-        ws instanceof VirtualHostSocket,
+        ws instanceof VirtualHostSocket
+          ? { key: orderingDeviceKey ?? clientId, ephemeral: orderingDeviceEphemeral === true }
+          : undefined,
       ),
       clientId,
       clientType,
@@ -2110,11 +2112,14 @@ export class VoiceAssistantWebSocketServer {
     if (message.appVersion) {
       pending.identity.appVersion = message.appVersion;
     }
-    const sessionKey = sessionConnectionKey(
-      admitted.principalId,
+    // A resumed session keeps the ordering device it was created with, so the admitted device's
+    // key and lifetime are part of the identity that selects a session to resume.
+    const { routed, orderingDevice, sessionKey } = admitHelloIdentity({
+      ws,
+      message,
+      principalId: admitted.principalId,
       clientId,
-      ws instanceof VirtualHostSocket,
-    );
+    });
     const existing = pluginId ? undefined : this.externalSessionsByKey.get(sessionKey);
     if (existing) {
       this.resumeSession({ ws, message, pending, existing });
@@ -2126,12 +2131,7 @@ export class VoiceAssistantWebSocketServer {
     const connection = this.createSessionConnection({
       ws,
       clientId,
-      ...orderingDeviceFor({
-        principalId: admitted.principalId,
-        clientId,
-        routed: helloIsRouted(ws, message),
-        producer: helloIsRouted(ws, message) ? message.producer : undefined,
-      }),
+      ...orderingDevice,
       clientType: message.clientType,
       clientInfo: message.clientInfo ?? null,
       servesHostLink: message.hostLink === true,
@@ -2143,13 +2143,8 @@ export class VoiceAssistantWebSocketServer {
       identity: pending.identity,
     });
     connection.permissionCeiling = message.sessionPermissions;
-    connection.session.setRouted(helloIsRouted(ws, message));
-    this.assignHostSource(
-      connection,
-      { ...message, routed: helloIsRouted(ws, message) },
-      admitted.principalId,
-      pluginId,
-    );
+    connection.session.setRouted(routed);
+    this.assignHostSource(connection, { ...message, routed }, admitted.principalId, pluginId);
     this.sessions.set(ws, connection);
     if (connection.lifecycle === "reconnectable") {
       this.externalSessionsByKey.set(sessionKey, connection);
@@ -3761,12 +3756,38 @@ export function helloIsRouted(ws: WebSocketLike, message: WSHelloMessage): boole
   return ws instanceof VirtualHostSocket && message.routed === true;
 }
 
+function admitHelloIdentity(input: {
+  ws: WebSocketLike;
+  message: WSHelloMessage;
+  principalId: string;
+  clientId: string;
+}) {
+  const routed = helloIsRouted(input.ws, input.message);
+  const orderingDevice = orderingDeviceFor({
+    principalId: input.principalId,
+    clientId: input.clientId,
+    routed,
+    producer: routed ? input.message.producer : undefined,
+  });
+  const link =
+    input.ws instanceof VirtualHostSocket
+      ? { key: orderingDevice.orderingDeviceKey, ephemeral: orderingDevice.orderingDeviceEphemeral }
+      : undefined;
+  return {
+    routed,
+    orderingDevice,
+    sessionKey: sessionConnectionKey(input.principalId, input.clientId, link),
+  };
+}
+
 export function sessionConnectionKey(
   principalId: string,
   clientId: string,
-  viaLink = false,
+  link?: { key: string; ephemeral: boolean },
 ): string {
-  return JSON.stringify(viaLink ? [principalId, clientId, "link"] : [principalId, clientId]);
+  return JSON.stringify(
+    link ? [principalId, clientId, "link", link.key, link.ephemeral] : [principalId, clientId],
+  );
 }
 
 function toConnectionLogFields(identity: WebSocketConnectionIdentity): Record<string, string> {
