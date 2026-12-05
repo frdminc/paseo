@@ -35,6 +35,9 @@ extraResources:
     to: app-dist
   - from: assets/editor-targets
     to: editor-target-icons
+  # Keeps the in-app updater off (src/features/app-update-policy.ts); publish: null alone does not.
+  - from: assets/disable-app-updates
+    to: disable-app-updates
 publish: null
 mac:
   artifactName: "Paseo-${version}-${arch}.${ext}"
