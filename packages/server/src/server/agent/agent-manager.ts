@@ -143,7 +143,11 @@ import {
   RewindOutcomeUnknownError,
   type RewindMode,
 } from "./rewind/rewind.js";
-import { parseAgentMessage, projectAgentMessages } from "./agent-messages/index.js";
+import {
+  isNotificationOnlyPrompt,
+  parseAgentMessage,
+  projectAgentMessages,
+} from "./agent-messages/index.js";
 import { isStaleProviderSessionError } from "./stale-provider-session-error.js";
 import {
   PASEO_MCP_SERVER_NAME,
@@ -1663,6 +1667,18 @@ export class AgentManager {
   private hasOtherProviderSwitchReservation(agentId: string, ignoreToken?: string): boolean {
     const current = this.providerSwitchReservations.get(agentId);
     return current !== undefined && current.token !== ignoreToken;
+  }
+
+  hasPendingTurnWork(agentId: string): boolean {
+    const agent = this.agents.get(agentId);
+    if (!agent || agent.lifecycle !== "running") {
+      return false;
+    }
+    return !this.runs.isNotificationOnlyRun(agentId);
+  }
+
+  wasTurnNotificationOnly(agentId: string, turnId: string): boolean {
+    return this.runs.wasTurnNotificationOnly(agentId, turnId);
   }
 
   hasInFlightRun(agentId: string, options?: { ignoreSwitchReservationToken?: string }): boolean {
@@ -3678,6 +3694,7 @@ export class AgentManager {
     this.paseoToolPolicies.delete(agentId);
 
     await this.cascadeArchiveChildren(archivedRecord);
+    this.runs.discardAgentHistory(agentId);
 
     return { archivedAt };
   }
@@ -5241,7 +5258,9 @@ export class AgentManager {
     agent.lastError = undefined;
     agent.historySaveError = undefined;
 
-    const pendingRun = this.runs.createPendingRun(agentId);
+    const pendingRun = this.runs.createPendingRun(agentId, {
+      notificationOnly: isNotificationOnlyPrompt(prompt),
+    });
     promptStart?.bind(pendingRun);
     if (switchReservationToken) {
       this.releaseProviderSwitchReservation(agentId, switchReservationToken);
@@ -5469,6 +5488,9 @@ export class AgentManager {
         ...(deferred ? { deferredOnly: true } : {}),
       });
       if (admission.status === "accepted") {
+        if (!isNotificationOnlyPrompt(prompt)) {
+          this.runs.markHasRealWork(agent.id);
+        }
         await this.recordAcceptedSteer(
           agent,
           prompt,
@@ -5511,6 +5533,9 @@ export class AgentManager {
             expectedTurnId,
           });
           if (admission.status === "accepted") {
+            if (!isNotificationOnlyPrompt(prompt)) {
+              this.runs.markHasRealWork(agent.id);
+            }
             await this.recordAcceptedSteer(
               agent,
               prompt,
@@ -6245,6 +6270,7 @@ export class AgentManager {
   }
 
   notifyAgentRemoved(agent: Pick<StoredAgentRecord, "id" | "workspaceId" | "internal">): void {
+    this.runs.discardAgentHistory(agent.id);
     this.dispatch({
       type: "agent_removed",
       agentId: agent.id,
@@ -6994,6 +7020,7 @@ export class AgentManager {
     this.paseoToolPolicies.delete(agentId);
     this.detachPluginTools(agentId);
     this.clearProviderBackgroundWork(agentId);
+    this.runs.discardAgentHistory(agentId);
   }
 
   private emitClosedAgent(

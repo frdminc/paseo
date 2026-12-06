@@ -298,8 +298,8 @@ describe("wire schema compatibility", () => {
     const payload = { status: "server_info", serverId: "fork-daemon" };
     expect(ServerInfoStatusPayloadSchema.parse(payload).forkBuild).toBeUndefined();
     expect(
-      ServerInfoStatusPayloadSchema.parse({ ...payload, forkBuild: "djbclark fork 10" }).forkBuild,
-    ).toBe("djbclark fork 10");
+      ServerInfoStatusPayloadSchema.parse({ ...payload, forkBuild: "djbclark fork 11" }).forkBuild,
+    ).toBe("djbclark fork 11");
   });
 
   test("server info accepts optional machineKind and older clients drop it cleanly", () => {
