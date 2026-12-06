@@ -38,7 +38,15 @@ function fixture(t) {
     assert.equal(result.status, 0, result.stderr);
   }
 
-  return { root, apk, zip, out, record, assemble: () => invoke(["assemble", apk, zip, out]) };
+  return {
+    root,
+    apk,
+    zip,
+    out,
+    record,
+    assemble: () => invoke(["assemble", apk, zip, out]),
+    assembleAndroid: () => invoke(["assemble-android", apk, out]),
+  };
 }
 
 test("packages the two verified assets and manifest, ignoring extras", (t) => {
@@ -59,6 +67,45 @@ test("packages the two verified assets and manifest, ignoring extras", (t) => {
   assert.deepEqual(Object.keys(manifest.assets), ["android", "macos"]);
   assert.equal(manifest.assets.macos.name, macAsset);
   assert.match(readFileSync(join(f.out, "SHA256SUMS"), "utf8"), /^[a-f0-9]{64}  paseo-fork-v/m);
+});
+
+test("assemble-android packages only the verified APK and manifest", (t) => {
+  const f = fixture(t);
+  f.record("android", f.apk);
+  writeFileSync(join(f.root, "android", "unrelated.txt"), "never publish");
+  const result = f.assembleAndroid();
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(
+    readdirSync(f.out).sort(),
+    ["SHA256SUMS", "fork-release-manifest.json", androidAsset].sort(),
+  );
+  const manifest = JSON.parse(readFileSync(join(f.out, "fork-release-manifest.json"), "utf8"));
+  assert.deepEqual(Object.keys(manifest.assets), ["android"]);
+  assert.match(
+    readFileSync(join(f.out, "SHA256SUMS"), "utf8"),
+    /^[a-f0-9]{64}  paseo-fork-v.*\.apk\n$/,
+  );
+});
+
+for (const override of [{ GITHUB_SHA: "2".repeat(40) }, { GITHUB_RUN_ATTEMPT: "1" }]) {
+  test("assemble-android refuses stale evidence: " + Object.keys(override)[0], (t) => {
+    const f = fixture(t);
+    f.record("android", f.apk, override);
+    const result = f.assembleAndroid();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Provenance does not match/);
+    assert.deepEqual(readdirSync(f.out), []);
+  });
+}
+
+test("assemble-android refuses modified APK bytes", (t) => {
+  const f = fixture(t);
+  f.record("android", f.apk);
+  writeFileSync(f.apk, "synthetic apk");
+  const result = f.assembleAndroid();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Asset bytes do not match/);
+  assert.deepEqual(readdirSync(f.out), []);
 });
 
 test("does not assemble an Android-only release", (t) => {

@@ -1,6 +1,9 @@
 name: Paseo Fork Release
 
 # Publish the fork APK (Obtainium) and notarized Apple Silicon Mac ZIP together.
+# The macOS leg is required by default. Only the repository variable
+# FORK_RELEASE_MACOS=skip (read once per run by the `plan` job) makes a release
+# Android-only; any other non-empty value other than `required` fails the run.
 # The historical tag pattern keeps existing Obtainium subscriptions working.
 # Upstream's Android and desktop workflows are intentionally left untouched.
 #
@@ -311,9 +314,34 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  plan:
+    name: Plan release platforms (no secrets)
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && github.repository == 'frdminc/paseo'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      include_macos: ${{ steps.mode.outputs.include_macos }}
+    steps:
+      - name: Decide whether the macOS leg is part of this release
+        id: mode
+        env:
+          FORK_RELEASE_MACOS: ${{ vars.FORK_RELEASE_MACOS }}
+        run: |
+          set -euo pipefail
+          # Fail closed: macOS stays required unless the variable is exactly `skip`.
+          case "$FORK_RELEASE_MACOS" in
+            ""|required) echo "include_macos=true" >> "$GITHUB_OUTPUT" ;;
+            skip) echo "include_macos=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::FORK_RELEASE_MACOS must be empty, required or skip"; exit 1 ;;
+          esac
+          echo "FORK_RELEASE_MACOS='${FORK_RELEASE_MACOS}'" >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_OUTPUT"
+
   build-macos:
     name: Build, sign and verify macOS (arm64)
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && github.repository == 'frdminc/paseo'
+    needs: plan
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && github.repository == 'frdminc/paseo' && needs.plan.outputs.include_macos == 'true'
     runs-on: macos-latest
     timeout-minutes: 90
     environment: macos-fork-release
@@ -425,12 +453,19 @@ jobs:
 
   publish:
     name: Publish the complete fork release
-    needs: [build, sign-android, build-macos]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && github.repository == 'frdminc/paseo'
+    needs: [plan, build, sign-android, build-macos]
+    # A skipped build-macos is acceptable only when `plan` said macOS is not part
+    # of this release; with macOS required, it must have succeeded.
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && github.repository == 'frdminc/paseo'
+      && needs.plan.result == 'success' && needs.build.result == 'success' && needs.sign-android.result == 'success'
+      && (needs.plan.outputs.include_macos == 'false'
+      || (needs.plan.outputs.include_macos == 'true' && needs.build-macos.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
+      INCLUDE_MACOS: ${{ needs.plan.outputs.include_macos }}
       ASSET: ${{ needs.build.outputs.asset }}
       PACKAGE_VERSION: ${{ needs.build.outputs.package_version }}
       TAG: ${{ github.ref_name }}
@@ -443,7 +478,8 @@ jobs:
         with:
           name: fork-android-signed-${{ github.run_attempt }}
           path: android
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - if: needs.plan.outputs.include_macos == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: fork-macos-signed-${{ github.run_attempt }}
           path: macos
@@ -455,9 +491,21 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mac_asset="paseo-fork-v$PACKAGE_VERSION-r${TAG##*-r}-macos-arm64.zip"
           mkdir out
-          node scripts/fork-release-assets.mjs assemble "android/$ASSET" "macos/$mac_asset" out
+          case "$INCLUDE_MACOS" in
+            true)
+              mac_asset="paseo-fork-v$PACKAGE_VERSION-r${TAG##*-r}-macos-arm64.zip"
+              node scripts/fork-release-assets.mjs assemble "android/$ASSET" "macos/$mac_asset" out
+              mac_line="macOS (Apple Silicon, 13+): $mac_asset. Verify SHA256SUMS before extracting it. This manual installer does not configure a fork updater feed."
+              assets=("$ASSET" "$mac_asset" SHA256SUMS fork-release-manifest.json)
+              ;;
+            false)
+              node scripts/fork-release-assets.mjs assemble-android "android/$ASSET" out
+              mac_line="macOS: not part of this release."
+              assets=("$ASSET" SHA256SUMS fork-release-manifest.json)
+              ;;
+            *) echo "::error::unexpected plan output for the macOS leg"; exit 1 ;;
+          esac
           verify_tag() {
             test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
           }
@@ -477,7 +525,7 @@ jobs:
           Paseo Fork $PACKAGE_VERSION (build ${TAG##*-r}).
 
           Android sideload (sh.paseo.fork): $ASSET. Verify the signer with apksigner verify --print-certs; see docs/android.md for the pinned certificate. Obtainium APK filter: arm64-v8a\\.apk\\$
-          macOS (Apple Silicon, 13+): $mac_asset. Verify SHA256SUMS before extracting it. This manual installer does not configure a fork updater feed.
+          $mac_line
           Source: $GITHUB_SHA. Integrity and build provenance: fork-release-manifest.json.
           EOF
           draft="$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
@@ -490,7 +538,6 @@ jobs:
             || { echo "::error::GitHub did not return an unambiguous draft locator"; exit 1; }
           draft_lookup="${BASH_REMATCH[1]}"
           draft_path="repos/$GITHUB_REPOSITORY/releases/$draft_id"
-          assets=("$ASSET" "$mac_asset" SHA256SUMS fork-release-manifest.json)
           mkdir staged
           for asset in "${assets[@]}"; do
             for attempt in 1 2 3; do

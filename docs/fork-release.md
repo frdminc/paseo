@@ -2,8 +2,8 @@
 
 Only cut a release after it has been approved. Push a protected tag
 `fork-android-v<version>-r<build>` on a commit already on `frdminc/paseo`'s `main`.
-The historical name is kept for Obtainium; it now publishes a complete GitHub fork
-release, not an Android-only release. Never push plain `v*` or `desktop-v*` tags
+The historical name is kept for Obtainium; by default it publishes a complete GitHub
+fork release, not an Android-only release. Never push plain `v*` or `desktop-v*` tags
 for the fork: those target upstream workflows. Linux/Forgejo is independent.
 
 Set up before the first tag:
@@ -33,8 +33,17 @@ marker, and the bundle must be free of `app-update.yml`. Both installers must
 match the protected tag, commit and current run attempt. The finalizer uploads
 to a draft, downloads the four
 assets to verify their bytes and checks the tag again before making it public.
-Beta tags still publish as prereleases. An absent, failing or unverified Mac
-build intentionally blocks Android publication too.
+Beta tags still publish as prereleases. By default an absent, failing or unverified
+Mac build intentionally blocks Android publication too.
+
+An Android-only release needs the repository variable `FORK_RELEASE_MACOS=skip`
+(empty or `required` keeps macOS mandatory; any other value fails the run). The `plan`
+job reads it once per run attempt, `build-macos` and its environment are then skipped,
+and the finalizer publishes the APK, `SHA256SUMS` and `fork-release-manifest.json`
+(Android asset only) after the same Android signing, signer-pin and tag checks. The
+`android-release` reviewer gate and the ancestor-of-`main` guard apply unchanged. Set
+the variable only for the release that needs it and clear it afterwards, because
+the next release would otherwise skip macOS too. Re-run **all jobs** after changing it.
 
 If a run fails, inspect the reason. Don't promote a partial draft manually.
 If a draft was created, inspect and explicitly remove that incomplete **draft**

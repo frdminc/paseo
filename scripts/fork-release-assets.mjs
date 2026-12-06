@@ -87,13 +87,34 @@ async function assemble(release, android, macos, out) {
   );
 }
 
+// Android-only releases are chosen by the workflow's `plan` job (FORK_RELEASE_MACOS=skip);
+// the two-platform `assemble` above still refuses to run without macOS evidence.
+async function assembleAndroid(release, android, out) {
+  const assets = { android: await verify(release, "android", android) };
+  await copyFile(android, join(out, assets.android.name));
+  await writeFile(
+    join(out, "SHA256SUMS"),
+    assets.android.sha256 + "  " + assets.android.name + "\n",
+    {
+      flag: "wx",
+    },
+  );
+  await writeFile(
+    join(out, "fork-release-manifest.json"),
+    JSON.stringify({ schema: 1, ...release, assets }, null, 2) + "\n",
+    { flag: "wx" },
+  );
+}
+
 const [mode, ...args] = process.argv.slice(2);
 if (mode === "record" && args.length === 2) {
   await record(source(), ...args);
 } else if (mode === "assemble" && args.length === 3) {
   await assemble(source(), ...args);
+} else if (mode === "assemble-android" && args.length === 2) {
+  await assembleAndroid(source(), ...args);
 } else {
   throw new Error(
-    "Usage: fork-release-assets.mjs record <android|macos> <file> | assemble <apk> <zip> <out>",
+    "Usage: fork-release-assets.mjs record <android|macos> <file> | assemble <apk> <zip> <out> | assemble-android <apk> <out>",
   );
 }
