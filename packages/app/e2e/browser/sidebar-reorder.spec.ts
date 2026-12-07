@@ -32,14 +32,18 @@ async function pressProjectRow(rows: Locator) {
 }
 
 async function pressWorkspaceRow(rows: Locator) {
-  const solidScrimStop = rows
-    .nth(0)
+  const source = rows.nth(0);
+  const selected = (await source.getAttribute("aria-selected")) === "true";
+  const solidScrimStop = source
     .getByTestId("sidebar-workspace-trailing-scrim")
     .locator("stop")
     .nth(1);
-  const hoverScrimColor = await solidScrimStop.getAttribute("stop-color");
+  const hoverScrimColor = selected ? null : await solidScrimStop.getAttribute("stop-color");
   await rows.page().mouse.down();
-  await expect.poll(() => solidScrimStop.getAttribute("stop-color")).not.toBe(hoverScrimColor);
+  // A selected row keeps its backdrop when pressed. The drag still has to hide the scrim.
+  if (!selected) {
+    await expect.poll(() => solidScrimStop.getAttribute("stop-color")).not.toBe(hoverScrimColor);
+  }
 }
 
 async function quickDragFirstRowAfterSecond(
