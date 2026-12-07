@@ -1686,6 +1686,7 @@ test(
         serverId,
         agentId: remote.agentId,
         prompt: "REMOTE_FOLLOWUP_MARKER",
+        notifyOnFinish: true,
         sessionMode: "full-access",
       }),
     ).toMatchObject({ success: true, serverId, guidance: expect.stringContaining("notified") });
@@ -1739,6 +1740,7 @@ test(
           ...selector,
           agentId: self.agentId,
           prompt: "SELF_FOLLOWUP_MARKER",
+          notifyOnFinish: true,
         }),
       ).toMatchObject({
         success: true,
@@ -1993,7 +1995,12 @@ test(
     // A follow-up turn that finishes without calling send_agent_prompt still sends automatic completion.
     const followUp = await parentMcp.callTool({
       name: "send_agent_prompt",
-      arguments: { serverId: bId, agentId: child.id, prompt: "Finish without reporting" },
+      arguments: {
+        serverId: bId,
+        agentId: child.id,
+        prompt: "Finish without reporting",
+        notifyOnFinish: true,
+      },
     });
     expect(followUp.isError).not.toBe(true);
     await expect.poll(() => parentPrompts, { timeout: 10000 }).toHaveLength(3);
@@ -2844,7 +2851,12 @@ test.each([false, true])(
     cleanup.push(() => mcp.close());
     const result = await mcp.callTool({
       name: "send_agent_prompt",
-      arguments: { serverId: remoteId, agentId: child.id, prompt: "Finish the new task" },
+      arguments: {
+        serverId: remoteId,
+        agentId: child.id,
+        prompt: "Finish the new task",
+        notifyOnFinish: true,
+      },
     });
     if (archived) {
       expect(closed?.archivedAt).toEqual(expect.any(String));
@@ -3129,7 +3141,12 @@ test(
 
     const prompted = await mcp.callTool({
       name: "send_agent_prompt",
-      arguments: { serverId, agentId: shortId, prompt: "REMOTE_SHORTID_MARKER" },
+      arguments: {
+        serverId,
+        agentId: shortId,
+        prompt: "REMOTE_SHORTID_MARKER",
+        notifyOnFinish: true,
+      },
     });
     expect(prompted.isError, JSON.stringify(prompted)).not.toBe(true);
     await destination.client.waitForFinish(child.id, 10000);
