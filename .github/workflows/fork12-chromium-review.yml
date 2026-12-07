@@ -1,0 +1,53 @@
+name: Fork 12 Chromium review
+on:
+  push:
+    branches: [ci/fork12-chromium-317be63b]
+
+permissions:
+  contents: read
+
+jobs:
+  chromium:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      REVIEW_HEAD: 317be63bcb20a725341dd7fe46a1eea43305cc8b
+      ONNXRUNTIME_NODE_INSTALL: skip
+      NPM_CONFIG_AUDIT: "false"
+      NPM_CONFIG_FUND: "false"
+      E2E_WORKERS: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.REVIEW_HEAD }}
+          persist-credentials: false
+      - name: Verify review head
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$REVIEW_HEAD"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install dependencies
+        run: node scripts/npm-retry.mjs ci
+      - name: Install the pinned Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Build targeted test dependencies
+        run: |
+          npm run build:server
+          npm run build --workspace=@getpaseo/expo-two-way-audio
+      - name: Run the selection-copy browser suite
+        id: browser_unit
+        run: npm run test:browser --workspace=@getpaseo/app -- --bail=1 src/assistant-selection-copy/content.browser.test.ts
+      - name: Run the sidebar workspace-selection suite
+        if: ${{ success() || steps.browser_unit.outcome == 'failure' }}
+        run: npm run test:e2e --workspace=@getpaseo/app -- --workers=1 --retries=0 --trace=retain-on-failure sidebar-workspace-selection.spec.ts
+      - name: Upload failure traces
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fork12-chromium-failure-traces
+          path: |
+            packages/app/test-results/
+            packages/app/.vitest-screenshots/
