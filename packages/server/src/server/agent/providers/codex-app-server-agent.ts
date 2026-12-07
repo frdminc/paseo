@@ -12,6 +12,7 @@ import {
 import {
   AgentTurnStartCanceledError,
   getAgentStreamEventTurnId,
+  type AgentCreateConfigUnattendedInput,
   type AgentPermissionAction,
   type AgentCapabilityFlags,
   type AgentClient,
@@ -54,6 +55,7 @@ import {
   RewindNotAppliedError,
 } from "../agent-sdk-types.js";
 import { importSessionFromPersistence } from "../provider-session-import.js";
+import { isDefaultAgentCreateConfigUnattended } from "../create-agent-mode.js";
 import { runProviderRefreshActivity } from "../provider-refresh-deadline.js";
 import type { Logger } from "pino";
 
@@ -80,6 +82,7 @@ import {
 import { normalizeCodexFilePath } from "./codex/tool-call-detail-parser.js";
 import {
   buildProviderUsageLaunch,
+  defaultProviderExecutableError,
   checkProviderLaunchAvailable,
   createProviderEnv,
   createProviderEnvSpec,
@@ -637,7 +640,7 @@ export function codexMicrosoftStoreBinaryCandidates(
     .sort();
 }
 
-export async function findCodexMicrosoftStoreBinary(): Promise<string | null> {
+export async function findCodexMicrosoftStoreBinary(probe = true): Promise<string | null> {
   if (process.platform !== "win32") {
     return null;
   }
@@ -655,7 +658,7 @@ export async function findCodexMicrosoftStoreBinary(): Promise<string | null> {
   }
 
   for (const candidate of codexMicrosoftStoreBinaryCandidates(packageRoot, entries)) {
-    if (await probeExecutable(candidate)) {
+    if (probe ? await probeExecutable(candidate) : await findExecutable(candidate, { probe })) {
       return candidate;
     }
   }
@@ -675,8 +678,13 @@ async function resolveCodexLaunchPrefix(
   const launch = await resolveCodexLaunch(runtimeSettings);
   const availability = await checkCodexLaunchAvailable(launch);
   if (!availability.available) {
-    throw new Error(
+    if (launch.source === "override") {
+      throw new Error(`Codex command '${launch.command}' not found`);
+    }
+    throw await defaultProviderExecutableError(
+      launch.command,
       "Codex binary not found. Install the Codex CLI (https://github.com/openai/codex) and ensure it is available in your shell PATH.",
+      () => findCodexMicrosoftStoreBinary(false),
     );
   }
   return {
@@ -3895,6 +3903,8 @@ export class CodexAppServerAgentSession implements AgentSession {
   >();
   private nextTerminalInteractionOrdinal = 0;
   private emittedTerminalInteractionKeys = new Set<string>();
+  // Shell calls can outlive the foreground turn that started them.
+  private readonly runningShellTurnIds = new Map<string, string>();
   private emittedExecCommandStartedCallIds = new Set<string>();
   private emittedExecCommandCompletedCallIds = new Set<string>();
   private emittedItemStartedIds = new Set<string>();
@@ -3950,6 +3960,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private readonly usageSessionKey = randomUUID();
   private readonly harnessEnvironment: Record<string, string>;
+  private readImportedSettings: boolean;
 
   usageSession() {
     if (this.closed) return null;
@@ -3973,7 +3984,9 @@ export class CodexAppServerAgentSession implements AgentSession {
     private readonly autoReviewEnabled: boolean = false,
     private readonly agentId?: string,
     private readonly initialResumePurpose: "interactive" | "history" = "interactive",
+    importOptions?: { readImportedSettings: boolean },
   ) {
+    this.readImportedSettings = importOptions?.readImportedSettings ?? false;
     this.logger = logger.child({
       module: "agent",
       provider: CODEX_PROVIDER,
@@ -4094,7 +4107,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
       this.speedModels =
         CodexModelListResponseSchema.parse(await client.request("model/list", {})).data ?? [];
-      this.normalizeSpeed();
+      if (!this.readImportedSettings) this.normalizeSpeed();
       await this.loadResolvedConfig();
       await this.loadCollaborationModes();
       await this.loadSkills();
@@ -4102,6 +4115,10 @@ export class CodexAppServerAgentSession implements AgentSession {
       if (this.currentThreadId) {
         await this.ensureThreadLoaded();
         await this.applyDefaultModelAndThinking();
+        if (this.readImportedSettings) {
+          this.normalizeSpeed();
+          this.readImportedSettings = false;
+        }
       }
 
       if (this.closed) {
@@ -4184,6 +4201,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   private handleUnexpectedTermination(error: Error): void {
     this.connectionState = "disconnected";
     this.background.stop();
+    this.runningShellTurnIds.clear();
     const hasActiveRootTurn = this.activeForegroundTurnId !== null || this.currentTurnId !== null;
     this.clearPendingPermissions({ preservePlanApprovals: !hasActiveRootTurn });
     if (hasActiveRootTurn) {
@@ -4349,7 +4367,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     const runs = resolved ?? "default";
     this.providerOptions = { ...this.providerOptions, service_tier: runs };
     this.requestedServiceTier = runs;
-    this.openOptionsPatch = { service_tier: runs };
+    this.openOptionsPatch = { ...this.openOptionsPatch, service_tier: runs };
   }
 
   private get serviceTier(): string | null {
@@ -4637,6 +4655,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         const response = await this.client.request("thread/resume", params);
         this.rememberResolvedSandboxPolicy(response);
         this.rememberRestoredCollaborationMode(response);
+        this.applyImportedThreadSettings(response);
       }
     } catch (error) {
       const threadId = this.currentThreadId;
@@ -4652,6 +4671,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         const response = await this.client.request("thread/resume", params);
         this.rememberResolvedSandboxPolicy(response);
         this.rememberRestoredCollaborationMode(response);
+        this.applyImportedThreadSettings(response);
         this.logger.info({ threadId }, "Unarchived Codex thread to restore active Paseo agent");
       } else {
         this.logger.warn({ error, threadId }, "Failed to resume persisted Codex thread");
@@ -4679,6 +4699,26 @@ export class CodexAppServerAgentSession implements AgentSession {
         typeof settings.reasoning_effort === "string" ? settings.reasoning_effort : null,
     };
     this.refreshResolvedCollaborationMode();
+  }
+
+  private applyImportedThreadSettings(response: unknown): void {
+    if (!this.readImportedSettings) return;
+
+    const thread = toObjectRecord(response);
+    if (!this.config.model && typeof thread?.model === "string" && thread.model) {
+      this.config.model = thread.model;
+    }
+    if (typeof thread?.reasoningEffort === "string") {
+      this.config.thinkingOptionId ??= normalizeCodexThinkingOptionId(thread.reasoningEffort);
+    }
+
+    const mode = this.restoredCollaborationMode?.mode;
+    if (mode === "plan" || mode === "default") {
+      const planMode = mode === "plan";
+      this.providerOptions = { ...this.providerOptions, plan_mode: planMode };
+      this.openOptionsPatch = { ...this.openOptionsPatch, plan_mode: planMode };
+      this.setPlanMode(planMode);
+    }
   }
 
   private parseSlashCommandInput(text: string): { commandName: string; args?: string } | null {
@@ -4782,10 +4822,10 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
     params.serviceTier = this.serviceTier ?? "default";
     if (this.resolvedCollaborationMode) {
-      params.collaborationMode = {
-        mode: this.resolvedCollaborationMode.mode,
-        settings: this.resolvedCollaborationMode.settings,
-      };
+      const { mode, settings } = this.resolvedCollaborationMode;
+      // Codex requires a model in collaboration settings even after the preference is cleared.
+      const model = settings.model ?? (await this.resolveModelAndThinking()).model;
+      params.collaborationMode = { mode, settings: { ...settings, model } };
     }
     if (this.config.cwd) {
       params.cwd = this.config.cwd;
@@ -5679,6 +5719,7 @@ export class CodexAppServerAgentSession implements AgentSession {
             this.supportsInstructionSnapshots,
           );
           this.currentThreadId = threadId;
+          this.runningShellTurnIds.clear();
           // Codex writes a forked thread's rollout when it forks it, even before any turn.
           this.savedThreadId = threadId;
           this.cachedRuntimeInfo = null;
@@ -5972,6 +6013,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private async disposeClient(): Promise<void> {
     this.background.stop();
+    this.runningShellTurnIds.clear();
     const client = this.client;
     this.connectionState = "disconnected";
     this.currentTurnId = null;
@@ -6309,7 +6351,20 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private notifySubscribers(event: AgentStreamEvent): void {
-    const turnId = getAgentStreamEventTurnId(event) ?? this.activeForegroundTurnId;
+    let turnId = getAgentStreamEventTurnId(event) ?? this.activeForegroundTurnId;
+    if (
+      event.type === "timeline" &&
+      event.item.type === "tool_call" &&
+      event.item.detail.type === "shell"
+    ) {
+      const { callId, status } = event.item;
+      turnId = this.runningShellTurnIds.get(callId) ?? turnId;
+      if (status === "running" && turnId) {
+        this.runningShellTurnIds.set(callId, turnId);
+      } else {
+        this.runningShellTurnIds.delete(callId);
+      }
+    }
     const tagged = turnId ? { ...event, turnId } : event;
     if (this.startupEvents) {
       this.startupEvents.push(tagged);
@@ -8311,9 +8366,18 @@ const lookupLatestCodexRelease: LatestReleaseLookup = async ({ executablePath, s
   return tag.replace(/^rust-v/, "");
 };
 
+function isCodexCreateConfigUnattended(input: AgentCreateConfigUnattendedInput): boolean {
+  return (
+    isDefaultAgentCreateConfigUnattended(input) ||
+    input.config.providerOptions?.approval_policy === "never" ||
+    input.config.providerOptions?.sandbox_mode === "danger-full-access"
+  );
+}
+
 export class CodexAppServerAgentClient implements AgentClient {
   readonly provider = CODEX_PROVIDER;
   readonly capabilities = CODEX_APP_SERVER_CAPABILITIES;
+  readonly isCreateConfigUnattended = isCodexCreateConfigUnattended;
   readonly installation: AgentClientInstallation = {
     installUrl: CODEX_INSTALL_URL,
     updateUrl: CODEX_INSTALL_URL,
@@ -8456,7 +8520,14 @@ export class CodexAppServerAgentClient implements AgentClient {
     try {
       const launchPrefix = await resolveCodexLaunchPrefix(this.runtimeSettings);
       signal?.throwIfAborted();
-      const versionOutput = await this.readLaunchVersion(launchPrefix, signal);
+      const versionOutput = await this.readLaunchVersion(launchPrefix, signal).catch((error) => {
+        signal?.throwIfAborted();
+        if (!(error instanceof Error && "killed" in error && error.killed === true)) {
+          throw error;
+        }
+        // A slow startup probe can leave Auto-review missing until the next catalog refresh.
+        return this.readLaunchVersion(launchPrefix, signal);
+      });
       signal?.throwIfAborted();
       const enabled = codexVersionAtLeast(versionOutput, CODEX_AUTO_REVIEW_MIN_VERSION);
       this.logger.trace(
@@ -8574,6 +8645,22 @@ export class CodexAppServerAgentClient implements AgentClient {
     launchContext?: AgentLaunchContext,
     options?: AgentResumeSessionOptions,
   ): Promise<AgentSession> {
+    return this.openResumedSession({ handle, overrides, launchContext, options });
+  }
+
+  private async openResumedSession({
+    handle,
+    overrides,
+    launchContext,
+    options,
+    readImportedSettings = false,
+  }: {
+    handle: { sessionId: string; metadata?: Record<string, unknown> };
+    overrides?: Partial<AgentSessionConfig>;
+    launchContext?: AgentLaunchContext;
+    options?: AgentResumeSessionOptions;
+    readImportedSettings?: boolean;
+  }): Promise<AgentSession> {
     const storedConfig = (handle.metadata ?? {}) as Partial<AgentSessionConfig>;
     const merged: AgentSessionConfig = {
       ...storedConfig,
@@ -8605,6 +8692,7 @@ export class CodexAppServerAgentClient implements AgentClient {
       autoReviewEnabled,
       launchContext?.agentId,
       options?.purpose ?? "interactive",
+      { readImportedSettings },
     );
     await session.connect();
     return session;
@@ -8670,12 +8758,32 @@ export class CodexAppServerAgentClient implements AgentClient {
   }
 
   async importSession(input: ImportProviderSessionInput, context: ImportProviderSessionContext) {
-    return importSessionFromPersistence({
+    const imported = await importSessionFromPersistence({
       provider: CODEX_PROVIDER,
       request: input,
       context,
-      resumeSession: this.resumeSession.bind(this),
+      resumeSession: (handle, config, launchContext) =>
+        this.openResumedSession({
+          handle,
+          overrides: config,
+          launchContext,
+          readImportedSettings: true,
+        }),
     });
+    try {
+      const runtime = await imported.session.getRuntimeInfo();
+      return {
+        ...imported,
+        config: {
+          ...imported.config,
+          model: runtime.model ?? imported.config.model,
+          thinkingOptionId: runtime.thinkingOptionId ?? imported.config.thinkingOptionId,
+        },
+      };
+    } catch (error) {
+      await imported.session.close();
+      throw error;
+    }
   }
 
   async getCatalogCacheKey(_options: FetchCatalogOptions): Promise<string> {
