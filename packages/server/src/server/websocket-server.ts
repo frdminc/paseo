@@ -1438,7 +1438,7 @@ export class VoiceAssistantWebSocketServer {
             ? permissions.filter((permission) => connection.permissionCeiling!.includes(permission))
             : permissions,
         );
-        const message = this.createServerInfoMessage(connection.session);
+        const message = this.createServerInfoMessage(connection);
         for (const socket of connection.sockets) this.sendToClient(socket, message);
       }
     }

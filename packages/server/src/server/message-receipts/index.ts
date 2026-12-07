@@ -22,14 +22,16 @@ interface SendMessageInput {
   send: (beforeDispatch: () => Promise<void>) => Promise<"queued" | void>;
 }
 
-interface AcceptMessageInput {
+type AcceptMessageInput = {
   agentId: string;
   messageId: string;
-  /** Resolves the fingerprint input only when a receipt exists. */
-  resolveRequest: () => unknown | Promise<unknown>;
   /** Saves the message with its new owner. */
   admit: () => Promise<void>;
-}
+} & (
+  | { request: unknown }
+  // Archived peer sends defer request preparation until a receipt needs comparison.
+  | { resolveRequest: () => unknown | Promise<unknown> }
+);
 
 /** The identity `send` and `accept` compare a retried request against. */
 export function fingerprintRequest(request: unknown): string {
@@ -53,7 +55,9 @@ export class MessageReceipts {
   accept(input: AcceptMessageInput): Promise<void> {
     const key = receiptKey(input);
     return this.exclusive(key, async () => {
-      if (!(await this.isDelivered(key, async () => digest(await input.resolveRequest())))) {
+      const fingerprint = async () =>
+        digest("resolveRequest" in input ? await input.resolveRequest() : input.request);
+      if (!(await this.isDelivered(key, fingerprint))) {
         await input.admit();
       }
     });
