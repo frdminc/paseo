@@ -40,6 +40,28 @@ describe("server config", () => {
     expect(blockingMs).toBeLessThan(50);
   });
 
+  test("resolves agent message defaults on startup and reload", async () => {
+    const paseoHome = await mkdtemp(path.join(os.tmpdir(), "paseo-agent-messages-config-"));
+    roots.push(paseoHome);
+    const persisted = loadPersistedConfig(paseoHome);
+    const agentMessages = { defaultBehavior: "steer", defaultNotifyOnFinish: true } as const;
+    const updated = { ...persisted, daemon: { ...persisted.daemon, agentMessages } };
+    expect(resolveConfigFromPersisted(paseoHome, updated).agentMessages).toEqual(agentMessages);
+    expect(resolveReloadableConfig(updated).agentMessages).toEqual(agentMessages);
+    expect(resolveReloadableConfig(persisted).agentMessages).toEqual({
+      defaultBehavior: "queue",
+      defaultNotifyOnFinish: false,
+    });
+    const partial = {
+      ...persisted,
+      daemon: { ...persisted.daemon, agentMessages: { defaultBehavior: "steer" as const } },
+    };
+    expect(resolveReloadableConfig(partial).agentMessages).toEqual({
+      defaultBehavior: "steer",
+      defaultNotifyOnFinish: false,
+    });
+  });
+
   test.each([undefined, false, true])(
     "restart recovery requires explicit opt-in (%s)",
     async (enabled) => {

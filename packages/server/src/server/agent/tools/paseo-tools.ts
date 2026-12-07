@@ -811,6 +811,36 @@ function createToolCatalog(
     return trimmed;
   }
 
+  function notifyWhenPromptedAgentFinishes(explicit: unknown): boolean {
+    return typeof explicit === "boolean"
+      ? explicit
+      : (daemonConfigStore?.get().agentMessages?.defaultNotifyOnFinish ?? true);
+  }
+
+  function annotateHostResponse(
+    response: PaseoToolResult,
+    destination: string | undefined,
+    notifyOnFinish: boolean,
+  ): PaseoToolResult {
+    const structured = response.structuredContent as { guidance?: unknown } | undefined;
+    const guidance =
+      notifyOnFinish && !response.isError && typeof structured?.guidance === "string"
+        ? `${structured.guidance} ${PROMPTED_AGENT_NOTIFICATION_GUIDANCE}`
+        : undefined;
+    return {
+      ...response,
+      structuredContent: {
+        ...structured,
+        ...(destination ? { serverId: destination } : {}),
+        ...(guidance ? { guidance } : {}),
+      },
+    };
+  }
+
+  function defaultPromptBehavior() {
+    return daemonConfigStore?.get().agentMessages?.defaultBehavior ?? "steer";
+  }
+
   async function prepareRemoteNotification(
     name: string,
     destination: string | undefined,
@@ -821,7 +851,7 @@ function createToolCatalog(
       name !== "send_agent_prompt" ||
       destination === options.serverId ||
       !callerAgentId ||
-      input.notifyOnFinish === false
+      !notifyWhenPromptedAgentFinishes(input.notifyOnFinish)
     )
       return undefined;
     return finishSubscriptions().register(
@@ -957,13 +987,7 @@ function createToolCatalog(
           if (response.isError) await remoteNotification?.reject();
           else remoteNotification?.accept();
           await registerRemoteCreation(name, destination, input, response);
-          return {
-            ...response,
-            structuredContent: {
-              ...(response.structuredContent as object),
-              ...(destination ? { serverId: destination } : {}),
-            },
-          };
+          return annotateHostResponse(response, destination, Boolean(remoteNotification));
         } catch (error) {
           // A lost response does not establish whether the remote daemon admitted the prompt.
           // Reconcile the child rather than silently dropping notification intent.
@@ -1494,14 +1518,13 @@ function createToolCatalog(
   const agentToAgentSendAgentPromptInputSchema = {
     ...commonSendAgentPromptInputSchema,
     activeTurnBehavior: AgentActiveTurnBehaviorSchema.optional().describe(
-      'Default "steer": the message joins the running turn, or waits until the turn ends if the provider cannot steer. "queue": the message waits until the running turn ends. "interrupt": the running turn stops and a new turn starts with the message. A steer or interrupt carries earlier agent-queued messages ahead of it (never human-queued items), in order.',
+      'The recipient daemon chooses the default. "steer": the message joins the running turn, or waits until the turn ends if the provider cannot steer. "queue": the message waits until the running turn ends. "interrupt": the running turn stops and a new turn starts with the message. A steer or interrupt carries earlier agent-queued messages ahead of it (never human-queued items), in order.',
     ),
     notifyOnFinish: z
       .boolean()
       .optional()
-      .default(true)
       .describe(
-        "Get notified when the prompted agent finishes, errors, or needs permission. Set false for explicit reporting or no completion callback.",
+        "Get notified when the prompted agent finishes, errors, or needs permission. Defaults to the caller daemon setting. Set false for explicit reporting or no completion callback.",
       ),
   };
   const topLevelSendAgentPromptInputSchema = {
@@ -2220,7 +2243,7 @@ function createToolCatalog(
       title: "Send agent prompt",
       description:
         scope === "agent"
-          ? "Send a message to another agent. The response returns at once. Its guidance says whether the message steers the running turn, waits for it to end, or interrupts it, and how to deliver a waiting message now. By default activeTurnBehavior is steer (or queue if the provider cannot steer); pass queue to wait for turn end. The recipient reads your messages in the order you sent them. A steer the recipient has not read is lost if its turn stops or is interrupted, along with the agent-queued messages it carried. Completion reports include the target’s last response by default. Paseo supplies caller identity."
+          ? "Send a message to another agent. The response returns at once. Its guidance says whether the message steers the running turn, waits for it to end, or interrupts it, and how to deliver a waiting message now. The recipient daemon chooses the default activeTurnBehavior. Use queue to wait for turn end. The recipient reads your messages in the order you sent them. A steer the recipient has not read is lost if its turn stops or is interrupted, along with the agent-queued messages it carried. When enabled, completion reports include the target’s last response. Paseo supplies caller identity."
           : "Send a prompt to an agent. Use activeTurnBehavior queue to wait for a running turn to end. The default is interrupt.",
       inputSchema: sendAgentPromptInputSchema,
       outputSchema: {
@@ -2237,7 +2260,7 @@ function createToolCatalog(
       agentId: requestedAgentId,
       prompt,
       sessionMode,
-      notifyOnFinish = Boolean(callerAgentId),
+      notifyOnFinish,
       activeTurnBehavior,
     }) => {
       const agentId = await resolveToolAgentId(requestedAgentId);
@@ -2247,7 +2270,7 @@ function createToolCatalog(
         await callerPolicy.assertLineage({ agentId }, "self-or-descendant", "change the mode of");
         await callerPolicy.assertWithinCeiling({ agentId, modeId: sessionMode });
       }
-      const notifying = Boolean(callerAgentId && notifyOnFinish);
+      const notifying = Boolean(callerAgentId && notifyWhenPromptedAgentFinishes(notifyOnFinish));
       // Named before it is queued, so the subscription can follow this message across restarts.
       const messageId = callerAgentId ? randomUUID() : undefined;
       const notification =
@@ -2306,7 +2329,7 @@ function createToolCatalog(
                 }
               : undefined,
             sessionMode,
-            activeTurnBehavior: activeTurnBehavior ?? "steer",
+            activeTurnBehavior: activeTurnBehavior ?? defaultPromptBehavior(),
             onDispatch: confirmDispatch,
             unarchive: false,
           })

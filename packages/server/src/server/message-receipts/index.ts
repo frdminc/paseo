@@ -25,6 +25,7 @@ interface SendMessageInput {
 type AcceptMessageInput = {
   agentId: string;
   messageId: string;
+  resolveLegacyFingerprint?: () => Promise<string | undefined>;
   /** Saves the message with its new owner. */
   admit: () => Promise<void>;
 } & (
@@ -57,7 +58,7 @@ export class MessageReceipts {
     return this.exclusive(key, async () => {
       const fingerprint = async () =>
         digest("resolveRequest" in input ? await input.resolveRequest() : input.request);
-      if (!(await this.isDelivered(key, fingerprint))) {
+      if (!(await this.isDelivered(key, fingerprint, input.resolveLegacyFingerprint))) {
         await input.admit();
       }
     });
@@ -92,11 +93,16 @@ export class MessageReceipts {
   private async isDelivered(
     key: string,
     fingerprint: () => string | Promise<string>,
+    resolveLegacyFingerprint?: () => Promise<string | undefined>,
   ): Promise<boolean> {
     const existing = await readReceipt(this.file(key));
     if (!existing) return false;
-    if (existing.fingerprint !== (await fingerprint()))
+    if (
+      existing.fingerprint !== (await fingerprint()) &&
+      existing.fingerprint !== (await resolveLegacyFingerprint?.())
+    ) {
       throw new Error("agent_request_key_conflict");
+    }
     if (existing.state === "completed") return true;
     // A provider may have accepted the message before its receipt was committed.
     throw new Error("agent_request_outcome_unknown");

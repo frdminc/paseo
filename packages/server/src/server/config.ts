@@ -606,6 +606,7 @@ export type ResolvedDaemonSettings = Pick<
   | "hostnames"
   | "trustedProxies"
   | "tools"
+  | "agentMessages"
   | "mcpEnabled"
   | "mcpInjectIntoAgents"
   | "usageEnabled"
@@ -687,25 +688,33 @@ export function resolveConfigFromPersisted(
   };
 }
 
+function resolveAgentMessageDefaults(settings: ResolvedDaemonSettings["agentMessages"]) {
+  return {
+    defaultBehavior: settings?.defaultBehavior ?? "queue",
+    defaultNotifyOnFinish: settings?.defaultNotifyOnFinish ?? false,
+  };
+}
+
 export function resolveReloadableConfig(
   persisted: PersistedConfig,
   options?: ResolveConfigFromPersistedOptions,
 ): ResolvedDaemonSettings & { overrideControlledPaths: string[] } {
   const env = configurationEnvironment(options?.env ?? process.env);
   const cli = options?.cli;
+  const daemon = persisted.daemon ?? {};
   const relay = resolveRelayConfig({
     env,
     persisted,
     cliRelayEnabled: cli?.relayEnabled,
     cliRelayUseTls: cli?.relayUseTls,
-    enabledFallback:
-      options?.relayEnabledFallback ?? persisted.daemon?.relay?.enabled === undefined,
+    enabledFallback: options?.relayEnabledFallback ?? daemon.relay?.enabled === undefined,
   });
   return {
     ...resolveStaticLoadConfigSettings(env, cli, persisted),
+    agentMessages: resolveAgentMessageDefaults(daemon.agentMessages),
     corsAllowedOrigins: resolveCorsAllowedOrigins(env, persisted),
     git: resolveGitProcessConfig(env, persisted),
-    enableTerminalAgentHooks: persisted.daemon?.enableTerminalAgentHooks ?? false,
+    enableTerminalAgentHooks: daemon.enableTerminalAgentHooks ?? false,
     skillSelection: persisted.agents?.skills?.selection,
     pluginsEnabled: persisted.pluginsEnabled ?? false,
     plugins: persisted.plugins,
