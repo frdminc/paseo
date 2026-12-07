@@ -1,0 +1,55 @@
+name: Fork 12 v0.20.1 qualification
+on:
+  push:
+    branches: [ci/fork12-v0201-qualification]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CANDIDATE_SHA: d2b700dfdcad6db89da1aa9971063f44386deb5b
+      ONNXRUNTIME_NODE_INSTALL: skip
+      NPM_CONFIG_AUDIT: "false"
+      NPM_CONFIG_FUND: "false"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify candidate and Nix inputs
+        run: |
+          git show -s --format='%H%n%T%n%P' HEAD
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git show -s --format=%P HEAD)" = "ddb397eb92b725d5dbf504290458cf99fc656df2 ccec0727196aa4790a681349656ac01bdd51100e"
+          sha256sum package-lock.json flake.lock nix/npm-deps.hash
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+      - name: Recompute npm dependency hash
+        run: |
+          ./scripts/update-nix.sh --check
+          git diff --exit-code -- package-lock.json nix/npm-deps.hash
+      - name: Install npm dependencies
+        run: node scripts/npm-retry.mjs ci
+      - name: Build server and CLI
+        run: npm run build:server
+      - name: Verify exact npm runtime pins
+        run: node --test scripts/release-version-utils.test.mjs
+      - name: Verify daemon MCP initialization and tools
+        working-directory: packages/server
+        run: npx --no-install vitest run src/server/agent/agent-mcp.e2e.test.ts --bail=1 -t 'agent MCP protocol negotiation'
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Lint
+        run: npm run lint
+      - name: Check tracked tree
+        run: git diff --exit-code
