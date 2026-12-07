@@ -688,7 +688,7 @@ export function resolveConfigFromPersisted(
   };
 }
 
-function resolveAgentMessageDefaults(settings: ResolvedDaemonSettings["agentMessages"]) {
+export function resolveAgentMessageDefaults(settings: ResolvedDaemonSettings["agentMessages"]) {
   return {
     defaultBehavior: settings?.defaultBehavior ?? "queue",
     defaultNotifyOnFinish: settings?.defaultNotifyOnFinish ?? false,

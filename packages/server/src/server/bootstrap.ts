@@ -152,6 +152,7 @@ import {
 } from "./tools-config.js";
 import { createOrchestrationSkills } from "./orchestration-skills/index.js";
 import {
+  resolveAgentMessageDefaults,
   resolveReloadableConfig,
   resolveListenAddress,
   type ResolvedDaemonSettings,
@@ -561,7 +562,7 @@ function createInitialMutableDaemonConfig(config: ResolvedDaemonSettings): Mutab
 
   const initialConfig: MutableDaemonConfig = {
     relay: createInitialRelayConfig(config),
-    ...(config.agentMessages ? { agentMessages: config.agentMessages } : {}),
+    agentMessages: resolveAgentMessageDefaults(config.agentMessages),
     tools: {
       enabled: tools.enabled,
       groups: { ...tools.groups },
