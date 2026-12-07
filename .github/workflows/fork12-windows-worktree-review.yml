@@ -1,0 +1,41 @@
+name: Fork 12 Windows worktree review
+on:
+  push:
+    branches: [ci/fork12-windows-worktree]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-worktree:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      REVIEW_HEAD: ddb397eb92b725d5dbf504290458cf99fc656df2
+      ONNXRUNTIME_NODE_INSTALL: skip
+      NPM_CONFIG_AUDIT: "false"
+      NPM_CONFIG_FUND: "false"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.REVIEW_HEAD }}
+          persist-credentials: false
+      - name: Verify review head
+        run: |
+          $actual = git rev-parse HEAD
+          Write-Output $actual
+          if ($actual -ne $env:REVIEW_HEAD) { exit 1 }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install dependencies from PowerShell
+        run: node ./scripts/install-worktree-dependencies.mjs
+      - name: Build server dependencies and CLI
+        run: npm run build:server
+      - name: Verify worktree shell behavior
+        run: npm run test:unit --workspace=@getpaseo/server -- --bail=1 src/utils/string-command-shell.test.ts src/utils/worktree-shell-selection.test.ts
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Lint
+        run: npm run lint
