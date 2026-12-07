@@ -524,7 +524,7 @@ jobs:
           cat > notes.md <<EOF
           Paseo Fork $PACKAGE_VERSION (build ${TAG##*-r}).
 
-          Android sideload (sh.paseo.fork): $ASSET. Verify the signer with apksigner verify --print-certs; see docs/android.md for the pinned certificate. Obtainium APK filter: arm64-v8a\\.apk\\$
+          Android sideload (sh.paseo.fork): $ASSET. Verify the signer with apksigner verify --print-certs; see docs/android.md for the pinned certificate. Obtainium APK filter: arm64-v8a\\.apk\$
           $mac_line
           Source: $GITHUB_SHA. Integrity and build provenance: fork-release-manifest.json.
           EOF
