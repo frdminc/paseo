@@ -153,6 +153,19 @@ describe("Hub relationship", () => {
     });
   });
 
+  test("broadcasts updated permissions to the attached Hub session", async () => {
+    relationship = await HubRelationshipHarness.start();
+    await relationship.beginConnect("token", "https://hub.example", false).result;
+    relationship.connectLatestSocket();
+    expect(relationship.serverInfoPermissions()).toEqual([[]]);
+
+    await relationship.grantPermission("hub.execute");
+    await relationship.revokePermission("hub.execute");
+
+    expect(relationship.socketAttempts()).toBe(1);
+    expect(relationship.serverInfoPermissions()).toEqual([[], ["hub.execute"], []]);
+  });
+
   test.each([false, true])(
     "reconnect advertises the current execution grant (initially %s)",
     async (initiallyGranted) => {

@@ -1250,10 +1250,7 @@ class ProviderRuntimeSession {
 
   accept(event: ProviderEvent): void {
     if (event.type === "session.opened") {
-      event = { ...event, capabilities: this.normalizeSessionCapabilities(event.capabilities) };
-    }
-    if (event.type === "session.opened") {
-      this.capabilities = [...event.capabilities];
+      this.capabilities = this.normalizeSessionCapabilities(event.capabilities);
       this.persistence = this.restoration === "core" ? (event.persistence ?? null) : null;
       return;
     }
