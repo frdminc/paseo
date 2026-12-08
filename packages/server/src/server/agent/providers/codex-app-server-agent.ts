@@ -231,6 +231,7 @@ const CODEX_TOOL_THREAD_ITEM_TYPES = new Set([
   "subAgentActivity",
 ]);
 const CODEX_CONTEXT_COMPACTION_TYPE = "contextCompaction";
+const CODEX_COMPACTION_RETRY_WAIT_MS = 30_000;
 const CODEX_PLAN_IMPLEMENTATION_PROMPT_PREFIX =
   "The user approved the plan. Implement it now. Do not restate or revise the plan unless blocked.";
 
@@ -1027,6 +1028,14 @@ function isDefinitiveCodexSteerRejection(error: unknown): boolean {
     error.message === "no active turn to steer" ||
     /^expected active turn id `[^`]+` but found `[^`]+`$/.test(error.message) ||
     error.message === "active turn uses a different output schema"
+  );
+}
+
+function isDefinitiveCodexCompactStartRejection(error: unknown): boolean {
+  return (
+    error instanceof CodexAppServerRpcError &&
+    error.code === -32603 &&
+    error.message === "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }"
   );
 }
 
@@ -3925,6 +3934,8 @@ export class CodexAppServerAgentSession implements AgentSession {
   private compactionTriggerByItemId = new Map<string, "auto" | "manual">();
   private pendingRootCompactionItemIds = new Set<string>();
   private pendingAnonymousRootCompactions = 0;
+  private rootCompactionCompletionGeneration = 0;
+  private rootCompactionCompletionWaiters = new Set<() => void>();
   // Child threads with a compaction shown as loading. Some Codex builds settle it only through
   // `thread/compacted` or the end of the child's turn.
   private pendingChildCompactionThreadIds = new Set<string>();
@@ -5038,7 +5049,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       if (pendingStart.cancelRequested) {
         throw new AgentTurnStartCanceledError();
       }
-      await this.client.request("turn/start", turnStart.params, TURN_START_TIMEOUT_MS);
+      await this.requestTurnStartAfterNativeCompaction(turnStart.params, pendingStart);
       return { turnId };
     } catch (error) {
       this.pendingForegroundTurnIdentification?.resolve(null);
@@ -5979,6 +5990,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.signalRootCompactionCompletion();
     this.startupAbort.abort(this.createClosedError());
     this.background.stop();
     this.clearPendingPermissions();
@@ -7211,6 +7223,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.emitSubAgentActivityUpdate(subAgentCallId, status);
       return;
     }
+    this.signalRootCompactionCompletion();
     this.completePendingRootCompactions();
     // What a turn that was not interrupted leaves running, it left on purpose; no later
     // interrupt may end it.
@@ -7494,6 +7507,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (parsed.threadId !== this.currentThreadId) {
       return;
     }
+    this.signalRootCompactionCompletion();
     if (this.unpairedCompactionItemCompletions > 0) {
       this.unpairedCompactionItemCompletions -= 1;
       return;
@@ -7697,6 +7711,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     parsed: Extract<ParsedCodexNotification, { kind: "item_completed" }>,
   ): Promise<void> {
     this.recordTurnTerminalProcess(parsed);
+    this.signalCompletedRootCompaction(parsed);
     // Codex emits mirrored lifecycle notifications via both `codex/event/item_*`
     // and canonical `item/*`. Render ordinary items only from the canonical
     // channel, but accept a legacy-only child announcement so it can establish
@@ -7787,6 +7802,60 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.pendingFileChangeOutputDeltas.delete(itemId);
     }
     await this.replayPendingSubAgentNotifications(registeredChildThreadIds);
+  }
+
+  private waitForRootCompactionCompletion(afterGeneration: number): Promise<void> {
+    if (this.rootCompactionCompletionGeneration > afterGeneration) return Promise.resolve();
+    if (this.closed) return Promise.reject(new AgentTurnStartCanceledError());
+    return new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timeout);
+        this.rootCompactionCompletionWaiters.delete(check);
+      };
+      const check = () => {
+        if (this.rootCompactionCompletionGeneration <= afterGeneration) return;
+        cleanup();
+        resolve();
+      };
+      const timeout = setTimeout(() => {
+        cleanup();
+        reject(new Error("Timed out waiting for Codex context compaction to complete"));
+      }, CODEX_COMPACTION_RETRY_WAIT_MS);
+      this.rootCompactionCompletionWaiters.add(check);
+    });
+  }
+
+  private async requestTurnStartAfterNativeCompaction(
+    params: Record<string, unknown>,
+    pendingStart: { cancelRequested: boolean },
+  ): Promise<void> {
+    let completionGeneration = this.rootCompactionCompletionGeneration;
+    for (;;) {
+      try {
+        const client = this.client;
+        if (!client) throw new Error("Codex client not initialized");
+        await client.request("turn/start", params, TURN_START_TIMEOUT_MS);
+        return;
+      } catch (error) {
+        if (!isDefinitiveCodexCompactStartRejection(error)) throw error;
+        await this.waitForRootCompactionCompletion(completionGeneration);
+        completionGeneration = this.rootCompactionCompletionGeneration;
+        if (pendingStart.cancelRequested || this.closed) throw new AgentTurnStartCanceledError();
+      }
+    }
+  }
+
+  private signalRootCompactionCompletion(): void {
+    this.rootCompactionCompletionGeneration += 1;
+    for (const waiter of this.rootCompactionCompletionWaiters) waiter();
+  }
+
+  private signalCompletedRootCompaction(
+    parsed: Extract<ParsedCodexNotification, { kind: "item_completed" }>,
+  ): void {
+    if (parsed.threadId === this.currentThreadId && this.isContextCompactionItem(parsed.item)) {
+      this.signalRootCompactionCompletion();
+    }
   }
 
   private consumeStreamedTextCompletion(

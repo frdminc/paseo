@@ -1296,6 +1296,68 @@ process.stdin.on("data", (chunk) => {
 }
 
 describe("Codex app-server provider", () => {
+  test("retries the same input once a definitively rejected Compact turn finishes", async () => {
+    let starts = 0;
+    let appServer!: FakeCodexAppServer;
+    appServer = createFakeCodexAppServer({
+      "turn/start": () => {
+        starts += 1;
+        if (starts === 1) {
+          setImmediate(() => {
+            appServer.completesCompaction({ threadId: "thread-1", itemId: "native-compact" });
+          });
+          return {
+            __jsonRpcError: {
+              code: -32603,
+              message: "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }",
+            },
+          };
+        }
+        return {};
+      },
+    });
+    const session = await createProviderWithFakeAppServer(appServer).createSession(
+      createConfig({ cwd: "/workspace/project" }),
+    );
+
+    try {
+      const started = await session.startTurn("preserve this exact input");
+      const turnStarts = appServer.requests().filter((request) => request.method === "turn/start");
+      expect(turnStarts).toHaveLength(2);
+      expect(turnStarts[0]?.params).toEqual(turnStarts[1]?.params);
+      expect(turnStarts[1]?.params).toMatchObject({
+        input: [{ text: "preserve this exact input", type: "text" }],
+      });
+      expect(started.turnId).toEqual(expect.any(String));
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("does not retry a turn start after an ambiguous app-server timeout", async () => {
+    const appServer = createFakeCodexAppServer({
+      "turn/start": () => {
+        throw new Error("request timed out while submitting turn input");
+      },
+    });
+    const session = await createProviderWithFakeAppServer(appServer).createSession(
+      createConfig({ cwd: "/workspace/project" }),
+    );
+
+    try {
+      await expect(session.startTurn("do not replay this input")).rejects.toThrow(
+        "request timed out",
+      );
+      expect(
+        appServer.requests().filter((request) => request.method === "turn/start"),
+      ).toHaveLength(1);
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
   test.each([
     ["0.114.0", "auto"],
     ["0.128.0", "auto-review"],
