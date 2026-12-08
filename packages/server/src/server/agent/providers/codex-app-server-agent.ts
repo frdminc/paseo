@@ -7223,7 +7223,6 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.emitSubAgentActivityUpdate(subAgentCallId, status);
       return;
     }
-    this.signalRootCompactionCompletion();
     this.completePendingRootCompactions();
     // What a turn that was not interrupted leaves running, it left on purpose; no later
     // interrupt may end it.

@@ -1335,6 +1335,42 @@ describe("Codex app-server provider", () => {
     }
   });
 
+  test("does not treat an unrelated root turn completion as the Compact completion", async () => {
+    let starts = 0;
+    let appServer!: FakeCodexAppServer;
+    appServer = createFakeCodexAppServer({
+      "turn/start": () => {
+        starts += 1;
+        if (starts === 1) {
+          appServer.completeTurn({ threadId: "thread-1" });
+          setImmediate(() => {
+            appServer.completesCompaction({ threadId: "thread-1", itemId: "native-compact" });
+          });
+          return {
+            __jsonRpcError: {
+              code: -32603,
+              message: "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }",
+            },
+          };
+        }
+        return {};
+      },
+    });
+    const session = await createProviderWithFakeAppServer(appServer).createSession(
+      createConfig({ cwd: "/workspace/project" }),
+    );
+
+    try {
+      await session.startTurn("wait for the Compact completion signal");
+      expect(
+        appServer.requests().filter((request) => request.method === "turn/start"),
+      ).toHaveLength(2);
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
   test("retries only once when duplicate compaction completions arrive before the rejection", async () => {
     let starts = 0;
     let appServer!: FakeCodexAppServer;
