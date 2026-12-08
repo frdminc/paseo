@@ -9977,7 +9977,7 @@ export class Session {
     }
   }
 
-  /** An agent sender's message steers by default (or queues if its provider cannot steer). */
+  /** Resolve the current daemon default while honoring explicit behavior and legacy clients. */
   private agentSenderBehavior(
     requested: AgentActiveTurnBehavior | undefined,
   ): AgentMessageBehavior {
@@ -9986,7 +9986,7 @@ export class Session {
     // meaning wait for the turn to end, so only their interrupt stays an interrupt.
     if (!this.supports(CLIENT_CAPS.agentActiveTurnBehaviors))
       return requested === "interrupt" ? "interrupt" : "queue";
-    return requested ?? "steer";
+    return requested ?? this.daemonConfigStore.get().agentMessages?.defaultBehavior ?? "steer";
   }
 
   private async handleAgentProviderSwitchRequest(
@@ -10254,6 +10254,8 @@ export class Session {
         "agent.session.send_agent_message",
       );
       const requested = msg.activeTurnBehavior;
+      const legacySteerIdentity =
+        Boolean(msg.sourceAgentId) && (requested === undefined || requested === "steer");
       const resolveRequest = async () => {
         const { prompt, uploadedImages } = await resolveAgentPrompt({
           paseoHome: this.paseoHome,
@@ -10263,16 +10265,25 @@ export class Session {
           logger: this.sessionLogger,
         });
         return {
+          ...(legacySteerIdentity ? { behaviorFingerprintVersion: 2 } : {}),
           prompt,
           ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
           sourceAgentId: msg.sourceAgentId,
           sourceAgentServerId: msg.sourceAgentServerId,
           sessionMode: msg.sessionMode,
-          activeTurnBehavior: requested ?? (msg.sourceAgentId ? "steer" : "interrupt"),
+          activeTurnBehavior: requested ?? (msg.sourceAgentId ? undefined : "interrupt"),
         };
       };
       let request: ReturnType<typeof resolveRequest> | undefined;
       const getRequest = () => (request ??= resolveRequest());
+      const getLegacyFingerprint = async () =>
+        legacySteerIdentity
+          ? fingerprintRequest({
+              ...(await getRequest()),
+              behaviorFingerprintVersion: undefined,
+              activeTurnBehavior: "steer",
+            })
+          : undefined;
       let queuedReceipt:
         | { messageId: string; activeTurnBehavior: AgentMessageBehavior; guidance: string }
         | undefined;
@@ -10285,6 +10296,7 @@ export class Session {
           recipientId: agentId,
           messageId: msg.messageId,
           fingerprint: msg.messageId ? fingerprintRequest(resolvedRequest) : undefined,
+          legacyFingerprint: msg.messageId ? await getLegacyFingerprint() : undefined,
           text: msg.text,
           attachments: await this.queuedAttachments(msg),
           ...(msg.sourceAgentId
@@ -10357,6 +10369,7 @@ export class Session {
             agentId,
             messageId: msg.messageId,
             resolveRequest: getRequest,
+            resolveLegacyFingerprint: getLegacyFingerprint,
             admit: enqueue,
           });
         else await enqueue();

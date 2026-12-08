@@ -1,4 +1,4 @@
-import { AgentMessageSchema } from "./agent-message.js";
+import { AgentMessageSchema, DaemonAgentMessagesConfigSchema } from "./agent-message.js";
 import { AgentQueueCollection } from "./sync/resources.js";
 import {
   DAEMON_PERMISSIONS,
@@ -310,6 +310,7 @@ export const MutableDaemonConfigSchema = z
       .passthrough(),
     // COMPAT(daemonToolsConfig): added in v0.18.2, optional while older daemons omit it.
     tools: MutableDaemonToolsConfigSchema.optional(),
+    agentMessages: DaemonAgentMessagesConfigSchema.optional(),
     hostnames: z.union([z.literal(true), z.array(z.string())]).optional(),
     cors: z
       .object({
@@ -4580,6 +4581,7 @@ export const ServerInfoStatusPayloadSchema = z
         nonAgentMessageQueue: z.boolean().optional(),
         // COMPAT(agentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
         agentMessageQueue: z.boolean().optional(),
+        nonResurrectingPeerMessages: z.boolean().optional(),
         // COMPAT(agentTurnIdentity): accept peers that observed pre-release v0.2.6 through 2027-01-31.
         agentTurnIdentity: z.boolean().optional(),
         // COMPAT(stableProjectIdentity): added in v0.1.109, remove gate after 2027-01-15.

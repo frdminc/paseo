@@ -152,6 +152,7 @@ import {
 } from "./tools-config.js";
 import { createOrchestrationSkills } from "./orchestration-skills/index.js";
 import {
+  resolveAgentMessageDefaults,
   resolveReloadableConfig,
   resolveListenAddress,
   type ResolvedDaemonSettings,
@@ -422,6 +423,7 @@ export interface PaseoDaemonConfig {
   dictationFinalTimeoutMs?: number;
   downloadTokenTtlMs?: number;
   agentProviderSettings?: AgentProviderRuntimeSettingsMap;
+  agentMessages?: NonNullable<PersistedConfig["daemon"]>["agentMessages"];
   idleRuntimeCleanup?: boolean;
   resumeOnStartup?: boolean;
   resumePrompt?: string;
@@ -560,6 +562,7 @@ function createInitialMutableDaemonConfig(config: ResolvedDaemonSettings): Mutab
 
   const initialConfig: MutableDaemonConfig = {
     relay: createInitialRelayConfig(config),
+    agentMessages: resolveAgentMessageDefaults(config.agentMessages),
     tools: {
       enabled: tools.enabled,
       groups: { ...tools.groups },

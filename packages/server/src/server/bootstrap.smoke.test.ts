@@ -69,6 +69,24 @@ describe("paseo daemon bootstrap", () => {
     vi.restoreAllMocks();
   });
 
+  test("direct daemon startup supplies the fork peer message defaults", async () => {
+    const daemon = await createTestPaseoDaemon({ relayEnabled: false });
+    const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+    try {
+      expect(daemon.config.agentMessages).toBeUndefined();
+      await client.connect();
+      expect(client.getLastServerInfoMessage()?.features?.nonResurrectingPeerMessages).toBe(true);
+      const response = await client.getDaemonConfig();
+      expect(response.config.agentMessages).toEqual({
+        defaultBehavior: "queue",
+        defaultNotifyOnFinish: false,
+      });
+    } finally {
+      await client.close();
+      await daemon.close();
+    }
+  });
+
   test("switches Tailscale live and requires confirmation from the extra listener", async () => {
     let tailscaleAddress: string | null = null;
     const daemon = await createTestPaseoDaemon({

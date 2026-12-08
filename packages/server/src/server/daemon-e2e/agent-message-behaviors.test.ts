@@ -79,11 +79,12 @@ async function createWorkingRecipient(options: { olderClient?: boolean } = {}) {
   }
 }
 
-test("an agent's message without a behavior steers a steering turn and can be overridden to queue", async () => {
+test("an agent can explicitly steer and queues by default on a steer-capable turn", async () => {
   const { client, runtime, recipient, sender, close } = await createWorkingRecipient();
   try {
     const steered = await client.sendAgentMessage(recipient.id, "Adjust approach", {
       sourceAgentId: sender.id,
+      activeTurnBehavior: "steer",
     });
     expect(steered).toMatchObject({ deliveryStatus: "queued", activeTurnBehavior: "steer" });
     expect(steered.guidance).toBe(
@@ -94,7 +95,6 @@ test("an agent's message without a behavior steers a steering turn and can be ov
 
     const queued = await client.sendAgentMessage(recipient.id, "Report when done", {
       sourceAgentId: sender.id,
-      activeTurnBehavior: "queue",
     });
     expect(queued).toMatchObject({ deliveryStatus: "queued", activeTurnBehavior: "queue" });
     expect(queued.guidance).toContain("Queued, not delivered yet.");
