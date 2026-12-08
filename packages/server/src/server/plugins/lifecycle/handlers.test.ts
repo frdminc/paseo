@@ -631,3 +631,39 @@ test("describeHookWorkspace exposes untrusted based on untrustedSource", () => {
     }),
   ).toMatchObject({ id: "wks_1", untrusted: true });
 });
+
+test("agent.prompt.before allows prompt, sessionMode, and options patches while protecting read-only fields", async () => {
+  const promptRequest = {
+    agentId: "agt_1",
+    workspaceId: "wks_1",
+    provider: "codex",
+    cwd: "/work/a",
+    labels: { "ade.role": "lead" },
+    activeTurnBehavior: "interrupt" as const,
+    prompt: "/loose",
+  };
+  await expect(
+    validateBeforeResult("agent.prompt.before", promptRequest, {
+      ...promptRequest,
+      prompt: "/loose focus",
+      sessionMode: "plan",
+      options: { plan_mode: true },
+    }),
+  ).resolves.toMatchObject({
+    prompt: "/loose focus",
+    sessionMode: "plan",
+    options: { plan_mode: true },
+  });
+  await expect(
+    validateBeforeResult("agent.prompt.before", promptRequest, {
+      ...promptRequest,
+      provider: "claude",
+    }),
+  ).rejects.toThrow("agent.prompt.before hooks can only change prompt, sessionMode, and options");
+  await expect(
+    validateBeforeResult("agent.prompt.before", promptRequest, {
+      ...promptRequest,
+      cwd: "/elsewhere",
+    }),
+  ).rejects.toThrow("agent.prompt.before hooks can only change prompt, sessionMode, and options");
+});

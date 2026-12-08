@@ -15,7 +15,11 @@ import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import type { AgentStreamEvent } from "../../agent/agent-sdk-types.js";
 import { z } from "zod";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
-import { CreateAgentRequestMessageSchema } from "@getpaseo/protocol/messages";
+import {
+  AgentAttachmentSchema,
+  CreateAgentRequestMessageSchema,
+  WorkspaceCreateRequestSchema,
+} from "@getpaseo/protocol/messages";
 import type {
   PluginHookAgent,
   PluginHookPayload,
@@ -28,7 +32,6 @@ import type {
   PluginHookWorkspace,
   PluginHookEvents,
 } from "@getpaseo/plugin/server";
-import { WorkspaceCreateRequestSchema } from "@getpaseo/protocol/messages";
 import type { PersistedWorkspaceRecord } from "../../workspace-registry.js";
 
 export type PluginWireBeforeRequests = Omit<PluginHookRequests, "agent.open.before"> & {
@@ -98,6 +101,12 @@ const launchWrapSchema = z
   .tuple([z.string().refine(isAbsolute, "wrap executable must be an absolute path")], z.string())
   .optional();
 
+const promptBlockSchema = z.union([
+  z.object({ type: z.literal("text"), text: z.string() }).strict(),
+  z.object({ type: z.literal("image"), data: z.string(), mimeType: z.string() }).strict(),
+  AgentAttachmentSchema,
+]);
+
 const beforeSchemas = {
   "worktree.create.before": worktreeRequestSchema,
   "agent.create.before": CreateAgentRequestMessageSchema.pick({
@@ -127,6 +136,19 @@ const beforeSchemas = {
       env: z.record(z.string(), z.string()),
       mcpServers: CreateAgentRequestMessageSchema.shape.config.shape.mcpServers.unwrap(),
       wrap: launchWrapSchema,
+    })
+    .strict(),
+  "agent.prompt.before": z
+    .object({
+      agentId: z.string(),
+      workspaceId: z.string().nullable(),
+      provider: z.string(),
+      cwd: z.string(),
+      labels: z.record(z.string(), z.string()),
+      activeTurnBehavior: z.enum(["interrupt", "steer", "queue"]).optional(),
+      prompt: z.union([z.string(), z.array(promptBlockSchema)]),
+      sessionMode: z.string().optional(),
+      options: z.record(z.string(), z.custom<JsonValue>()).optional(),
     })
     .strict(),
   "workspace.create.before": WorkspaceCreateRequestSchema.omit({
@@ -160,6 +182,10 @@ const beforeSchemas = {
 
 // Request fields a hook reads but can't change, with the error a changed one gets.
 const readOnlyRequestFields = {
+  "agent.prompt.before": {
+    fields: ["agentId", "workspaceId", "provider", "cwd", "labels", "activeTurnBehavior"],
+    message: "agent.prompt.before hooks can only change prompt, sessionMode, and options",
+  },
   "terminal.create.before": {
     fields: ["workspaceId", "cwd", "source", "name", "command", "args", "input"],
     message: "terminal.create.before hooks can only change env and wrap",
@@ -383,6 +409,10 @@ export async function validateBeforeResult<Name extends keyof PluginWireBeforeRe
     const next = beforeSchemas["workspace.create.before"].parse(result);
     // Omitted means unchanged; an explicit {} still replaces.
     return { ...result, metadata: next.metadata ?? previous.metadata };
+  }
+  if (name === "agent.prompt.before") {
+    assertReadOnlyFields(name, input, result);
+    return result;
   }
   if (name === "terminal.create.before" || name === "command.run.before") {
     assertReadOnlyFields(name, input, result);
