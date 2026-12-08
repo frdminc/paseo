@@ -23,6 +23,7 @@ import { MarkdownRenderer } from "@/components/markdown/renderer";
 import {
   areQuestionsAnswered,
   buildQuestionFormAnswers,
+  formatQuestionOptionLabel,
   isQuestionAnswered,
   parseQuestionFormQuestions,
   questionShowsTextInput,
@@ -88,6 +89,7 @@ function QuestionOptionRow({
   onToggle,
 }: QuestionOptionRowProps) {
   const { theme } = useUnistyles();
+  const displayLabel = formatQuestionOptionLabel(option.label, optIndex);
 
   const handlePress = useCallback(
     (event: GestureResponderEvent) => {
@@ -134,7 +136,7 @@ function QuestionOptionRow({
       onPress={handlePress}
       disabled={isResponding}
       accessibilityRole={multiSelect ? "checkbox" : "radio"}
-      accessibilityLabel={option.label}
+      accessibilityLabel={displayLabel}
       accessibilityState={accessibilityState}
       aria-checked={isSelected}
     >
@@ -146,7 +148,7 @@ function QuestionOptionRow({
           {isSelected && !multiSelect ? <View style={radioDotStyle} /> : null}
         </View>
         <View style={styles.optionTextBlock}>
-          <MarkdownRenderer text={option.label} compact muted={!isSelected} selectable={false} />
+          <MarkdownRenderer text={displayLabel} compact muted={!isSelected} selectable={false} />
           {option.description ? (
             <View testID="question-form-option-description">
               <MarkdownRenderer text={option.description} compact muted />

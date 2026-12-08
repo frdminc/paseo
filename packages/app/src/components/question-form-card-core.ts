@@ -18,6 +18,12 @@ export interface QuestionFormQuestion {
 export type QuestionSelections = Record<number, ReadonlySet<number>>;
 export type QuestionOtherTexts = Record<number, string>;
 
+/** Add stable display numbering without changing the option label used for answers. */
+export function formatQuestionOptionLabel(label: string, index: number): string {
+  const unnumbered = label.replace(/^\s*\d+\.\s+/, "");
+  return `${index + 1}. ${unnumbered}`;
+}
+
 function readOptionalString(record: Record<string, unknown>, key: string): string | undefined {
   const value = record[key];
   return typeof value === "string" ? value : undefined;

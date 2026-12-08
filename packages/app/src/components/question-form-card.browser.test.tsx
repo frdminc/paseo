@@ -117,6 +117,19 @@ const singleSelectQuestion = {
 };
 
 describe("QuestionFormCard other answers", () => {
+  it("shows ordered choice numbers while submitting the original choice label", () => {
+    const card = mountCard({
+      ...singleSelectQuestion,
+      allowOther: false,
+      options: [{ label: "First" }, { label: "1. Second" }],
+    });
+
+    expect(card.view.getByRole("radio", { name: "1. First" })).toBeTruthy();
+    card.check("2. Second");
+    card.submit();
+    expect(card.submittedAnswers()).toEqual({ Provider: "1. Second" });
+  });
+
   it("keeps checked options when the other answer is typed afterwards (multi-select)", () => {
     const card = mountCard(multiSelectQuestion);
 

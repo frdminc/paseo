@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import {
   areQuestionsAnswered,
   buildQuestionFormAnswers,
+  formatQuestionOptionLabel,
   parseQuestionFormQuestions,
   questionShowsTextInput,
   resolveDismissLabel,
@@ -9,6 +10,34 @@ import {
 } from "./question-form-card-core";
 
 describe("question form card core", () => {
+  test("numbers option labels by position without double-prefixing or changing answers", () => {
+    const questions = parseQuestionFormQuestions({
+      questions: [
+        {
+          question: "Pick one",
+          header: "Response",
+          options: [{ label: "First" }, { label: "1. Second" }, { label: "Third" }],
+          multiSelect: false,
+        },
+      ],
+    });
+
+    if (!questions) throw new Error("questions did not parse");
+    const [question] = questions;
+    if (!question) throw new Error("question missing");
+
+    const displayLabels = question.options.map((option, index) =>
+      formatQuestionOptionLabel(option.label, index),
+    );
+    expect(displayLabels).toEqual(["1. First", "2. Second", "3. Third"]);
+    expect(displayLabels.map((label, index) => formatQuestionOptionLabel(label, index))).toEqual(
+      displayLabels,
+    );
+    expect(buildQuestionFormAnswers(questions, { 0: new Set([1]) }, {})).toEqual({
+      Response: "1. Second",
+    });
+  });
+
   test("treats optional input prompts as skippable empty answers", () => {
     const questions = parseQuestionFormQuestions({
       questions: [
