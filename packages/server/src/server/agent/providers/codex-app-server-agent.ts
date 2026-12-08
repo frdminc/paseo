@@ -7830,6 +7830,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     pendingStart: { cancelRequested: boolean },
   ): Promise<void> {
     let completionGeneration = this.rootCompactionCompletionGeneration;
+    let retriedAfterCompaction = false;
     for (;;) {
       try {
         const client = this.client;
@@ -7838,6 +7839,8 @@ export class CodexAppServerAgentSession implements AgentSession {
         return;
       } catch (error) {
         if (!isDefinitiveCodexCompactStartRejection(error)) throw error;
+        if (retriedAfterCompaction) throw error;
+        retriedAfterCompaction = true;
         await this.waitForRootCompactionCompletion(completionGeneration);
         completionGeneration = this.rootCompactionCompletionGeneration;
         if (pendingStart.cancelRequested || this.closed) throw new AgentTurnStartCanceledError();

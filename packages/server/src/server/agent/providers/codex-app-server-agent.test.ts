@@ -1335,6 +1335,41 @@ describe("Codex app-server provider", () => {
     }
   });
 
+  test("retries only once when duplicate compaction completions arrive before the rejection", async () => {
+    let starts = 0;
+    let appServer!: FakeCodexAppServer;
+    appServer = createFakeCodexAppServer({
+      "turn/start": () => {
+        starts += 1;
+        if (starts === 1) {
+          appServer.completesCompaction({ threadId: "thread-1", itemId: "native-compact" });
+          appServer.completesCompaction({ threadId: "thread-1", itemId: "native-compact" });
+        }
+        return {
+          __jsonRpcError: {
+            code: -32603,
+            message: "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }",
+          },
+        };
+      },
+    });
+    const session = await createProviderWithFakeAppServer(appServer).createSession(
+      createConfig({ cwd: "/workspace/project" }),
+    );
+
+    try {
+      await expect(session.startTurn("retry this input at most once")).rejects.toThrow(
+        "ActiveTurnNotSteerable { turn_kind: Compact }",
+      );
+      const turnStarts = appServer.requests().filter((request) => request.method === "turn/start");
+      expect(turnStarts).toHaveLength(2);
+      expect(turnStarts[0]?.params).toEqual(turnStarts[1]?.params);
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
   test("does not retry a turn start after an ambiguous app-server timeout", async () => {
     const appServer = createFakeCodexAppServer({
       "turn/start": () => {
