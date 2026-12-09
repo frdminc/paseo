@@ -71,7 +71,7 @@ class StubSession implements AgentSession {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
-  requestPermission(requestId: string) {
+  requestPermission(requestId: string, overrides: Partial<AgentPermissionRequest> = {}) {
     const request: AgentPermissionRequest = {
       id: requestId,
       provider: this.provider,
@@ -79,6 +79,7 @@ class StubSession implements AgentSession {
       kind: "tool",
       title: "Approve Bash",
       input: { command: "echo hi" },
+      ...overrides,
     };
     this.pending.set(requestId, request);
     this.emit({ type: "permission_requested", provider: this.provider, request });
@@ -518,6 +519,12 @@ describe("agent MCP caller authorization policy", () => {
     parentSession!.requestPermission("perm-parent");
     childSession!.requestPermission("perm-child");
     grandchildSession!.requestPermission("perm-grandchild");
+    childSession!.requestPermission("elicitation:question", {
+      name: "ask_question",
+      kind: "question",
+    });
+    childSession!.requestPermission("elicitation:legacy", { name: "tool", kind: "other" });
+    childSession!.requestPermission("question-tool", { name: "ask_question", kind: "other" });
     unrelatedSession!.requestPermission("perm-unrelated");
     await h.agentManager.flush();
 
@@ -564,7 +571,8 @@ describe("agent MCP caller authorization policy", () => {
       await expect(catalog.executeTool(tool, args)).rejects.toThrow(PaseoToolInputError);
     }
 
-    // Parent CAN answer child and grandchild permissions
+    // A direct parent can answer ordinary child permissions, but not a grandchild's
+    // permission or an operator question, even if the provider labels it as another kind.
     await expect(
       parentCatalog.executeTool("respond_to_permission", {
         agentId: child.id,
@@ -572,16 +580,41 @@ describe("agent MCP caller authorization policy", () => {
         response: { behavior: "allow" },
       }),
     ).resolves.toMatchObject({ structuredContent: { success: true } });
+    for (const requestId of ["elicitation:question", "elicitation:legacy", "question-tool"]) {
+      await expect(
+        parentCatalog.executeTool("respond_to_permission", {
+          agentId: child.id,
+          requestId,
+          response: { behavior: "allow" },
+        }),
+      ).rejects.toThrow(PaseoToolInputError);
+    }
     await expect(
       parentCatalog.executeTool("respond_to_permission", {
         agentId: grandchild.id,
         requestId: "perm-grandchild",
         response: { behavior: "allow" },
       }),
+    ).rejects.toThrow(PaseoToolInputError);
+    const agentVisible = (
+      (await parentCatalog.executeTool("list_pending_permissions", {})).structuredContent as {
+        permissions: Array<{ request: { id: string } }>;
+      }
+    ).permissions.map((entry) => entry.request.id);
+    expect(agentVisible).not.toContain("elicitation:question");
+    expect(agentVisible).not.toContain("elicitation:legacy");
+    expect(agentVisible).not.toContain("question-tool");
+    const operatorCatalog = h.catalogFor();
+    await expect(
+      operatorCatalog.executeTool("respond_to_permission", {
+        agentId: child.id,
+        requestId: "elicitation:question",
+        response: { behavior: "allow" },
+      }),
     ).resolves.toMatchObject({ structuredContent: { success: true } });
     expect(parentSession!.responded).toHaveLength(0);
-    expect(childSession!.responded).toHaveLength(1);
-    expect(grandchildSession!.responded).toHaveLength(1);
+    expect(childSession!.responded).toHaveLength(2);
+    expect(grandchildSession!.responded).toHaveLength(0);
   });
 
   it("enforces remote descendant lineage and mode ceiling on remote send_agent_prompt with sessionMode", async () => {

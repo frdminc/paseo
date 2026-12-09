@@ -139,6 +139,7 @@ import {
 import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-config";
 import { isPaseoToolEnabled } from "../paseo-tool-policy.js";
 import { createAgentCallerPolicy } from "../agent-caller-policy.js";
+import { isOperatorQuestionPermission } from "../operator-question-permission.js";
 
 export interface PaseoToolHostDependencies {
   resolveTargetUsageReports?: (
@@ -3787,11 +3788,13 @@ function createToolCatalog(
       }
       const permissions = visibleAgents.flatMap((agent) => {
         const payload = toAgentPayload(agent);
-        return payload.pendingPermissions.map((request) => ({
-          agentId: agent.id,
-          status: payload.status,
-          request: sanitizePermissionRequest(request),
-        }));
+        return payload.pendingPermissions
+          .filter((request) => !callerAgentId || !isOperatorQuestionPermission(request))
+          .map((request) => ({
+            agentId: agent.id,
+            status: payload.status,
+            request: sanitizePermissionRequest(request),
+          }));
       });
 
       return {
@@ -3818,7 +3821,17 @@ function createToolCatalog(
     },
     async ({ agentId: requestedAgentId, requestId, response }) => {
       const agentId = await resolveToolAgentId(requestedAgentId);
-      await callerPolicy.assertLineage({ agentId }, "descendant", "respond to permissions for");
+      await callerPolicy.assertLineage({ agentId }, "direct-child", "respond to permissions for");
+      if (callerAgentId) {
+        const request = agentManager
+          .getPendingPermissions(agentId)
+          .find((entry) => entry.id === requestId);
+        if (!request || isOperatorQuestionPermission(request)) {
+          throw new PaseoToolInputError(
+            "Agent callers cannot respond to operator questions or unknown permission requests",
+          );
+        }
+      }
       await respondToAgentPermission({
         agentManager,
         agentId,
