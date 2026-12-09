@@ -2425,14 +2425,18 @@ function createToolCatalog(
   function statusResponseForCaller(response: PaseoToolResult): PaseoToolResult {
     if (!callerAgentId || response.isError) return response;
     const payload = z
-      .object({ snapshot: AgentSnapshotPayloadSchema })
+      .object({ snapshot: z.object({ pendingPermissions: z.array(z.unknown()) }).passthrough() })
       .passthrough()
       .parse(response.structuredContent);
+    const pendingPermissions = payload.snapshot.pendingPermissions.filter((request) => {
+      const parsed = AgentPermissionRequestPayloadSchema.safeParse(request);
+      return parsed.success && !isOperatorQuestionPermission(parsed.data);
+    });
     return {
       ...response,
       structuredContent: ensureValidJson({
         ...payload,
-        snapshot: statusSnapshotForCaller(payload.snapshot),
+        snapshot: { ...payload.snapshot, pendingPermissions },
       }),
     };
   }

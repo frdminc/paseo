@@ -621,6 +621,8 @@ describe("agent MCP caller authorization policy", () => {
         response: { behavior: "allow" },
       }),
     ).rejects.toThrow(PaseoToolInputError);
+    childSession!.requestPermission("ordinary-status");
+    await h.agentManager.flush();
     const agentVisible = (
       (await parentCatalog.executeTool("list_pending_permissions", {})).structuredContent as {
         permissions: Array<{ request: { id: string } }>;
@@ -631,11 +633,12 @@ describe("agent MCP caller authorization policy", () => {
     expect(agentVisible).not.toContain("question-tool");
     expect(agentVisible).not.toContain("single-choice");
     expect(agentVisible).not.toContain("legacy-chooser");
+    expect(agentVisible).toContain("ordinary-status");
     const childStatus = (
       (await parentCatalog.executeTool("get_agent_status", { agentId: child.id }))
         .structuredContent as { snapshot: { pendingPermissions: Array<{ id: string }> } }
     ).snapshot.pendingPermissions.map((request) => request.id);
-    expect(childStatus).toEqual([]);
+    expect(childStatus).toEqual(["ordinary-status"]);
     const remoteSnapshot = toAgentPayload(h.agentManager.getAgent(child.id)!);
     const remoteCatalog = h.catalogFor(parent.id, {
       serverId: "srv_local",
@@ -654,7 +657,7 @@ describe("agent MCP caller authorization policy", () => {
         })
       ).structuredContent as { snapshot: { pendingPermissions: Array<{ id: string }> } }
     ).snapshot.pendingPermissions.map((request) => request.id);
-    expect(remoteStatus).toEqual([]);
+    expect(remoteStatus).toEqual(["ordinary-status"]);
     const operatorCatalog = h.catalogFor();
     const operatorStatus = (
       (await operatorCatalog.executeTool("get_agent_status", { agentId: child.id }))
