@@ -540,7 +540,8 @@ describe("agent MCP caller authorization policy", () => {
       metadata: { options: [{ kind: "allow_once" }, { kind: "reject_once" }] },
     });
     childSession!.requestPermission("legacy-chooser", {
-      name: "AskUserQuestion",
+      name: "tool",
+      title: "Choose option",
       kind: "tool",
       metadata: { options: [{ kind: "allow_once" }, { kind: "allow_once" }] },
     });
@@ -621,7 +622,7 @@ describe("agent MCP caller authorization policy", () => {
         response: { behavior: "allow" },
       }),
     ).rejects.toThrow(PaseoToolInputError);
-    childSession!.requestPermission("ordinary-status");
+    childSession!.requestPermission("ordinary-status", { title: undefined });
     await h.agentManager.flush();
     const agentVisible = (
       (await parentCatalog.executeTool("list_pending_permissions", {})).structuredContent as {
@@ -645,6 +646,7 @@ describe("agent MCP caller authorization policy", () => {
       pendingPermissions: [
         ...remoteSnapshot.pendingPermissions,
         { id: "malformed-entry", kind: "unknown-kind", name: "Bash" },
+        { id: "malformed-metadata", kind: "tool", name: "Bash", metadata: [] },
       ],
     };
     const remoteCatalog = h.catalogFor(parent.id, {

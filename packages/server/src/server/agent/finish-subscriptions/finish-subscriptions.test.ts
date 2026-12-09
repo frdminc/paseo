@@ -358,7 +358,8 @@ test.each([
     "persisted ACP chooser",
     {
       id: "legacy-chooser",
-      name: "AskUserQuestion",
+      name: "tool",
+      title: "Choose option",
       kind: "tool",
       metadata: { options: [{ kind: "allow_once" }, { kind: "allow_once" }] },
     },
