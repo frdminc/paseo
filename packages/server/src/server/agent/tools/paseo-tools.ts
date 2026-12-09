@@ -655,6 +655,14 @@ const TerminalSummarySchema = z.object({
   cwd: z.string(),
 });
 
+const StatusPermissionClassificationSchema = z.object({
+  id: z.string(),
+  kind: z.enum(["tool", "plan", "question", "mode", "other"]),
+  name: z.string(),
+  title: z.string().nullish(),
+  metadata: z.record(z.string(), z.unknown()).nullish(),
+});
+
 interface TerminalKeyTokenInput {
   key: string;
   literal: boolean;
@@ -2429,8 +2437,17 @@ function createToolCatalog(
       .passthrough()
       .parse(response.structuredContent);
     const pendingPermissions = payload.snapshot.pendingPermissions.filter((request) => {
-      const parsed = AgentPermissionRequestPayloadSchema.safeParse(request);
-      return parsed.success && !isOperatorQuestionPermission(parsed.data);
+      const parsed = StatusPermissionClassificationSchema.safeParse(request);
+      return (
+        parsed.success &&
+        !isOperatorQuestionPermission({
+          id: parsed.data.id,
+          kind: parsed.data.kind,
+          name: parsed.data.name,
+          title: parsed.data.title ?? undefined,
+          metadata: parsed.data.metadata ?? undefined,
+        })
+      );
     });
     return {
       ...response,

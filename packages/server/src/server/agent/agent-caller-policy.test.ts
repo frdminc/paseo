@@ -640,13 +640,20 @@ describe("agent MCP caller authorization policy", () => {
     ).snapshot.pendingPermissions.map((request) => request.id);
     expect(childStatus).toEqual(["ordinary-status"]);
     const remoteSnapshot = toAgentPayload(h.agentManager.getAgent(child.id)!);
+    const remoteSnapshotWithMalformed = {
+      ...remoteSnapshot,
+      pendingPermissions: [
+        ...remoteSnapshot.pendingPermissions,
+        { id: "malformed-entry", kind: "unknown-kind", name: "Bash" },
+      ],
+    };
     const remoteCatalog = h.catalogFor(parent.id, {
       serverId: "srv_local",
       hosts: () =>
         ({
           directory: async () => ({ hosts: [] }),
           use: async (_serverId: string, action: (client: unknown) => Promise<unknown>) =>
-            action({ fetchAgent: async () => ({ agent: remoteSnapshot }) }),
+            action({ fetchAgent: async () => ({ agent: remoteSnapshotWithMalformed }) }),
         }) as never,
     });
     const remoteStatus = (
