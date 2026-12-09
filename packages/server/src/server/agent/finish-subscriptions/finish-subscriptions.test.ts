@@ -350,6 +350,11 @@ test.each([
   ["legacy elicitation", { id: "elicitation:legacy", name: "tool", kind: "other" }, true],
   ["question tool", { id: "question-tool", name: "ask_question", kind: "other" }, true],
   [
+    "single-choice ACP question",
+    { id: "single-choice", name: "tool", title: "AskUserQuestion", kind: "tool" },
+    true,
+  ],
+  [
     "persisted ACP chooser",
     {
       id: "legacy-chooser",

@@ -4858,11 +4858,10 @@ function mapPermissionRequest(
   params: RequestPermissionRequest,
   snapshot: ACPToolSnapshot,
 ): AgentPermissionRequest {
-  const chooser = isACPChooserRequest(params.options);
-  let kind: AgentPermissionRequestKind = "tool";
-  if (snapshot.kind === "switch_mode") kind = "mode";
-  else if (chooser) kind = "question";
-  const chooserText = chooser ? extractToolText(params.toolCall.content) : undefined;
+  const kind: AgentPermissionRequestKind = snapshot.kind === "switch_mode" ? "mode" : "tool";
+  const chooserText = isACPChooserRequest(params.options)
+    ? extractToolText(params.toolCall.content)
+    : undefined;
   return {
     id: requestId,
     provider,

@@ -527,6 +527,12 @@ describe("agent MCP caller authorization policy", () => {
     });
     childSession!.requestPermission("elicitation:legacy", { name: "tool", kind: "other" });
     childSession!.requestPermission("question-tool", { name: "ask_question", kind: "other" });
+    childSession!.requestPermission("single-choice", {
+      name: "tool",
+      title: "AskUserQuestion",
+      kind: "tool",
+      metadata: { options: [{ kind: "allow_once" }, { kind: "reject_once" }] },
+    });
     childSession!.requestPermission("legacy-chooser", {
       name: "AskUserQuestion",
       kind: "tool",
@@ -591,6 +597,7 @@ describe("agent MCP caller authorization policy", () => {
       "elicitation:question",
       "elicitation:legacy",
       "question-tool",
+      "single-choice",
       "legacy-chooser",
     ]) {
       await expect(
@@ -616,6 +623,7 @@ describe("agent MCP caller authorization policy", () => {
     expect(agentVisible).not.toContain("elicitation:question");
     expect(agentVisible).not.toContain("elicitation:legacy");
     expect(agentVisible).not.toContain("question-tool");
+    expect(agentVisible).not.toContain("single-choice");
     expect(agentVisible).not.toContain("legacy-chooser");
     const operatorCatalog = h.catalogFor();
     await expect(
