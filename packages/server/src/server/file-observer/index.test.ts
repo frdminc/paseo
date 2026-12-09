@@ -31,16 +31,19 @@ test("observes nested files while pruning excluded directories", async () => {
   const observed = join(root, "nested");
   await mkdir(ignored);
   await mkdir(observed);
+  const canary = createWatcherLivenessCanary(root);
   const events: FileChange[] = [];
   const subscription = await subscribeToFileChanges(
     root,
     (error, batch) => {
       expect(error).toBeNull();
-      events.push(...batch);
+      events.push(...canary.filterEvents(batch));
     },
     { ignore: [ignored] },
   );
 
+  await canary.verify();
+  events.length = 0;
   await writeFile(join(ignored, "ignored.txt"), "ignored");
   const observedPath = join(observed, "observed.txt");
   await writeFile(observedPath, "observed");

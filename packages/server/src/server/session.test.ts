@@ -7289,7 +7289,7 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
         },
       });
       expect(dispatched).toEqual([]);
-      expect(setTitles).toEqual([]);
+      expect(setTitles).toEqual([["agent-1", "Approve decision D4"]]);
 
       // Finish the active turn so the queued non-agent message dispatches.
       running = false;
@@ -7304,7 +7304,7 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
         sessionMode: "plan",
         clearPendingPermissions: false,
         idleOnly: true,
-        unarchive: false,
+        unarchive: true,
       });
 
       // Replaying the same messageId deduplicates without dispatching a second turn.
@@ -7345,8 +7345,8 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
         payload: {
           requestId: "req-3",
           agentId: "agent-1",
-          accepted: true,
-          error: null,
+          accepted: false,
+          error: "agent_request_key_conflict",
         },
       });
       expect(dispatched).toHaveLength(1);
@@ -7415,6 +7415,25 @@ test("agent-originated messages reject an archived recipient that a human messag
     messages.length = 0;
     await session.handleMessage({
       ...request,
+      requestId: "from-agent-cannot-set-unarchive",
+      text: "Peer follow-up",
+      sourceAgentId: sender.id,
+      activeTurnBehavior: "queue",
+      unarchive: false,
+    });
+    expect(findByType(messages, "send_agent_message_response")?.payload).toMatchObject({
+      requestId: "from-agent-cannot-set-unarchive",
+      agentId: recipient.id,
+      accepted: false,
+      error: "unarchive: false is only supported for queued human agent messages.",
+    });
+    expect(agentMessages.hasPending(recipient.id)).toBe(false);
+    expect((await agentStorage.get(recipient.id))?.archivedAt).toBe(archivedAt);
+    expect(prompts).toEqual([]);
+
+    messages.length = 0;
+    await session.handleMessage({
+      ...request,
       requestId: "direct-human-no-unarchive",
       text: "Do not restore this chat",
       unarchive: false,
@@ -7423,7 +7442,7 @@ test("agent-originated messages reject an archived recipient that a human messag
       requestId: "direct-human-no-unarchive",
       agentId: recipient.id,
       accepted: false,
-      error: "unarchive: false is only supported for queued agent messages.",
+      error: "unarchive: false is only supported for queued human agent messages.",
     });
     expect(agentMessages.hasPending(recipient.id)).toBe(false);
     expect((await agentStorage.get(recipient.id))?.archivedAt).toBe(archivedAt);

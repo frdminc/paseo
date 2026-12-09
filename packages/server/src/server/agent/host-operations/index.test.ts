@@ -262,7 +262,7 @@ test("a queued remote agent prompt relies on the source-agent archive policy", a
     sendMessage,
   } as unknown as DaemonClient;
 
-  await resolverFor(client, "sender").use("srv_older", (host) =>
+  await resolverFor(client, visibleCodexCaller).use("srv_older", (host) =>
     host.sendPrompt(
       { agentId: "recipient", prompt: "continue", activeTurnBehavior: "queue" } as never,
       {} as never,

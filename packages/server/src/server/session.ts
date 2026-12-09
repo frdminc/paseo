@@ -10254,8 +10254,8 @@ export class Session {
         "agent.session.send_agent_message",
       );
       const requested = msg.activeTurnBehavior;
-      if (!msg.sourceAgentId && msg.unarchive === false && requested !== "queue") {
-        throw new Error("unarchive: false is only supported for queued agent messages.");
+      if (msg.unarchive === false && (msg.sourceAgentId || requested !== "queue")) {
+        throw new Error("unarchive: false is only supported for queued human agent messages.");
       }
       const legacySteerIdentity =
         Boolean(msg.sourceAgentId) && (requested === undefined || requested === "steer");
@@ -10275,9 +10275,7 @@ export class Session {
           sourceAgentServerId: msg.sourceAgentServerId,
           sessionMode: msg.sessionMode,
           activeTurnBehavior: requested ?? (msg.sourceAgentId ? undefined : "interrupt"),
-          ...(!msg.sourceAgentId && (requested === "queue" || msg.unarchive === false)
-            ? { unarchive: false }
-            : {}),
+          ...(!msg.sourceAgentId && msg.unarchive === false ? { unarchive: false } : {}),
         };
       };
       let request: ReturnType<typeof resolveRequest> | undefined;
@@ -10294,10 +10292,11 @@ export class Session {
         | { messageId: string; activeTurnBehavior: AgentMessageBehavior; guidance: string }
         | undefined;
       const enqueue = async () => {
-        const unarchive = !msg.sourceAgentId && requested !== "queue";
+        const unarchive = !msg.sourceAgentId && msg.unarchive !== false;
         const storedRecipient = unarchive ? null : await this.agentStorage.get(agentId);
         if (storedRecipient?.archivedAt && !unarchive) throw new ArchivedAgentMessageError(agentId);
         const resolvedRequest = await getRequest();
+        if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
         const receipt = await this.agentMessages.enqueue({
           recipientId: agentId,
           messageId: msg.messageId,
