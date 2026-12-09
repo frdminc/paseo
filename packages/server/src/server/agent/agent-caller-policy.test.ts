@@ -625,7 +625,18 @@ describe("agent MCP caller authorization policy", () => {
     expect(agentVisible).not.toContain("question-tool");
     expect(agentVisible).not.toContain("single-choice");
     expect(agentVisible).not.toContain("legacy-chooser");
+    const childStatus = (
+      (await parentCatalog.executeTool("get_agent_status", { agentId: child.id }))
+        .structuredContent as { snapshot: { pendingPermissions: Array<{ id: string }> } }
+    ).snapshot.pendingPermissions.map((request) => request.id);
+    expect(childStatus).toEqual([]);
     const operatorCatalog = h.catalogFor();
+    const operatorStatus = (
+      (await operatorCatalog.executeTool("get_agent_status", { agentId: child.id }))
+        .structuredContent as { snapshot: { pendingPermissions: Array<{ id: string }> } }
+    ).snapshot.pendingPermissions.map((request) => request.id);
+    expect(operatorStatus).toContain("elicitation:question");
+    expect(operatorStatus).toContain("single-choice");
     await expect(
       operatorCatalog.executeTool("respond_to_permission", {
         agentId: child.id,

@@ -27,6 +27,7 @@ import type { AgentManager, ManagedAgent } from "../agent-manager.js";
 import {
   AgentActiveTurnBehaviorSchema,
   AgentProfileSchema,
+  type AgentSnapshotPayload,
   type DaemonPermission,
 } from "@getpaseo/protocol/messages";
 import type { DaemonConfigStore } from "../../daemon-config-store.js";
@@ -2409,6 +2410,16 @@ function createToolCatalog(
     );
   }
 
+  function statusSnapshotForCaller(snapshot: AgentSnapshotPayload): AgentSnapshotPayload {
+    if (!callerAgentId) return snapshot;
+    return {
+      ...snapshot,
+      pendingPermissions: snapshot.pendingPermissions.filter(
+        (request) => !isOperatorQuestionPermission(request),
+      ),
+    };
+  }
+
   registerTool(
     "get_agent_status",
     {
@@ -2432,7 +2443,7 @@ function createToolCatalog(
           content: [],
           structuredContent: ensureValidJson({
             status: snapshot.lifecycle,
-            snapshot: structuredSnapshot,
+            snapshot: statusSnapshotForCaller(structuredSnapshot),
           }),
         };
       }
@@ -2447,7 +2458,7 @@ function createToolCatalog(
         content: [],
         structuredContent: ensureValidJson({
           status: structuredSnapshot.status,
-          snapshot: structuredSnapshot,
+          snapshot: statusSnapshotForCaller(structuredSnapshot),
         }),
       };
     },
