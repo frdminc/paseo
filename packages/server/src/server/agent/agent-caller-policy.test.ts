@@ -20,10 +20,11 @@ import type {
   AgentStreamEvent,
 } from "./agent-sdk-types.js";
 import { AgentStorage } from "./agent-storage.js";
+import { toAgentPayload } from "./agent-projections.js";
 import { createHostResolver } from "./host-operations/index.js";
 import { ProviderSnapshotManager } from "./provider-snapshot-manager.js";
 import { OpenCodeAgentClient } from "./providers/opencode-agent.js";
-import { createPaseoToolCatalog } from "./tools/paseo-tools.js";
+import { createPaseoToolCatalog, type PaseoToolHostDependencies } from "./tools/paseo-tools.js";
 import { PaseoToolInputError } from "./tools/types.js";
 
 const CAPS: AgentCapabilityFlags = {
@@ -71,7 +72,7 @@ class StubSession implements AgentSession {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
-  requestPermission(requestId: string) {
+  requestPermission(requestId: string, overrides: Partial<AgentPermissionRequest> = {}) {
     const request: AgentPermissionRequest = {
       id: requestId,
       provider: this.provider,
@@ -79,6 +80,7 @@ class StubSession implements AgentSession {
       kind: "tool",
       title: "Approve Bash",
       input: { command: "echo hi" },
+      ...overrides,
     };
     this.pending.set(requestId, request);
     this.emit({ type: "permission_requested", provider: this.provider, request });
@@ -287,7 +289,11 @@ async function createHarness(
 
   const catalogFor = (
     callerAgentId?: string,
-    extra?: { scheduleService?: ScheduleService; serverId?: string },
+    extra?: {
+      scheduleService?: ScheduleService;
+      serverId?: string;
+      hosts?: PaseoToolHostDependencies["hosts"];
+    },
   ) =>
     createPaseoToolCatalog({
       agentManager,
@@ -295,6 +301,7 @@ async function createHarness(
       providerSnapshotManager: providerStub.manager,
       callerAgentId,
       serverId: extra?.serverId,
+      hosts: extra?.hosts,
       scheduleService: extra?.scheduleService,
       finishSubscriptions: () =>
         ({ register: async () => ({ accept: () => {}, reject: async () => {} }) }) as never,
@@ -516,8 +523,28 @@ describe("agent MCP caller authorization policy", () => {
     const [parentSession, childSession, grandchildSession, , unrelatedSession] =
       h.clients.claude.sessions;
     parentSession!.requestPermission("perm-parent");
-    childSession!.requestPermission("perm-child");
+    childSession!.requestPermission("perm-child", {
+      metadata: { options: [{ kind: "allow_once" }, { kind: "allow_always" }] },
+    });
     grandchildSession!.requestPermission("perm-grandchild");
+    childSession!.requestPermission("elicitation:question", {
+      name: "ask_question",
+      kind: "question",
+    });
+    childSession!.requestPermission("elicitation:legacy", { name: "tool", kind: "other" });
+    childSession!.requestPermission("question-tool", { name: "ask_question", kind: "other" });
+    childSession!.requestPermission("single-choice", {
+      name: "tool",
+      title: "AskUserQuestion",
+      kind: "tool",
+      metadata: { options: [{ kind: "allow_once" }, { kind: "reject_once" }] },
+    });
+    childSession!.requestPermission("legacy-chooser", {
+      name: "tool",
+      title: "Choose option",
+      kind: "tool",
+      metadata: { options: [{ kind: "allow_once" }, { kind: "allow_once" }] },
+    });
     unrelatedSession!.requestPermission("perm-unrelated");
     await h.agentManager.flush();
 
@@ -564,7 +591,8 @@ describe("agent MCP caller authorization policy", () => {
       await expect(catalog.executeTool(tool, args)).rejects.toThrow(PaseoToolInputError);
     }
 
-    // Parent CAN answer child and grandchild permissions
+    // A direct parent can answer ordinary child permissions, but not a grandchild's
+    // permission or an operator question, even if the provider labels it as another kind.
     await expect(
       parentCatalog.executeTool("respond_to_permission", {
         agentId: child.id,
@@ -572,16 +600,90 @@ describe("agent MCP caller authorization policy", () => {
         response: { behavior: "allow" },
       }),
     ).resolves.toMatchObject({ structuredContent: { success: true } });
+    for (const requestId of [
+      "elicitation:question",
+      "elicitation:legacy",
+      "question-tool",
+      "single-choice",
+      "legacy-chooser",
+    ]) {
+      await expect(
+        parentCatalog.executeTool("respond_to_permission", {
+          agentId: child.id,
+          requestId,
+          response: { behavior: "allow" },
+        }),
+      ).rejects.toThrow(PaseoToolInputError);
+    }
     await expect(
       parentCatalog.executeTool("respond_to_permission", {
         agentId: grandchild.id,
         requestId: "perm-grandchild",
         response: { behavior: "allow" },
       }),
+    ).rejects.toThrow(PaseoToolInputError);
+    childSession!.requestPermission("ordinary-status", { title: undefined });
+    await h.agentManager.flush();
+    const agentVisible = (
+      (await parentCatalog.executeTool("list_pending_permissions", {})).structuredContent as {
+        permissions: Array<{ request: { id: string } }>;
+      }
+    ).permissions.map((entry) => entry.request.id);
+    expect(agentVisible).not.toContain("elicitation:question");
+    expect(agentVisible).not.toContain("elicitation:legacy");
+    expect(agentVisible).not.toContain("question-tool");
+    expect(agentVisible).not.toContain("single-choice");
+    expect(agentVisible).not.toContain("legacy-chooser");
+    expect(agentVisible).toContain("ordinary-status");
+    const childStatus = (
+      (await parentCatalog.executeTool("get_agent_status", { agentId: child.id }))
+        .structuredContent as { snapshot: { pendingPermissions: Array<{ id: string }> } }
+    ).snapshot.pendingPermissions.map((request) => request.id);
+    expect(childStatus).toEqual(["ordinary-status"]);
+    const remoteSnapshot = toAgentPayload(h.agentManager.getAgent(child.id)!);
+    const remoteSnapshotWithMalformed = {
+      ...remoteSnapshot,
+      pendingPermissions: [
+        ...remoteSnapshot.pendingPermissions,
+        { id: "malformed-entry", kind: "unknown-kind", name: "Bash" },
+        { id: "malformed-metadata", kind: "tool", name: "Bash", metadata: [] },
+      ],
+    };
+    const remoteCatalog = h.catalogFor(parent.id, {
+      serverId: "srv_local",
+      hosts: () =>
+        ({
+          directory: async () => ({ hosts: [] }),
+          use: async (_serverId: string, action: (client: unknown) => Promise<unknown>) =>
+            action({ fetchAgent: async () => ({ agent: remoteSnapshotWithMalformed }) }),
+        }) as never,
+    });
+    const remoteStatus = (
+      (
+        await remoteCatalog.executeTool("get_agent_status", {
+          agentId: child.id,
+          serverId: "srv_remote",
+        })
+      ).structuredContent as { snapshot: { pendingPermissions: Array<{ id: string }> } }
+    ).snapshot.pendingPermissions.map((request) => request.id);
+    expect(remoteStatus).toEqual(["ordinary-status"]);
+    const operatorCatalog = h.catalogFor();
+    const operatorStatus = (
+      (await operatorCatalog.executeTool("get_agent_status", { agentId: child.id }))
+        .structuredContent as { snapshot: { pendingPermissions: Array<{ id: string }> } }
+    ).snapshot.pendingPermissions.map((request) => request.id);
+    expect(operatorStatus).toContain("elicitation:question");
+    expect(operatorStatus).toContain("single-choice");
+    await expect(
+      operatorCatalog.executeTool("respond_to_permission", {
+        agentId: child.id,
+        requestId: "elicitation:question",
+        response: { behavior: "allow" },
+      }),
     ).resolves.toMatchObject({ structuredContent: { success: true } });
     expect(parentSession!.responded).toHaveLength(0);
-    expect(childSession!.responded).toHaveLength(1);
-    expect(grandchildSession!.responded).toHaveLength(1);
+    expect(childSession!.responded).toHaveLength(2);
+    expect(grandchildSession!.responded).toHaveLength(0);
   });
 
   it("enforces remote descendant lineage and mode ceiling on remote send_agent_prompt with sessionMode", async () => {

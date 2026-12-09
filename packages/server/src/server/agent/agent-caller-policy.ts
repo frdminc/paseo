@@ -17,7 +17,7 @@ import { PaseoToolInputError } from "./tools/types.js";
 const RESERVED_AGENT_LABEL_PREFIX = "paseo.";
 
 export type AgentCallerLineage = "self" | "descendant" | "unrelated";
-export type AgentLineageScope = "descendant" | "self-or-descendant";
+export type AgentLineageScope = "direct-child" | "descendant" | "self-or-descendant";
 
 interface AgentRecordSummary {
   id: string;
@@ -76,7 +76,7 @@ export interface AgentCallerPolicy {
   /** Returns whether the target agent is a descendant of the caller (excluding self). */
   isDescendant(target: LineageTarget): Promise<boolean>;
 
-  /** Enforces `descendant` or `self-or-descendant` lineage against a local or remote target. */
+  /** Enforces lineage against a local or remote target. */
   assertLineage(target: LineageTarget, scope: AgentLineageScope, action: string): Promise<void>;
 
   /** Enforces the caller's mode and unattended-option ceiling against a target agent or config. */
@@ -255,6 +255,21 @@ export function createAgentCallerPolicy(input: CreateAgentCallerPolicyInput): Ag
     scope: AgentLineageScope,
     action: string,
   ): Promise<void> {
+    if (scope === "direct-child") {
+      const targetServerId = target.serverId ?? localServerId;
+      const labels =
+        target.labels ??
+        (targetServerId === localServerId
+          ? (await lookupLocalAgent(target.agentId))?.labels
+          : await target.lookupLabels?.({ serverId: targetServerId, agentId: target.agentId }));
+      const parent = labels && getParentAddressFromLabels(labels, targetServerId);
+      if (parent?.serverId !== localServerId || parent.agentId !== callerAgentId) {
+        throw new PaseoToolInputError(
+          `Agent ${callerAgentId} is not allowed to ${action} agent ${target.agentId}: target must be a direct child agent`,
+        );
+      }
+      return;
+    }
     const lineage = await lineageOf(target);
     if (scope === "descendant") {
       if (lineage === "self") {

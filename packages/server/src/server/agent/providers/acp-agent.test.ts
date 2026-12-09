@@ -1704,6 +1704,7 @@ describe("ACPAgentSession Zed parity", () => {
     expect(requested).toMatchObject({
       type: "permission_requested",
       request: {
+        kind: "tool",
         detail: {
           type: "plain_text",
           label: "AskUserQuestion",
