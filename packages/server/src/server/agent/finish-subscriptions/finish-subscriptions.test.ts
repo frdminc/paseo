@@ -349,6 +349,16 @@ test.each([
   ],
   ["legacy elicitation", { id: "elicitation:legacy", name: "tool", kind: "other" }, true],
   ["question tool", { id: "question-tool", name: "ask_question", kind: "other" }, true],
+  [
+    "persisted ACP chooser",
+    {
+      id: "legacy-chooser",
+      name: "AskUserQuestion",
+      kind: "tool",
+      metadata: { options: [{ kind: "allow_once" }, { kind: "allow_once" }] },
+    },
+    true,
+  ],
   ["unrelated peer", { id: "tool-approval", name: "Write", kind: "tool" }, false],
 ] as const)(
   "does not forward %s permission cards to an agent caller",

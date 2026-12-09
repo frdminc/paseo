@@ -517,7 +517,9 @@ describe("agent MCP caller authorization policy", () => {
     const [parentSession, childSession, grandchildSession, , unrelatedSession] =
       h.clients.claude.sessions;
     parentSession!.requestPermission("perm-parent");
-    childSession!.requestPermission("perm-child");
+    childSession!.requestPermission("perm-child", {
+      metadata: { options: [{ kind: "allow_once" }, { kind: "allow_always" }] },
+    });
     grandchildSession!.requestPermission("perm-grandchild");
     childSession!.requestPermission("elicitation:question", {
       name: "ask_question",
@@ -525,6 +527,11 @@ describe("agent MCP caller authorization policy", () => {
     });
     childSession!.requestPermission("elicitation:legacy", { name: "tool", kind: "other" });
     childSession!.requestPermission("question-tool", { name: "ask_question", kind: "other" });
+    childSession!.requestPermission("legacy-chooser", {
+      name: "AskUserQuestion",
+      kind: "tool",
+      metadata: { options: [{ kind: "allow_once" }, { kind: "allow_once" }] },
+    });
     unrelatedSession!.requestPermission("perm-unrelated");
     await h.agentManager.flush();
 
@@ -580,7 +587,12 @@ describe("agent MCP caller authorization policy", () => {
         response: { behavior: "allow" },
       }),
     ).resolves.toMatchObject({ structuredContent: { success: true } });
-    for (const requestId of ["elicitation:question", "elicitation:legacy", "question-tool"]) {
+    for (const requestId of [
+      "elicitation:question",
+      "elicitation:legacy",
+      "question-tool",
+      "legacy-chooser",
+    ]) {
       await expect(
         parentCatalog.executeTool("respond_to_permission", {
           agentId: child.id,
@@ -604,6 +616,7 @@ describe("agent MCP caller authorization policy", () => {
     expect(agentVisible).not.toContain("elicitation:question");
     expect(agentVisible).not.toContain("elicitation:legacy");
     expect(agentVisible).not.toContain("question-tool");
+    expect(agentVisible).not.toContain("legacy-chooser");
     const operatorCatalog = h.catalogFor();
     await expect(
       operatorCatalog.executeTool("respond_to_permission", {
