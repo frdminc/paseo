@@ -368,6 +368,23 @@ describe("WorkspaceGitService checkout observation", () => {
     service.dispose();
   });
 
+  test("does not write watcher liveness canaries into working trees", async () => {
+    const watcher = createWatcherHarness();
+    const createWatcherLivenessCanary = vi.fn();
+    const listener = vi.fn();
+    const service = createService(watcher, { createWatcherLivenessCanary });
+
+    const subscription = await service.requestWorkingTreeWatch(REPO_CWD, listener);
+    expect(createWatcherLivenessCanary).not.toHaveBeenCalledWith(REPO_CWD);
+    watcher.records[0]?.callback(null, [
+      { path: path.join(REPO_CWD, "tracked.txt"), type: "update" },
+    ]);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    subscription.unsubscribe();
+    service.dispose();
+  });
+
   test("a second workspace client adds no observation or Git work", async () => {
     const watcher = createWatcherHarness();
     const getCheckoutSnapshotFacts = vi.fn(async (cwd: string) => createCheckoutFacts(cwd));

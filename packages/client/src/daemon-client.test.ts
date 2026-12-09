@@ -10022,6 +10022,50 @@ describe("agent sender active-turn behaviors", () => {
     });
   });
 
+  test("queued human sends can refuse archived-recipient restoration on capable hosts", async () => {
+    const { client, transport } = await connect({
+      nonAgentMessageQueue: true,
+      nonAgentMessageQueueArchiveGuard: true,
+    });
+    const send = client.sendAgentMessage("recipient", "review", {
+      activeTurnBehavior: "queue",
+      unarchive: false,
+    });
+    const request = respond(transport, {
+      deliveryStatus: "queued",
+      activeTurnBehavior: "queue",
+      guidance: "Queued, not delivered yet.",
+      messageId: "msg-queued-archive-guard",
+    });
+    expect(request).toMatchObject({ activeTurnBehavior: "queue", unarchive: false });
+    await expect(send).resolves.toMatchObject({ deliveryStatus: "queued" });
+  });
+
+  test("archived-recipient queue policy fails before send when the host lacks its capability", async () => {
+    const { client, transport } = await connect({ nonAgentMessageQueue: true });
+    await expect(
+      client.sendAgentMessage("recipient", "review", {
+        activeTurnBehavior: "queue",
+        unarchive: false,
+      }),
+    ).rejects.toThrow("Update the Paseo host to keep archived recipients archived when queueing.");
+    expect(transport.sent).toHaveLength(0);
+  });
+
+  test("unarchive false is rejected for non-queued sends", async () => {
+    const { client, transport } = await connect({
+      nonAgentMessageQueue: true,
+      nonAgentMessageQueueArchiveGuard: true,
+    });
+    await expect(
+      client.sendAgentMessage("recipient", "review", {
+        activeTurnBehavior: "interrupt",
+        unarchive: false,
+      }),
+    ).rejects.toThrow("unarchive: false is only supported for queued agent messages.");
+    expect(transport.sent).toHaveLength(0);
+  });
+
   test("non-agent queue fails before sending against older hosts without nonAgentMessageQueue", async () => {
     const { client, transport } = await connect({ agentActiveTurnBehaviors: true });
     await expect(

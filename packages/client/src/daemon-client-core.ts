@@ -712,6 +712,7 @@ export interface SendMessageOptions {
   sourceAgentId?: string;
   sourceAgentServerId?: string;
   sessionMode?: string;
+  unarchive?: false;
   messageId?: string;
   /**
    * Agent sources default to queue: wait for the running turn to end. Non-agent sources default to
@@ -4846,24 +4847,40 @@ export class DaemonClientCore {
   // Agent Interaction
   // ============================================================================
 
+  private assertSendMessageOptionsSupported(
+    options: SendMessageOptions,
+    activeTurnBehavior: AgentActiveTurnBehavior | undefined,
+  ): void {
+    const features = this.lastServerInfoMessage?.features;
+    if (options.sourceAgentId && features?.agentMessageProvenance !== true) {
+      throw new Error("Update the Paseo host to send messages with agent provenance.");
+    }
+    if (options.sourceAgentServerId && features?.agentMessageBatching !== true) {
+      throw new Error("Update the Paseo host to send messages with a qualified agent address.");
+    }
+    const isQueued =
+      activeTurnBehavior === "queue" ||
+      (Boolean(options.sourceAgentId) && activeTurnBehavior === undefined);
+    if (options.unarchive === false && !isQueued) {
+      throw new Error("unarchive: false is only supported for queued agent messages.");
+    }
+    // COMPAT(nonAgentMessageQueueArchiveGuard): added in v0.20.1, remove after 2027-06-01.
+    if (
+      options.unarchive === false &&
+      !options.sourceAgentId &&
+      features?.nonAgentMessageQueueArchiveGuard !== true
+    ) {
+      throw new Error("Update the Paseo host to keep archived recipients archived when queueing.");
+    }
+  }
+
   async sendAgentMessage(
     agentId: string,
     text: string,
     options: SendMessageOptions = {},
   ): Promise<AgentMessageReceipt> {
-    if (
-      options.sourceAgentId &&
-      this.lastServerInfoMessage?.features?.agentMessageProvenance !== true
-    ) {
-      throw new Error("Update the Paseo host to send messages with agent provenance.");
-    }
-    if (
-      options.sourceAgentServerId &&
-      this.lastServerInfoMessage?.features?.agentMessageBatching !== true
-    ) {
-      throw new Error("Update the Paseo host to send messages with a qualified agent address.");
-    }
     const activeTurnBehavior = this.activeTurnBehaviorForHost(options);
+    this.assertSendMessageOptionsSupported(options, activeTurnBehavior);
     const requestId = this.createRequestId();
     const messageId = options.messageId ?? crypto.randomUUID();
     const message = this.codec.parseInbound({
@@ -4874,6 +4891,7 @@ export class DaemonClientCore {
       sourceAgentId: options.sourceAgentId,
       sourceAgentServerId: options.sourceAgentServerId,
       sessionMode: options.sessionMode,
+      unarchive: options.unarchive,
       ...(messageId ? { messageId } : {}),
       activeTurnBehavior,
       images: options.images,

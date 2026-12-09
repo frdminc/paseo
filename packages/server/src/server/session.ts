@@ -10254,6 +10254,9 @@ export class Session {
         "agent.session.send_agent_message",
       );
       const requested = msg.activeTurnBehavior;
+      if (msg.unarchive === false && (msg.sourceAgentId || requested !== "queue")) {
+        throw new Error("unarchive: false is only supported for queued human agent messages.");
+      }
       const legacySteerIdentity =
         Boolean(msg.sourceAgentId) && (requested === undefined || requested === "steer");
       const resolveRequest = async () => {
@@ -10272,6 +10275,7 @@ export class Session {
           sourceAgentServerId: msg.sourceAgentServerId,
           sessionMode: msg.sessionMode,
           activeTurnBehavior: requested ?? (msg.sourceAgentId ? undefined : "interrupt"),
+          ...(!msg.sourceAgentId && msg.unarchive === false ? { unarchive: false } : {}),
         };
       };
       let request: ReturnType<typeof resolveRequest> | undefined;
@@ -10288,8 +10292,9 @@ export class Session {
         | { messageId: string; activeTurnBehavior: AgentMessageBehavior; guidance: string }
         | undefined;
       const enqueue = async () => {
-        const storedRecipient = msg.sourceAgentId ? await this.agentStorage.get(agentId) : null;
-        if (storedRecipient?.archivedAt) throw new ArchivedAgentMessageError(agentId);
+        const unarchive = !msg.sourceAgentId && msg.unarchive !== false;
+        const storedRecipient = unarchive ? null : await this.agentStorage.get(agentId);
+        if (storedRecipient?.archivedAt && !unarchive) throw new ArchivedAgentMessageError(agentId);
         const resolvedRequest = await getRequest();
         if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
         const receipt = await this.agentMessages.enqueue({
@@ -10314,7 +10319,7 @@ export class Session {
           activeTurnBehavior: msg.sourceAgentId ? this.agentSenderBehavior(requested) : "queue",
           sessionMode: msg.sessionMode,
           clearPendingPermissions: false,
-          ...(msg.sourceAgentId ? { unarchive: false } : {}),
+          unarchive,
         });
         queuedReceipt = receipt;
         void receipt.dispatched.catch((error) => {

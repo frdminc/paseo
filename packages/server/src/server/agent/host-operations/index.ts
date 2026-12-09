@@ -326,9 +326,10 @@ export function createHostResolver(input: {
               });
             }
             const agentId = agent.id;
+            const queued = args.activeTurnBehavior === "queue";
             // Human sends retain the established mode RPC on older connected hosts.
-            // Agent sends apply their requested mode when the recipient dispatches the batch.
-            if (!input.callerAgentId && args.sessionMode !== undefined) {
+            // Queued sends carry the mode with the request so it applies only at dispatch.
+            if (!input.callerAgentId && !queued && args.sessionMode !== undefined) {
               await client.setAgentMode(agentId, args.sessionMode as string);
             }
             await context.beforeRemotePromptSend?.(agentId).catch((error) => {
@@ -336,9 +337,11 @@ export function createHostResolver(input: {
             });
             const receipt = await client
               .sendMessage(agentId, args.prompt as string, {
-                sessionMode: input.callerAgentId
-                  ? (args.sessionMode as string | undefined)
-                  : undefined,
+                sessionMode:
+                  input.callerAgentId || queued
+                    ? (args.sessionMode as string | undefined)
+                    : undefined,
+                ...(queued && !input.callerAgentId ? { unarchive: false as const } : {}),
                 sourceAgentId: input.callerAgentId,
                 sourceAgentServerId: input.callerAgentId ? input.serverId : undefined,
                 activeTurnBehavior: args.activeTurnBehavior as AgentActiveTurnBehavior | undefined,

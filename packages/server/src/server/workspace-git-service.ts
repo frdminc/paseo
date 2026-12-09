@@ -1963,6 +1963,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     options?: { replaceFallback?: boolean },
   ): Promise<boolean> {
     const ignore = this.workingTreeIgnoreList(target);
+    let openedSubscription: FileObserverSubscription | null = null;
     let abandoned = false;
     let activeSubscription: FileObserverSubscription | null = null;
     let watcherErrored = false;
@@ -2016,6 +2017,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         { ignore },
         markSubscribeSettled,
       );
+      openedSubscription = subscription;
       if (watcherErrored) {
         abandoned = true;
         await this.unsubscribeWatcherSubscription(subscription, target.watchPath);
@@ -2050,6 +2052,9 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       return true;
     } catch (error) {
       abandoned = true;
+      if (openedSubscription) {
+        await this.unsubscribeWatcherSubscription(openedSubscription, target.watchPath);
+      }
       if (watcherErrored) {
         return false;
       }
