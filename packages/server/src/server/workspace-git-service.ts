@@ -1963,6 +1963,8 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     options?: { replaceFallback?: boolean },
   ): Promise<boolean> {
     const ignore = this.workingTreeIgnoreList(target);
+    const canary = this.deps.createWatcherLivenessCanary(target.watchPath);
+    let openedSubscription: FileObserverSubscription | null = null;
     let abandoned = false;
     let activeSubscription: FileObserverSubscription | null = null;
     let watcherErrored = false;
@@ -2003,7 +2005,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
           if (watcherErrored) {
             return;
           }
-          events = this.relevantWorkingTreeEvents(target, events);
+          events = canary.filterEvents(this.relevantWorkingTreeEvents(target, events));
           if (events.length === 0) return;
           const discovered = this.noteWorkingTreeDirectories(target, events);
           if (events.some((event) => basename(event.path) === ".gitignore")) {
@@ -2016,6 +2018,8 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         { ignore },
         markSubscribeSettled,
       );
+      openedSubscription = subscription;
+      await canary.verify(this.disposeController.signal);
       if (watcherErrored) {
         abandoned = true;
         await this.unsubscribeWatcherSubscription(subscription, target.watchPath);
@@ -2050,6 +2054,9 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       return true;
     } catch (error) {
       abandoned = true;
+      if (openedSubscription) {
+        await this.unsubscribeWatcherSubscription(openedSubscription, target.watchPath);
+      }
       if (watcherErrored) {
         return false;
       }

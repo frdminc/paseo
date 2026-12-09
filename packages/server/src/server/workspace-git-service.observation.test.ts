@@ -27,6 +27,10 @@ interface WatchRecord {
   unsubscribe: ReturnType<typeof vi.fn>;
 }
 
+function filterCanaryEvents(events: WatchEvent[], canaryPath: string): WatchEvent[] {
+  return events.filter((event) => event.path !== canaryPath);
+}
+
 function createWatcherHarness(harnessOptions?: { failDirectories?: Set<string> }) {
   const records: WatchRecord[] = [];
   const subscribe = vi.fn(
@@ -365,6 +369,42 @@ describe("WorkspaceGitService checkout observation", () => {
       expect(watcher.records[0]?.unsubscribe).toHaveBeenCalledTimes(1);
     });
 
+    service.dispose();
+  });
+
+  test("waits for working-tree watcher liveness and filters canary events", async () => {
+    const watcher = createWatcherHarness();
+    const canaryReady = createDeferred<void>();
+    const canaryPath = path.join(REPO_CWD, ".paseo-watcher-canary-test");
+    const verify = vi.fn(async () => canaryReady.promise);
+    const createWatcherLivenessCanary = vi.fn(() => ({
+      path: canaryPath,
+      filterEvents: (events: WatchEvent[]) => filterCanaryEvents(events, canaryPath),
+      verify,
+    }));
+    const listener = vi.fn();
+    const service = createService(watcher, { createWatcherLivenessCanary });
+
+    let resolved = false;
+    const request = service.requestWorkingTreeWatch(REPO_CWD, listener).then((subscription) => {
+      resolved = true;
+      return subscription;
+    });
+
+    await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(1));
+    expect(createWatcherLivenessCanary).toHaveBeenCalledWith(REPO_CWD);
+    expect(resolved).toBe(false);
+
+    canaryReady.resolve();
+    const subscription = await request;
+    watcher.records[0]?.callback(null, [{ path: canaryPath, type: "create" }]);
+    expect(listener).not.toHaveBeenCalled();
+    watcher.records[0]?.callback(null, [
+      { path: path.join(REPO_CWD, "tracked.txt"), type: "update" },
+    ]);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    subscription.unsubscribe();
     service.dispose();
   });
 

@@ -10052,6 +10052,20 @@ describe("agent sender active-turn behaviors", () => {
     expect(transport.sent).toHaveLength(0);
   });
 
+  test("unarchive false is rejected for non-queued sends", async () => {
+    const { client, transport } = await connect({
+      nonAgentMessageQueue: true,
+      nonAgentMessageQueueArchiveGuard: true,
+    });
+    await expect(
+      client.sendAgentMessage("recipient", "review", {
+        activeTurnBehavior: "interrupt",
+        unarchive: false,
+      }),
+    ).rejects.toThrow("unarchive: false is only supported for queued agent messages.");
+    expect(transport.sent).toHaveLength(0);
+  });
+
   test("non-agent queue fails before sending against older hosts without nonAgentMessageQueue", async () => {
     const { client, transport } = await connect({ agentActiveTurnBehaviors: true });
     await expect(

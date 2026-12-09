@@ -341,7 +341,7 @@ export function createHostResolver(input: {
                   input.callerAgentId || queued
                     ? (args.sessionMode as string | undefined)
                     : undefined,
-                ...(queued ? { unarchive: false as const } : {}),
+                ...(queued && !input.callerAgentId ? { unarchive: false as const } : {}),
                 sourceAgentId: input.callerAgentId,
                 sourceAgentServerId: input.callerAgentId ? input.serverId : undefined,
                 activeTurnBehavior: args.activeTurnBehavior as AgentActiveTurnBehavior | undefined,

@@ -80,11 +80,16 @@ test.skipIf(process.platform !== "linux")(
 
 test("covers files populated immediately inside a newly created directory", async () => {
   const root = await createRoot();
+  const canary = createWatcherLivenessCanary(root);
   const events: FileChange[] = [];
   const subscription = await subscribeToFileChanges(root, (error, batch) => {
     expect(error).toBeNull();
-    events.push(...batch);
+    events.push(...canary.filterEvents(batch));
   });
+
+  // macOS starts delivering native events asynchronously after subscription.
+  await canary.verify();
+  events.length = 0;
 
   const createdDirectory = join(root, "new", "nested");
   await mkdir(createdDirectory, { recursive: true });
@@ -102,15 +107,20 @@ test("re-admits an excluded directory without replacing the subscription", async
   const root = await createRoot();
   const ignored = join(root, "ignored");
   await mkdir(ignored);
+  const canary = createWatcherLivenessCanary(root);
   const events: FileChange[] = [];
   const subscription = await subscribeToFileChanges(
     root,
     (error, batch) => {
       expect(error).toBeNull();
-      events.push(...batch);
+      events.push(...canary.filterEvents(batch));
     },
     { ignore: [ignored] },
   );
+
+  // The watcher must be armed before testing re-admission of an ignored subtree.
+  await canary.verify();
+  events.length = 0;
 
   await subscription.updateIgnore([]);
   const observedPath = join(ignored, "observed.txt");

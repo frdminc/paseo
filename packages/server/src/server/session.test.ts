@@ -7197,8 +7197,9 @@ test("uses a configured agent message queue default and deduplicates across conf
 });
 
 describe("non-agent activeTurnBehavior queue in Session", () => {
-  test("queues behind a running turn, preserves title/mode/attachments/dedup, and dispatches unwrapped", async () => {
+  test("queues behind a running turn, preserves mode/attachments/dedup, and dispatches unwrapped", async () => {
     const receiptDir = mkdtempSync(join(tmpdir(), "paseo-session-queue-"));
+    const messageReceipts = new MessageReceipts(receiptDir);
     let running = true;
     const listeners = new Set<(id: string) => void>();
     const dispatched: Array<{
@@ -7228,6 +7229,10 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
         });
         return "turn_started";
       },
+      onDelivered: async ({ recipientId, id, fingerprint }) => {
+        if (fingerprint)
+          await messageReceipts.complete({ agentId: recipientId, messageId: id, fingerprint });
+      },
       onError: (error) => {
         throw error;
       },
@@ -7236,7 +7241,7 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
     const session = createSessionForTest({
       messages,
       agentMessages,
-      messageReceipts: new MessageReceipts(receiptDir),
+      messageReceipts,
       paseoHome: receiptDir,
       agentManager: {
         waitForAgentClose: async () => undefined,
@@ -7284,7 +7289,7 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
         },
       });
       expect(dispatched).toEqual([]);
-      expect(setTitles).toEqual([["agent-1", "Approve decision D4"]]);
+      expect(setTitles).toEqual([]);
 
       // Finish the active turn so the queued non-agent message dispatches.
       running = false;
@@ -7299,7 +7304,7 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
         sessionMode: "plan",
         clearPendingPermissions: false,
         idleOnly: true,
-        unarchive: true,
+        unarchive: false,
       });
 
       // Replaying the same messageId deduplicates without dispatching a second turn.
@@ -7317,6 +7322,28 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
       expect(findByType(messages, "send_agent_message_response")).toMatchObject({
         payload: {
           requestId: "req-2",
+          agentId: "agent-1",
+          accepted: true,
+          error: null,
+        },
+      });
+      expect(dispatched).toHaveLength(1);
+
+      messages.length = 0;
+      await session.handleMessage({
+        type: "send_agent_message_request",
+        requestId: "req-3",
+        agentId: "agent-1",
+        text: "Approve decision D4",
+        messageId: "msg-d4",
+        sessionMode: "plan",
+        activeTurnBehavior: "queue",
+        unarchive: false,
+        images: [{ data: "aW1n", mimeType: "image/png" }],
+      });
+      expect(findByType(messages, "send_agent_message_response")).toMatchObject({
+        payload: {
+          requestId: "req-3",
           agentId: "agent-1",
           accepted: true,
           error: null,
@@ -7380,6 +7407,23 @@ test("agent-originated messages reject an archived recipient that a human messag
       agentId: recipient.id,
       accepted: false,
       error: `Agent ${recipient.id} is archived`,
+    });
+    expect(agentMessages.hasPending(recipient.id)).toBe(false);
+    expect((await agentStorage.get(recipient.id))?.archivedAt).toBe(archivedAt);
+    expect(prompts).toEqual([]);
+
+    messages.length = 0;
+    await session.handleMessage({
+      ...request,
+      requestId: "direct-human-no-unarchive",
+      text: "Do not restore this chat",
+      unarchive: false,
+    });
+    expect(findByType(messages, "send_agent_message_response")?.payload).toMatchObject({
+      requestId: "direct-human-no-unarchive",
+      agentId: recipient.id,
+      accepted: false,
+      error: "unarchive: false is only supported for queued agent messages.",
     });
     expect(agentMessages.hasPending(recipient.id)).toBe(false);
     expect((await agentStorage.get(recipient.id))?.archivedAt).toBe(archivedAt);

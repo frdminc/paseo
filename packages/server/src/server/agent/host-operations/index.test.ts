@@ -245,6 +245,34 @@ test("a queued remote human prompt carries its mode and archive policy through a
   );
 });
 
+test("a queued remote agent prompt relies on the source-agent archive policy", async () => {
+  const sendMessage = vi.fn().mockResolvedValue({ messageId: "remote-peer-queue" });
+  const client = {
+    fetchAgent: vi.fn().mockResolvedValue({
+      agent: {
+        id: "recipient",
+        provider: "codex",
+        cwd: "/repo",
+        availableModes: [],
+        status: "running",
+        labels: {},
+      },
+    }),
+    setAgentMode: vi.fn(),
+    sendMessage,
+  } as unknown as DaemonClient;
+
+  await resolverFor(client, "sender").use("srv_older", (host) =>
+    host.sendPrompt(
+      { agentId: "recipient", prompt: "continue", activeTurnBehavior: "queue" } as never,
+      {} as never,
+    ),
+  );
+
+  expect(sendMessage).toHaveBeenCalledTimes(1);
+  expect(sendMessage.mock.calls[0]?.[2]).not.toHaveProperty("unarchive");
+});
+
 async function forwardedWorktreeSource(args: Record<string, unknown>) {
   const { client, socket } = await olderHost();
   const creating = resolverFor(client, null).use("srv_older", (host) =>
