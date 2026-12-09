@@ -712,6 +712,7 @@ export interface SendMessageOptions {
   sourceAgentId?: string;
   sourceAgentServerId?: string;
   sessionMode?: string;
+  unarchive?: false;
   messageId?: string;
   /**
    * Agent sources default to queue: wait for the running turn to end. Non-agent sources default to
@@ -4863,6 +4864,13 @@ export class DaemonClientCore {
     ) {
       throw new Error("Update the Paseo host to send messages with a qualified agent address.");
     }
+    if (
+      options.unarchive === false &&
+      !options.sourceAgentId &&
+      this.lastServerInfoMessage?.features?.nonAgentMessageQueueArchiveGuard !== true
+    ) {
+      throw new Error("Update the Paseo host to keep archived recipients archived when queueing.");
+    }
     const activeTurnBehavior = this.activeTurnBehaviorForHost(options);
     const requestId = this.createRequestId();
     const messageId = options.messageId ?? crypto.randomUUID();
@@ -4874,6 +4882,7 @@ export class DaemonClientCore {
       sourceAgentId: options.sourceAgentId,
       sourceAgentServerId: options.sourceAgentServerId,
       sessionMode: options.sessionMode,
+      unarchive: options.unarchive,
       ...(messageId ? { messageId } : {}),
       activeTurnBehavior,
       images: options.images,

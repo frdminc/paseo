@@ -10288,8 +10288,9 @@ export class Session {
         | { messageId: string; activeTurnBehavior: AgentMessageBehavior; guidance: string }
         | undefined;
       const enqueue = async () => {
-        const storedRecipient = msg.sourceAgentId ? await this.agentStorage.get(agentId) : null;
-        if (storedRecipient?.archivedAt) throw new ArchivedAgentMessageError(agentId);
+        const unarchive = !msg.sourceAgentId && msg.unarchive !== false;
+        const storedRecipient = unarchive ? null : await this.agentStorage.get(agentId);
+        if (storedRecipient?.archivedAt && !unarchive) throw new ArchivedAgentMessageError(agentId);
         const resolvedRequest = await getRequest();
         if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
         const receipt = await this.agentMessages.enqueue({
@@ -10314,7 +10315,7 @@ export class Session {
           activeTurnBehavior: msg.sourceAgentId ? this.agentSenderBehavior(requested) : "queue",
           sessionMode: msg.sessionMode,
           clearPendingPermissions: false,
-          ...(msg.sourceAgentId ? { unarchive: false } : {}),
+          unarchive,
         });
         queuedReceipt = receipt;
         void receipt.dispatched.catch((error) => {
@@ -10340,6 +10341,7 @@ export class Session {
           fingerprint: msg.messageId ? fingerprintRequest(resolvedRequest) : undefined,
           activeTurnBehavior: requested === "steer" ? "steer" : "interrupt",
           sessionMode: msg.sessionMode,
+          unarchive: msg.sourceAgentId ? false : msg.unarchive,
           clearPendingPermissions: true,
           beforeDispatch,
           logger: this.sessionLogger,

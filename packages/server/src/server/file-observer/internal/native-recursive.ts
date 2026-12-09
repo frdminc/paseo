@@ -80,6 +80,7 @@ class NativeRecursiveBackend implements ObservationBackend {
   private auditDirty = false;
   private auditDirtySince: number | null = null;
   private auditLastDirtyAt: number | null = null;
+  private immediateAuditRequested = false;
   private auditQueued = false;
   private auditRunning = false;
   private safetyAuditPending = false;
@@ -158,7 +159,7 @@ class NativeRecursiveBackend implements ObservationBackend {
       if (!filename) {
         this.host.metrics.nativePathlessEventCount += 1;
         this.host.queueEvent("update", this.host.root);
-        this.requestAudit(this.host.root);
+        this.requestAudit(this.host.root, false, true);
         return;
       }
       const path = resolve(this.host.root, filename.toString());
@@ -197,7 +198,10 @@ class NativeRecursiveBackend implements ObservationBackend {
           return;
         }
         if (knownDirectory) this.requestAudit(path, true);
-        else this.requestAudit(scope);
+        else {
+          // Recover files created before a recursive native watch attaches to a new subtree.
+          this.requestAudit(scope, false, true);
+        }
       });
     });
     watcher.on("error", (error) => {
@@ -571,10 +575,11 @@ class NativeRecursiveBackend implements ObservationBackend {
     parent?.files.delete(root);
   }
 
-  private requestAudit(scope: string, recursive = false): void {
+  private requestAudit(scope: string, recursive = false, immediate = false): void {
     if (!this.host.isActive()) return;
     if (recursive) this.recursiveScopes.add(scope);
     else this.localScopes.add(scope);
+    this.immediateAuditRequested ||= immediate;
     this.markAuditDirty();
   }
 
@@ -590,6 +595,10 @@ class NativeRecursiveBackend implements ObservationBackend {
     this.auditDirty = true;
     this.auditDirtySince ??= now;
     this.auditLastDirtyAt = now;
+    if (this.immediateAuditRequested && this.auditTimer) {
+      clearTimeout(this.auditTimer);
+      this.auditTimer = null;
+    }
     if (this.auditQueued || this.auditRunning) return;
     if (this.auditTimer) clearTimeout(this.auditTimer);
     this.auditTimer = null;
@@ -610,10 +619,12 @@ class NativeRecursiveBackend implements ObservationBackend {
     const optionalOnly = this.isOptionalOnly();
     const quietMs = optionalOnly ? OPTIONAL_AUDIT_QUIET_MS : AUDIT_QUIET_MS;
     const maxDirtyMs = optionalOnly ? OPTIONAL_AUDIT_MAX_DIRTY_MS : AUDIT_MAX_DIRTY_MS;
-    const deadline = Math.min(
-      (this.auditLastDirtyAt ?? now) + quietMs,
-      (this.auditDirtySince ?? now) + maxDirtyMs,
-    );
+    const deadline = this.immediateAuditRequested
+      ? now
+      : Math.min(
+          (this.auditLastDirtyAt ?? now) + quietMs,
+          (this.auditDirtySince ?? now) + maxDirtyMs,
+        );
     this.auditTimer = setTimeout(() => this.runScheduledAudit(), Math.max(0, deadline - now));
     this.auditTimer.unref();
   }
@@ -629,10 +640,11 @@ class NativeRecursiveBackend implements ObservationBackend {
       (this.auditLastDirtyAt ?? now) + quietMs,
       (this.auditDirtySince ?? now) + maxDirtyMs,
     );
-    if (now < deadline) {
+    if (!this.immediateAuditRequested && now < deadline) {
       this.scheduleAudit();
       return;
     }
+    this.immediateAuditRequested = false;
     this.auditQueued = true;
     void this.enqueueAudit(true, this.generation).catch((error: unknown) =>
       this.host.fail(toError(error)),
@@ -716,6 +728,7 @@ class NativeRecursiveBackend implements ObservationBackend {
     this.auditDirty = false;
     this.auditDirtySince = null;
     this.auditLastDirtyAt = null;
+    this.immediateAuditRequested = false;
     this.safetyAuditPending = false;
     this.safetyAuditDirtySince = null;
     this.safetyAuditLastDirtyAt = null;

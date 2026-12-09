@@ -1676,6 +1676,8 @@ export const SendAgentMessageRequestSchema = z.object({
   sourceAgentId: z.string().min(1).optional(),
   sourceAgentServerId: z.string().min(1).optional(),
   sessionMode: z.string().optional(),
+  /** Do not restore an archived agent while accepting a queued prompt. */
+  unarchive: z.literal(false).optional(),
   messageId: z.string().optional(), // Client-provided ID for deduplication
   /** Non-agent senders default to interrupt; agent senders default to queue. */
   activeTurnBehavior: AgentActiveTurnBehaviorSchema.optional(),
@@ -4579,6 +4581,8 @@ export const ServerInfoStatusPayloadSchema = z
         agentActiveTurnBehaviors: z.boolean().optional(),
         // COMPAT(nonAgentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
         nonAgentMessageQueue: z.boolean().optional(),
+        /** Human queue requests can refuse archived recipients instead of restoring them. */
+        nonAgentMessageQueueArchiveGuard: z.boolean().optional(),
         // COMPAT(agentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
         agentMessageQueue: z.boolean().optional(),
         nonResurrectingPeerMessages: z.boolean().optional(),

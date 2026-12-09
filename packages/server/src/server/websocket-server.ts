@@ -2759,6 +2759,7 @@ export class VoiceAssistantWebSocketServer {
         agentActiveTurnBehaviors: true,
         // COMPAT(nonAgentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
         nonAgentMessageQueue: true,
+        nonAgentMessageQueueArchiveGuard: true,
         // COMPAT(agentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
         agentMessageQueue: true,
         nonResurrectingPeerMessages: true,

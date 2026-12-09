@@ -29,6 +29,30 @@ describe("send_agent_message_request active-turn behavior", () => {
       }).activeTurnBehavior,
     ).toBeUndefined();
   });
+
+  it("accepts only an explicit no-unarchive policy for queued human sends", () => {
+    expect(
+      SendAgentMessageRequestSchema.parse({
+        type: "send_agent_message_request",
+        requestId: "request-archive-guard",
+        agentId: "agent-1",
+        text: "Queue without restoring an archived agent",
+        activeTurnBehavior: "queue",
+        unarchive: false,
+      }).unarchive,
+    ).toBe(false);
+
+    expect(
+      SendAgentMessageRequestSchema.safeParse({
+        type: "send_agent_message_request",
+        requestId: "request-allow-archive",
+        agentId: "agent-1",
+        text: "Do not accept a true override",
+        activeTurnBehavior: "queue",
+        unarchive: true,
+      }).success,
+    ).toBe(false);
+  });
 });
 
 describe("agent sender active-turn behaviors", () => {

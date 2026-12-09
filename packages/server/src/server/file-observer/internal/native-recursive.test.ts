@@ -516,6 +516,54 @@ test("a file classified with no parent bucket yet still gets its delete emitted"
   }
 });
 
+test("a new directory event immediately recovers children whose native events were missed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "native-new-subtree-"));
+  const newDirectory = join(root, "new", "nested");
+  const filePath = join(newDirectory, "first.txt");
+  const paths = createObserverPaths(process.platform);
+  const notifications = new EventEmitter();
+  const observer = createFileObserver();
+  const events: FileChange[] = [];
+  let active = true;
+  const backend = createNativeRecursiveBackend(
+    {
+      root,
+      metrics: observer.getDiagnostics(),
+      isActive: () => active,
+      isIgnored: () => false,
+      isIgnoredRoot: () => false,
+      isPathInside: paths.isInside,
+      queueEvent: (type, path) => events.push({ type, path }),
+      fail: (error) => {
+        throw error;
+      },
+    },
+    paths,
+    (_root, listener) => {
+      notifications.on("change", listener);
+      return {
+        close: () => notifications.removeAllListeners(),
+        on: (event, onError) => notifications.on(event, onError),
+      };
+    },
+  );
+
+  try {
+    await backend.start();
+    await mkdir(newDirectory, { recursive: true });
+    await writeFile(filePath, "first");
+
+    // The recursive watcher reports the new directory but misses its first child event.
+    notifications.emit("change", "rename", join(root, "new"));
+    await expect.poll(() => events).toContainEqual({ type: "create", path: filePath });
+  } finally {
+    active = false;
+    await backend.close();
+    await observer.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("scanTree yields to the event loop and aborts mid-directory when the observation closes", async () => {
   const root = await mkdtemp(join(tmpdir(), "native-scan-yield-"));
   const totalFiles = 700;

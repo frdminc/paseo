@@ -7206,6 +7206,7 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
       sessionMode?: string;
       clearPendingPermissions: boolean;
       idleOnly: boolean;
+      unarchive: boolean;
     }> = [];
     const setTitles: Array<[string, string]> = [];
     const agentMessages = createAgentMessageDelivery({
@@ -7223,6 +7224,7 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
           sessionMode: request.sessionMode,
           clearPendingPermissions: request.clearPendingPermissions,
           idleOnly: request.idleOnly,
+          unarchive: request.unarchive,
         });
         return "turn_started";
       },
@@ -7297,6 +7299,7 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
         sessionMode: "plan",
         clearPendingPermissions: false,
         idleOnly: true,
+        unarchive: true,
       });
 
       // Replaying the same messageId deduplicates without dispatching a second turn.
@@ -7374,6 +7377,24 @@ test("agent-originated messages reject an archived recipient that a human messag
     });
     expect(findByType(messages, "send_agent_message_response")?.payload).toMatchObject({
       requestId: "from-agent",
+      agentId: recipient.id,
+      accepted: false,
+      error: `Agent ${recipient.id} is archived`,
+    });
+    expect(agentMessages.hasPending(recipient.id)).toBe(false);
+    expect((await agentStorage.get(recipient.id))?.archivedAt).toBe(archivedAt);
+    expect(prompts).toEqual([]);
+
+    messages.length = 0;
+    await session.handleMessage({
+      ...request,
+      requestId: "queued-human-no-unarchive",
+      text: "Please continue after preserving archive",
+      activeTurnBehavior: "queue",
+      unarchive: false,
+    });
+    expect(findByType(messages, "send_agent_message_response")?.payload).toMatchObject({
+      requestId: "queued-human-no-unarchive",
       agentId: recipient.id,
       accepted: false,
       error: `Agent ${recipient.id} is archived`,

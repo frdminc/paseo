@@ -1,5 +1,5 @@
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 
 import { createHostResolver, type HostOperations } from "./index.js";
 
@@ -199,6 +199,50 @@ test("a remote child of another provider leaves its mode to the host", async () 
 
 test("a remote create without a caller agent leaves its mode to the host", async () => {
   expect(await forwardedMode(null)).toBeUndefined();
+});
+
+test("a queued remote human prompt carries its mode and archive policy through admission", async () => {
+  const sendMessage = vi.fn().mockRejectedValue(new Error("queue admission refused"));
+  const setAgentMode = vi.fn().mockResolvedValue(undefined);
+  const client = {
+    fetchAgent: vi.fn().mockResolvedValue({
+      agent: {
+        id: "recipient",
+        provider: "codex",
+        cwd: "/repo",
+        availableModes: ["plan"],
+        status: "running",
+        labels: {},
+      },
+    }),
+    setAgentMode,
+    sendMessage,
+  } as unknown as DaemonClient;
+
+  await expect(
+    resolverFor(client, null).use("srv_older", (host) =>
+      host.sendPrompt(
+        {
+          agentId: "recipient",
+          prompt: "review this",
+          sessionMode: "plan",
+          activeTurnBehavior: "queue",
+        } as never,
+        {} as never,
+      ),
+    ),
+  ).rejects.toThrow("queue admission refused");
+
+  expect(setAgentMode).not.toHaveBeenCalled();
+  expect(sendMessage).toHaveBeenCalledWith(
+    "recipient",
+    "review this",
+    expect.objectContaining({
+      sessionMode: "plan",
+      activeTurnBehavior: "queue",
+      unarchive: false,
+    }),
+  );
 });
 
 async function forwardedWorktreeSource(args: Record<string, unknown>) {
