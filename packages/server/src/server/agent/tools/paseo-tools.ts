@@ -989,7 +989,9 @@ function createToolCatalog(
           if (response.isError) await remoteNotification?.reject();
           else remoteNotification?.accept();
           await registerRemoteCreation(name, destination, input, response);
-          return annotateHostResponse(response, destination, Boolean(remoteNotification));
+          const visibleResponse =
+            name === "get_agent_status" ? statusResponseForCaller(response) : response;
+          return annotateHostResponse(visibleResponse, destination, Boolean(remoteNotification));
         } catch (error) {
           // A lost response does not establish whether the remote daemon admitted the prompt.
           // Reconcile the child rather than silently dropping notification intent.
@@ -2417,6 +2419,21 @@ function createToolCatalog(
       pendingPermissions: snapshot.pendingPermissions.filter(
         (request) => !isOperatorQuestionPermission(request),
       ),
+    };
+  }
+
+  function statusResponseForCaller(response: PaseoToolResult): PaseoToolResult {
+    if (!callerAgentId || response.isError) return response;
+    const payload = z
+      .object({ snapshot: AgentSnapshotPayloadSchema })
+      .passthrough()
+      .parse(response.structuredContent);
+    return {
+      ...response,
+      structuredContent: ensureValidJson({
+        ...payload,
+        snapshot: statusSnapshotForCaller(payload.snapshot),
+      }),
     };
   }
 

@@ -20,10 +20,11 @@ import type {
   AgentStreamEvent,
 } from "./agent-sdk-types.js";
 import { AgentStorage } from "./agent-storage.js";
+import { toAgentPayload } from "./agent-projections.js";
 import { createHostResolver } from "./host-operations/index.js";
 import { ProviderSnapshotManager } from "./provider-snapshot-manager.js";
 import { OpenCodeAgentClient } from "./providers/opencode-agent.js";
-import { createPaseoToolCatalog } from "./tools/paseo-tools.js";
+import { createPaseoToolCatalog, type PaseoToolHostDependencies } from "./tools/paseo-tools.js";
 import { PaseoToolInputError } from "./tools/types.js";
 
 const CAPS: AgentCapabilityFlags = {
@@ -288,7 +289,11 @@ async function createHarness(
 
   const catalogFor = (
     callerAgentId?: string,
-    extra?: { scheduleService?: ScheduleService; serverId?: string },
+    extra?: {
+      scheduleService?: ScheduleService;
+      serverId?: string;
+      hosts?: PaseoToolHostDependencies["hosts"];
+    },
   ) =>
     createPaseoToolCatalog({
       agentManager,
@@ -296,6 +301,7 @@ async function createHarness(
       providerSnapshotManager: providerStub.manager,
       callerAgentId,
       serverId: extra?.serverId,
+      hosts: extra?.hosts,
       scheduleService: extra?.scheduleService,
       finishSubscriptions: () =>
         ({ register: async () => ({ accept: () => {}, reject: async () => {} }) }) as never,
@@ -630,6 +636,25 @@ describe("agent MCP caller authorization policy", () => {
         .structuredContent as { snapshot: { pendingPermissions: Array<{ id: string }> } }
     ).snapshot.pendingPermissions.map((request) => request.id);
     expect(childStatus).toEqual([]);
+    const remoteSnapshot = toAgentPayload(h.agentManager.getAgent(child.id)!);
+    const remoteCatalog = h.catalogFor(parent.id, {
+      serverId: "srv_local",
+      hosts: () =>
+        ({
+          directory: async () => ({ hosts: [] }),
+          use: async (_serverId: string, action: (client: unknown) => Promise<unknown>) =>
+            action({ fetchAgent: async () => ({ agent: remoteSnapshot }) }),
+        }) as never,
+    });
+    const remoteStatus = (
+      (
+        await remoteCatalog.executeTool("get_agent_status", {
+          agentId: child.id,
+          serverId: "srv_remote",
+        })
+      ).structuredContent as { snapshot: { pendingPermissions: Array<{ id: string }> } }
+    ).snapshot.pendingPermissions.map((request) => request.id);
+    expect(remoteStatus).toEqual([]);
     const operatorCatalog = h.catalogFor();
     const operatorStatus = (
       (await operatorCatalog.executeTool("get_agent_status", { agentId: child.id }))
