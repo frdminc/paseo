@@ -18,6 +18,24 @@ export interface QuestionFormQuestion {
 export type QuestionSelections = Record<number, ReadonlySet<number>>;
 export type QuestionOtherTexts = Record<number, string>;
 
+/** Strip any leading display number (e.g. "1. " or bare "1.") while preserving decimals like "1.5x". */
+export function stripQuestionOptionNumber(label: string): string {
+  return label.replace(/^\s*\d+\.(?:\s+|$)/, "").trimStart();
+}
+
+/** Format the display number prefix for an option at a 0-based position. */
+export function formatQuestionOptionNumber(index: number): string {
+  return `${index + 1}.`;
+}
+
+/** Add stable display numbering without changing the option label used for answers. */
+export function formatQuestionOptionLabel(label: string, index: number): string {
+  const unnumbered = stripQuestionOptionNumber(label);
+  return unnumbered
+    ? `${formatQuestionOptionNumber(index)} ${unnumbered}`
+    : formatQuestionOptionNumber(index);
+}
+
 function readOptionalString(record: Record<string, unknown>, key: string): string | undefined {
   const value = record[key];
   return typeof value === "string" ? value : undefined;
