@@ -16,6 +16,10 @@ export const ADE_NOSTEER_UNTIL_LABEL = "ade.nosteer_until";
 export const ADE_KIND_LABEL = "ade.kind";
 export const ADE_EXTERNAL_REVIEW_KIND = "external-review";
 
+/** Strict ISO-8601 timestamp with explicit timezone offset (`Z` or `±HH:MM`). */
+const ISO_TIMESTAMP_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
 export interface SoftSteerPolicyConfig {
   deliveryClass?: AgentMessageDeliveryClass;
   maxQueueWaitMs?: number | null;
@@ -55,8 +59,12 @@ export function computeSteerEligibleAt(input: {
   originTransport?: AgentMessageOriginTransport;
   hasSource: boolean;
   hasRemoteServerId?: boolean;
+  isHeld?: boolean;
+  hasProviderSwitch?: boolean;
+  hasSessionMode?: boolean;
 }): string | null {
   if (!input.hasSource || input.hasRemoteServerId) return null;
+  if (input.isHeld || input.hasProviderSwitch || input.hasSessionMode) return null;
   if ((input.originTransport ?? "local") !== "local") return null;
   if (input.deliveryClass === 3) return null;
   const waitMs = resolveMaxQueueWaitMs({
@@ -92,6 +100,9 @@ export function parseNosteerUntil(
   const trimmed = rawValue.trim();
   if (!trimmed) {
     return { state: "none", raw: null, expiresAtMs: null };
+  }
+  if (!ISO_TIMESTAMP_PATTERN.test(trimmed)) {
+    return { state: "invalid", raw: trimmed, expiresAtMs: null };
   }
   const parsedMs = Date.parse(trimmed);
   if (Number.isNaN(parsedMs)) {

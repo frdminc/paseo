@@ -64,6 +64,7 @@ export function createTestAgentMessages(params: {
         activeTurnBehavior: request.activeTurnBehavior,
         replaceRunning: request.replaceRunning,
         idleOnly: request.idleOnly,
+        steerOnly: request.steerOnly,
         admit: request.admit,
         clearPendingPermissions: request.clearPendingPermissions,
         runOptions: { clientMessageId: request.messageIds[0] },

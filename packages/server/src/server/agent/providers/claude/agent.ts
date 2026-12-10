@@ -2958,7 +2958,7 @@ class ClaudeAgentSession implements AgentSession {
   }
 
   isCompacting(): boolean {
-    return this.compacting;
+    return this.compactionMarkerOpen;
   }
 
   async steerActiveTurn(

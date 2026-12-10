@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { AgentTurnBusyError } from "../agent-prompt.js";
+import { AgentTurnBusyError, AgentTurnChangedError } from "../agent-prompt.js";
 import {
   computeSteerEligibleAt,
   createAgentMessageDelivery,
@@ -19,6 +19,7 @@ function createHarness(
     pendingPermissionsCount?: number;
     labelsByAgent?: Record<string, Record<string, string>>;
     busyOnce?: boolean;
+    turnChangedOnce?: boolean;
   } = {},
 ) {
   let nowMs = options.startMs ?? Date.parse("2026-12-10T12:00:00.000Z");
@@ -27,15 +28,18 @@ function createHarness(
   let isCompacting = options.isCompacting ?? false;
   let pendingPermissionsCount = options.pendingPermissionsCount ?? 0;
   let busyRemaining = options.busyOnce ? 1 : 0;
+  let turnChangedRemaining = options.turnChangedOnce ? 1 : 0;
   const labelsByAgent = new Map<string, Record<string, string>>(
     Object.entries(options.labelsByAgent ?? {}),
   );
-  const timers: Array<{ at: number; callback: () => void; canceled: boolean }> = [];
+  const timers: Array<{ at: number; delayMs: number; callback: () => void; canceled: boolean }> =
+    [];
   const stateListeners = new Set<(recipientId: string) => void>();
   const dispatches: Array<{
     messageIds: readonly string[];
     activeTurnBehavior: "steer" | "interrupt";
     idleOnly: boolean;
+    steerOnly: boolean;
     replaceRunning: boolean;
     clearPendingPermissions: boolean;
   }> = [];
@@ -45,7 +49,7 @@ function createHarness(
     store: createMemoryAgentMessageQueueStore(),
     now: () => nowMs,
     schedule: (delayMs, callback) => {
-      const entry = { at: nowMs + delayMs, callback, canceled: false };
+      const entry = { at: nowMs + delayMs, delayMs, callback, canceled: false };
       timers.push(entry);
       return () => {
         entry.canceled = true;
@@ -66,11 +70,17 @@ function createHarness(
         busyRemaining -= 1;
         throw new AgentTurnBusyError("Turn busy");
       }
+      if (turnChangedRemaining > 0) {
+        turnChangedRemaining -= 1;
+        running = false;
+        throw new AgentTurnChangedError("Turn ended before soft steer");
+      }
       if (!request.admit()) throw new Error("Not admitted");
       dispatches.push({
         messageIds: [...request.messageIds],
         activeTurnBehavior: request.activeTurnBehavior,
         idleOnly: request.idleOnly,
+        steerOnly: request.steerOnly,
         replaceRunning: request.replaceRunning,
         clearPendingPermissions: request.clearPendingPermissions,
       });
@@ -109,6 +119,7 @@ function createHarness(
     delivery,
     dispatches,
     errors,
+    timers,
     advance,
     flushMicrotasks,
     setRunning(value: boolean) {
@@ -188,6 +199,16 @@ describe("soft-steer policy helpers", () => {
       raw: "not-a-date",
       expiresAtMs: null,
     });
+    expect(parseNosteerUntil({ "ade.nosteer_until": "block 1" }, nowMs)).toEqual({
+      state: "invalid",
+      raw: "block 1",
+      expiresAtMs: null,
+    });
+    expect(parseNosteerUntil({ "ade.nosteer_until": "12345" }, nowMs)).toEqual({
+      state: "invalid",
+      raw: "12345",
+      expiresAtMs: null,
+    });
     expect(parseNosteerUntil({ "ade.nosteer_until": "2026-12-10T12:05:00.000Z" }, nowMs)).toEqual({
       state: "active",
       raw: "2026-12-10T12:05:00.000Z",
@@ -259,6 +280,7 @@ describe("4-class cooperative tool-boundary soft-steer scheduler", () => {
         messageIds: ["ctrl-1"],
         activeTurnBehavior: "steer",
         idleOnly: false,
+        steerOnly: true,
         replaceRunning: false,
         clearPendingPermissions: false,
       },
@@ -317,6 +339,7 @@ describe("4-class cooperative tool-boundary soft-steer scheduler", () => {
         messageIds: ["blocked-1"],
         activeTurnBehavior: "steer",
         idleOnly: false,
+        steerOnly: true,
         replaceRunning: false,
         clearPendingPermissions: false,
       },
@@ -329,6 +352,7 @@ describe("4-class cooperative tool-boundary soft-steer scheduler", () => {
       messageIds: ["done-2a", "done-2b"],
       activeTurnBehavior: "steer",
       idleOnly: false,
+      steerOnly: true,
       replaceRunning: false,
       clearPendingPermissions: false,
     });
@@ -531,5 +555,160 @@ describe("4-class cooperative tool-boundary soft-steer scheduler", () => {
       steerEligibleAt: "2026-12-10T12:02:00.000Z",
       originTransport: "local",
     });
+
+    // Held or sessionMode items report steerEligibleAt: null.
+    expect(
+      toQueuedAgentMessagePayload({
+        id: "m2",
+        recipientId: "lead",
+        seq: 2,
+        enqueuedAt: "2026-12-10T12:00:00.000Z",
+        text: "plan mode",
+        attachments: [],
+        source: { kind: "agent-message", agentId: "w1" },
+        sessionMode: "plan",
+        deliveryClass: 0,
+        maxQueueWaitMs: 0,
+        originTransport: "local",
+        unarchive: false,
+        clearPendingPermissions: false,
+        urgency: null,
+        held: false,
+        state: "queued",
+      }).steerEligibleAt,
+    ).toBeNull();
+  });
+
+  test("explicit activeTurnBehavior steer with soft-steer policy never sweeps Class 3/non-local items or overtakes on turn end", async () => {
+    const h = createHarness({ running: true, canSteer: true });
+    await h.delivery.enqueue({
+      recipientId: "lead",
+      messageId: "ack-3",
+      source: { kind: "agent-message", agentId: "w1" },
+      text: "ack",
+      activeTurnBehavior: "queue",
+      deliveryClass: 3,
+    });
+    await h.delivery.enqueue({
+      recipientId: "lead",
+      messageId: "nats-0",
+      source: { kind: "agent-message", agentId: "w2" },
+      text: "nats",
+      activeTurnBehavior: "steer",
+      originTransport: "nats",
+    });
+    await h.delivery.enqueue({
+      recipientId: "lead",
+      messageId: "ctrl-0",
+      source: { kind: "agent-message", agentId: "w3" },
+      text: "HOLD",
+      activeTurnBehavior: "steer",
+      deliveryClass: 0,
+    });
+    await h.flushMicrotasks();
+
+    // Only ctrl-0 soft-steers; ack-3 and nats-0 are never swept into the running turn.
+    expect(h.dispatches).toEqual([
+      {
+        messageIds: ["ctrl-0"],
+        activeTurnBehavior: "steer",
+        idleOnly: false,
+        steerOnly: true,
+        replaceRunning: false,
+        clearPendingPermissions: false,
+      },
+    ]);
+    expect((await h.delivery.list("lead")).items.map((item) => item.id)).toEqual([
+      "ack-3",
+      "nats-0",
+    ]);
+    await h.delivery.close();
+
+    // Turn ending right as soft-steer dispatches hands back and drains strictly FIFO on idle.
+    const hRace = createHarness({ running: true, canSteer: true, turnChangedOnce: true });
+    await hRace.delivery.enqueue({
+      recipientId: "lead",
+      messageId: "human-1",
+      text: "Human prompt",
+      activeTurnBehavior: "queue",
+    });
+    await hRace.delivery.enqueue({
+      recipientId: "lead",
+      messageId: "ctrl-race",
+      source: { kind: "agent-message", agentId: "w1" },
+      text: "HOLD",
+      activeTurnBehavior: "queue",
+      deliveryClass: 0,
+    });
+    await hRace.advance(2000);
+    expect(hRace.dispatches).toHaveLength(1);
+    expect(hRace.dispatches[0]).toMatchObject({
+      messageIds: ["human-1", "ctrl-race"],
+      idleOnly: true,
+      steerOnly: false,
+    });
+    await hRace.delivery.close();
+  });
+
+  test("respects sessionMode boundaries, clamps >24.8d nosteer timers, and persists external-review sender exclusion", async () => {
+    const hMode = createHarness({ running: true, canSteer: true });
+    await hMode.delivery.enqueue({
+      recipientId: "lead",
+      messageId: "plan-1",
+      source: { kind: "agent-message", agentId: "w1" },
+      text: "switch to plan",
+      sessionMode: "plan",
+      activeTurnBehavior: "queue",
+    });
+    await hMode.delivery.enqueue({
+      recipientId: "lead",
+      messageId: "after-plan",
+      source: { kind: "agent-message", agentId: "w2" },
+      text: "HOLD",
+      activeTurnBehavior: "queue",
+      deliveryClass: 0,
+    });
+    await hMode.advance(60_000);
+    expect(hMode.dispatches).toEqual([]);
+    await hMode.delivery.close();
+
+    // Long future nosteer_until (> 2^31-1 ms) clamps scheduled delay instead of overflowing to 1ms.
+    const hFar = createHarness({
+      startMs: Date.parse("2026-12-10T12:00:00.000Z"),
+      running: true,
+      canSteer: true,
+      labelsByAgent: { lead: { "ade.nosteer_until": "2099-01-01T00:00:00.000Z" } },
+    });
+    await hFar.delivery.enqueue({
+      recipientId: "lead",
+      messageId: "far-1",
+      source: { kind: "agent-message", agentId: "w1" },
+      text: "HOLD",
+      activeTurnBehavior: "queue",
+      deliveryClass: 0,
+    });
+    const maxScheduledDelay = Math.max(...hFar.timers.map((t) => t.delayMs));
+    expect(maxScheduledDelay).toBeLessThanOrEqual(2_147_483_647);
+    await hFar.delivery.close();
+
+    // External-review sender exclusion persists even if sender labels are later cleared/unloaded.
+    const hExt = createHarness({
+      running: true,
+      canSteer: true,
+      labelsByAgent: { "ext-1": { "ade.kind": "external-review" } },
+    });
+    await hExt.delivery.enqueue({
+      recipientId: "lead",
+      messageId: "ext-msg",
+      source: { kind: "agent-message", agentId: "ext-1" },
+      text: "Review comment",
+      activeTurnBehavior: "queue",
+      deliveryClass: 1,
+    });
+    hExt.setLabels("ext-1", {});
+    await hExt.advance(300_000);
+    expect(hExt.dispatches).toEqual([]);
+    expect((await hExt.delivery.list("lead")).items[0]?.maxQueueWaitMs).toBeNull();
+    await hExt.delivery.close();
   });
 });

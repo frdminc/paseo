@@ -962,7 +962,17 @@ export class VoiceAssistantWebSocketServer {
       subscribe: (notify) =>
         agentManager.subscribe(
           (event) => {
-            if (event.type === "agent_state") notify(event.agent.id);
+            if (event.type === "agent_state") {
+              notify(event.agent.id);
+              return;
+            }
+            if (
+              event.type === "agent_stream" &&
+              event.event.type === "timeline" &&
+              event.event.item.type === "compaction"
+            ) {
+              notify(event.agentId);
+            }
           },
           { replayState: false },
         ),
@@ -976,6 +986,7 @@ export class VoiceAssistantWebSocketServer {
           ...(batch.uploadedImages.length > 0 ? { uploadedImages: batch.uploadedImages } : {}),
           activeTurnBehavior: batch.activeTurnBehavior,
           idleOnly: batch.idleOnly,
+          steerOnly: batch.steerOnly,
           admit: batch.admit,
           clearPendingPermissions: batch.clearPendingPermissions,
           unarchive: batch.unarchive,
@@ -1016,7 +1027,17 @@ export class VoiceAssistantWebSocketServer {
       onReadinessChange: (notify) =>
         agentManager.subscribe(
           (event) => {
-            if (event.type === "agent_state") notify(event.agent.id);
+            if (event.type === "agent_state") {
+              notify(event.agent.id);
+              return;
+            }
+            if (
+              event.type === "agent_stream" &&
+              event.event.type === "timeline" &&
+              event.event.item.type === "compaction"
+            ) {
+              notify(event.agentId);
+            }
           },
           { replayState: false },
         ),

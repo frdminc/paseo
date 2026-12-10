@@ -887,4 +887,69 @@ describe("createSqliteAgentMessageQueueStore persistence & schema", () => {
     expect(rows[2]?.maxQueueWaitMs).toBeUndefined();
     expect(rows[2]?.originTransport).toBeUndefined();
   });
+
+  test("migrates a v1 agent_message_queues database to v2 while preserving existing rows", async () => {
+    const home = await createTempHome();
+    const dbV1 = openDaemonDatabase({
+      path: join(home, "paseo.db"),
+      modules: [
+        {
+          name: agentMessageQueueSchema.name,
+          migrations: [agentMessageQueueSchema.migrations[0]!],
+        },
+      ],
+      logger: createTestLogger(),
+    });
+    openDatabases.push(dbV1);
+    dbV1.write((sql) => {
+      sql.run(
+        "INSERT INTO agent_message_queue_recipients (recipient_id, next_seq) VALUES (?, ?)",
+        "agent-1",
+        2,
+      );
+      sql.run(
+        "INSERT INTO agent_message_queue_items (" +
+          "recipient_id, id_json, seq, enqueued_at, text_json, attachments_json, source_json, " +
+          "session_mode_json, provider_switch_json, unarchive, clear_pending_permissions, " +
+          "urgency, held, state, dispatch_attempted_at, fingerprint_json" +
+          ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "agent-1",
+        JSON.stringify("legacy-1"),
+        1,
+        "2026-12-01T00:00:00.000Z",
+        JSON.stringify("from v1"),
+        "[]",
+        null,
+        null,
+        null,
+        1,
+        0,
+        null,
+        0,
+        "queued",
+        null,
+        null,
+      );
+    });
+    dbV1.close();
+
+    const dbV2 = openQueueDatabase(home);
+    const storeV2 = createSqliteAgentMessageQueueStore(dbV2);
+    await storeV2.enqueue(
+      makeInput({
+        id: "v2-msg",
+        deliveryClass: 1,
+        maxQueueWaitMs: 120_000,
+        originTransport: "local",
+      }),
+    );
+    const rows = await storeV2.listByRecipient("agent-1");
+    expect(rows).toMatchObject([
+      { id: "legacy-1", seq: 1, text: "from v1" },
+      { id: "v2-msg", seq: 2, deliveryClass: 1, maxQueueWaitMs: 120_000, originTransport: "local" },
+    ]);
+    expect(rows[0]?.deliveryClass).toBeUndefined();
+    expect(rows[0]?.maxQueueWaitMs).toBeUndefined();
+    expect(rows[0]?.originTransport).toBeUndefined();
+  });
 });

@@ -99,4 +99,20 @@ describe("runSendCommand soft-steer options", () => {
       }),
     );
   });
+
+  it("rejects empty --max-queue-wait instead of parsing as 0ms", async () => {
+    const cmd = addSendOptions(new Command("send"));
+    await expect(
+      runSendCommand(
+        agentId,
+        "ack",
+        {
+          behavior: "queue",
+          maxQueueWait: "   ",
+          wait: false,
+        },
+        cmd,
+      ),
+    ).rejects.toMatchObject({ code: "INVALID_MAX_QUEUE_WAIT" });
+  });
 });

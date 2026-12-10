@@ -43,6 +43,8 @@ const QUIET_MS = 2000;
 const MAX_COLLECTING_MS = 10_000;
 /** Cooldown after a cooperative soft steer receives AgentTurnBusyError. */
 const SOFT_STEER_BUSY_RETRY_MS = 5000;
+/** Maximum safe 32-bit signed delay for Node.js timers (avoids 1ms overflow clamping). */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 interface Message {
   recipientId: string;
@@ -143,6 +145,8 @@ interface DispatchRequest {
   uploadedImages: readonly UploadedImage[];
   activeTurnBehavior: "steer" | "interrupt";
   idleOnly: boolean;
+  /** True when this batch may only steer an active turn and must never start an idle turn. */
+  steerOnly: boolean;
   /** True when this batch may interrupt/replace an active turn if steering is unavailable. */
   replaceRunning: boolean;
   /**
@@ -354,6 +358,14 @@ function beforeSwitch(messages: Admitted[]): Admitted[] {
   return index < 0 ? messages : messages.slice(0, index);
 }
 
+/** What precedes the first provider switch or explicit sessionMode boundary. */
+function beforeSoftSteerBoundary(messages: Admitted[]): Admitted[] {
+  const index = messages.findIndex(
+    (message) => Boolean(message.providerSwitch) || message.sessionMode !== undefined,
+  );
+  return index < 0 ? messages : messages.slice(0, index);
+}
+
 interface DispatchBoundary {
   readonly prompt: AgentPromptInput;
   readonly source: AgentPromptSource | null | undefined;
@@ -555,7 +567,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     if (recipientReadiness(recipientId, nowMs).readiness.steerBlockedReason !== null) {
       return [];
     }
-    const segment = beforeSwitch(messages.filter(isQueued));
+    const segment = beforeSoftSteerBoundary(messages.filter(isQueued));
     const aged: Admitted[] = [];
     for (const message of segment) {
       const dueAtMs = softSteerDueAtMs(message);
@@ -647,6 +659,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     return {
       recipientId,
       idleOnly,
+      steerOnly: softSteer,
       admit() {
         if (messages.some(isWithdrawn) || stopped()) return false;
         for (const message of messages) message.state = "claimed";
@@ -683,7 +696,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     clearSoftSteerTimer(inbox);
     if (closed || inbox.phase === "held" || inbox.restoring) return;
     let earliestDueAtMs: number | null = null;
-    for (const message of beforeSwitch(inbox.messages.filter(isQueued))) {
+    for (const message of beforeSoftSteerBoundary(inbox.messages.filter(isQueued))) {
       const dueAtMs = softSteerDueAtMs(message);
       if (dueAtMs === null) continue;
       if (earliestDueAtMs === null || dueAtMs < earliestDueAtMs) {
@@ -707,7 +720,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     }
     const delayMs = wakeAtMs - nowMs;
     if (delayMs > 0) {
-      inbox.cancelSoftSteerTimer = schedule(delayMs, () => attempt(recipientId));
+      inbox.cancelSoftSteerTimer = schedule(Math.min(delayMs, MAX_TIMER_DELAY_MS), () =>
+        attempt(recipientId),
+      );
     }
   }
 
@@ -906,6 +921,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     // A withdrawal invalidated this exact prompt, or a steer's turn ended first: try again.
     if (messages.some(isWithdrawn) || error instanceof AgentTurnChangedError) {
       await handBack(recipientId, messages);
+      // Cooperative soft steers must re-evaluate readiness and strict FIFO order on the next step
+      // instead of retrying directly after a turn change or turn end.
+      if (softSteer && error instanceof AgentTurnChangedError) {
+        return "done";
+      }
       return "retry";
     }
     if (error instanceof AgentTurnBusyError) {
@@ -1527,39 +1547,48 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     await Promise.all(writes);
   }
 
-  function isSoftSteerBlockedForMessage(
-    message: Message,
-    source: AgentPromptSource | null,
-  ): boolean {
-    if (message.deliveryClass === undefined) return false;
-    if (message.deliveryClass === 3) return true;
-    if ((message.originTransport ?? "local") !== "local") return true;
-    if (
-      source?.kind === "agent-message" &&
-      (Boolean(source.serverId) ||
-        isExternalReviewLabels(dependencies.getAgentLabels?.(source.agentId)))
-    ) {
-      return true;
-    }
+  function hasSoftSteerPolicy(message: Message): boolean {
     return (
-      isRunning(message.recipientId) &&
-      recipientReadiness(message.recipientId).readiness.steerBlockedReason !== null
+      message.deliveryClass !== undefined ||
+      message.maxQueueWaitMs !== undefined ||
+      message.originTransport !== undefined
     );
   }
 
-  function resolveEnqueueBehavior(
-    message: Message,
-    source: AgentPromptSource | null,
-  ): AgentMessageBehavior {
+  function resolveEnqueueBehavior(message: Message): AgentMessageBehavior {
     const requestedBehavior = message.activeTurnBehavior ?? "queue";
     if (requestedBehavior !== "steer") return requestedBehavior;
-    if (
-      isSoftSteerBlockedForMessage(message, source) ||
-      (isRunning(message.recipientId) && !canSteer(message.recipientId))
-    ) {
+    // Any message carrying soft-steer policy metadata routes through the cooperative
+    // tool-boundary scheduler so it always re-checks live gates at dispatch time, never
+    // sweeps Class 3/non-local items, and never sets replaceRunning/clearPendingPermissions.
+    if (hasSoftSteerPolicy(message)) {
+      return "queue";
+    }
+    if (isRunning(message.recipientId) && !canSteer(message.recipientId)) {
       return "queue";
     }
     return requestedBehavior;
+  }
+
+  function buildSoftSteerMetadata(
+    message: Message,
+    source: AgentPromptSource | null,
+  ): Pick<QueuedContent, "deliveryClass" | "maxQueueWaitMs" | "originTransport"> {
+    const senderIsExternalReview =
+      source?.kind === "agent-message" &&
+      isExternalReviewLabels(dependencies.getAgentLabels?.(source.agentId));
+    const resolvedMaxQueueWaitMs = senderIsExternalReview
+      ? null
+      : resolveMaxQueueWaitMs({
+          deliveryClass: message.deliveryClass,
+          maxQueueWaitMs: message.maxQueueWaitMs,
+        });
+    const metadata: Pick<QueuedContent, "deliveryClass" | "maxQueueWaitMs" | "originTransport"> =
+      {};
+    if (message.deliveryClass !== undefined) metadata.deliveryClass = message.deliveryClass;
+    if (resolvedMaxQueueWaitMs !== undefined) metadata.maxQueueWaitMs = resolvedMaxQueueWaitMs;
+    if (message.originTransport !== undefined) metadata.originTransport = message.originTransport;
+    return metadata;
   }
 
   async function enqueueMessage(
@@ -1588,22 +1617,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       await queued.saved;
       return queued.receipt;
     }
-    const resolvedMaxQueueWaitMs = resolveMaxQueueWaitMs({
-      deliveryClass: message.deliveryClass,
-      maxQueueWaitMs: message.maxQueueWaitMs,
-    });
     const source = message.source ?? null;
-    const activeTurnBehavior = resolveEnqueueBehavior(message, source);
-    const softSteerMetadata: Pick<
-      QueuedContent,
-      "deliveryClass" | "maxQueueWaitMs" | "originTransport"
-    > = {};
-    if (message.deliveryClass !== undefined)
-      softSteerMetadata.deliveryClass = message.deliveryClass;
-    if (resolvedMaxQueueWaitMs !== undefined)
-      softSteerMetadata.maxQueueWaitMs = resolvedMaxQueueWaitMs;
-    if (message.originTransport !== undefined)
-      softSteerMetadata.originTransport = message.originTransport;
+    const activeTurnBehavior = resolveEnqueueBehavior(message);
+    const softSteerMetadata = buildSoftSteerMetadata(message, source);
     const item = createAdmitted(
       {
         recipientId,

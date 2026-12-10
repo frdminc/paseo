@@ -1423,7 +1423,7 @@ export class PiRpcAgentSession implements AgentSession {
   private compacting = false;
 
   isCompacting(): boolean {
-    return this.compacting;
+    return this.compacting || this.compactionPromise !== null;
   }
 
   async steerActiveTurn(
@@ -2720,6 +2720,7 @@ export class PiRpcAgentSession implements AgentSession {
   }
 
   private completeTurn(turnId: string | undefined, messages: PiAgentMessage[]): void {
+    this.compacting = false;
     this.flushActiveAssistantContent(turnId);
     this.activeAssistantMessageId = null;
     const errorMessage = latestPiErrorMessage(messages);

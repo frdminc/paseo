@@ -1112,7 +1112,6 @@ export class Session {
     this.messageReceipts = options.messageReceipts;
     this.agentMessages = options.agentMessages;
     this.ownsAgentQueue = !options.agentQueue;
-    this.agentQueue = this.resolveAgentQueue(options);
     this.creationService = options.creationService;
     this.projectIcons = new ProjectIconReader(paseoHome);
     this.worktreesRoot = worktreesRoot;
@@ -1143,6 +1142,7 @@ export class Session {
     });
     this.agentManager = agentManager;
     this.agentStorage = agentStorage;
+    this.agentQueue = this.resolveAgentQueue(options);
     this.projectRegistry = projectRegistry;
     this.workspaceRegistry = workspaceRegistry;
     this.directorySync = resolveDirectorySync(directorySync);
@@ -9670,20 +9670,6 @@ export class Session {
     if (options.agentQueue) return options.agentQueue;
     return createAgentQueueBackend({
       agentMessages: this.agentMessages,
-      getReadiness: async (agentId) => {
-        const liveLabels = this.agentManager.getAgentLabels?.(agentId);
-        const fallbackLabels = liveLabels
-          ? undefined
-          : (await this.agentStorage.get(agentId))?.labels;
-        return this.agentManager.getQueueReadiness?.(agentId, fallbackLabels);
-      },
-      onReadinessChange: (notify) =>
-        this.agentManager.subscribe(
-          (event) => {
-            if (event.type === "agent_state") notify(event.agent.id);
-          },
-          { replayState: false },
-        ),
       onError: (error, { agentId }) =>
         this.sessionLogger.error({ err: error, agentId }, "Failed to emit agent queue update"),
     });
@@ -10387,7 +10373,11 @@ export class Session {
           );
         }
       };
-      if (msg.sourceAgentId || requested === "queue") {
+      const hasSoftSteerPolicy =
+        msg.deliveryClass !== undefined ||
+        msg.maxQueueWaitMs !== undefined ||
+        msg.originTransport !== undefined;
+      if (msg.sourceAgentId || requested === "queue" || hasSoftSteerPolicy) {
         // The queue owns the message until it is delivered, so a retry is answered at once.
         if (msg.messageId)
           await this.messageReceipts.accept({

@@ -46,6 +46,11 @@ export class ArchivedAgentMessageError extends DOMException {
 
 export interface StartAgentRunOptions {
   idleOnly?: boolean;
+  /**
+   * Steer an already-running turn only; if the turn ended before admission, throw
+   * `AgentTurnChangedError` instead of falling through to start a new idle turn.
+   */
+  steerOnly?: boolean;
   /** Skip plugin-reload lifecycle checks when caller already holds the agent lifecycle lock. */
   skipPluginReload?: boolean;
   admit?: () => boolean;
@@ -253,6 +258,9 @@ async function startAgentRunInner(
     options?.onDispatch?.("steered");
     return steered;
   }
+  if (options?.steerOnly) {
+    throw new AgentTurnChangedError(`Agent ${agentId} active turn ended before soft steer`);
+  }
   const { iterator, replaced } = steered
     ? { iterator: steered.iterator, replaced: true }
     : await startOrReplaceRun(agentManager, agentId, prompt, options, promptStart);
@@ -325,6 +333,8 @@ export async function unarchiveAgentState(
 
 export interface SendPromptToAgentParams {
   idleOnly?: boolean;
+  /** Steer an active turn only; never fall through to start a new idle turn. */
+  steerOnly?: boolean;
   /** Queued provider switches must wait until idle even if a passive turn accepts steers. */
   allowDeferredSteer?: boolean;
   admit?: StartAgentRunOptions["admit"];
@@ -522,6 +532,15 @@ export async function sendPromptToAgent(
   );
 }
 
+function assertSteerOnlyTurnActive(
+  params: { agentId: string; steerOnly?: boolean },
+  running: boolean,
+): void {
+  if (params.steerOnly && !running) {
+    throw new AgentTurnChangedError(`Agent ${params.agentId} active turn ended before soft steer`);
+  }
+}
+
 /** Dispatch daemon-prepared context without reclassifying it as human input. */
 export async function sendPreparedPromptToAgent(
   params: Omit<SendPromptToAgentParams, "source" | "messageId"> & {
@@ -560,6 +579,7 @@ export async function sendPreparedPromptToAgent(
   }
 
   await params.beforeDispatch?.();
+  assertSteerOnlyTurnActive(params, isRunning());
   if (params.idleOnly && isRunning()) return await steerDeferredTurn(params);
   if (!params.idleOnly && params.admit?.() === false) {
     throw new Error("Queued agent message was withdrawn");
@@ -567,6 +587,7 @@ export async function sendPreparedPromptToAgent(
   return await startAgentRun(params.agentManager, params.agentId, params.prompt, params.logger, {
     replaceRunning: params.replaceRunning ?? !params.idleOnly,
     idleOnly: params.idleOnly,
+    steerOnly: params.steerOnly,
     admit: params.admit,
     onDispatch: params.onDispatch,
     activeTurnBehavior: params.activeTurnBehavior,

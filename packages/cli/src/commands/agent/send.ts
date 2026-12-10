@@ -98,6 +98,14 @@ function parseMaxQueueWaitOption(raw: string | undefined): number | null | undef
   if (trimmed === "inf" || trimmed === "infinity" || trimmed === "none") {
     return null;
   }
+  if (!trimmed) {
+    const error: CommandError = {
+      code: "INVALID_MAX_QUEUE_WAIT",
+      message: `Invalid --max-queue-wait value: ${raw}`,
+      details: "Expected a non-negative number of seconds or 'inf'",
+    };
+    throw error;
+  }
   const seconds = Number(trimmed);
   if (!Number.isFinite(seconds) || seconds < 0) {
     const error: CommandError = {

@@ -1,7 +1,12 @@
 import type { AgentStreamEvent } from "../agent-sdk-types.js";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { parentAddressLabels } from "@getpaseo/protocol/agent-labels";
-import type { AgentActiveTurnBehavior, AgentSnapshotPayload } from "@getpaseo/protocol/messages";
+import type {
+  AgentActiveTurnBehavior,
+  AgentMessageDeliveryClass,
+  AgentMessageOriginTransport,
+  AgentSnapshotPayload,
+} from "@getpaseo/protocol/messages";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
@@ -345,6 +350,15 @@ export function createHostResolver(input: {
                 sourceAgentId: input.callerAgentId,
                 sourceAgentServerId: input.callerAgentId ? input.serverId : undefined,
                 activeTurnBehavior: args.activeTurnBehavior as AgentActiveTurnBehavior | undefined,
+                ...(args.deliveryClass !== undefined
+                  ? { deliveryClass: args.deliveryClass as AgentMessageDeliveryClass }
+                  : {}),
+                ...(args.maxQueueWaitMs !== undefined
+                  ? { maxQueueWaitMs: args.maxQueueWaitMs as number | null }
+                  : {}),
+                ...(args.originTransport !== undefined
+                  ? { originTransport: args.originTransport as AgentMessageOriginTransport }
+                  : {}),
               })
               .catch((error) => {
                 if (isAmbiguousPromptFailure(error)) throw error;
