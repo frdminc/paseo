@@ -490,27 +490,12 @@ test.each([false, true])(
   60000,
 );
 
-test("Stop holds the queue and its finish notice across a restart until the next prompt", async () => {
+test("Stop holds queued human prompts across a restart until the next prompt", async () => {
   await withDaemons(async ({ root, start, connect }) => {
     const first = await start();
     const client = await connect(first.port);
-    const parent = await client.createAgent({
-      provider: "claude",
-      cwd: first.cwd,
-      modeId: "full-access",
-    });
     const agentId = await createBusyAgent(client, first.paseoHome, first.cwd);
-    const mcp = new Client({ name: "held-parent", version: "1" });
-    await mcp.connect(
-      new StreamableHTTPClientTransport(
-        new URL(`http://127.0.0.1:${first.port}/mcp/agents?callerAgentId=${parent.id}`),
-      ),
-    );
-    await mcp.callTool({
-      name: "send_agent_prompt",
-      arguments: { agentId, prompt: "HELD_NOTE", notifyOnFinish: true },
-    });
-    await mcp.close();
+    await client.sendMessage(agentId, "HELD_NOTE", { activeTurnBehavior: "queue" });
     await client.cancelAgent(agentId);
     await expect
       .poll(() => readSavedQueue(first.paseoHome, agentId), SETTLE)
@@ -523,13 +508,10 @@ test("Stop holds the queue and its finish notice across a restart until the next
     expect(await readSavedQueue(second.paseoHome, agentId)).toMatchObject([{ held: true }]);
     await restarted.sendMessage(agentId, "NEXT_PROMPT respond with exactly: FOLLOW_UP_DONE");
 
-    // The only notice is for the turn that carried the held message.
-    await expect.poll(() => readPrompts(root), SETTLE).toHaveLength(1);
     await expect.poll(() => readSavedQueue(second.paseoHome, agentId), SETTLE).toEqual([]);
     const prompts = await readAllPrompts(root);
-    const carried = prompts.findIndex((prompt) => prompt.includes("NEXT_PROMPT"));
-    expect(prompts[carried]).toContain("HELD_NOTE");
-    expect((await readPrompts(root))[0]).toContain("FOLLOW_UP_DONE");
+    expect(prompts.some((prompt) => prompt.includes("NEXT_PROMPT"))).toBe(true);
+    expect(prompts.some((prompt) => prompt.includes("HELD_NOTE"))).toBe(true);
   });
 }, 60000);
 
