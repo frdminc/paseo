@@ -2749,6 +2749,7 @@ export class AgentManager {
     );
     return {
       ...raw,
+      operatorOrigin: existingLive?.operatorOrigin ?? storedRecord?.operatorOrigin,
       persistedTitle,
     };
   }
@@ -3066,7 +3067,7 @@ export class AgentManager {
         owner: source.owner,
         background: source.background,
         launchEnv: source.launchEnv,
-        operatorOrigin: storedRecord?.operatorOrigin,
+        operatorOrigin: source.operatorOrigin,
         createdAt: source.createdAt,
         updatedAt: new Date(),
         lastUserMessageAt: source.lastUserMessageAt,

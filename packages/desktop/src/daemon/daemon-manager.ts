@@ -317,7 +317,7 @@ async function startDaemon(): Promise<DesktopDaemonStatus> {
     baseEnv: process.env,
   });
   const operatorCreateKey = await desktopOperatorCreateKey();
-  const daemonEnv = { ...invocation.env, PASEO_CLI: getBundledCliShimPath() };
+  const daemonEnv: NodeJS.ProcessEnv = { ...invocation.env, PASEO_CLI: getBundledCliShimPath() };
   if (operatorCreateKey) {
     daemonEnv.PASEO_DESKTOP_OPERATOR_CREATE_KEY = operatorCreateKey.toString("base64url");
   } else {
