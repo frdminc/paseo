@@ -259,12 +259,9 @@ export interface DesktopInvokeBridge {
 }
 
 export interface DesktopOperatorCreateBridge {
-  attest?: (intent: {
-    target: "agent" | "workspace";
-    draftId: string;
-    workspaceId?: string;
-    idempotencyKey: string;
-  }) => Promise<import("@getpaseo/protocol/messages").OperatorCreateAttestation | null>;
+  attest?: (
+    intent: import("@getpaseo/protocol/messages").OperatorCreateIntent,
+  ) => Promise<import("@getpaseo/protocol/messages").OperatorCreateAttestation | null>;
 }
 
 export interface DesktopHostBridge {

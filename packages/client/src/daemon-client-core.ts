@@ -9262,6 +9262,7 @@ function resolveAgentConfig(options: CreateAgentRequestOptions): AgentSessionCon
     requestId: _requestId,
     labels: _labels,
     metadata: _metadata,
+    operatorCreateAttestation: _operatorCreateAttestation,
     ...overrides
   } = options;
 

@@ -1,4 +1,4 @@
-import type { DaemonClient } from "@getpaseo/client";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { OperatorCreateAttestation } from "@getpaseo/protocol/messages";
 import { canonicalOperatorCreateRequestBody } from "@getpaseo/protocol/operator-create";
 import { getDesktopHost } from "@/desktop/host";
