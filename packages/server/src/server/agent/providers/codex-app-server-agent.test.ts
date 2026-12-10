@@ -1636,7 +1636,10 @@ describe("Codex app-server provider", () => {
       ).toHaveLength(2);
       appServer.startsTurn({ threadId: "thread-1", turnId: "native-turn-2" });
       await new Promise((resolve) => setTimeout(resolve, 20));
-      await session.interrupt();
+      const interrupted = session.interrupt();
+      await appServer.waitForRequest("turn/interrupt");
+      appServer.completeTurn({ threadId: "thread-1", status: "interrupted" });
+      await interrupted;
       expect(
         appServer.requests().filter((request) => request.method === "turn/interrupt"),
       ).toHaveLength(1);
