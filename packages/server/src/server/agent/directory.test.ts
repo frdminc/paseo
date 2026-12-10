@@ -2,12 +2,17 @@ import { resolveWorkspaceRootAgent } from "../workspace-directory.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { buildStoredAgentPayload } from "./agent-projections.js";
-import { AgentStorage } from "./agent-storage.js";
-import { AgentDirectory, type BackgroundVisibility } from "./directory.js";
+import { AgentStorage, type StoredAgentRecord } from "./agent-storage.js";
+import {
+  AgentDirectory,
+  agentCandidateSnapshot,
+  createFetchAgentsPager,
+  type BackgroundVisibility,
+} from "./directory.js";
 import type { PersistedWorkspaceRecord } from "../workspace-registry.js";
 
 const NOW = "2026-03-01T12:00:00.000Z";
@@ -80,6 +85,47 @@ test("inclusive lists show every background agent", async () => {
 
 test("workspace-only visibility hides agent-level background agents from older clients", async () => {
   expect(await listedIds("workspaces")).toEqual(["in-background-workspace", "visible"]);
+});
+
+test("archived directory candidates sort before materializing a memoized snapshot", async () => {
+  const base = {
+    provider: "codex",
+    cwd: home,
+    workspaceId: "archive",
+    createdAt: NOW,
+    updatedAt: NOW,
+    archivedAt: "2026-03-03T00:00:00.000Z",
+    lastStatus: "idle" as const,
+  };
+  await storage.upsert({ ...base, id: "old" });
+  await storage.upsert({ ...base, id: "recent", lastActivityAt: "2026-03-02T00:00:00.000Z" });
+  const projectStored = vi.fn((record: StoredAgentRecord) =>
+    buildStoredAgentPayload(record, ["codex"], (_provider, own) => own ?? {}),
+  );
+  const archived = new AgentDirectory({
+    storage,
+    manager: { listAgents: () => [] },
+    workspaces: { get: async () => null },
+    projectLive: () => {
+      throw new Error("No live agents in this suite");
+    },
+    projectStored,
+    isProviderVisible: () => true,
+    isStoredProviderAvailable: () => true,
+  });
+
+  const pager = createFetchAgentsPager();
+  const candidates = await archived.listCandidates({
+    workspaceIds: ["archive"],
+    includeArchived: true,
+  });
+  const first = pager.sorted(candidates, pager.normalizeSort(undefined))[0]!;
+  expect(projectStored).not.toHaveBeenCalled();
+  const snapshot = agentCandidateSnapshot(first);
+  expect(snapshot.id).toBe("recent");
+  expect(snapshot.updatedAt).toBe("2026-03-02T00:00:00.000Z");
+  expect(agentCandidateSnapshot(first)).toBe(snapshot);
+  expect(projectStored).toHaveBeenCalledTimes(1);
 });
 
 test("includes applies the same visibility to a single agent", async () => {
