@@ -732,6 +732,7 @@ async function assemblePaseoDaemon({
     }),
     builtinPlugins: resolveBuiltinPluginLoader(dependencies),
     settingsDirectory: path.join(config.paseoHome, "plugin-settings"),
+    compileCacheDirectory: path.join(config.paseoHome, "cache", "plugin-bundles"),
   });
 
   const serverId = getOrCreateServerId(config.paseoHome, { logger });
