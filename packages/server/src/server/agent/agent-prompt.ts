@@ -175,6 +175,27 @@ async function startAgentRunWithPluginRecovery(
   }
 }
 
+async function applyPromptBeforeHook(
+  agentManager: AgentRunController,
+  agentId: string,
+  prompt: AgentPromptInput,
+  options?: StartAgentRunOptions,
+): Promise<AgentPromptInput> {
+  const hooked = await agentManager.runPromptBeforeHook?.(agentId, {
+    prompt,
+    sessionMode: options?.sessionMode,
+    activeTurnBehavior: options?.activeTurnBehavior,
+  });
+  if (!hooked) return prompt;
+  if (hooked.sessionMode && hooked.sessionMode !== options?.sessionMode) {
+    await agentManager.setAgentMode?.(agentId, hooked.sessionMode);
+  }
+  if (hooked.options && Object.keys(hooked.options).length > 0) {
+    await agentManager.setAgentOptions?.(agentId, hooked.options);
+  }
+  return hooked.prompt;
+}
+
 export async function startAgentRun(
   agentManager: AgentRunController,
   agentId: string,
@@ -215,21 +236,9 @@ export async function startAgentRun(
     options?.onDispatch?.("out_of_band");
     return { disposition: "out_of_band" };
   }
-  let effectivePrompt = prompt;
-  if (agentManager.runPromptBeforeHook) {
-    const hooked = await agentManager.runPromptBeforeHook(agentId, {
-      prompt,
-      sessionMode: options?.sessionMode,
-      activeTurnBehavior: options?.activeTurnBehavior,
-    });
-    effectivePrompt = hooked.prompt;
-    if (hooked.sessionMode && hooked.sessionMode !== options?.sessionMode) {
-      await agentManager.setAgentMode?.(agentId, hooked.sessionMode);
-    }
-    if (hooked.options && Object.keys(hooked.options).length > 0) {
-      await agentManager.setAgentOptions?.(agentId, hooked.options);
-    }
-  }
+  const effectivePrompt = agentManager.runPromptBeforeHook
+    ? await applyPromptBeforeHook(agentManager, agentId, prompt, options)
+    : prompt;
   const promptStart = new ForegroundPromptStart(agentId, admit, options?.switchReservationToken);
   try {
     return await startAgentRunWithPluginRecovery(

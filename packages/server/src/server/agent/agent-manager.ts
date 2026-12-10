@@ -4086,7 +4086,7 @@ export class AgentManager {
       workspaceId: agent.workspaceId ?? null,
       provider: agent.provider,
       cwd: agent.config.cwd,
-      labels: { ...(agent.labels ?? {}) },
+      labels: { ...agent.labels },
       ...(input.activeTurnBehavior !== undefined
         ? { activeTurnBehavior: input.activeTurnBehavior }
         : {}),
