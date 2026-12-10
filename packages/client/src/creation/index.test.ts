@@ -222,3 +222,40 @@ test.each([
   });
   f.client.close();
 });
+
+test("duplicate submissions with fresh operatorCreateAttestation coalesce cleanly instead of conflicting", async () => {
+  const f = fixture(true);
+  const first = f.client.createWorkspace({
+    ...f.input,
+    operatorCreateAttestation: {
+      version: 1,
+      target: "workspace",
+      actionId: "11111111-1111-4111-8111-111111111111",
+      uiSessionId: "22222222-2222-4222-8222-222222222222",
+      draftId: "draft-1",
+      idempotencyKey: f.input.idempotencyKey,
+      intentDigest: "a".repeat(64),
+      issuedAt: "2026-12-10T12:00:00.000Z",
+      signature: "b".repeat(128),
+    },
+  });
+  const second = f.client.createWorkspace({
+    ...f.input,
+    operatorCreateAttestation: {
+      version: 1,
+      target: "workspace",
+      actionId: "33333333-3333-4333-8333-333333333333",
+      uiSessionId: "22222222-2222-4222-8222-222222222222",
+      draftId: "draft-1",
+      idempotencyKey: f.input.idempotencyKey,
+      intentDigest: "a".repeat(64),
+      issuedAt: "2026-12-10T12:00:05.000Z",
+      signature: "c".repeat(128),
+    },
+  });
+  expect(second).toBe(first);
+  expect(f.requests).toHaveLength(1);
+  f.resolve({ workspace, agent, error: null });
+  await expect(first).resolves.toMatchObject({ workspace, agent, error: null });
+  f.client.close();
+});

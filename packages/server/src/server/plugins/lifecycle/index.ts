@@ -132,6 +132,7 @@ const beforeSchemas = {
   "workspace.create.before": WorkspaceCreateRequestSchema.omit({
     type: true,
     requestId: true,
+    operatorCreateAttestation: true,
   }).strict(),
   "terminal.create.before": z
     .object({
@@ -250,6 +251,7 @@ export function describeHookAgent(agent: {
   background?: boolean;
   labels: Record<string, string>;
   metadata: Record<string, JsonValue>;
+  operatorOrigin?: import("@getpaseo/protocol/messages").OperatorCreateOrigin;
 }): PluginHookAgent {
   return {
     id: agent.id,
@@ -260,6 +262,7 @@ export function describeHookAgent(agent: {
     title: agent.title ?? null,
     background: agent.background === true,
     metadata: agent.metadata,
+    ...(agent.operatorOrigin ? { operatorOrigin: { ...agent.operatorOrigin } } : {}),
   };
 }
 

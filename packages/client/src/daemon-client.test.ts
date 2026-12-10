@@ -429,6 +429,72 @@ test.each([
   },
 );
 
+test("createAgent omits operatorCreateAttestation from config and coalesces duplicate in-flight attestations", async () => {
+  const transport = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "operator-create-dedupe",
+    transportFactory: () => transport.transport,
+    reconnect: { enabled: false },
+  });
+  clients.push(client);
+  const connecting = client.connect();
+  transport.triggerOpen({ features: { creationLifecycle: true } });
+  await connecting;
+
+  const baseInput: CreateAgentRequestOptions = {
+    config: { provider: "codex", cwd: "/project" },
+    workspaceId: "wks_1",
+    idempotencyKey: "draft-create:v1:draft-1:abc",
+    initialPrompt: "Start",
+  };
+  const firstAttestation = {
+    version: 1 as const,
+    target: "agent" as const,
+    actionId: "11111111-1111-4111-8111-111111111111",
+    uiSessionId: "22222222-2222-4222-8222-222222222222",
+    draftId: "draft-1",
+    workspaceId: "wks_1",
+    idempotencyKey: "draft-create:v1:draft-1:abc",
+    intentDigest: "a".repeat(64),
+    issuedAt: "2026-12-10T12:00:00.000Z",
+    signature: "b".repeat(128),
+  };
+  const secondAttestation = {
+    ...firstAttestation,
+    actionId: "33333333-3333-4333-8333-333333333333",
+    issuedAt: "2026-12-10T12:00:05.000Z",
+    signature: "c".repeat(128),
+  };
+
+  const first = client.createAgent({ ...baseInput, operatorCreateAttestation: firstAttestation });
+  void first.catch(() => {});
+  const second = client.createAgent({ ...baseInput, operatorCreateAttestation: secondAttestation });
+  void second.catch(() => {});
+
+  expect(transport.sent).toHaveLength(1);
+  const sent = parseSentFrame(transport.sent[0]);
+  expect(sent).toMatchObject({
+    type: "agent.create.request",
+    config: { provider: "codex", cwd: "/project" },
+    operatorCreateAttestation: firstAttestation,
+  });
+  expect(sent.config).not.toHaveProperty("operatorCreateAttestation");
+
+  transport.triggerMessage(
+    wrapSessionMessage({
+      type: "agent.create.response",
+      payload: {
+        requestId: sent.requestId,
+        agent: null,
+        error: "done",
+      },
+    }),
+  );
+  await expect(first).rejects.toThrow("done");
+  await expect(second).rejects.toThrow("done");
+});
+
 test.each([false, true])(
   "legacy workspace creation preserves availability with receipt support=%s",
   async (receipts) => {

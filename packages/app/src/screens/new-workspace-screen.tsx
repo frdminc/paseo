@@ -25,6 +25,7 @@ import { MenuHeader } from "@/components/headers/menu-header";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useToast } from "@/contexts/toast-context";
 import { draftCreationKey } from "@/composer/draft/creation-key";
+import { attestDesktopOperatorCreate } from "@/desktop/operator-create";
 import { useAgentInputDraft } from "@/composer/draft/input-draft";
 import { useForgeSearchQuery } from "@/git/use-forge-search-query";
 import { getForgePresentation } from "@/git/forge";
@@ -386,12 +387,23 @@ async function createMultiplicityWorkspace(input: {
     ...(firstAgentContext ? { firstAgentContext } : {}),
     ...(Object.keys(input.metadata).length > 0 ? { metadata: { ...input.metadata } } : {}),
   };
+  const idempotencyKey = draftCreationKey(input.idempotencyKey, {
+    request,
+    launchTarget: input.launchTarget,
+  });
+  const operatorCreateAttestation = input.withInitialAgent
+    ? await attestDesktopOperatorCreate({
+        client: input.client,
+        target: "workspace",
+        draftId: input.idempotencyKey,
+        idempotencyKey,
+        request,
+      })
+    : undefined;
   const payload = await input.client.createWorkspace({
     ...request,
-    idempotencyKey: draftCreationKey(input.idempotencyKey, {
-      request,
-      launchTarget: input.launchTarget,
-    }),
+    idempotencyKey,
+    ...(operatorCreateAttestation ? { operatorCreateAttestation } : {}),
     onEvent: input.onEvent,
   });
   if (payload.error || !payload.workspace) {

@@ -68,6 +68,7 @@ import { leanProtocolCodec } from "./daemon-protocol-codec-lean.js";
 import type {
   AgentStreamEventPayload,
   AgentSnapshotPayload,
+  AgentCreateRequest,
   ProjectPlacementPayload,
   ProjectPruneResponsePayload,
   AgentPermissionResolvedMessage,
@@ -790,6 +791,7 @@ export interface CreateAgentRequestOptions extends AgentConfigOverrides {
   labels?: Record<string, string>;
   /** Plugin-owned data stored on the agent. Needs a host with `entityMetadata`. */
   metadata?: CreateAgentRequestMessage["metadata"];
+  operatorCreateAttestation?: AgentCreateRequest["operatorCreateAttestation"];
 }
 
 export interface CreateWorkspaceRequestOptions {
@@ -809,6 +811,7 @@ export interface CreateWorkspaceRequestOptions {
   onEvent?: (snapshot: CreationSnapshot) => void;
   firstAgentContext?: WorkspaceCreateRequest["firstAgentContext"];
   requestId?: string;
+  operatorCreateAttestation?: WorkspaceCreateRequest["operatorCreateAttestation"];
 }
 
 export interface CreatePaseoWorktreeInput extends Pick<
@@ -9259,6 +9262,7 @@ function resolveAgentConfig(options: CreateAgentRequestOptions): AgentSessionCon
     requestId: _requestId,
     labels: _labels,
     metadata: _metadata,
+    operatorCreateAttestation: _operatorCreateAttestation,
     ...overrides
   } = options;
 

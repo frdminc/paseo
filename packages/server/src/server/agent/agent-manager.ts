@@ -78,6 +78,7 @@ import {
 import { raceProviderRefreshAbort as raceAbort } from "./provider-refresh-deadline.js";
 import { buildArchivedAgentRecord, type ArchivedStoredAgentRecord } from "./agent-archive.js";
 import type { JsonValue, ProviderOptions, UploadedImage } from "@getpaseo/protocol/agent-types";
+import type { OperatorCreateOrigin } from "@getpaseo/protocol/messages";
 import { toStoredAgentRecord } from "./agent-projections.js";
 import { sanitizeAgentMetrics, withModelMetric } from "./agent-metrics.js";
 import {
@@ -569,6 +570,8 @@ export interface CreateAgentOptions {
   owner?: AgentOwner;
   /** Background agents stay out of discovery, tabs, tracks and attention. Fixed at creation. */
   background?: boolean;
+  /** Server-validated origin of the native UI create request; preserved on reopen. */
+  operatorOrigin?: OperatorCreateOrigin;
 }
 
 export interface AgentManagerOptions {
@@ -767,6 +770,8 @@ interface ManagedAgentBase {
   labels: Record<string, string>;
   /** Plugin-owned data. Paseo persists and forwards it and never reads a key. */
   metadata: AgentMetadata;
+  /** Immutable, server-validated provenance from the agent's first create. */
+  operatorOrigin?: OperatorCreateOrigin;
 }
 
 type ManagedAgentWithSession = ManagedAgentBase & {
@@ -2189,6 +2194,7 @@ export class AgentManager {
             owner: record.owner,
             background: record.background,
             env: record.launchEnv,
+            operatorOrigin: record.operatorOrigin,
           },
           // The stored agent's history is still its own; registration keeps it.
           { history: "keep" },
@@ -2280,6 +2286,7 @@ export class AgentManager {
       owner: options.owner,
       background: options.background,
       launchEnv: options.env ? { ...options.env } : undefined,
+      operatorOrigin: options.operatorOrigin,
     });
     if (!agent.internal) {
       this.pluginLifecycle?.emit("agent.create.after", {
@@ -2420,6 +2427,7 @@ export class AgentManager {
             attention: extractAttention(record),
             // Shown until the reopened session reports its own.
             sessionMetrics: record.sessionMetrics,
+            operatorOrigin: record.operatorOrigin,
           }
         : {}),
       workspaceId,
@@ -2741,6 +2749,7 @@ export class AgentManager {
     );
     return {
       ...raw,
+      operatorOrigin: existingLive?.operatorOrigin ?? storedRecord?.operatorOrigin,
       persistedTitle,
     };
   }
@@ -2786,6 +2795,7 @@ export class AgentManager {
         workspaceId: storedRecord.workspaceId,
         owner: storedRecord.owner,
         background: storedRecord.background,
+        operatorOrigin: storedRecord.operatorOrigin,
         env: storedRecord.launchEnv,
       },
       { history: "keep" },
@@ -3058,6 +3068,7 @@ export class AgentManager {
         owner: source.owner,
         background: source.background,
         launchEnv: source.launchEnv,
+        operatorOrigin: source.operatorOrigin,
         createdAt: source.createdAt,
         updatedAt: new Date(),
         lastUserMessageAt: source.lastUserMessageAt,
@@ -3240,6 +3251,7 @@ export class AgentManager {
         owner: existing.owner,
         background: existing.background,
         launchEnv: existing.launchEnv,
+        operatorOrigin: existing.operatorOrigin,
         createdAt: existing.createdAt,
         updatedAt: existing.updatedAt,
         lastUserMessageAt: existing.lastUserMessageAt,
@@ -6634,6 +6646,7 @@ export class AgentManager {
       owner?: AgentOwner;
       background?: boolean;
       launchEnv?: Record<string, string>;
+      operatorOrigin?: OperatorCreateOrigin;
     },
   ): Promise<ManagedAgent> {
     let registered = false;
@@ -6973,6 +6986,7 @@ export class AgentManager {
           workspaceId?: string;
           owner?: AgentOwner;
           launchEnv?: Record<string, string>;
+          operatorOrigin?: OperatorCreateOrigin;
         }
       | undefined;
   }): ActiveManagedAgent {
@@ -6984,6 +6998,7 @@ export class AgentManager {
       workspaceId: options?.workspaceId,
       owner: options?.owner,
       launchEnv: options?.launchEnv,
+      operatorOrigin: options?.operatorOrigin,
       session,
       capabilities: session.capabilities,
       config,

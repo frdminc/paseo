@@ -113,6 +113,7 @@ export function toStoredAgentRecord(
     internal: options?.internal,
     ...(agent.background ? { background: true } : {}),
     owner: agent.owner,
+    operatorOrigin: agent.operatorOrigin ? { ...agent.operatorOrigin } : undefined,
   } satisfies StoredAgentRecord;
 }
 
@@ -168,6 +169,7 @@ export function toAgentPayload(
     metadata: agent.metadata,
     archivedAt: options?.archivedAt ?? null,
     ...visibilityFlags(agent),
+    ...(agent.operatorOrigin ? { operatorOrigin: { ...agent.operatorOrigin } } : {}),
     ...projectSessionMetrics(agent.sessionMetrics),
   };
 
@@ -328,6 +330,7 @@ export function buildStoredAgentPayload(
     attentionTimestamp: record.attentionTimestamp ?? null,
     archivedAt: record.archivedAt ?? null,
     ...visibilityFlags(record),
+    ...(record.operatorOrigin ? { operatorOrigin: { ...record.operatorOrigin } } : {}),
     labels: normalizeLabels(record.labels),
     metadata: record.metadata,
     ...(typeof record.lastError === "string" ? { lastError: record.lastError } : {}),
