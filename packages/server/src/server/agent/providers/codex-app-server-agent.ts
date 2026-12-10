@@ -4284,6 +4284,9 @@ export class CodexAppServerAgentSession implements AgentSession {
   private retireDisconnectedClientState(): void {
     this.client = null;
     this.connectionState = "disconnected";
+    this.wakeRootCompactionWaiters(
+      new Error("Codex app server disconnected while waiting for context compaction"),
+    );
     this.background.stop();
     this.runningShellTurnIds.clear();
     this.terminalProcessIdsByTurnId.clear();
@@ -5944,6 +5947,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
     if (this.pendingForegroundStart) {
       this.pendingForegroundStart.cancelRequested = true;
+      this.wakeRootCompactionWaiters(new AgentTurnStartCanceledError());
     }
     this.connectAbort?.abort(new Error("Codex app-server force-stopped"));
 

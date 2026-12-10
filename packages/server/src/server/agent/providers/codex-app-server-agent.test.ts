@@ -1747,6 +1747,54 @@ describe("Codex app-server provider", () => {
     }
   });
 
+  test.each([
+    { state: "connected", detachClient: false },
+    { state: "already absent", detachClient: true },
+  ])("force-stops a pending Compact retry with the client $state", async ({ detachClient }) => {
+    const appServer = createFakeCodexAppServer({
+      "turn/start": () => ({
+        __jsonRpcError: {
+          code: -32603,
+          message: "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }",
+        },
+      }),
+    });
+    const session = await createProviderWithFakeAppServer(appServer).createSession(
+      createConfig({ cwd: "/workspace/project" }),
+    );
+    if (!(session instanceof CodexAppServerAgentSession)) throw new Error("Expected Codex session");
+    const internals = castInternals<{
+      client: CodexAppServerClient | null;
+      rootCompactionCompletionWaiters: Set<unknown>;
+    }>(session);
+    let detachedClient: CodexAppServerClient | null = null;
+
+    try {
+      const start = session.startTurn("cancel this pending Compact retry");
+      void start.catch(() => undefined);
+      await vi.waitFor(() => expect(internals.rootCompactionCompletionWaiters.size).toBe(1));
+      if (detachClient) {
+        detachedClient = internals.client;
+        internals.client = null;
+      }
+
+      const stopped = vi.fn();
+      const forceStop = session.forceInterrupt().then(stopped);
+      void forceStop.catch(() => undefined);
+
+      await vi.waitFor(() => expect(stopped).toHaveBeenCalledOnce(), { timeout: 1_000 });
+      await expect(start).rejects.toThrow(/canceled/i);
+      expect(internals.rootCompactionCompletionWaiters.size).toBe(0);
+      expect(
+        appServer.requests().filter((request) => request.method === "turn/start"),
+      ).toHaveLength(1);
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+      await detachedClient?.dispose();
+    }
+  });
+
   test("rejects Compact retry wait immediately on unexpected app-server disconnect", async () => {
     let firstRejected!: () => void;
     const rejected = new Promise<void>((resolve) => {
