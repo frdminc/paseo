@@ -1067,6 +1067,7 @@ export class PluginService {
           ...currentSource,
           path: candidate.directory,
         }));
+        managedSources.commit(pluginId, candidate.record);
       } catch (error) {
         try {
           if (shouldActivate) await this.stopPlugin(pluginId);
