@@ -39,6 +39,7 @@ import {
   type TerminalActivity,
 } from "@getpaseo/protocol/terminal-activity";
 import type { ProviderSubagentDescriptor } from "./agent/provider-subagents/store.js";
+import { titleProvenance } from "./title-history.js";
 
 const FETCH_WORKSPACES_SORT_KEYS = [
   "status_priority",
@@ -1535,6 +1536,7 @@ export function projectWorkspaceDescriptorRecord(input: {
       snapshot: liveSnapshot,
     }),
     title: workspace.title,
+    ...titleProvenance(workspace),
     pinnedAt: workspace.pinnedAt,
     metadata: workspace.metadata,
     background: workspace.background,
