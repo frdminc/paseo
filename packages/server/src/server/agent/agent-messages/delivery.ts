@@ -709,7 +709,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     if (closed || inbox.phase === "held" || inbox.restoring) return;
     let earliestDueAtMs: number | null = null;
     for (const message of beforeSoftSteerBoundary(
-      inbox.messages.filter((message) => isQueued(message) && !message.held),
+      inbox.messages.filter((entry) => isQueued(entry) && !entry.held),
     )) {
       const dueAtMs = softSteerDueAtMs(message);
       if (dueAtMs === null) continue;
@@ -1235,15 +1235,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     };
   }
 
-  function admit(item: Admitted, insertBeforeId?: string): void {
-    const inbox = inboxes.get(item.recipientId) ?? emptyInbox();
-    inboxes.set(item.recipientId, inbox);
-    const insertIndex = insertBeforeId
-      ? inbox.messages.findIndex((entry) => entry.id === insertBeforeId)
-      : -1;
-    if (insertIndex >= 0) inbox.messages.splice(insertIndex, 0, item);
-    else inbox.messages.push(item);
-    inbox.cancelTimer();
+  function reopenHeldForAdmission(inbox: Inbox, item: Admitted): void {
     if (!item.source) {
       if (inbox.messages.some((entry) => entry !== item && entry.held)) {
         for (const entry of inbox.messages) entry.held = false;
@@ -1257,6 +1249,18 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       }
       void write(store.clearHeld(item.recipientId, { nonHumanOnly: true }), item.recipientId);
     }
+  }
+
+  function admit(item: Admitted, insertBeforeId?: string): void {
+    const inbox = inboxes.get(item.recipientId) ?? emptyInbox();
+    inboxes.set(item.recipientId, inbox);
+    const insertIndex = insertBeforeId
+      ? inbox.messages.findIndex((entry) => entry.id === insertBeforeId)
+      : -1;
+    if (insertIndex >= 0) inbox.messages.splice(insertIndex, 0, item);
+    else inbox.messages.push(item);
+    inbox.cancelTimer();
+    reopenHeldForAdmission(inbox, item);
     const batchesInQuietWindow =
       item.source?.kind === "agent-notification" && item.urgency !== "interrupt";
     if (item.urgency && !batchesInQuietWindow) {

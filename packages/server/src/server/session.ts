@@ -3064,7 +3064,8 @@ export class Session {
       this.dispatchWorkspaceLabelMessage(msg) ??
       this.dispatchWorkspaceSetupMessage(msg) ??
       this.dispatchMetadataMessage(msg) ??
-      this.dispatchWorkspaceAndProjectMessage(msg)
+      this.dispatchWorkspaceAndProjectMessage(msg) ??
+      this.dispatchLegacyEditorMessage(msg)
     );
   }
 
@@ -3801,11 +3802,6 @@ export class Session {
         return this.handlePaseoWorktreeArchiveRequest(msg);
       case "create_paseo_worktree_request":
         return this.handleCreatePaseoWorktreeRequest(msg);
-      // COMPAT(desktopEditorBridge): added in v0.1.88, remove after 2026-12-03 once old clients no longer call daemon editor RPCs.
-      case "list_available_editors_request":
-        return this.handleLegacyListAvailableEditorsRequest(msg);
-      case "open_in_editor_request":
-        return this.handleLegacyOpenInEditorRequest(msg);
       case "open_project_request":
         return this.handleOpenProjectRequest(msg);
       case "project.add.request":
@@ -3828,6 +3824,18 @@ export class Session {
         return this.handleWorkspacePinSetRequest(msg.workspaceId, msg.pinned, msg.requestId);
       case "workspace.base_branch.set.request":
         return this.handleWorkspaceBaseBranchSetRequest(msg);
+      default:
+        return undefined;
+    }
+  }
+
+  private dispatchLegacyEditorMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    switch (msg.type) {
+      // COMPAT(desktopEditorBridge): added in v0.1.88, remove after 2026-12-03 once old clients no longer call daemon editor RPCs.
+      case "list_available_editors_request":
+        return this.handleLegacyListAvailableEditorsRequest(msg);
+      case "open_in_editor_request":
+        return this.handleLegacyOpenInEditorRequest(msg);
       default:
         return undefined;
     }
