@@ -955,11 +955,24 @@ export class VoiceAssistantWebSocketServer {
       isRunning: (agentId) => agentManager.hasInFlightRun(agentId),
       canSteerDeferredTurn: (agentId) => agentManager.canSteerDeferredTurn(agentId),
       canSteer: (agentId) => agentManager.canSteer(agentId),
+      isCompacting: (agentId) => agentManager.isCompacting(agentId),
       hasPendingPermission: (agentId) => agentManager.hasPendingPermissions(agentId),
+      pendingPermissionsCount: (agentId) => agentManager.pendingPermissionsCount(agentId),
+      getAgentLabels: (agentId) => agentManager.getAgentLabels(agentId),
       subscribe: (notify) =>
         agentManager.subscribe(
           (event) => {
-            if (event.type === "agent_state") notify(event.agent.id);
+            if (event.type === "agent_state") {
+              notify(event.agent.id);
+              return;
+            }
+            if (
+              event.type === "agent_stream" &&
+              event.event.type === "timeline" &&
+              event.event.item.type === "compaction"
+            ) {
+              notify(event.agentId);
+            }
           },
           { replayState: false },
         ),
@@ -973,6 +986,7 @@ export class VoiceAssistantWebSocketServer {
           ...(batch.uploadedImages.length > 0 ? { uploadedImages: batch.uploadedImages } : {}),
           activeTurnBehavior: batch.activeTurnBehavior,
           idleOnly: batch.idleOnly,
+          steerOnly: batch.steerOnly,
           admit: batch.admit,
           clearPendingPermissions: batch.clearPendingPermissions,
           unarchive: batch.unarchive,
@@ -1005,6 +1019,28 @@ export class VoiceAssistantWebSocketServer {
     });
     this.agentQueue = createAgentQueueBackend({
       agentMessages: this.agentMessages,
+      getReadiness: async (agentId) => {
+        const liveLabels = agentManager.getAgentLabels(agentId);
+        const fallbackLabels = liveLabels ? undefined : (await agentStorage.get(agentId))?.labels;
+        return agentManager.getQueueReadiness(agentId, fallbackLabels);
+      },
+      onReadinessChange: (notify) =>
+        agentManager.subscribe(
+          (event) => {
+            if (event.type === "agent_state") {
+              notify(event.agent.id);
+              return;
+            }
+            if (
+              event.type === "agent_stream" &&
+              event.event.type === "timeline" &&
+              event.event.item.type === "compaction"
+            ) {
+              notify(event.agentId);
+            }
+          },
+          { replayState: false },
+        ),
       onError: (err, { agentId }) =>
         this.logger.error({ err, agentId }, "Failed to emit agent queue update"),
     });
@@ -2763,6 +2799,8 @@ export class VoiceAssistantWebSocketServer {
         nonAgentMessageQueueArchiveGuard: true,
         // COMPAT(agentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
         agentMessageQueue: true,
+        // COMPAT(queueReadinessApi): added after v0.20.1, remove gate after 2027-06-10.
+        queueReadinessApi: true,
         nonResurrectingPeerMessages: true,
         // COMPAT(stableProjectIdentity): added in v0.1.109, remove gate after 2027-01-15.
         stableProjectIdentity: true,

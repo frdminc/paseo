@@ -8173,6 +8173,85 @@ describe("agent snapshot MCP serialization", () => {
     );
   });
 
+  it("returns queued messages and readiness from get_agent_queue and hides internal agents", async () => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    const readiness = {
+      isRunning: true,
+      isCompacting: false,
+      canSteer: true,
+      pendingPermissionsCount: 0,
+      turnStartedAt: "2026-12-10T12:00:00.000Z",
+      nosteerUntil: null,
+      steerBlockedReason: null,
+    };
+    const queueRecord = {
+      id: "q-1",
+      recipientId: "target-agent",
+      seq: 1,
+      enqueuedAt: "2026-12-10T12:00:05.000Z",
+      text: "BLOCKED: need input",
+      attachments: [],
+      source: { kind: "agent-message" as const, agentId: "worker-1", title: "Worker" },
+      deliveryClass: 1 as const,
+      maxQueueWaitMs: 120_000,
+      originTransport: "local" as const,
+      unarchive: false,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+      state: "queued" as const,
+    };
+    spies.agentManager.getAgent.mockImplementation((id: string) =>
+      id === "target-agent"
+        ? createManagedAgent({ id: "target-agent", cwd: "/tmp/workspace" })
+        : null,
+    );
+    spies.agentStorage.get.mockImplementation(async (id: string) =>
+      id === "internal-agent" ? createStoredRecord({ id: "internal-agent", internal: true }) : null,
+    );
+    Object.assign(agentManager, {
+      getAgentLabels: () => ({}),
+      getQueueReadiness: () => readiness,
+    });
+
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      logger,
+      providerSnapshotManager: createClaudeOnlyManager(),
+      agentMessages: () =>
+        ({
+          list: async () => ({ held: false, items: [queueRecord] }),
+        }) as unknown as AgentMessageDelivery,
+    });
+    const tool = registeredTool(server, "get_agent_queue");
+
+    const response = await tool.handler({ agentId: "target-agent" });
+    expect(response.structuredContent).toEqual({
+      agentId: "target-agent",
+      held: false,
+      readiness,
+      items: [
+        {
+          id: "q-1",
+          seq: 1,
+          enqueuedAt: "2026-12-10T12:00:05.000Z",
+          text: "BLOCKED: need input",
+          sender: { kind: "agent_message", agentId: "worker-1", title: "Worker" },
+          held: false,
+          state: "queued",
+          deliveryClass: 1,
+          maxQueueWaitMs: 120_000,
+          steerEligibleAt: "2026-12-10T12:02:05.000Z",
+          originTransport: "local",
+        },
+      ],
+    });
+    await expect(tool.handler({ agentId: "internal-agent" })).rejects.toThrow(
+      "Agent internal-agent not found",
+    );
+  });
+
   it("defaults list_agents to caller cwd and excludes archived agents", async () => {
     const { agentManager, agentStorage, spies } = createTestDeps();
     const now = new Date().toISOString();

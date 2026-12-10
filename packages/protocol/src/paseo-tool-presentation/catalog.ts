@@ -167,6 +167,12 @@ export const PASEO_TOOL_CATALOG = {
     context: targetAgent(),
     detail: { inputOrder: ["agentId"] },
   },
+  get_agent_queue: {
+    label: "Check agent queue",
+    completedLabel: "Checked agent queue",
+    context: targetAgent(),
+    detail: { inputOrder: ["agentId"] },
+  },
   get_agent_activity: {
     label: "Read agent activity",
     completedLabel: "Read agent activity",

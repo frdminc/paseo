@@ -29,7 +29,9 @@ import {
   PARENT_AGENT_ID_LABEL,
 } from "@getpaseo/protocol/agent-labels";
 import type { Logger } from "pino";
+import type { AgentQueueReadiness } from "@getpaseo/protocol/messages";
 import type { ToolPolicy } from "@getpaseo/protocol/agent-types";
+import { evaluateAgentQueueReadiness } from "./agent-messages/soft-steer.js";
 import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-config";
 import { z } from "zod";
 import type { TerminalManager } from "../../terminal/terminal-manager.js";
@@ -1655,12 +1657,39 @@ export class AgentManager {
     return (this.agents.get(agentId)?.pendingPermissions.size ?? 0) > 0;
   }
 
+  pendingPermissionsCount(agentId: string): number {
+    return this.agents.get(agentId)?.pendingPermissions.size ?? 0;
+  }
+
   /**
    * The agent's session can take a prompt into a running turn. A session declares it by offering
    * steerActiveTurn. A provider can still refuse one steer; the prompt then replaces the turn.
    */
   canSteer(agentId: string): boolean {
     return Boolean(this.agents.get(agentId)?.session?.steerActiveTurn);
+  }
+
+  isCompacting(agentId: string): boolean {
+    return Boolean(this.agents.get(agentId)?.session?.isCompacting?.());
+  }
+
+  getAgentLabels(agentId: string): Readonly<Record<string, string>> | undefined {
+    return this.agents.get(agentId)?.labels;
+  }
+
+  getQueueReadiness(
+    agentId: string,
+    fallbackLabels?: Readonly<Record<string, string>>,
+  ): AgentQueueReadiness {
+    const agent = this.agents.get(agentId);
+    return evaluateAgentQueueReadiness({
+      isRunning: this.hasInFlightRun(agentId),
+      isCompacting: this.isCompacting(agentId),
+      canSteer: this.canSteer(agentId),
+      pendingPermissionsCount: this.pendingPermissionsCount(agentId),
+      turnStartedAt: agent?.activeTurnStartedAt?.toISOString() ?? null,
+      labels: this.getAgentLabels(agentId) ?? fallbackLabels,
+    }).readiness;
   }
 
   canSteerDeferredTurn(agentId: string): boolean {
