@@ -33,6 +33,7 @@ import {
   CodexAppServerAgentSession,
 } from "./providers/codex-app-server-agent.js";
 import { spawnProcess } from "../../utils/spawn.js";
+import { withTimeout } from "../../utils/promise-timeout.js";
 import { createFakeCodexAppServer } from "./providers/codex/test-utils/fake-app-server.js";
 import { CopilotACPAgentClient } from "./providers/copilot-acp-agent.js";
 import { OpenCodeRuntimeClient } from "./providers/opencode/runtime-client.js";
@@ -8740,14 +8741,27 @@ test("a failed send reuses a close that fulfilled after the timeout and before r
     const { send } = await fixture.beginSend();
     const history = fixture.manager.getAgent(fixture.agentId)!.session!;
     vi.spyOn(history, "close").mockImplementation(close);
-    vi.spyOn(fixture.manager, "setTitle").mockImplementationOnce(async () => {
-      laneOccupied.resolve();
-      await releaseLane.promise;
+    const applySnapshot = fixture.storage.applySnapshot.bind(fixture.storage);
+    vi.spyOn(fixture.storage, "applySnapshot").mockImplementation(async (agent, options) => {
+      if (agent.id === fixture.agentId && options?.title === "Rename") {
+        laneOccupied.resolve();
+        await releaseLane.promise;
+      }
+      await applySnapshot(agent, options);
     });
     const metadata = fixture.manager.updateAgentMetadata(fixture.agentId, { title: "Rename" });
     fixture.release();
     // The metadata mutation entered the lane after the timed-out open and before compensation.
-    await laneOccupied.promise;
+    await withTimeout(
+      Promise.race([
+        laneOccupied.promise,
+        metadata.then(() => {
+          throw new Error("Rename completed before entering the snapshot gate");
+        }),
+      ]),
+      2_000,
+      "Rename did not reach the snapshot gate",
+    );
     finishClose.resolve();
     await finishClose.promise;
     releaseLane.resolve();
