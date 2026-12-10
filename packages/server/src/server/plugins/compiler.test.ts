@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, fork, type ForkOptions } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import * as zod from "zod";
 import { ZodError } from "zod";
 import {
+  PluginCompiler,
   compilePlugin,
   compileDirectoryPlugin,
   resolveExistingAsarUnpackedEsbuildBinary,

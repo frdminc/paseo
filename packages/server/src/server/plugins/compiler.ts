@@ -1,4 +1,4 @@
-import { type ChildProcess, fork } from "node:child_process";
+import { type ChildProcess, fork, type ForkOptions } from "node:child_process";
 import { createRequire } from "node:module";
 import os from "node:os";
 import { pathToFileURL } from "node:url";
@@ -107,11 +107,13 @@ export class PluginCompiler {
   }
 
   private startWorker(): CompilerProcess {
-    const child = fork(workerUrl, [], {
+    const options = {
       execArgv: workerExecArgv,
       serialization: "advanced",
       stdio: ["ignore", "inherit", "inherit", "ipc"],
-    });
+      windowsHide: true,
+    } satisfies ForkOptions & { windowsHide: boolean };
+    const child = this.forkWorker(workerUrl, [], options);
     const exited = new Promise<void>((resolve) => {
       child.once("exit", () => resolve());
       child.on("error", () => {
