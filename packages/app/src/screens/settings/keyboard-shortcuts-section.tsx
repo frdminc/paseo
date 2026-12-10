@@ -23,6 +23,7 @@ import { usePluginShortcutSections } from "@/plugins/shortcuts";
 import { useInstalledPlugins } from "@/plugins/registry";
 import {
   buildShortcutSections,
+  filterShortcutHelpSections,
   type ShortcutRow as ShortcutRowModel,
   type ShortcutSection,
 } from "@/core-actions";
@@ -382,7 +383,7 @@ function ShortcutRow({
   );
 }
 
-export function KeyboardShortcutsSection() {
+export function KeyboardShortcutsSection({ searchQuery = "" }: { searchQuery?: string } = {}) {
   const { t } = useTranslation();
   const hardwareKeyboardPresent = useHardwareKeyboardPresent();
   const [capturingBindingId, setCapturingBindingId] = useState<string | null>(null);
@@ -398,6 +399,7 @@ export function KeyboardShortcutsSection() {
   const actions = useActionRegistry();
   const bindings = useKeybindings();
   const pluginSections = usePluginShortcutSections(useInstalledPlugins());
+  const shortcutOs = getShortcutOs();
   const sections = useMemo(
     () =>
       buildShortcutSections({
@@ -408,9 +410,17 @@ export function KeyboardShortcutsSection() {
       }),
     [bindings, pluginSections, t],
   );
+  const visibleSections = useMemo(() => {
+    const filtered = filterShortcutHelpSections({
+      sections,
+      query: searchQuery,
+      shortcutOs,
+    });
+    return filtered.length > 0 || !searchQuery.trim() ? filtered : sections;
+  }, [sections, searchQuery, shortcutOs]);
   const menuNames = useMemo(
-    () => menuNamesByRow(sections.flatMap(rowsOfSection), getShortcutOs()),
-    [sections],
+    () => menuNamesByRow(sections.flatMap(rowsOfSection), shortcutOs),
+    [sections, shortcutOs],
   );
   const capturingBinding = findBinding(bindings, capturingBindingId);
   const labelForAction = useMemo(() => actionLabeler(sections, actions), [sections, actions]);
@@ -527,7 +537,7 @@ export function KeyboardShortcutsSection() {
 
   return (
     <>
-      {sections.map(function (section, sectionIndex) {
+      {visibleSections.map(function (section, sectionIndex) {
         return (
           <SettingsSection
             key={section.id}
