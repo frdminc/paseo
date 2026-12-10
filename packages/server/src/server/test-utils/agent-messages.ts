@@ -34,10 +34,16 @@ export function createTestAgentMessages(params: {
       ),
     isRunning: (agentId) => params.agentManager.hasInFlightRun(agentId),
     canSteer: (agentId) => params.agentManager.canSteer(agentId),
-    isCompacting: (agentId) => params.agentManager.isCompacting(agentId),
-    hasPendingPermission: (agentId) => params.agentManager.hasPendingPermissions(agentId),
-    pendingPermissionsCount: (agentId) => params.agentManager.pendingPermissionsCount(agentId),
-    getAgentLabels: (agentId) => params.agentManager.getAgentLabels(agentId),
+    isCompacting: (agentId) => Boolean(params.agentManager.isCompacting?.(agentId)),
+    hasPendingPermission: (agentId) =>
+      Boolean(params.agentManager.hasPendingPermissions?.(agentId)),
+    pendingPermissionsCount: (agentId) => {
+      if (params.agentManager.pendingPermissionsCount) {
+        return params.agentManager.pendingPermissionsCount(agentId);
+      }
+      return params.agentManager.hasPendingPermissions?.(agentId) ? 1 : 0;
+    },
+    getAgentLabels: (agentId) => params.agentManager.getAgentLabels?.(agentId),
     subscribe: (notify) =>
       params.agentManager.subscribe(
         (event) => {
