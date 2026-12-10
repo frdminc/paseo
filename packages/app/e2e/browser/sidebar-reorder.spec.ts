@@ -250,6 +250,8 @@ test("manual workspace, pinned and tab reorder propagate to an independent compa
     const beforeRows = await rowTestIds(rows);
     await quickDragFirstRowAfterSecond(rows, pressWorkspaceRow);
     const sharedRows = beforeRows.toReversed();
+    await openWorkspaceRow(page, seed.workspaceId);
+    await expect.poll(() => agentTabIds(page)).toHaveLength(4);
     const initialTabs = await agentTabIds(page);
     expect(initialTabs).toEqual(
       expect.arrayContaining([a, b, c, d].map((agent) => `workspace-tab-agent_${agent.id}`)),
