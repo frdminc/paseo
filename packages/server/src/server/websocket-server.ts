@@ -2563,6 +2563,8 @@ export class VoiceAssistantWebSocketServer {
         ...(this.orderingService
           ? { sharedOrdering: true, sharedOrderingTargets: true, sharedOrderingSidebar: true }
           : {}),
+        // COMPAT(discoveryQuery): added in v0.20.x, remove gate after 2027-06-06.
+        discoveryQuery: true,
         terminalCollection: true,
         // COMPAT(workspaceSetupRun): added in v0.7.3, remove gate after 2027-09-02.
         workspaceSetupRun: true,
