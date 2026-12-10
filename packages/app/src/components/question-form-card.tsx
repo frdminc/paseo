@@ -23,12 +23,13 @@ import { MarkdownRenderer } from "@/components/markdown/renderer";
 import {
   areQuestionsAnswered,
   buildQuestionFormAnswers,
-  formatQuestionOptionLabel,
+  formatQuestionOptionNumber,
   isQuestionAnswered,
   parseQuestionFormQuestions,
   questionShowsTextInput,
   resolveDismissLabel,
   shouldSubmitEmptyOnDismiss,
+  stripQuestionOptionNumber,
   type QuestionFormQuestion,
   type QuestionOption,
 } from "./question-form-card-core";
@@ -89,7 +90,8 @@ function QuestionOptionRow({
   onToggle,
 }: QuestionOptionRowProps) {
   const { theme } = useUnistyles();
-  const displayLabel = formatQuestionOptionLabel(option.label, optIndex);
+  const optionNumber = formatQuestionOptionNumber(optIndex);
+  const unnumberedLabel = stripQuestionOptionNumber(option.label);
 
   const handlePress = useCallback(
     (event: GestureResponderEvent) => {
@@ -136,7 +138,7 @@ function QuestionOptionRow({
       onPress={handlePress}
       disabled={isResponding}
       accessibilityRole={multiSelect ? "checkbox" : "radio"}
-      accessibilityLabel={displayLabel}
+      accessibilityLabel={option.label}
       accessibilityState={accessibilityState}
       aria-checked={isSelected}
     >
@@ -148,7 +150,22 @@ function QuestionOptionRow({
           {isSelected && !multiSelect ? <View style={radioDotStyle} /> : null}
         </View>
         <View style={styles.optionTextBlock}>
-          <MarkdownRenderer text={displayLabel} compact muted={!isSelected} selectable={false} />
+          <View style={styles.optionLabelRow}>
+            <Text
+              style={[styles.optionNumber, isSelected && styles.optionNumberSelected]}
+              testID={`question-form-option-number-${optIndex}`}
+            >
+              {optionNumber}
+            </Text>
+            <View style={styles.optionLabelMarkdown}>
+              <MarkdownRenderer
+                text={unnumberedLabel}
+                compact
+                muted={!isSelected}
+                selectable={false}
+              />
+            </View>
+          </View>
           {option.description ? (
             <View testID="question-form-option-description">
               <MarkdownRenderer text={option.description} compact muted />
@@ -703,6 +720,25 @@ const styles = StyleSheet.create((theme) => ({
   optionTextBlock: {
     flex: 1,
     gap: theme.spacing[1],
+  },
+  optionLabelRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: theme.spacing[1],
+  },
+  optionNumber: {
+    fontSize: theme.fontSize.base,
+    fontFamily: theme.fontFamily.ui,
+    lineHeight: Math.round(theme.fontSize.base * 1.4),
+    color: theme.colors.foregroundMuted,
+    fontVariant: ["tabular-nums"],
+  },
+  optionNumberSelected: {
+    color: theme.colors.foreground,
+  },
+  optionLabelMarkdown: {
+    flex: 1,
+    minWidth: 0,
   },
   optionPreviewText: {
     lineHeight: 20,

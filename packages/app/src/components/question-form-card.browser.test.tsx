@@ -117,15 +117,19 @@ const singleSelectQuestion = {
 };
 
 describe("QuestionFormCard other answers", () => {
-  it("shows ordered choice numbers while submitting the original choice label", () => {
+  it("shows ordered choice numbers outside markdown while submitting the original choice label", () => {
     const card = mountCard({
       ...singleSelectQuestion,
       allowOther: false,
       options: [{ label: "First" }, { label: "1. Second" }],
     });
 
-    expect(card.view.getByRole("radio", { name: "1. First" })).toBeTruthy();
-    card.check("2. Second");
+    expect(card.view.getByTestId("question-form-option-number-0").textContent).toBe("1.");
+    expect(card.view.getByTestId("question-form-option-number-1").textContent).toBe("2.");
+    expect(card.view.getByText("First")).toBeTruthy();
+    expect(card.view.getByText("Second")).toBeTruthy();
+    expect(card.view.getByRole("radio", { name: "First" })).toBeTruthy();
+    card.check("1. Second");
     card.submit();
     expect(card.submittedAnswers()).toEqual({ Provider: "1. Second" });
   });

@@ -3,10 +3,12 @@ import {
   areQuestionsAnswered,
   buildQuestionFormAnswers,
   formatQuestionOptionLabel,
+  formatQuestionOptionNumber,
   parseQuestionFormQuestions,
   questionShowsTextInput,
   resolveDismissLabel,
   shouldSubmitEmptyOnDismiss,
+  stripQuestionOptionNumber,
 } from "./question-form-card-core";
 
 describe("question form card core", () => {
@@ -16,7 +18,17 @@ describe("question form card core", () => {
         {
           question: "Pick one",
           header: "Response",
-          options: [{ label: "First" }, { label: "1. Second" }, { label: "Third" }],
+          options: [
+            { label: "First" },
+            { label: "1. Second" },
+            { label: "Third" },
+            { label: "10. Fourth" },
+            { label: "1.5x speed" },
+            { label: "  Leading spaces" },
+            { label: "" },
+            { label: "   " },
+            { label: "1.   " },
+          ],
           multiSelect: false,
         },
       ],
@@ -26,10 +38,42 @@ describe("question form card core", () => {
     const [question] = questions;
     if (!question) throw new Error("question missing");
 
+    expect(question.options.map((_option, index) => formatQuestionOptionNumber(index))).toEqual([
+      "1.",
+      "2.",
+      "3.",
+      "4.",
+      "5.",
+      "6.",
+      "7.",
+      "8.",
+      "9.",
+    ]);
+    expect(question.options.map((option) => stripQuestionOptionNumber(option.label))).toEqual([
+      "First",
+      "Second",
+      "Third",
+      "Fourth",
+      "1.5x speed",
+      "Leading spaces",
+      "",
+      "",
+      "",
+    ]);
     const displayLabels = question.options.map((option, index) =>
       formatQuestionOptionLabel(option.label, index),
     );
-    expect(displayLabels).toEqual(["1. First", "2. Second", "3. Third"]);
+    expect(displayLabels).toEqual([
+      "1. First",
+      "2. Second",
+      "3. Third",
+      "4. Fourth",
+      "5. 1.5x speed",
+      "6. Leading spaces",
+      "7.",
+      "8.",
+      "9.",
+    ]);
     expect(displayLabels.map((label, index) => formatQuestionOptionLabel(label, index))).toEqual(
       displayLabels,
     );
