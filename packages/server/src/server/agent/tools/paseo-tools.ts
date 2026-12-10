@@ -26,10 +26,15 @@ import type { AgentMode, AgentProvider, AgentSessionConfig } from "../agent-sdk-
 import type { AgentManager, ManagedAgent } from "../agent-manager.js";
 import {
   AgentActiveTurnBehaviorSchema,
+  AgentMessageDeliveryClassSchema,
+  AgentMessageOriginTransportSchema,
   AgentProfileSchema,
+  AgentQueueReadinessSchema,
+  QueuedAgentMessagePayloadSchema,
   type AgentSnapshotPayload,
   type DaemonPermission,
 } from "@getpaseo/protocol/messages";
+import { toQueuedAgentMessagePayload } from "../../session/agent-queue-source.js";
 import type { DaemonConfigStore } from "../../daemon-config-store.js";
 import { normalizeDaemonToolGroups, type ResolvedDaemonToolsConfig } from "../../tools-config.js";
 import {
@@ -1540,6 +1545,21 @@ function createToolCatalog(
     agentId: AGENT_ID_INPUT_SCHEMA,
     prompt: z.string(),
     sessionMode: z.string().optional().describe("Optional mode to set before running the prompt."),
+    deliveryClass: AgentMessageDeliveryClassSchema.optional().describe(
+      "Optional 4-class cooperative tool-boundary soft-steer policy class (0: 0s control/safety, 1: 120s blocking peer, 2: 240-300s async completion, 3: queue-only).",
+    ),
+    maxQueueWaitMs: z
+      .number()
+      .int()
+      .nonnegative()
+      .nullable()
+      .optional()
+      .describe(
+        "Optional soft-steer age threshold in ms (null disables soft-steer promotion; overrides class default for classes 0-2).",
+      ),
+    originTransport: AgentMessageOriginTransportSchema.optional().describe(
+      "Origin transport for soft-steer eligibility; non-local transports (cloud, nats, holepunch, github) never soft-steer.",
+    ),
   };
   const agentToAgentSendAgentPromptInputSchema = {
     ...commonSendAgentPromptInputSchema,
@@ -2434,6 +2454,22 @@ function createToolCatalog(
     }
   }
 
+  function shouldQueuePrompt(input: {
+    callerAgentId: string | undefined;
+    activeTurnBehavior: string | undefined;
+    deliveryClass: number | undefined;
+    maxQueueWaitMs: number | null | undefined;
+    originTransport: string | undefined;
+  }): boolean {
+    return (
+      Boolean(input.callerAgentId) ||
+      input.activeTurnBehavior === "queue" ||
+      input.deliveryClass !== undefined ||
+      input.maxQueueWaitMs !== undefined ||
+      input.originTransport !== undefined
+    );
+  }
+
   registerTool(
     "send_agent_prompt",
     {
@@ -2457,11 +2493,20 @@ function createToolCatalog(
       agentId: requestedAgentId,
       prompt,
       sessionMode,
+      deliveryClass,
+      maxQueueWaitMs,
+      originTransport,
       notifyOnFinish,
       activeTurnBehavior,
     }) => {
       const agentId = await resolveToolAgentId(requestedAgentId);
-      const useQueue = Boolean(callerAgentId) || activeTurnBehavior === "queue";
+      const useQueue = shouldQueuePrompt({
+        callerAgentId,
+        activeTurnBehavior,
+        deliveryClass,
+        maxQueueWaitMs,
+        originTransport,
+      });
       if (useQueue) await assertPeerPromptRecipient(agentId);
       if (sessionMode !== undefined) {
         await callerPolicy.assertSelfWithinCeiling({ agentId, modeId: sessionMode });
@@ -2525,6 +2570,9 @@ function createToolCatalog(
                 }
               : undefined,
             sessionMode,
+            deliveryClass,
+            maxQueueWaitMs,
+            originTransport,
             activeTurnBehavior: activeTurnBehavior ?? defaultPromptBehavior(),
             onDispatch: confirmDispatch,
             unarchive: false,
@@ -2674,6 +2722,45 @@ function createToolCatalog(
         structuredContent: ensureValidJson({
           status: structuredSnapshot.status,
           snapshot: statusSnapshotForCaller(structuredSnapshot),
+        }),
+      };
+    },
+  );
+
+  registerTool(
+    "get_agent_queue",
+    {
+      title: "Get agent queue",
+      description:
+        "Return an agent's queued messages and cooperative soft-steer readiness summary without spawning external processes.",
+      inputSchema: {
+        agentId: AGENT_ID_INPUT_SCHEMA,
+      },
+      outputSchema: {
+        agentId: z.string(),
+        held: z.boolean(),
+        readiness: AgentQueueReadinessSchema,
+        items: z.array(QueuedAgentMessagePayloadSchema),
+      },
+    },
+    async ({ agentId: requestedAgentId }) => {
+      const agentId = await resolveToolAgentId(requestedAgentId);
+      const live = agentManager.getAgent(agentId);
+      const record = live ? null : await agentStorage.get(agentId);
+      if ((!live && !record) || live?.internal || record?.internal) {
+        throw new PaseoToolInputError(`Agent ${agentId} not found`);
+      }
+      const { held, items } = await agentMessages().list(agentId);
+      const liveLabels = agentManager.getAgentLabels?.(agentId);
+      const fallbackLabels = liveLabels ? undefined : record?.labels;
+      const readiness = agentManager.getQueueReadiness(agentId, fallbackLabels);
+      return {
+        content: [],
+        structuredContent: ensureValidJson({
+          agentId,
+          held,
+          readiness,
+          items: items.map(toQueuedAgentMessagePayload),
         }),
       };
     },
