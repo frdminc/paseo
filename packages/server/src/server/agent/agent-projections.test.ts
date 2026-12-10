@@ -116,6 +116,26 @@ it("projects the daemon-owned active turn identity", () => {
   });
 });
 
+it("preserves validated operator origin across live and stored snapshots", () => {
+  const operatorOrigin = {
+    kind: "native-desktop-ui" as const,
+    actionId: "4e75ab1d-4a65-4767-b6ab-b7e0a6cb33ba",
+    uiSessionId: "b0f2d2e0-c1fd-4bb0-9a07-5ca4989764b4",
+    draftId: "draft-1",
+    workspaceId: "wks_0123456789abcdef",
+    idempotencyKey: "create-1",
+    requestedAt: "2026-12-08T12:00:00.000Z",
+  };
+  const agent = createManagedAgent({ operatorOrigin });
+  const record = toStoredAgentRecord(agent);
+
+  expect(toAgentPayload(agent).operatorOrigin).toEqual(operatorOrigin);
+  expect(record.operatorOrigin).toEqual(operatorOrigin);
+  expect(buildStoredAgentPayload(record, ["claude"], ownOptionsOnly).operatorOrigin).toEqual(
+    operatorOrigin,
+  );
+});
+
 function createPermission(overrides: Partial<AgentPermissionRequest> = {}): AgentPermissionRequest {
   const base: AgentPermissionRequest = {
     id: "perm-1",

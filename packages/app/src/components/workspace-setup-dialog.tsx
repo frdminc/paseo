@@ -12,6 +12,7 @@ import { Composer } from "@/composer";
 import { ProjectIconView } from "@/components/project-icon-view";
 import { ICON_SIZE } from "@/styles/theme";
 import { useToast } from "@/contexts/toast-context";
+import { attestDesktopOperatorCreate } from "@/desktop/operator-create";
 import { draftCreationKey } from "@/composer/draft/creation-key";
 import { useAgentInputDraft } from "@/composer/draft/input-draft";
 import { useProjectIcon } from "@/projects/icons";
@@ -104,9 +105,20 @@ async function callWorkspaceCreation({
         ? { kind: "worktree", cwd: input.cwd, worktreeSlug }
         : { kind: "directory", path: input.cwd },
   };
+  const idempotencyKey = draftCreationKey(creationId, request);
+  const operatorCreateAttestation = input.agent
+    ? await attestDesktopOperatorCreate({
+        client: connectedClient,
+        target: "workspace",
+        draftId: creationId,
+        idempotencyKey,
+        request,
+      })
+    : undefined;
   return connectedClient.createWorkspace({
     ...request,
-    idempotencyKey: draftCreationKey(creationId, request),
+    idempotencyKey,
+    ...(operatorCreateAttestation ? { operatorCreateAttestation } : {}),
   });
 }
 

@@ -6,7 +6,11 @@ import type {
   JsonValue,
 } from "@getpaseo/protocol/agent-types";
 import type { PaseoApi } from "@getpaseo/client";
-import type { AgentAttachment, WorkspaceCreateRequest } from "@getpaseo/protocol/messages";
+import type {
+  AgentAttachment,
+  OperatorCreateOrigin,
+  WorkspaceCreateRequest,
+} from "@getpaseo/protocol/messages";
 
 export interface PluginHookContext {
   paseo: PaseoApi;
@@ -126,6 +130,8 @@ export interface PluginHookAgent {
   readonly background: boolean;
   /** Data plugins stored on the agent. Paseo never reads a key. */
   metadata: Record<string, JsonValue>;
+  /** Present only when the daemon validated a native desktop create action. */
+  readonly operatorOrigin?: OperatorCreateOrigin;
 }
 
 export interface PluginSessionOpenRequest {

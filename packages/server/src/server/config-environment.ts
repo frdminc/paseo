@@ -90,6 +90,9 @@ export function daemonLaunchEnvironment(input: {
   }
   delete env.PASEO_HOST;
   delete env.PASEO_DESKTOP_MANAGED;
+  if (!input.desktopManaged) {
+    delete env.PASEO_DESKTOP_OPERATOR_CREATE_PUBLIC_KEY;
+  }
   stripLinuxDesktopRuntimeEnv(env, { platform: input.platform });
   env.PASEO_HOME = input.home;
   if (input.desktopManaged) env.PASEO_DESKTOP_MANAGED = "1";

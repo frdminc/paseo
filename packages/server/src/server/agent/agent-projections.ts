@@ -113,6 +113,7 @@ export function toStoredAgentRecord(
     internal: options?.internal,
     ...(agent.background ? { background: true } : {}),
     owner: agent.owner,
+    operatorOrigin: agent.operatorOrigin ? { ...agent.operatorOrigin } : undefined,
   } satisfies StoredAgentRecord;
 }
 
@@ -168,6 +169,7 @@ export function toAgentPayload(
     metadata: agent.metadata,
     archivedAt: options?.archivedAt ?? null,
     ...visibilityFlags(agent),
+    ...projectOperatorOrigin(agent.operatorOrigin),
     ...projectSessionMetrics(agent.sessionMetrics),
   };
 
@@ -239,6 +241,12 @@ function visibilityFlags(agent: {
     ...(agent.internal ? { internal: true } : {}),
     ...(agent.background ? { background: true } : {}),
   };
+}
+
+function projectOperatorOrigin(
+  origin: AgentSnapshotPayload["operatorOrigin"],
+): Pick<AgentSnapshotPayload, "operatorOrigin"> {
+  return origin ? { operatorOrigin: { ...origin } } : {};
 }
 
 /** The options an agent runs with, given the options it owns; see `toAgentPayload`. */
@@ -329,6 +337,7 @@ export function buildStoredAgentPayload(
     attentionTimestamp: record.attentionTimestamp ?? null,
     archivedAt: record.archivedAt ?? null,
     ...visibilityFlags(record),
+    ...projectOperatorOrigin(record.operatorOrigin),
     labels: normalizeLabels(record.labels),
     metadata: record.metadata,
     ...(typeof record.lastError === "string" ? { lastError: record.lastError } : {}),

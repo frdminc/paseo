@@ -46,6 +46,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import type { IncomingMessage, Server as HTTPServer } from "http";
 import { join } from "path";
 import { getCachedHostMachineKind } from "./host-machine-kind.js";
+import { getOperatorCreateVerificationKeyId } from "./operator-create-provenance.js";
 import { getHostName } from "./host-name.js";
 import { randomUUID } from "node:crypto";
 import { monitorEventLoopDelay } from "node:perf_hooks";
@@ -2564,6 +2565,10 @@ export class VoiceAssistantWebSocketServer {
       permissions: session.getPermissions(),
       // COMPAT(desktopManaged): added in v0.1.X, remove optional parsing after 2027-01-16.
       desktopManaged: this.daemonRuntimeConfig?.desktopManaged === true,
+      // COMPAT(operatorCreateProvenance): advertise Ed25519 key fingerprint only when configured.
+      ...(getOperatorCreateVerificationKeyId()
+        ? { operatorCreateKeyId: getOperatorCreateVerificationKeyId()! }
+        : {}),
       passwordConfigured: passwordStatus.configured,
       passwordManagedByEnv: passwordStatus.managedByEnv,
       localCredentialAuth: connection.authMethod === "local_credential",

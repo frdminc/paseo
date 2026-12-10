@@ -1050,6 +1050,43 @@ export const AgentBackgroundWorkSummarySchema = z.object({
 
 export type AgentBackgroundWorkSummary = z.infer<typeof AgentBackgroundWorkSummarySchema>;
 
+/** Signed by the native desktop main process for an explicit UI creation action. */
+export const OperatorCreateAttestationSchema = z.object({
+  version: z.literal(1),
+  target: z.enum(["agent", "workspace"]),
+  actionId: z.uuid(),
+  uiSessionId: z.uuid(),
+  draftId: z.string().min(1).max(512),
+  workspaceId: z.string().optional(),
+  idempotencyKey: z.string().min(1).max(512),
+  intentDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  issuedAt: z.string().datetime(),
+  signature: z.string().regex(/^[a-f0-9]{128}$/),
+});
+export type OperatorCreateAttestation = z.infer<typeof OperatorCreateAttestationSchema>;
+
+/** Persisted, server-validated origin. The request signature is never persisted. */
+export const OperatorCreateOriginSchema = z.object({
+  kind: z.literal("native-desktop-ui"),
+  actionId: z.uuid(),
+  uiSessionId: z.uuid(),
+  draftId: z.string().min(1).max(512),
+  workspaceId: z.string().optional(),
+  idempotencyKey: z.string().min(1).max(512),
+  requestedAt: z.string().datetime(),
+});
+export type OperatorCreateOrigin = z.infer<typeof OperatorCreateOriginSchema>;
+
+export const OperatorCreateIntentSchema = z.object({
+  target: OperatorCreateAttestationSchema.shape.target,
+  draftId: OperatorCreateAttestationSchema.shape.draftId,
+  workspaceId: z.string().optional(),
+  idempotencyKey: OperatorCreateAttestationSchema.shape.idempotencyKey,
+  intentCanonicalJson: z.string().min(2),
+  expectedKeyId: z.string().min(1).max(128).optional(),
+});
+export type OperatorCreateIntent = z.infer<typeof OperatorCreateIntentSchema>;
+
 export const AgentSnapshotPayloadSchema = z.object({
   id: z.string(),
   provider: AgentProviderSchema,
@@ -1093,6 +1130,8 @@ export const AgentSnapshotPayloadSchema = z.object({
   // Background agent: hidden from default discovery, tabs, tracks and notifications.
   // Fixed at creation. Effective background also includes the workspace's flag.
   background: z.boolean().optional(),
+  /** Origin of the explicit native desktop action that first created this agent. */
+  operatorOrigin: OperatorCreateOriginSchema.optional(),
 });
 
 export type AgentSnapshotPayload = z.infer<typeof AgentSnapshotPayloadSchema>;
@@ -2131,6 +2170,7 @@ export const AgentCreateRequestSchema = CreateAgentRequestMessageSchema.extend({
   agentId: z.uuid().optional(),
   attachments: z.array(AgentAttachmentSchema).optional(),
   subscribe: z.boolean().optional(),
+  operatorCreateAttestation: OperatorCreateAttestationSchema.optional(),
 });
 
 export const WorkspaceInitialAgentSchema = AgentCreateRequestSchema.omit({
@@ -2142,6 +2182,7 @@ export const WorkspaceInitialAgentSchema = AgentCreateRequestSchema.omit({
   worktree: true,
   worktreeName: true,
   git: true,
+  operatorCreateAttestation: true,
 });
 
 export const CreationSubscribeRequestSchema = z.object({
@@ -3342,6 +3383,7 @@ export const WorkspaceCreateRequestSchema = z.object({
   subscribe: z.boolean().optional(),
   requestId: z.string(),
   idempotencyKey: z.string().min(1).max(512).optional(),
+  operatorCreateAttestation: OperatorCreateAttestationSchema.optional(),
   // Optional user-set title applied to the created workspace.
   title: z.string().optional(),
   metadata: EntityMetadataSchema.optional(),
@@ -4384,6 +4426,9 @@ export const ServerInfoStatusPayloadSchema = z
     permissions: z.array(DaemonPermissionSchema).optional(),
     // COMPAT(desktopManaged): added in v0.1.X, remove optional parsing after 2027-01-16.
     desktopManaged: z.boolean().optional(),
+    // COMPAT(operatorCreateProvenance): added in fork 13; optional Ed25519 public-key fingerprint
+    // advertised only when this daemon is configured to verify desktop operator-create attestations.
+    operatorCreateKeyId: z.string().min(1).optional(),
     passwordConfigured: z.boolean().optional(),
     passwordManagedByEnv: z.boolean().optional(),
     localCredentialAuth: z.boolean().optional(),

@@ -258,6 +258,12 @@ export interface DesktopInvokeBridge {
   invoke?: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
 }
 
+export interface DesktopOperatorCreateBridge {
+  attest?: (
+    intent: import("@getpaseo/protocol/messages").OperatorCreateIntent,
+  ) => Promise<import("@getpaseo/protocol/messages").OperatorCreateAttestation | null>;
+}
+
 export interface DesktopHostBridge {
   platform?: string;
   deviceName?: string;
@@ -266,6 +272,7 @@ export interface DesktopHostBridge {
   browserHostLabel?: string;
   browserHostInstanceId?: string;
   invoke?: DesktopInvokeBridge["invoke"];
+  operatorCreate?: DesktopOperatorCreateBridge;
   getPendingOpenProject?: () => Promise<string | null>;
   agentNavigation?: DesktopAgentNavigationBridge;
   events?: DesktopEventsBridge;
