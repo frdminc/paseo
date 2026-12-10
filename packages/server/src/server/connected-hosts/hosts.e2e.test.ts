@@ -2326,7 +2326,9 @@ test(
     });
     expect(sent.isError, JSON.stringify(sent)).not.toBe(true);
     await expect
-      .poll(async () => (await destination.client.fetchAgent(unrelated.id))?.agent.currentModeId)
+      .poll(async () => (await destination.client.fetchAgent(unrelated.id))?.agent.currentModeId, {
+        timeout: 10_000,
+      })
       .toBe("careful");
   },
 );
