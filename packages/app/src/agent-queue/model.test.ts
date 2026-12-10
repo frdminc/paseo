@@ -180,7 +180,9 @@ test("promotes a row with the chosen send behavior", async () => {
 
 test("rejects a command and releases the row while the host is disconnected", async () => {
   const { daemon, model, rowIds } = await observeQueue();
+  daemon.client.setReconnectEnabled(true);
   await daemon.disconnect();
+  daemon.client.setReconnectEnabled(false);
   await daemon.settle();
 
   await expect(model.withdraw("a")).rejects.toThrow("Host disconnected");
