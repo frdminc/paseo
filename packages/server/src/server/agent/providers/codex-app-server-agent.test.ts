@@ -1300,6 +1300,7 @@ describe("Codex app-server provider", () => {
     let starts = 0;
     let appServer!: FakeCodexAppServer;
     appServer = createFakeCodexAppServer({
+      "turn/interrupt": () => ({}),
       "turn/start": () => {
         starts += 1;
         if (starts === 1) {
@@ -1335,17 +1336,82 @@ describe("Codex app-server provider", () => {
     }
   });
 
-  test("does not treat an unrelated root turn completion as the Compact completion", async () => {
+  test("does not treat an unrelated root turn completion as the Compact completion and keeps foreground turn state intact", async () => {
     let starts = 0;
+    let firstRejected!: () => void;
+    const rejected = new Promise<void>((resolve) => {
+      firstRejected = resolve;
+    });
     let appServer!: FakeCodexAppServer;
     appServer = createFakeCodexAppServer({
+      "turn/interrupt": () => ({}),
       "turn/start": () => {
         starts += 1;
         if (starts === 1) {
-          appServer.completeTurn({ threadId: "thread-1" });
-          setImmediate(() => {
-            appServer.completesCompaction({ threadId: "thread-1", itemId: "native-compact" });
-          });
+          queueMicrotask(firstRejected);
+          return {
+            __jsonRpcError: {
+              code: -32603,
+              message: "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }",
+            },
+          };
+        }
+        return {};
+      },
+    });
+    const session = await createProviderWithFakeAppServer(appServer).createSession(
+      createConfig({ cwd: "/workspace/project" }),
+    );
+    const events: AgentStreamEvent[] = [];
+    const unsubscribe = session.subscribe((event) => events.push(event));
+
+    try {
+      const startPromise = session.startTurn("wait for the Compact completion signal");
+      await rejected;
+      // Wait for startTurn to enter awaitingCompactionRetry before sending an unrelated turn completion.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      appServer.completeTurn({ threadId: "thread-1" });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      // Unrelated turn/completed must neither trigger retry #2 nor emit premature turn_completed.
+      expect(
+        appServer.requests().filter((request) => request.method === "turn/start"),
+      ).toHaveLength(1);
+      expect(events.filter((event) => event.type === "turn_completed")).toHaveLength(0);
+
+      // Now complete root compaction -> retry #2 succeeds and foreground turn stays interruptible.
+      appServer.completesCompaction({ threadId: "thread-1", itemId: "native-compact" });
+      const started = await startPromise;
+      expect(started.turnId).toEqual(expect.any(String));
+      expect(
+        appServer.requests().filter((request) => request.method === "turn/start"),
+      ).toHaveLength(2);
+      appServer.startsTurn({ threadId: "thread-1", turnId: "native-turn-2" });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await session.interrupt();
+      expect(
+        appServer.requests().filter((request) => request.method === "turn/interrupt"),
+      ).toHaveLength(1);
+      appServer.assertNoErrors();
+    } finally {
+      unsubscribe();
+      await session.close();
+    }
+  });
+
+  test("wakes Compact retry on thread/compacted and ignores child-thread compactions", async () => {
+    let starts = 0;
+    let firstRejected!: () => void;
+    const rejected = new Promise<void>((resolve) => {
+      firstRejected = resolve;
+    });
+    let appServer!: FakeCodexAppServer;
+    appServer = createFakeCodexAppServer({
+      "turn/interrupt": () => ({}),
+      "turn/start": () => {
+        starts += 1;
+        if (starts === 1) {
+          queueMicrotask(firstRejected);
           return {
             __jsonRpcError: {
               code: -32603,
@@ -1361,10 +1427,142 @@ describe("Codex app-server provider", () => {
     );
 
     try {
-      await session.startTurn("wait for the Compact completion signal");
+      const startPromise = session.startTurn("wake on root thread/compacted only");
+      await rejected;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      // Child-thread compaction must not wake root retry.
+      appServer.completesCompaction({ threadId: "child-thread-99", itemId: "child-compact" });
+      appServer.child.stdout.write(
+        `${JSON.stringify({ method: "thread/compacted", params: { threadId: "child-thread-99" } })}\n`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(
+        appServer.requests().filter((request) => request.method === "turn/start"),
+      ).toHaveLength(1);
+
+      // Root thread/compacted wakes retry #2.
+      appServer.child.stdout.write(
+        `${JSON.stringify({ method: "thread/compacted", params: { threadId: "thread-1" } })}\n`,
+      );
+      await startPromise;
       expect(
         appServer.requests().filter((request) => request.method === "turn/start"),
       ).toHaveLength(2);
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("cancels Compact retry wait immediately on interrupt() or close()", async () => {
+    for (const action of ["interrupt", "close"] as const) {
+      let firstRejected!: () => void;
+      const rejected = new Promise<void>((resolve) => {
+        firstRejected = resolve;
+      });
+      const appServer = createFakeCodexAppServer({
+        "turn/start": () => {
+          queueMicrotask(firstRejected);
+          return {
+            __jsonRpcError: {
+              code: -32603,
+              message: "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }",
+            },
+          };
+        },
+      });
+      const session = await createProviderWithFakeAppServer(appServer).createSession(
+        createConfig({ cwd: "/workspace/project" }),
+      );
+
+      try {
+        const startPromise = session.startTurn(`cancel via ${action}`);
+        await rejected;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        const begun = Date.now();
+        if (action === "interrupt") {
+          await Promise.all([
+            expect(startPromise).rejects.toThrow(/canceled/i),
+            session.interrupt(),
+          ]);
+        } else {
+          await Promise.all([expect(startPromise).rejects.toThrow(/canceled/i), session.close()]);
+        }
+        expect(Date.now() - begun).toBeLessThan(2_000);
+        expect(
+          appServer.requests().filter((request) => request.method === "turn/start"),
+        ).toHaveLength(1);
+      } finally {
+        await session.close();
+      }
+    }
+  });
+
+  test("rejects Compact retry wait immediately on unexpected app-server disconnect", async () => {
+    let firstRejected!: () => void;
+    const rejected = new Promise<void>((resolve) => {
+      firstRejected = resolve;
+    });
+    const appServer = createFakeCodexAppServer({
+      "turn/start": () => {
+        queueMicrotask(firstRejected);
+        return {
+          __jsonRpcError: {
+            code: -32603,
+            message: "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }",
+          },
+        };
+      },
+    });
+    const session = await createProviderWithFakeAppServer(appServer).createSession(
+      createConfig({ cwd: "/workspace/project" }),
+    );
+
+    try {
+      const startPromise = session.startTurn("disconnect during compact wait");
+      await rejected;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const begun = Date.now();
+      appServer.disconnect();
+      await expect(startPromise).rejects.toThrow();
+      expect(Date.now() - begun).toBeLessThan(2_000);
+      expect(
+        appServer.requests().filter((request) => request.method === "turn/start"),
+      ).toHaveLength(1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test.each([
+    [
+      "non-Compact turn kind",
+      {
+        code: -32603,
+        message: "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: User }",
+      },
+    ],
+    [
+      "non-matching RPC code",
+      {
+        code: -32600,
+        message: "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }",
+      },
+    ],
+  ])("does not retry a turn start on near-miss RPC error (%s)", async (_label, rpcError) => {
+    const appServer = createFakeCodexAppServer({
+      "turn/start": () => ({ __jsonRpcError: rpcError }),
+    });
+    const session = await createProviderWithFakeAppServer(appServer).createSession(
+      createConfig({ cwd: "/workspace/project" }),
+    );
+
+    try {
+      await expect(session.startTurn("do not retry near-miss")).rejects.toThrow();
+      expect(
+        appServer.requests().filter((request) => request.method === "turn/start"),
+      ).toHaveLength(1);
       appServer.assertNoErrors();
     } finally {
       await session.close();
@@ -1375,6 +1573,7 @@ describe("Codex app-server provider", () => {
     let starts = 0;
     let appServer!: FakeCodexAppServer;
     appServer = createFakeCodexAppServer({
+      "turn/interrupt": () => ({}),
       "turn/start": () => {
         starts += 1;
         if (starts === 1) {
