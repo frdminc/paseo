@@ -34,7 +34,7 @@ import {
   closeLocalTransportSession,
 } from "./local-transport.js";
 import { createNodeEntrypointInvocation, resolveDaemonRunnerEntrypoint } from "./runtime-paths.js";
-import { desktopOperatorCreatePublicKey } from "../operator-create-capability.js";
+import { desktopOperatorCreatePublicKey } from "../operator-create-key.js";
 import {
   ExternalCliCommandError,
   runExternalCliJsonCommand,
