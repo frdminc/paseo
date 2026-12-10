@@ -269,3 +269,20 @@ export function buildShortcutSections(input: {
     return rows.length > 0 ? [{ id: section.id, title: section.title, rows }] : [];
   });
 }
+
+/**
+ * Returns the translated labels and notes rendered by the shortcut settings page.
+ * Keeping this derived from `SHORTCUT_SECTIONS` prevents the settings search index
+ * from drifting when a shortcut is added or moved.
+ */
+export function getKeyboardShortcutSearchText(translate: (key: string) => string): string {
+  const keys = new Set<string>();
+  for (const section of SHORTCUT_SECTIONS) {
+    keys.add(section.titleKey);
+    for (const row of section.rows) {
+      keys.add(row.labelKey);
+      if (row.noteKey) keys.add(row.noteKey);
+    }
+  }
+  return Array.from(keys, translate).join(" ");
+}
