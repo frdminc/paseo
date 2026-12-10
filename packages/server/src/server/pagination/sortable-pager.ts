@@ -51,6 +51,22 @@ export class SortablePager<TItem, K extends string> {
     return this.config.getId(left).localeCompare(this.config.getId(right));
   }
 
+  sorted(items: readonly TItem[], sort: readonly SortSpec<K>[]): TItem[] {
+    const rows = items.map((item) => ({
+      item,
+      id: this.config.getId(item),
+      values: sort.map(({ key }) => this.config.getSortValue(item, key)),
+    }));
+    rows.sort((left, right) => {
+      for (let i = 0; i < sort.length; i++) {
+        const order = compareValues(left.values[i]!, right.values[i]!);
+        if (order !== 0) return sort[i]!.direction === "asc" ? order : -order;
+      }
+      return left.id.localeCompare(right.id);
+    });
+    return rows.map(({ item }) => item);
+  }
+
   compareWithCursor(item: TItem, cursor: DecodedCursor<K>, sort: readonly SortSpec<K>[]): number {
     for (const spec of sort) {
       const leftValue = this.config.getSortValue(item, spec.key);

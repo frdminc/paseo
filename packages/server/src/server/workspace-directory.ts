@@ -1348,12 +1348,12 @@ export class WorkspaceDirectory {
         ? resolveWorkspaceRecencyMs(workspace, lastUserMessageTimes.get(workspace.workspaceId))
         : 0,
     }));
-    sortableItems.sort((left, right) => this.recordPager.compare(left, right, sort));
+    const sortedItems = this.recordPager.sorted(sortableItems, sort);
     const afterCursor = decodedCursor
-      ? sortableItems.filter(
+      ? sortedItems.filter(
           (item) => this.recordPager.compareWithCursor(item, decodedCursor, sort) > 0,
         )
-      : sortableItems;
+      : sortedItems;
 
     const pagedItems = afterCursor.slice(0, limit);
     const hasMore = afterCursor.length > limit;

@@ -8,7 +8,10 @@ import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import type { AgentMessageBehavior, AgentMessageDelivery } from "./agent/agent-messages/index.js";
 import {
   AgentDirectory,
+  agentCandidateRecord,
+  agentCandidateSnapshot,
   agentQueryMatchClass,
+  type AgentDirectoryCandidate,
   createFetchAgentsPager,
   matchesAgentSnapshotFilters,
   type BackgroundVisibility,
@@ -6384,6 +6387,12 @@ export class Session {
     return this.agentDirectory.list(filter);
   }
 
+  private listAgentCandidates(
+    filter?: Parameters<AgentDirectory["listCandidates"]>[0],
+  ): Promise<AgentDirectoryCandidate[]> {
+    return this.agentDirectory.listCandidates(filter);
+  }
+
   private async resolveAgentIdentifier(
     identifier: string,
   ): Promise<{ ok: true; agentId: string } | { ok: false; notFound: boolean; error: string }> {
@@ -6549,7 +6558,7 @@ export class Session {
   }
 
   private async collectFetchAgentsEntries(params: {
-    candidates: AgentSnapshotPayload[];
+    candidates: AgentDirectoryCandidate[];
     limit: number;
     getPlacement: (workspaceId: string | undefined) => Promise<ProjectPlacementPayload | null>;
     filter: AgentUpdatesFilter | undefined;
@@ -6565,15 +6574,14 @@ export class Session {
     ) {
       const batch = candidates.slice(start, start + batchSize);
       const batchEntries = await Promise.all(
-        batch.map(async (agent) => {
-          const project = await getPlacement(agent.workspaceId);
-          return project ? { agent, project } : null;
+        batch.map(async (candidate) => {
+          const project = await getPlacement(agentCandidateRecord(candidate).workspaceId);
+          return project ? { candidate, project } : null;
         }),
       );
-      for (const entry of batchEntries) {
-        if (!entry) {
-          continue;
-        }
+      for (const row of batchEntries) {
+        if (!row) continue;
+        const entry = { agent: agentCandidateSnapshot(row.candidate), project: row.project };
         if (
           !matchesAgentUpdatesFilter({
             agent: entry.agent,
@@ -6781,28 +6789,36 @@ export class Session {
     backgroundVisibility: BackgroundVisibility;
     activePlacementsByWorkspaceId: Map<string, ProjectPlacementPayload> | null;
     sort: SortSpec<FetchAgentsRequestSort["key"]>[];
-  }): Promise<AgentSnapshotPayload[]> {
+  }): Promise<AgentDirectoryCandidate[]> {
     const { request, filter, backgroundVisibility, activePlacementsByWorkspaceId, sort } = input;
     const workspaceIdFilter = filter?.workspaceId?.trim();
-    let agents = await this.listAgentPayloads({
+    const history = request.type === "fetch_agent_history_request";
+    const listFilter = {
       workspaceIds: workspaceIdFilter ? [workspaceIdFilter] : undefined,
       labels: filter?.labels,
       includeArchived: filter?.includeArchived,
       includeBackground: backgroundVisibility,
-      includeUnavailablePersisted: request.type === "fetch_agent_history_request",
-    });
+      includeUnavailablePersisted: history,
+    };
+    let candidates = history
+      ? await this.listAgentCandidates(listFilter)
+      : await this.listAgentPayloads(listFilter);
     if (workspaceIdFilter) {
-      agents = agents.filter((agent) => agent.workspaceId === workspaceIdFilter);
-    }
-    if (activePlacementsByWorkspaceId) {
-      agents = agents.filter(
-        (agent) =>
-          !agent.archivedAt &&
-          agent.workspaceId != null &&
-          activePlacementsByWorkspaceId.has(agent.workspaceId),
+      candidates = candidates.filter(
+        (candidate) => agentCandidateRecord(candidate).workspaceId === workspaceIdFilter,
       );
     }
-    return [...agents].sort((left, right) => this.agentsPager.compare(left, right, sort));
+    if (activePlacementsByWorkspaceId) {
+      candidates = candidates.filter((candidate) => {
+        const agent = agentCandidateRecord(candidate);
+        return (
+          !agent.archivedAt &&
+          agent.workspaceId != null &&
+          activePlacementsByWorkspaceId.has(agent.workspaceId)
+        );
+      });
+    }
+    return this.agentsPager.sorted(candidates, sort);
   }
 
   private async listSortedFetchAgentsEntries(input: {
@@ -6836,7 +6852,7 @@ export class Session {
     let totalCount: number | undefined;
     if (request.type === "fetch_agents_request") {
       candidates = await this.filterSortedAgentCandidates({
-        candidates,
+        candidates: candidates.map(agentCandidateSnapshot),
         filter,
         activePlacementsByWorkspaceId,
         getPlacement,

@@ -9,6 +9,7 @@ import type { AgentSnapshotPayload, ProjectPlacementPayload } from "../messages.
 import { CursorError } from "../pagination/cursor.js";
 import { SortablePager, type SortSpec } from "../pagination/sortable-pager.js";
 import { expandUserPath, isSameOrDescendantPath } from "../path-utils.js";
+import { resolveStoredAgentUpdatedAt } from "../persistence-hooks.js";
 import type { PersistedWorkspaceRecord, WorkspaceRegistry } from "../workspace-registry.js";
 import type { AgentManager, ManagedAgent } from "./agent-manager.js";
 import {
@@ -31,6 +32,28 @@ import type { AgentStorage, StoredAgentRecord } from "./agent-storage.js";
  */
 export type BackgroundVisibility = boolean | "workspaces";
 
+export type AgentDirectoryCandidate =
+  | AgentSnapshotPayload
+  | { stored: StoredAgentRecord; snapshot(): AgentSnapshotPayload };
+
+export function agentCandidateRecord(candidate: AgentDirectoryCandidate) {
+  return "stored" in candidate ? candidate.stored : candidate;
+}
+
+export function agentCandidateSnapshot(candidate: AgentDirectoryCandidate): AgentSnapshotPayload {
+  return "stored" in candidate ? candidate.snapshot() : candidate;
+}
+
+interface AgentDirectoryFilter {
+  workspaceIds?: Iterable<string>;
+  /** Include parent chains by ID for workspace root classification. */
+  includeAncestors?: boolean;
+  labels?: Record<string, string>;
+  includeArchived?: boolean;
+  includeBackground?: BackgroundVisibility;
+  includeUnavailablePersisted?: boolean;
+}
+
 interface DiscoverableAgent {
   workspaceId?: string;
   internal?: boolean;
@@ -46,13 +69,34 @@ export const FETCH_AGENTS_SORT_KEYS = [
 
 export type FetchAgentsSortKey = (typeof FETCH_AGENTS_SORT_KEYS)[number];
 
-export function createFetchAgentsPager(): SortablePager<AgentSnapshotPayload, FetchAgentsSortKey> {
-  return new SortablePager<AgentSnapshotPayload, FetchAgentsSortKey>({
+export function createFetchAgentsPager(): SortablePager<
+  AgentDirectoryCandidate,
+  FetchAgentsSortKey
+> {
+  return new SortablePager<AgentDirectoryCandidate, FetchAgentsSortKey>({
     validKeys: FETCH_AGENTS_SORT_KEYS,
     defaultSort: [{ key: "updated_at", direction: "desc" }],
     label: "fetch_agents",
-    getId: (agent) => agent.id,
-    getSortValue: (agent, key): number | string => {
+    getId: (candidate) => agentCandidateRecord(candidate).id,
+    getSortValue: (candidate, key): number | string => {
+      if ("stored" in candidate) {
+        const record = candidate.stored;
+        switch (key) {
+          case "status_priority":
+            return getAgentStatusPriority({
+              status: record.lastStatus,
+              requiresAttention: record.requiresAttention ?? false,
+              attentionReason: record.attentionReason ?? null,
+            });
+          case "created_at":
+            return Date.parse(record.createdAt);
+          case "updated_at":
+            return Date.parse(resolveStoredAgentUpdatedAt(record));
+          case "title":
+            return record.title?.toLocaleLowerCase() ?? "";
+        }
+      }
+      const agent = agentCandidateSnapshot(candidate);
       switch (key) {
         case "status_priority":
           return getAgentStatusPriority({
@@ -390,15 +434,11 @@ export class AgentDirectory {
     }
   }
 
-  async list(filter?: {
-    workspaceIds?: Iterable<string>;
-    /** Include parent chains by ID for workspace root classification. */
-    includeAncestors?: boolean;
-    labels?: Record<string, string>;
-    includeArchived?: boolean;
-    includeBackground?: BackgroundVisibility;
-    includeUnavailablePersisted?: boolean;
-  }): Promise<AgentSnapshotPayload[]> {
+  async list(filter?: AgentDirectoryFilter): Promise<AgentSnapshotPayload[]> {
+    return (await this.listCandidates(filter)).map(agentCandidateSnapshot);
+  }
+
+  async listCandidates(filter?: AgentDirectoryFilter): Promise<AgentDirectoryCandidate[]> {
     const requested = filter?.workspaceIds ? new Set(filter.workspaceIds) : null;
     const live = this.deps.manager.listAgents();
     const liveIds = new Set(live.map((agent) => agent.id));
@@ -414,13 +454,14 @@ export class AgentDirectory {
       await this.appendAncestors(live, selectedLive, records);
     }
 
-    const workspaceIds = new Set(
-      [...selectedLive, ...records].flatMap((agent) =>
-        agent.workspaceId ? [agent.workspaceId] : [],
-      ),
-    );
     const backgroundWorkspaceIds = new Set<string>();
     if (visibility !== true) {
+      const workspaceIds = new Set<string>();
+      for (const agents of [selectedLive, records]) {
+        for (const agent of agents) {
+          if (agent.workspaceId) workspaceIds.add(agent.workspaceId);
+        }
+      }
       for (const id of workspaceIds) {
         if ((await this.deps.workspaces.get(id))?.background) backgroundWorkspaceIds.add(id);
       }
@@ -441,13 +482,24 @@ export class AgentDirectory {
         (record) =>
           filter?.includeUnavailablePersisted || this.deps.isStoredProviderAvailable(record),
       )
-      .map((record) => this.deps.projectStored(record));
+      .filter((record) => this.deps.isProviderVisible(record.provider))
+      .map((record): AgentDirectoryCandidate => {
+        // Archived rows have no live background work or pending permissions.
+        // Keep label-filtered reads eager so they still check normalized labels.
+        if (!record.archivedAt || labels.length > 0) return this.deps.projectStored(record);
+        let snapshot: AgentSnapshotPayload | undefined;
+        return {
+          stored: record,
+          snapshot: () => (snapshot ??= this.deps.projectStored(record)),
+        };
+      });
     const active = await Promise.all(
       selectedLive.filter(matches).map((agent) => this.deps.projectLive(agent)),
     );
-    return [...active, ...stored]
-      .filter(matches)
-      .filter((agent) => this.deps.isProviderVisible(agent.provider));
+    return [
+      ...active.filter((agent) => matches(agent) && this.deps.isProviderVisible(agent.provider)),
+      ...stored.filter((candidate) => "stored" in candidate || matches(candidate)),
+    ];
   }
 
   async queryAgents(
