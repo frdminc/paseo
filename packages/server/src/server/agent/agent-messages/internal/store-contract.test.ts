@@ -56,6 +56,11 @@ function makeInput(overrides: Partial<EnqueueStoreInput> = {}): EnqueueStoreInpu
     source: overrides.source === undefined ? null : overrides.source,
     ...(overrides.sessionMode !== undefined ? { sessionMode: overrides.sessionMode } : {}),
     ...(overrides.providerSwitch ? { providerSwitch: overrides.providerSwitch } : {}),
+    ...(overrides.deliveryClass !== undefined ? { deliveryClass: overrides.deliveryClass } : {}),
+    ...(overrides.maxQueueWaitMs !== undefined ? { maxQueueWaitMs: overrides.maxQueueWaitMs } : {}),
+    ...(overrides.originTransport !== undefined
+      ? { originTransport: overrides.originTransport }
+      : {}),
     unarchive: overrides.unarchive ?? true,
     clearPendingPermissions: overrides.clearPendingPermissions ?? false,
     urgency: overrides.urgency === undefined ? null : overrides.urgency,
@@ -817,7 +822,7 @@ describe("createSqliteAgentMessageQueueStore persistence & schema", () => {
         "agent_message_queues",
       ),
     );
-    expect(version).toEqual({ version: 1, min_reader_version: 1 });
+    expect(version).toEqual({ version: 2, min_reader_version: 1 });
 
     const store = createSqliteAgentMessageQueueStore(database);
     expect(await store.listByRecipient("agent-1")).toEqual([]);
@@ -844,5 +849,42 @@ describe("createSqliteAgentMessageQueueStore persistence & schema", () => {
     await expect(store.enqueue(makeInput({ id: "m1" }))).rejects.toBeInstanceOf(
       DatabaseClosedError,
     );
+  });
+
+  test("persists soft-steer deliveryClass, maxQueueWaitMs (including null), and originTransport across restart", async () => {
+    const home = await createTempHome();
+    const db1 = openQueueDatabase(home);
+    const store1 = createSqliteAgentMessageQueueStore(db1);
+
+    await store1.enqueue(
+      makeInput({
+        id: "class-1",
+        deliveryClass: 1,
+        maxQueueWaitMs: 120_000,
+        originTransport: "local",
+      }),
+    );
+    await store1.enqueue(
+      makeInput({
+        id: "class-3",
+        deliveryClass: 3,
+        maxQueueWaitMs: null,
+        originTransport: "nats",
+      }),
+    );
+    await store1.enqueue(makeInput({ id: "plain" }));
+    db1.close();
+
+    const db2 = openQueueDatabase(home);
+    const store2 = createSqliteAgentMessageQueueStore(db2);
+    const rows = await store2.listByRecipient("agent-1");
+    expect(rows).toMatchObject([
+      { id: "class-1", deliveryClass: 1, maxQueueWaitMs: 120_000, originTransport: "local" },
+      { id: "class-3", deliveryClass: 3, maxQueueWaitMs: null, originTransport: "nats" },
+      { id: "plain" },
+    ]);
+    expect(rows[2]?.deliveryClass).toBeUndefined();
+    expect(rows[2]?.maxQueueWaitMs).toBeUndefined();
+    expect(rows[2]?.originTransport).toBeUndefined();
   });
 });

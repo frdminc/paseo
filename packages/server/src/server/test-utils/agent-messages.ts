@@ -34,7 +34,10 @@ export function createTestAgentMessages(params: {
       ),
     isRunning: (agentId) => params.agentManager.hasInFlightRun(agentId),
     canSteer: (agentId) => params.agentManager.canSteer(agentId),
+    isCompacting: (agentId) => params.agentManager.isCompacting(agentId),
     hasPendingPermission: (agentId) => params.agentManager.hasPendingPermissions(agentId),
+    pendingPermissionsCount: (agentId) => params.agentManager.pendingPermissionsCount(agentId),
+    getAgentLabels: (agentId) => params.agentManager.getAgentLabels(agentId),
     subscribe: (notify) =>
       params.agentManager.subscribe(
         (event) => {
@@ -59,6 +62,7 @@ export function createTestAgentMessages(params: {
         unarchive: request.unarchive,
         rejectIfArchived: true,
         activeTurnBehavior: request.activeTurnBehavior,
+        replaceRunning: request.replaceRunning,
         idleOnly: request.idleOnly,
         admit: request.admit,
         clearPendingPermissions: request.clearPendingPermissions,

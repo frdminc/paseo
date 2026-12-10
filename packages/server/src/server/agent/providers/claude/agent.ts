@@ -2957,6 +2957,10 @@ class ClaudeAgentSession implements AgentSession {
     return { turnId };
   }
 
+  isCompacting(): boolean {
+    return this.compacting;
+  }
+
   async steerActiveTurn(
     prompt: AgentPromptInput,
     options: SteerActiveTurnOptions,

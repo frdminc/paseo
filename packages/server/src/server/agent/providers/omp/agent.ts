@@ -1043,6 +1043,10 @@ export class OmpAgentSession implements AgentSession {
     return { turnId };
   }
 
+  isCompacting(): boolean {
+    return Boolean(this.state.isCompacting);
+  }
+
   async steerActiveTurn(
     prompt: AgentPromptInput,
     options: SteerActiveTurnOptions,

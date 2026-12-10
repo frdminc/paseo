@@ -9670,6 +9670,20 @@ export class Session {
     if (options.agentQueue) return options.agentQueue;
     return createAgentQueueBackend({
       agentMessages: this.agentMessages,
+      getReadiness: async (agentId) => {
+        const liveLabels = this.agentManager.getAgentLabels?.(agentId);
+        const fallbackLabels = liveLabels
+          ? undefined
+          : (await this.agentStorage.get(agentId))?.labels;
+        return this.agentManager.getQueueReadiness?.(agentId, fallbackLabels);
+      },
+      onReadinessChange: (notify) =>
+        this.agentManager.subscribe(
+          (event) => {
+            if (event.type === "agent_state") notify(event.agent.id);
+          },
+          { replayState: false },
+        ),
       onError: (error, { agentId }) =>
         this.sessionLogger.error({ err: error, agentId }, "Failed to emit agent queue update"),
     });
@@ -10275,6 +10289,9 @@ export class Session {
           sourceAgentServerId: msg.sourceAgentServerId,
           sessionMode: msg.sessionMode,
           activeTurnBehavior: requested ?? (msg.sourceAgentId ? undefined : "interrupt"),
+          ...(msg.deliveryClass !== undefined ? { deliveryClass: msg.deliveryClass } : {}),
+          ...(msg.maxQueueWaitMs !== undefined ? { maxQueueWaitMs: msg.maxQueueWaitMs } : {}),
+          ...(msg.originTransport !== undefined ? { originTransport: msg.originTransport } : {}),
           ...(!msg.sourceAgentId && msg.unarchive === false ? { unarchive: false } : {}),
         };
       };
@@ -10317,6 +10334,9 @@ export class Session {
               }
             : {}),
           activeTurnBehavior: msg.sourceAgentId ? this.agentSenderBehavior(requested) : "queue",
+          ...(msg.deliveryClass !== undefined ? { deliveryClass: msg.deliveryClass } : {}),
+          ...(msg.maxQueueWaitMs !== undefined ? { maxQueueWaitMs: msg.maxQueueWaitMs } : {}),
+          ...(msg.originTransport !== undefined ? { originTransport: msg.originTransport } : {}),
           sessionMode: msg.sessionMode,
           clearPendingPermissions: false,
           unarchive,

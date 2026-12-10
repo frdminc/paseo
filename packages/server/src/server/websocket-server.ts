@@ -955,7 +955,10 @@ export class VoiceAssistantWebSocketServer {
       isRunning: (agentId) => agentManager.hasInFlightRun(agentId),
       canSteerDeferredTurn: (agentId) => agentManager.canSteerDeferredTurn(agentId),
       canSteer: (agentId) => agentManager.canSteer(agentId),
+      isCompacting: (agentId) => agentManager.isCompacting(agentId),
       hasPendingPermission: (agentId) => agentManager.hasPendingPermissions(agentId),
+      pendingPermissionsCount: (agentId) => agentManager.pendingPermissionsCount(agentId),
+      getAgentLabels: (agentId) => agentManager.getAgentLabels(agentId),
       subscribe: (notify) =>
         agentManager.subscribe(
           (event) => {
@@ -1005,6 +1008,18 @@ export class VoiceAssistantWebSocketServer {
     });
     this.agentQueue = createAgentQueueBackend({
       agentMessages: this.agentMessages,
+      getReadiness: async (agentId) => {
+        const liveLabels = agentManager.getAgentLabels(agentId);
+        const fallbackLabels = liveLabels ? undefined : (await agentStorage.get(agentId))?.labels;
+        return agentManager.getQueueReadiness(agentId, fallbackLabels);
+      },
+      onReadinessChange: (notify) =>
+        agentManager.subscribe(
+          (event) => {
+            if (event.type === "agent_state") notify(event.agent.id);
+          },
+          { replayState: false },
+        ),
       onError: (err, { agentId }) =>
         this.logger.error({ err, agentId }, "Failed to emit agent queue update"),
     });

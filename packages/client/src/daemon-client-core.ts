@@ -30,7 +30,14 @@ import {
   type TimelineSubscription,
 } from "./connection/index.js";
 import { CreationClient } from "./creation/index.js";
-import type { CreationSnapshot, QueuedAgentMessagePayload } from "@getpaseo/protocol/messages";
+import type {
+  AgentMessageDeliveryClass,
+  AgentMessageOriginTransport,
+  AgentQueueMeta,
+  AgentQueueReadiness,
+  CreationSnapshot,
+  QueuedAgentMessagePayload,
+} from "@getpaseo/protocol/messages";
 import { AgentQueueCollection } from "@getpaseo/protocol/sync/resources";
 import {
   type CollectionState,
@@ -719,6 +726,12 @@ export interface SendMessageOptions {
    * interrupt and may also pass steer or queue.
    */
   activeTurnBehavior?: AgentActiveTurnBehavior;
+  /** Optional 4-class cooperative tool-boundary soft-steer policy class (0..3). */
+  deliveryClass?: AgentMessageDeliveryClass;
+  /** Optional soft-steer age threshold in ms (null disables soft-steer promotion). */
+  maxQueueWaitMs?: number | null;
+  /** Transport origin for soft-steer eligibility; non-local origins never soft-steer. */
+  originTransport?: AgentMessageOriginTransport;
   images?: Array<{ data: string; mimeType: string }>;
   attachments?: SendAgentMessageRequest["attachments"];
 }
@@ -1347,9 +1360,10 @@ export type AgentBackgroundWorkItem = AgentBackgroundWorkListPayload["items"][nu
 export type AgentQueueItem = QueuedAgentMessagePayload;
 export interface AgentQueueListResult {
   held: boolean;
+  readiness?: AgentQueueReadiness;
   items: AgentQueueItem[];
 }
-export type AgentQueueStore = SyncStore<CollectionState<AgentQueueItem, { held: boolean }>>;
+export type AgentQueueStore = SyncStore<CollectionState<AgentQueueItem, AgentQueueMeta>>;
 export type AgentQueueWithdrawPayload = CorrelatedResponsePayload<"agent.queue.withdraw.response">;
 export type AgentQueueWithdrawResult =
   | { withdrawn: true; item: AgentQueueItem }
@@ -4650,7 +4664,11 @@ export class DaemonClientCore {
   ): Promise<AgentQueueListResult> {
     this.assertAgentMessageQueueSupported();
     const { items, meta } = await this.readSync(AgentQueueCollection, { agentId }, options);
-    return { held: meta.held, items: [...items] };
+    return {
+      held: meta.held,
+      ...(meta.readiness ? { readiness: meta.readiness } : {}),
+      items: [...items],
+    };
   }
 
   /** The agent's queue, kept current while subscribed. */
@@ -4894,6 +4912,11 @@ export class DaemonClientCore {
       unarchive: options.unarchive,
       ...(messageId ? { messageId } : {}),
       activeTurnBehavior,
+      ...(options.deliveryClass !== undefined ? { deliveryClass: options.deliveryClass } : {}),
+      ...(options.maxQueueWaitMs !== undefined ? { maxQueueWaitMs: options.maxQueueWaitMs } : {}),
+      ...(options.originTransport !== undefined
+        ? { originTransport: options.originTransport }
+        : {}),
       images: options.images,
       attachments: options.attachments,
     });

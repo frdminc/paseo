@@ -26,6 +26,8 @@ import type { AgentMode, AgentProvider, AgentSessionConfig } from "../agent-sdk-
 import type { AgentManager, ManagedAgent } from "../agent-manager.js";
 import {
   AgentActiveTurnBehaviorSchema,
+  AgentMessageDeliveryClassSchema,
+  AgentMessageOriginTransportSchema,
   AgentProfileSchema,
   type DaemonPermission,
 } from "@getpaseo/protocol/messages";
@@ -1514,6 +1516,21 @@ function createToolCatalog(
     agentId: AGENT_ID_INPUT_SCHEMA,
     prompt: z.string(),
     sessionMode: z.string().optional().describe("Optional mode to set before running the prompt."),
+    deliveryClass: AgentMessageDeliveryClassSchema.optional().describe(
+      "Optional 4-class cooperative tool-boundary soft-steer policy class (0: 0s control/safety, 1: 120s blocking peer, 2: 240-300s async completion, 3: queue-only).",
+    ),
+    maxQueueWaitMs: z
+      .number()
+      .int()
+      .nonnegative()
+      .nullable()
+      .optional()
+      .describe(
+        "Optional soft-steer age threshold in ms (null disables soft-steer promotion; overrides class default for classes 0-2).",
+      ),
+    originTransport: AgentMessageOriginTransportSchema.optional().describe(
+      "Origin transport for soft-steer eligibility; non-local transports (cloud, nats, holepunch, github) never soft-steer.",
+    ),
   };
   const agentToAgentSendAgentPromptInputSchema = {
     ...commonSendAgentPromptInputSchema,
@@ -2260,6 +2277,9 @@ function createToolCatalog(
       agentId: requestedAgentId,
       prompt,
       sessionMode,
+      deliveryClass,
+      maxQueueWaitMs,
+      originTransport,
       notifyOnFinish,
       activeTurnBehavior,
     }) => {
@@ -2329,6 +2349,9 @@ function createToolCatalog(
                 }
               : undefined,
             sessionMode,
+            deliveryClass,
+            maxQueueWaitMs,
+            originTransport,
             activeTurnBehavior: activeTurnBehavior ?? defaultPromptBehavior(),
             onDispatch: confirmDispatch,
             unarchive: false,

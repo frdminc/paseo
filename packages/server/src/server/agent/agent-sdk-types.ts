@@ -865,6 +865,8 @@ export interface AgentSession {
   steerActiveTurn?(prompt: AgentPromptInput, options: SteerActiveTurnOptions): Promise<SteerResult>;
   /** Whether a guarded steer can enter this turn while the model is passively waiting. */
   canSteerDeferredTurn?(turnId: string): boolean;
+  /** True while the provider session is actively compacting context. */
+  isCompacting?(): boolean;
   subscribe(callback: (event: AgentStreamEvent) => void): () => void;
   streamHistory(): AsyncGenerator<AgentStreamEvent>;
   getRuntimeInfo(): Promise<AgentRuntimeInfo>;
