@@ -1061,15 +1061,23 @@ export class PluginService {
       current.enabled !== false && this.configStore.get().pluginsEnabled === true;
     await this.restart(async () => {
       if (shouldActivate && isRunning) await this.stopPlugin(pluginId);
+      let patched = false;
       try {
         if (shouldActivate) await this.startExplicit(pluginId, candidate.directory);
         await this.patchSource(pluginId, (currentSource) => ({
           ...currentSource,
           path: candidate.directory,
         }));
+        patched = true;
         managedSources.commit(pluginId, candidate.record);
       } catch (error) {
         try {
+          if (patched) {
+            await this.patchSource(pluginId, (currentSource) => ({
+              ...currentSource,
+              path: source.path,
+            }));
+          }
           if (shouldActivate) await this.stopPlugin(pluginId);
           try {
             this.errors.delete(pluginId);
