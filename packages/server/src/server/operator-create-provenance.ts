@@ -1,35 +1,80 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createPublicKey, type KeyObject, timingSafeEqual, verify } from "node:crypto";
 import {
   OperatorCreateAttestationSchema,
   type OperatorCreateAttestation,
   type OperatorCreateOrigin,
 } from "@getpaseo/protocol/messages";
-import { operatorCreateAttestationPayload } from "@getpaseo/protocol/operator-create";
+import {
+  canonicalOperatorCreateRequestBody,
+  operatorCreateAttestationPayload,
+} from "@getpaseo/protocol/operator-create";
 
-const KEY_ENV = "PASEO_DESKTOP_OPERATOR_CREATE_KEY";
-const encodedKey = process.env[KEY_ENV];
-// This key is only for request verification. Never let provider subprocesses inherit it.
-delete process.env[KEY_ENV];
-const verificationKey = encodedKey ? Buffer.from(encodedKey, "base64url") : null;
+const PUBLIC_KEY_ENV = "PASEO_DESKTOP_OPERATOR_CREATE_PUBLIC_KEY";
+const MAX_FUTURE_SKEW_MS = 30_000;
+const MAX_ATTESTATION_AGE_MS = 10 * 60_000;
+const MAX_REPLAY_ENTRIES = 10_000;
+
+interface VerificationKeyState {
+  publicKey: KeyObject;
+  keyId: string;
+}
+
+function loadVerificationKeyFromEncoded(encoded: string | undefined): VerificationKeyState | null {
+  if (!encoded) return null;
+  try {
+    const der = Buffer.from(encoded, "base64url");
+    if (der.length === 0) return null;
+    const publicKey = createPublicKey({ key: der, format: "der", type: "spki" });
+    if (publicKey.asymmetricKeyType !== "ed25519") return null;
+    const keyId = createHash("sha256").update(der).digest("base64url");
+    return { publicKey, keyId };
+  } catch {
+    return null;
+  }
+}
+
+const encodedPublicKey = process.env[PUBLIC_KEY_ENV];
+// Remove from process.env after reading so provider subprocesses do not inherit runtime control vars.
+delete process.env[PUBLIC_KEY_ENV];
+const verificationState = loadVerificationKeyFromEncoded(encodedPublicKey);
+const defaultUsedActionIds = new Map<string, number>();
+
+export function getOperatorCreateVerificationKeyId(): string | null {
+  return verificationState?.keyId ?? null;
+}
 
 export interface OperatorCreateExpectation {
   target: OperatorCreateAttestation["target"];
   workspaceId?: string;
   idempotencyKey?: string;
+  request: Record<string, unknown>;
 }
 
-export function verifyOperatorCreateAttestation(
-  raw: OperatorCreateAttestation | undefined,
+function pruneExpiredReplayEntries(cache: Map<string, number>, now: number): void {
+  for (const [actionId, expiresAt] of cache) {
+    if (expiresAt <= now) {
+      cache.delete(actionId);
+    }
+  }
+}
+
+function recordReplayEntry(cache: Map<string, number>, actionId: string, expiresAt: number): void {
+  cache.set(actionId, expiresAt);
+  while (cache.size > MAX_REPLAY_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (!oldest) break;
+    cache.delete(oldest);
+  }
+}
+
+function assertAttestationMatchesRequest(
+  attestation: OperatorCreateAttestation,
   expected: OperatorCreateExpectation,
-  key = verificationKey,
-): OperatorCreateOrigin | undefined {
-  if (raw === undefined) return undefined;
-  const parsed = OperatorCreateAttestationSchema.safeParse(raw);
-  if (!parsed.success) throw new Error("Invalid native desktop create attestation");
-  const attestation = parsed.data;
+  publicKey: KeyObject | null,
+): void {
   if (
-    !key ||
-    key.length !== 32 ||
+    !publicKey ||
+    publicKey.asymmetricKeyType !== "ed25519" ||
     attestation.target !== expected.target ||
     attestation.workspaceId !== expected.workspaceId ||
     !expected.idempotencyKey ||
@@ -37,22 +82,72 @@ export function verifyOperatorCreateAttestation(
   ) {
     throw new Error("Native desktop create attestation does not match this request");
   }
-  const issuedAt = Date.parse(attestation.issuedAt);
-  const now = Date.now();
-  if (!Number.isFinite(issuedAt) || issuedAt > now + 30_000 || now - issuedAt > 10 * 60_000) {
-    throw new Error("Native desktop create attestation has expired");
-  }
-  const { signature, ...unsigned } = attestation;
-  const expectedSignature = createHmac("sha256", key)
-    .update(operatorCreateAttestationPayload(unsigned))
+}
+
+function assertAttestationCrypto(
+  attestation: OperatorCreateAttestation,
+  expected: OperatorCreateExpectation,
+  publicKey: KeyObject,
+): void {
+  const expectedDigest = createHash("sha256")
+    .update(canonicalOperatorCreateRequestBody(expected.target, expected.request), "utf8")
     .digest();
-  const suppliedSignature = Buffer.from(signature, "hex");
+  const suppliedDigest = Buffer.from(attestation.intentDigest, "hex");
   if (
-    suppliedSignature.length !== expectedSignature.length ||
-    !timingSafeEqual(suppliedSignature, expectedSignature)
+    suppliedDigest.length !== expectedDigest.length ||
+    !timingSafeEqual(suppliedDigest, expectedDigest)
   ) {
+    throw new Error("Native desktop create attestation does not match request payload");
+  }
+
+  const { signature, ...unsigned } = attestation;
+  const payload = Buffer.from(operatorCreateAttestationPayload(unsigned), "utf8");
+  const suppliedSignature = Buffer.from(signature, "hex");
+  if (suppliedSignature.length !== 64 || !verify(null, payload, publicKey, suppliedSignature)) {
     throw new Error("Native desktop create attestation signature is invalid");
   }
+}
+
+export function verifyOperatorCreateAttestation(
+  raw: OperatorCreateAttestation | undefined,
+  expected: OperatorCreateExpectation,
+  options?: {
+    publicKey?: KeyObject | null;
+    replayCache?: Map<string, number>;
+    now?: number;
+  },
+): OperatorCreateOrigin | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = OperatorCreateAttestationSchema.safeParse(raw);
+  if (!parsed.success) throw new Error("Invalid native desktop create attestation");
+  const attestation = parsed.data;
+  const publicKey =
+    options?.publicKey !== undefined ? options.publicKey : (verificationState?.publicKey ?? null);
+  assertAttestationMatchesRequest(attestation, expected, publicKey);
+
+  const issuedAt = Date.parse(attestation.issuedAt);
+  const now = options?.now ?? Date.now();
+  if (
+    !Number.isFinite(issuedAt) ||
+    issuedAt > now + MAX_FUTURE_SKEW_MS ||
+    now - issuedAt > MAX_ATTESTATION_AGE_MS
+  ) {
+    throw new Error("Native desktop create attestation has expired");
+  }
+
+  assertAttestationCrypto(attestation, expected, publicKey!);
+
+  const replayCache = options?.replayCache ?? defaultUsedActionIds;
+  pruneExpiredReplayEntries(replayCache, now);
+  if (replayCache.has(attestation.actionId)) {
+    throw new Error("Native desktop create attestation has already been used");
+  }
+  recordReplayEntry(
+    replayCache,
+    attestation.actionId,
+    issuedAt + MAX_ATTESTATION_AGE_MS + MAX_FUTURE_SKEW_MS,
+  );
+
   return {
     kind: "native-desktop-ui",
     actionId: attestation.actionId,

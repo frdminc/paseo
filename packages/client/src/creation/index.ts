@@ -116,7 +116,11 @@ export class CreationClient {
     const key =
       typeof input.idempotencyKey === "string" ? input.idempotencyKey : this.deps.requestId();
     const identity = JSON.stringify([kind, key]);
-    const { requestId: _requestId, ...intent } = input;
+    const {
+      requestId: _requestId,
+      operatorCreateAttestation: _operatorCreateAttestation,
+      ...intent
+    } = input;
     const fingerprint = JSON.stringify(intent, (_key, value: unknown) =>
       value && typeof value === "object" && !Array.isArray(value)
         ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))

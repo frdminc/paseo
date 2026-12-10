@@ -393,9 +393,11 @@ async function createMultiplicityWorkspace(input: {
   });
   const operatorCreateAttestation = input.withInitialAgent
     ? await attestDesktopOperatorCreate({
+        client: input.client,
         target: "workspace",
         draftId: input.idempotencyKey,
         idempotencyKey,
+        request,
       })
     : undefined;
   const payload = await input.client.createWorkspace({

@@ -204,10 +204,12 @@ async function submitDraftCreateRequest(input: {
   };
   const idempotencyKey = draftCreationKey(input.draftId, request);
   const operatorCreateAttestation = await attestDesktopOperatorCreate({
+    client,
     target: "agent",
     draftId: input.draftId,
     workspaceId,
     idempotencyKey,
+    request,
   });
   const result = await client.createAgent({
     ...request,

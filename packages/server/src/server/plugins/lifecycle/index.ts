@@ -262,7 +262,7 @@ export function describeHookAgent(agent: {
     title: agent.title ?? null,
     background: agent.background === true,
     metadata: agent.metadata,
-    ...(agent.operatorOrigin ? { operatorOrigin: agent.operatorOrigin } : {}),
+    ...(agent.operatorOrigin ? { operatorOrigin: { ...agent.operatorOrigin } } : {}),
   };
 }
 

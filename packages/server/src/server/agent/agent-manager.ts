@@ -2795,6 +2795,7 @@ export class AgentManager {
         workspaceId: storedRecord.workspaceId,
         owner: storedRecord.owner,
         background: storedRecord.background,
+        operatorOrigin: storedRecord.operatorOrigin,
         env: storedRecord.launchEnv,
       },
       { history: "keep" },

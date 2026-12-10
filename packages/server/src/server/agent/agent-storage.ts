@@ -183,7 +183,7 @@ function mergeStoredAgentSnapshot(
   },
 ): StoredAgentRecord {
   const record = toStoredAgentRecord(agent, resolveSnapshotFields(agent, existing, overrides));
-  if (existing?.operatorOrigin) record.operatorOrigin = existing.operatorOrigin;
+  if (existing?.operatorOrigin) record.operatorOrigin = { ...existing.operatorOrigin };
   if (existing && existing.archivedAt !== undefined) {
     record.archivedAt = existing.archivedAt;
   }

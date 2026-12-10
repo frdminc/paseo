@@ -1052,8 +1052,9 @@ export const OperatorCreateAttestationSchema = z.object({
   draftId: z.string().min(1).max(512),
   workspaceId: z.string().optional(),
   idempotencyKey: z.string().min(1).max(512),
+  intentDigest: z.string().regex(/^[a-f0-9]{64}$/),
   issuedAt: z.string().datetime(),
-  signature: z.string().regex(/^[a-f0-9]{64}$/),
+  signature: z.string().regex(/^[a-f0-9]{128}$/),
 });
 export type OperatorCreateAttestation = z.infer<typeof OperatorCreateAttestationSchema>;
 
@@ -1074,6 +1075,8 @@ export const OperatorCreateIntentSchema = z.object({
   draftId: OperatorCreateAttestationSchema.shape.draftId,
   workspaceId: z.string().optional(),
   idempotencyKey: OperatorCreateAttestationSchema.shape.idempotencyKey,
+  intentCanonicalJson: z.string().min(2),
+  expectedKeyId: z.string().min(1).max(128).optional(),
 });
 export type OperatorCreateIntent = z.infer<typeof OperatorCreateIntentSchema>;
 
@@ -4354,6 +4357,9 @@ export const ServerInfoStatusPayloadSchema = z
     permissions: z.array(DaemonPermissionSchema).optional(),
     // COMPAT(desktopManaged): added in v0.1.X, remove optional parsing after 2027-01-16.
     desktopManaged: z.boolean().optional(),
+    // COMPAT(operatorCreateProvenance): added in fork 13; optional Ed25519 public-key fingerprint
+    // advertised only when this daemon is configured to verify desktop operator-create attestations.
+    operatorCreateKeyId: z.string().min(1).optional(),
     passwordConfigured: z.boolean().optional(),
     passwordManagedByEnv: z.boolean().optional(),
     localCredentialAuth: z.boolean().optional(),

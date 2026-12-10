@@ -34,7 +34,7 @@ import {
   closeLocalTransportSession,
 } from "./local-transport.js";
 import { createNodeEntrypointInvocation, resolveDaemonRunnerEntrypoint } from "./runtime-paths.js";
-import { desktopOperatorCreateKey } from "../operator-create-capability.js";
+import { desktopOperatorCreatePublicKey } from "../operator-create-capability.js";
 import {
   ExternalCliCommandError,
   runExternalCliJsonCommand,
@@ -316,12 +316,12 @@ async function startDaemon(): Promise<DesktopDaemonStatus> {
     args: [],
     baseEnv: process.env,
   });
-  const operatorCreateKey = await desktopOperatorCreateKey();
+  const operatorCreatePublicKey = await desktopOperatorCreatePublicKey();
   const daemonEnv: NodeJS.ProcessEnv = { ...invocation.env, PASEO_CLI: getBundledCliShimPath() };
-  if (operatorCreateKey) {
-    daemonEnv.PASEO_DESKTOP_OPERATOR_CREATE_KEY = operatorCreateKey.toString("base64url");
+  if (operatorCreatePublicKey) {
+    daemonEnv.PASEO_DESKTOP_OPERATOR_CREATE_PUBLIC_KEY = operatorCreatePublicKey.publicKey;
   } else {
-    delete daemonEnv.PASEO_DESKTOP_OPERATOR_CREATE_KEY;
+    delete daemonEnv.PASEO_DESKTOP_OPERATOR_CREATE_PUBLIC_KEY;
   }
   try {
     await startDaemonInstance({

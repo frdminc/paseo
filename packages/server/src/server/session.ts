@@ -5055,6 +5055,7 @@ export class Session {
       target: "agent",
       workspaceId: request.workspaceId,
       idempotencyKey,
+      request: intent,
     });
     return this.creationService.create(
       {
@@ -5138,11 +5139,6 @@ export class Session {
       operatorCreateAttestation,
       ...intent
     } = request;
-    const operatorOrigin = verifyOperatorCreateAttestation(operatorCreateAttestation, {
-      target: "workspace",
-      workspaceId: request.workspaceId,
-      idempotencyKey,
-    });
     const progress = subscribe
       ? this.delivery.operation(
           (message) =>
@@ -5151,6 +5147,12 @@ export class Session {
         )
       : undefined;
     try {
+      const operatorOrigin = verifyOperatorCreateAttestation(operatorCreateAttestation, {
+        target: "workspace",
+        workspaceId: request.workspaceId,
+        idempotencyKey,
+        request: intent,
+      });
       if (
         request.agent &&
         !this.authorization.allowsPermission("workspace.write") &&

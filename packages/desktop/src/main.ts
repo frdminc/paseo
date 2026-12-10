@@ -1247,6 +1247,7 @@ async function bootstrap(): Promise<void> {
   registerDaemonManager({ attachments: desktopAttachments });
   ipcMain.handle("paseo:operator-create:attest", async (event, rawIntent: unknown) => {
     if (
+      !event.senderFrame ||
       event.senderFrame !== event.sender.mainFrame ||
       APP_TRUSTED_ORIGIN === null ||
       extractOrigin(event.senderFrame.url) !== APP_TRUSTED_ORIGIN ||
