@@ -11,7 +11,7 @@ const outputPath = path.join(appRoot, "src/screens/settings/settings-search-sour
 
 const sourceExtensions = [".ts", ".tsx"];
 
-function resolveSourcePath(fromPath, moduleName) {
+function resolveSourcePath(moduleName) {
   if (!moduleName.startsWith("@/")) return null;
   const basePath = path.join(appRoot, "src", moduleName.slice(2));
   for (const extension of sourceExtensions) {
@@ -67,7 +67,7 @@ function collectImportedComponents(source) {
   const imports = new Map();
   source.forEachChild((node) => {
     if (!ts.isImportDeclaration(node) || !ts.isStringLiteral(node.moduleSpecifier)) return;
-    const modulePath = resolveSourcePath(screenPath, node.moduleSpecifier.text);
+    const modulePath = resolveSourcePath(node.moduleSpecifier.text);
     if (!modulePath || !node.importClause?.namedBindings) return;
     if (!ts.isNamedImports(node.importClause.namedBindings)) return;
     for (const element of node.importClause.namedBindings.elements) {

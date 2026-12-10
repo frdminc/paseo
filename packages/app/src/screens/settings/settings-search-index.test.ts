@@ -7,6 +7,7 @@ import { getKeyboardShortcutSearchText } from "@/core-actions";
 import {
   buildSettingsSearchIndex,
   getMatchingTranslationKeys,
+  getSettingsDetailViewKey,
   getSettingsSearchText,
   getSettingsSearchTextIndex,
 } from "@/screens/settings/settings-search-index";
@@ -160,6 +161,30 @@ describe("settings search index", () => {
 
     expect(second).toBe(first);
     expect(otherLocale).not.toBe(first);
+  });
+
+  it("identifies detail views distinctly so same-route target switches clear search", () => {
+    expect(getSettingsDetailViewKey({ kind: "root" })).toBeNull();
+    expect(getSettingsDetailViewKey({ kind: "section", section: "general" })).toBeNull();
+    expect(getSettingsDetailViewKey({ kind: "host", serverId: "a", section: "tools" })).toBeNull();
+
+    expect(getSettingsDetailViewKey({ kind: "clientHost", serverId: "a" })).not.toBe(
+      getSettingsDetailViewKey({ kind: "clientHost", serverId: "b" }),
+    );
+    expect(
+      getSettingsDetailViewKey({ kind: "provider", serverId: "a", providerId: "claude" }),
+    ).not.toBe(getSettingsDetailViewKey({ kind: "provider", serverId: "a", providerId: "codex" }));
+    expect(getSettingsDetailViewKey({ kind: "project", serverId: "a", projectId: "p1" })).not.toBe(
+      getSettingsDetailViewKey({ kind: "project", serverId: "a", projectId: "p2" }),
+    );
+    expect(
+      getSettingsDetailViewKey({ kind: "plugin", serverId: "a", pluginId: "plug", screenId: "s1" }),
+    ).not.toBe(
+      getSettingsDetailViewKey({ kind: "plugin", serverId: "a", pluginId: "plug", screenId: "s2" }),
+    );
+    expect(
+      getSettingsDetailViewKey({ kind: "pluginListing", serverId: "a", listingId: "l1" }),
+    ).not.toBe(getSettingsDetailViewKey({ kind: "pluginListing", serverId: "a", listingId: "l2" }));
   });
 
   it("declares only existing English keys and prefixes in settings-screen section lists", () => {

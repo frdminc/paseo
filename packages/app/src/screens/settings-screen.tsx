@@ -4,7 +4,7 @@ import { AppearanceText as Text } from "@/appearance/text";
 import { useHardwareKeyboardPresent } from "@/keyboard";
 import { useAddHost } from "@/hosts/add-host";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ComponentType, ReactNode } from "react";
+import type { ComponentType, ReactNode, RefObject } from "react";
 import { Alert, Pressable, ScrollView, View, type PressableStateCallbackType } from "react-native";
 import { useNavigation, useRouter } from "expo-router";
 import { useFocusEffect, usePreventRemove } from "expo-router/react-navigation";
@@ -72,6 +72,7 @@ import { FilesSection } from "@/screens/settings/files-section";
 import { AdaptiveModalSheet, type SheetHeader } from "@/components/adaptive-modal-sheet";
 import { Button } from "@/components/ui/button";
 import { SearchField } from "@/components/ui/search-field";
+import type { EditingTextInputHandle } from "@/components/ui/text-input";
 import { Switch } from "@/components/ui/switch";
 import { CommunityLinks } from "@/components/community-links";
 import { SegmentedControl } from "@/components/ui/segmented-control";
@@ -156,6 +157,7 @@ import { getKeyboardShortcutSearchText } from "@/core-actions";
 import {
   buildSettingsSearchIndex,
   createSettingsSearchContent,
+  getSettingsDetailViewKey,
   getSettingsSearchTextIndex,
   type SettingsSearchIndexEntry,
   type SettingsSearchSectionSource,
@@ -610,9 +612,16 @@ function renderHostSearchEntry(
   entry: SettingsSearchIndexEntry & { section: HostSectionSlug },
   serverId: string,
   onOpenAgentProfiles: () => void,
+  onClearSearch: () => void,
 ): ReactNode {
   if (entry.section === "agent-profiles") {
     return <AgentProfilesSearchResultCard serverId={serverId} onOpen={onOpenAgentProfiles} />;
+  }
+  if (entry.section === "providers") {
+    return <HostProvidersPage serverId={serverId} onNavigate={onClearSearch} />;
+  }
+  if (entry.section === "projects") {
+    return <ProjectsScreen serverId={serverId} onSelectProject={onClearSearch} />;
   }
   if (entry.id === "tools.config") return <HostToolsConfigSection serverId={serverId} />;
   if (entry.id === "tools.skills") return <AgentSkillsSection serverId={serverId} />;
@@ -1534,6 +1543,7 @@ interface SettingsSidebarProps {
   layout: "desktop" | "mobile";
   searchInput: string;
   searchResults: SettingsSearchIndexEntry[];
+  searchFieldRef: RefObject<EditingTextInputHandle | null>;
   onSearchInputChange: (value: string) => void;
 }
 
@@ -1548,6 +1558,7 @@ function SettingsSidebar({
   layout,
   searchInput,
   searchResults,
+  searchFieldRef,
   onSearchInputChange,
 }: SettingsSidebarProps) {
   const { theme, rt } = useUnistyles();
@@ -1602,6 +1613,7 @@ function SettingsSidebar({
     <>
       <View style={sidebarStyles.searchWrap}>
         <SearchField
+          ref={searchFieldRef}
           value={searchInput}
           onChangeText={onSearchInputChange}
           placeholder={t("common.placeholders.search")}
@@ -1783,15 +1795,21 @@ function useSettingsBeforeLeaveGuard() {
     void confirmAndLeave();
   });
 
-  const guardNavigation = useCallback((navigate: () => void) => {
+  const guardNavigation = useCallback((navigate: () => void, onCancel?: () => void) => {
     const guard = beforeLeaveRef.current;
     if (!guard?.isDirty()) {
       navigate();
       return;
     }
     const run = async () => {
-      if (await guard.confirmDiscard()) {
-        navigate();
+      try {
+        if (await guard.confirmDiscard()) {
+          navigate();
+        } else {
+          onCancel?.();
+        }
+      } catch {
+        onCancel?.();
       }
     };
     void run();
@@ -1874,6 +1892,21 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
   const voiceAudioEngine = useVoiceAudioEngineOptional();
   const { settings, isLoading: settingsLoading, updateSettings } = useAppSettings();
   const [settingsSearchInput, setSettingsSearchInput] = useState("");
+  const searchFieldRef = useRef<EditingTextInputHandle | null>(null);
+  const clearSettingsSearch = useCallback(() => {
+    setSettingsSearchInput("");
+    searchFieldRef.current?.replaceText("");
+  }, []);
+  const detailViewKey = getSettingsDetailViewKey(view);
+  const prevDetailViewKeyRef = useRef(detailViewKey);
+  useEffect(() => {
+    if (detailViewKey !== prevDetailViewKeyRef.current) {
+      prevDetailViewKeyRef.current = detailViewKey;
+      if (detailViewKey !== null) {
+        clearSettingsSearch();
+      }
+    }
+  }, [clearSettingsSearch, detailViewKey]);
   const [isPlaybackTestRunning, setIsPlaybackTestRunning] = useState(false);
   const [playbackTestResult, setPlaybackTestResult] = useState<string | null>(null);
   const isDesktopApp = isElectronRuntime();
@@ -1966,6 +1999,7 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
   const handleHostAdded = useCallback(
     (serverId: string) => {
       selectSettingsHost(serverId);
+      clearSettingsSearch();
       const target = buildClientHostSettingsRoute(serverId);
       if (isCompactLayout) {
         router.push(target);
@@ -1973,7 +2007,7 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
         router.replace(target);
       }
     },
-    [isCompactLayout, router],
+    [clearSettingsSearch, isCompactLayout, router],
   );
 
   const handleAddHost = useAddHost({ onAdded: handleHostAdded });
@@ -1994,16 +2028,16 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
   const handleSelectSection = useCallback(
     (section: SettingsSectionSlug) => {
       if (view.kind === "section" && view.section === section) {
-        if (settingsSearchInput.trim()) setSettingsSearchInput("");
+        if (settingsSearchInput.trim()) clearSettingsSearch();
         return;
       }
       const target = buildSettingsSectionRoute(section);
       guardNavigation(() => {
-        setSettingsSearchInput("");
+        clearSettingsSearch();
         navigateRoute(target);
       });
     },
-    [guardNavigation, navigateRoute, settingsSearchInput, view],
+    [clearSettingsSearch, guardNavigation, navigateRoute, settingsSearchInput, view],
   );
 
   // Picker: choose the host for host-section rows. If the user is already on a
@@ -2045,24 +2079,35 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
         view.serverId === activeHostServerId &&
         view.section === section
       ) {
-        if (settingsSearchInput.trim()) setSettingsSearchInput("");
+        if (settingsSearchInput.trim()) clearSettingsSearch();
         return;
       }
       const target = buildSettingsHostSectionRoute(activeHostServerId, section);
       guardNavigation(() => {
-        setSettingsSearchInput("");
+        clearSettingsSearch();
         navigateRoute(target);
       });
     },
-    [activeHostServerId, guardNavigation, handleAddHost, navigateRoute, settingsSearchInput, view],
+    [
+      activeHostServerId,
+      clearSettingsSearch,
+      guardNavigation,
+      handleAddHost,
+      navigateRoute,
+      settingsSearchInput,
+      view,
+    ],
   );
 
   const handleSelectClientHost = useCallback(
     (serverId: string) => {
       const target = buildClientHostSettingsRoute(serverId);
-      guardNavigation(() => navigateRoute(target));
+      guardNavigation(() => {
+        clearSettingsSearch();
+        navigateRoute(target);
+      });
     },
-    [guardNavigation, navigateRoute],
+    [clearSettingsSearch, guardNavigation, navigateRoute],
   );
 
   const handleHostRemoved = useCallback(() => {
@@ -2153,18 +2198,18 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
   const handleDesktopSearchInputChange = useCallback(
     (nextValue: string) => {
       if (!settingsSearchInput.trim() && nextValue.trim()) {
-        guardNavigation(() => setSettingsSearchInput(nextValue));
+        guardNavigation(() => setSettingsSearchInput(nextValue), clearSettingsSearch);
         return;
       }
       setSettingsSearchInput(nextValue);
     },
-    [guardNavigation, settingsSearchInput],
+    [clearSettingsSearch, guardNavigation, settingsSearchInput],
   );
 
   const handleOpenAgentProfilesFromSearch = useCallback(() => {
-    setSettingsSearchInput("");
+    clearSettingsSearch();
     handleSelectHostSection("agent-profiles");
-  }, [handleSelectHostSection]);
+  }, [clearSettingsSearch, handleSelectHostSection]);
 
   const renderSettingsSearchEntry = useCallback(
     (entry: SettingsSearchIndexEntry): ReactNode => {
@@ -2175,6 +2220,7 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
           { ...entry, section: hostSection },
           activeHostServerId,
           handleOpenAgentProfilesFromSearch,
+          clearSettingsSearch,
         );
       }
       if (entry.section === "shortcuts") {
@@ -2223,6 +2269,7 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
       aboutDiagnostics,
       activeHostServerId,
       appVersionText,
+      clearSettingsSearch,
       enableBuiltInDaemonOption,
       handleAddHost,
       handleLanguageChange,
@@ -2369,6 +2416,7 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
             layout="mobile"
             searchInput={settingsSearchInput}
             searchResults={settingsSearchResults}
+            searchFieldRef={searchFieldRef}
             onSearchInputChange={handleDesktopSearchInputChange}
           />
         </ScrollView>
@@ -2395,6 +2443,7 @@ export default function SettingsScreen({ view }: SettingsScreenProps) {
               layout="desktop"
               searchInput={settingsSearchInput}
               searchResults={settingsSearchResults}
+              searchFieldRef={searchFieldRef}
               onSearchInputChange={handleDesktopSearchInputChange}
             />
           </WindowChromeRegion>

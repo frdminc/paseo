@@ -1,5 +1,6 @@
 import { en } from "@/i18n/resources/en";
 import type { ComponentType } from "react";
+import type { SettingsView } from "@/navigation/settings-navigation";
 import type { HostSectionSlug, SettingsSectionSlug } from "@/utils/host-routes";
 import { SETTINGS_CONTENT_TRANSLATION_KEYS } from "./settings-search-source.generated";
 
@@ -149,4 +150,28 @@ export function getSettingsSearchTextIndex(
   );
   localeCache.set(locale, textIndex);
   return textIndex;
+}
+
+/**
+ * Identifies detail-level Settings destinations so navigating into a different
+ * host, provider, project, or plugin detail clears active Settings search even
+ * when Expo Router reuses the same mounted SettingsScreen route.
+ */
+export function getSettingsDetailViewKey(view: SettingsView): string | null {
+  switch (view.kind) {
+    case "clientHost":
+      return `clientHost:${view.serverId}`;
+    case "provider":
+      return `provider:${view.serverId}:${view.providerId}`;
+    case "project":
+      return `project:${view.serverId}:${view.projectId}`;
+    case "plugin":
+      return `plugin:${view.serverId}:${view.pluginId}:${view.screenId ?? ""}`;
+    case "pluginListing":
+      return `pluginListing:${view.serverId}:${view.listingId}`;
+    case "root":
+    case "section":
+    case "host":
+      return null;
+  }
 }

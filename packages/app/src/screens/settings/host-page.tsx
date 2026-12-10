@@ -383,11 +383,20 @@ export function HostWorkspacesPage({ serverId }: { serverId: string }) {
   );
 }
 
-export function HostProvidersPage({ serverId }: { serverId: string }) {
+export function HostProvidersPage({
+  serverId,
+  onNavigate,
+}: {
+  serverId: string;
+  onNavigate?: () => void;
+}) {
   const host = useHostProfile(serverId);
   const openProvider = useCallback(
-    (providerId: string) => openProviderSettings(serverId, providerId),
-    [serverId],
+    (providerId: string) => {
+      onNavigate?.();
+      openProviderSettings(serverId, providerId);
+    },
+    [onNavigate, serverId],
   );
 
   if (!host) {
