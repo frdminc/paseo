@@ -59,11 +59,12 @@ export function computeSteerEligibleAt(input: {
   originTransport?: AgentMessageOriginTransport;
   hasSource: boolean;
   hasRemoteServerId?: boolean;
+  isChangeRequestUpdate?: boolean;
   isHeld?: boolean;
   hasProviderSwitch?: boolean;
   hasSessionMode?: boolean;
 }): string | null {
-  if (!input.hasSource || input.hasRemoteServerId) return null;
+  if (!input.hasSource || input.hasRemoteServerId || input.isChangeRequestUpdate) return null;
   if (input.isHeld || input.hasProviderSwitch || input.hasSessionMode) return null;
   if ((input.originTransport ?? "local") !== "local") return null;
   if (input.deliveryClass === 3) return null;
@@ -119,6 +120,7 @@ export interface EvaluateAgentQueueReadinessInput {
   isCompacting: boolean;
   canSteer: boolean;
   pendingPermissionsCount: number;
+  turnStartedAt?: string | null;
   labels?: Readonly<Record<string, string>>;
   nowMs?: number;
 }
@@ -163,6 +165,7 @@ export function evaluateAgentQueueReadiness(
       isCompacting: input.isCompacting,
       canSteer: input.canSteer,
       pendingPermissionsCount: Math.max(0, input.pendingPermissionsCount),
+      turnStartedAt: input.isRunning ? (input.turnStartedAt ?? null) : null,
       nosteerUntil: lease.raw,
       steerBlockedReason,
     },

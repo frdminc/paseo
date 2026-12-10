@@ -538,6 +538,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   function softSteerDueAtMs(message: Admitted): number | null {
     if (!isQueued(message) || message.held || message.urgency !== null) return null;
     if (!message.source || message.providerSwitch || message.sessionMode !== undefined) return null;
+    if (message.source.kind === "change-request-update") return null;
     if (
       message.source.kind === "agent-message" &&
       isExternalReviewLabels(dependencies.getAgentLabels?.(message.source.agentId))
@@ -552,6 +553,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       hasSource: true,
       hasRemoteServerId:
         message.source.kind === "agent-message" && Boolean(message.source.serverId),
+      isChangeRequestUpdate: false,
     });
     if (!eligibleAt) return null;
     const baseDueMs = Date.parse(eligibleAt);

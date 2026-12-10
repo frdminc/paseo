@@ -179,6 +179,14 @@ describe("soft-steer policy helpers", () => {
         hasRemoteServerId: true,
       }),
     ).toBeNull();
+    expect(
+      computeSteerEligibleAt({
+        enqueuedAt,
+        deliveryClass: 2,
+        hasSource: true,
+        isChangeRequestUpdate: true,
+      }),
+    ).toBeNull();
     for (const originTransport of ["cloud", "nats", "holepunch", "github"] as const) {
       expect(
         computeSteerEligibleAt({
@@ -225,12 +233,15 @@ describe("soft-steer policy helpers", () => {
       isCompacting: false,
       canSteer: true,
       pendingPermissionsCount: 0,
+      turnStartedAt: "2026-12-10T11:58:00.000Z",
       nowMs,
     };
-    expect(evaluateAgentQueueReadiness(base).readiness.steerBlockedReason).toBeNull();
-    expect(
-      evaluateAgentQueueReadiness({ ...base, isRunning: false }).readiness.steerBlockedReason,
-    ).toBe("idle");
+    const ready = evaluateAgentQueueReadiness(base).readiness;
+    expect(ready.steerBlockedReason).toBeNull();
+    expect(ready.turnStartedAt).toBe("2026-12-10T11:58:00.000Z");
+    const idle = evaluateAgentQueueReadiness({ ...base, isRunning: false }).readiness;
+    expect(idle.steerBlockedReason).toBe("idle");
+    expect(idle.turnStartedAt).toBeNull();
     expect(
       evaluateAgentQueueReadiness({ ...base, canSteer: false }).readiness.steerBlockedReason,
     ).toBe("no_native_steer");
@@ -482,6 +493,14 @@ describe("4-class cooperative tool-boundary soft-steer scheduler", () => {
       text: "Remote message",
       activeTurnBehavior: "queue",
       deliveryClass: 0,
+    });
+    await hExcluded.delivery.enqueue({
+      recipientId: "lead",
+      messageId: "from-cr",
+      source: { kind: "change-request-update", url: "https://github.com/org/repo/pull/1" },
+      text: "CI failed",
+      activeTurnBehavior: "queue",
+      deliveryClass: 2,
     });
     await hExcluded.advance(600_000);
     expect(hExcluded.dispatches).toEqual([]);

@@ -2353,6 +2353,7 @@ export const AgentQueueReadinessSchema = z.object({
   isCompacting: z.boolean(),
   canSteer: z.boolean(),
   pendingPermissionsCount: z.number().int().nonnegative(),
+  turnStartedAt: z.string().nullable().optional(),
   nosteerUntil: z.string().nullable(),
   /**
    * Open string for forward compatibility. Known values:
@@ -4635,6 +4636,8 @@ export const ServerInfoStatusPayloadSchema = z
         nonAgentMessageQueueArchiveGuard: z.boolean().optional(),
         // COMPAT(agentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
         agentMessageQueue: z.boolean().optional(),
+        // COMPAT(queueReadinessApi): added after v0.20.1, remove gate after 2027-06-10.
+        queueReadinessApi: z.boolean().optional(),
         nonResurrectingPeerMessages: z.boolean().optional(),
         // COMPAT(agentTurnIdentity): accept peers that observed pre-release v0.2.6 through 2027-01-31.
         agentTurnIdentity: z.boolean().optional(),

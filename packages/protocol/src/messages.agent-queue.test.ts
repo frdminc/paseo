@@ -277,6 +277,7 @@ describe("agent message queue protocol", () => {
       isCompacting: false,
       canSteer: true,
       pendingPermissionsCount: 0,
+      turnStartedAt: "2026-11-30T08:00:00.000Z",
       nosteerUntil: null,
       steerBlockedReason: null,
     };
@@ -339,5 +340,19 @@ describe("agent message queue protocol", () => {
         deliveryClass: 4,
       }).success,
     ).toBe(false);
+    expect(
+      ServerInfoStatusPayloadSchema.parse({
+        status: "server_info",
+        serverId: "server-1",
+        features: { queueReadinessApi: true },
+      }).features?.queueReadinessApi,
+    ).toBe(true);
+    expect(
+      ServerInfoStatusPayloadSchema.parse({
+        status: "server_info",
+        serverId: "server-1",
+        features: {},
+      }).features?.queueReadinessApi,
+    ).toBeUndefined();
   });
 });

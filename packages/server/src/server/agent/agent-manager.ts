@@ -1681,11 +1681,13 @@ export class AgentManager {
     agentId: string,
     fallbackLabels?: Readonly<Record<string, string>>,
   ): AgentQueueReadiness {
+    const agent = this.agents.get(agentId);
     return evaluateAgentQueueReadiness({
       isRunning: this.hasInFlightRun(agentId),
       isCompacting: this.isCompacting(agentId),
       canSteer: this.canSteer(agentId),
       pendingPermissionsCount: this.pendingPermissionsCount(agentId),
+      turnStartedAt: agent?.activeTurnStartedAt?.toISOString() ?? null,
       labels: this.getAgentLabels(agentId) ?? fallbackLabels,
     }).readiness;
   }

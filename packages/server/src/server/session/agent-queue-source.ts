@@ -57,6 +57,7 @@ export function toQueuedAgentMessagePayload(
           hasSource: record.source !== null,
           hasRemoteServerId:
             record.source?.kind === "agent-message" && Boolean(record.source.serverId),
+          isChangeRequestUpdate: record.source?.kind === "change-request-update",
           isHeld: record.held,
           hasProviderSwitch: Boolean(record.providerSwitch),
           hasSessionMode: record.sessionMode !== undefined,
