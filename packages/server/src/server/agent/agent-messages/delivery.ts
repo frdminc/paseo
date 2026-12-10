@@ -1557,7 +1557,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
             return;
           }
           resolve(result);
-          const mayReopenHeld = !direct.resumesTurn && !isCommand(direct.prompt);
+          const mayReopenHeld = !direct.resumesTurn && !direct.source && !isCommand(direct.prompt);
           if (mayReopenHeld && hasHeldMessages() && result.disposition === "turn_started") {
             try {
               await (dependencies.awaitStart?.(recipientId, result.started) ?? result.started);
@@ -1661,11 +1661,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     },
     async waitForDispatch(recipientId, signal) {
       signal.throwIfAborted();
-      const waiting = Array.from(inboxes.get(recipientId)?.messages ?? [], (message) =>
-        message.receipt.dispatched.catch((error) => {
-          if (message.state !== "withdrawn") throw error;
-          return undefined;
-        }),
+      const waiting = Array.from(
+        (inboxes.get(recipientId)?.messages ?? []).filter((message) => !message.held),
+        (message) =>
+          message.receipt.dispatched.catch((error) => {
+            if (message.state !== "withdrawn") throw error;
+            return undefined;
+          }),
       );
       let unsubscribeCheckpoint: (() => void) | undefined;
       let onChange: ((agentId: string) => void) | undefined;
