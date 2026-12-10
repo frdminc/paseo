@@ -6,6 +6,7 @@ import type { WaitForFinishResult } from "@getpaseo/client/internal/daemon-clien
 import type { FinishObservationResult } from "./internal/observation-buffer.js";
 import type { AgentMessageDelivery } from "../agent-messages/index.js";
 import { getParentAddressFromLabels } from "@getpaseo/protocol/agent-labels";
+import { isOperatorQuestionPermission } from "../operator-question-permission.js";
 import {
   formatFinishNotificationBody,
   finishNotificationEvents,
@@ -112,6 +113,21 @@ function key(
   record: Pick<FinishSubscription, "callerAgentId" | "childAgentId" | "serverId">,
 ): string {
   return JSON.stringify([record.callerAgentId, record.childAgentId, record.serverId]);
+}
+
+function permissionNoticeRequests(
+  record: FinishSubscription,
+  notice: Notice,
+  localServerId: string,
+): Array<
+  NonNullable<NonNullable<Notice["result"]>["final"]>["pendingPermissions"][number] | undefined
+> {
+  if (notice.reason !== "needs permission") return [undefined];
+  const final = notice.result?.final;
+  if (!final) return [];
+  const parent = getParentAddressFromLabels(final.labels, record.serverId ?? localServerId);
+  if (parent?.agentId !== record.callerAgentId || parent.serverId !== localServerId) return [];
+  return final.pendingPermissions.filter((request) => !isOperatorQuestionPermission(request));
 }
 const DEFAULT_FOLLOW_LIMIT_MS = 24 * 60 * 60_000;
 
@@ -315,7 +331,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     for (const id of permissions)
       if (!requests.some((request) => request.id === id)) permissions.delete(id);
     const acknowledgments: Promise<unknown>[] = [];
-    for (const request of reason === "needs permission" ? requests : [undefined]) {
+    for (const request of permissionNoticeRequests(record, notice, deps.serverId)) {
       if (signal.aborted) return;
       if (request && permissions.has(request.id)) continue;
       const title = result?.final?.title ?? record.childAgentId;

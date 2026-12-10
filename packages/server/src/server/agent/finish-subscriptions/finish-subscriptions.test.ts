@@ -342,6 +342,55 @@ test("permission checkpoint retains intent and completion reports after permissi
   await until(() => state.delivery.prompts.length === 2);
 });
 
+test.each([
+  [
+    "operator question",
+    { id: "elicitation:question", name: "ask_question", kind: "question" },
+    true,
+  ],
+  ["legacy elicitation", { id: "elicitation:legacy", name: "tool", kind: "other" }, true],
+  ["question tool", { id: "question-tool", name: "ask_question", kind: "other" }, true],
+  [
+    "single-choice ACP question",
+    { id: "single-choice", name: "tool", title: "AskUserQuestion", kind: "tool" },
+    true,
+  ],
+  [
+    "persisted ACP chooser",
+    {
+      id: "legacy-chooser",
+      name: "tool",
+      title: "Choose option",
+      kind: "tool",
+      metadata: { options: [{ kind: "allow_once" }, { kind: "allow_once" }] },
+    },
+    true,
+  ],
+  ["unrelated peer", { id: "tool-approval", name: "Write", kind: "tool" }, false],
+] as const)(
+  "does not forward %s permission cards to an agent caller",
+  async (_label, request, isParent) => {
+    const state = await scenario();
+    await state.service.register(intent);
+    await until(() => state.observation.waits.length === 1);
+    const result = outcome("running");
+    result.status = "permission";
+    if (!isParent) result.final!.labels = {};
+    result.final!.pendingPermissions = [
+      { provider: "codex", ...request } as NonNullable<
+        typeof result.final
+      >["pendingPermissions"][number],
+    ];
+    state.observation.waits[0]!.result.resolve(result);
+    await until(() => state.observation.waits.length === 2);
+    expect(state.delivery.prompts).toEqual([]);
+    expect(await state.store.list()).toHaveLength(1);
+    state.observation.waits[1]!.result.resolve(outcome("idle"));
+    await until(() => state.delivery.prompts.length === 1);
+    expect(state.delivery.prompts[0]).toContain("finished");
+  },
+);
+
 test("coalesced unconditional follow-up survives detachment of a parent-owned creation", async () => {
   const first = await scenario();
   await first.service.register({ ...intent, requireParentOwnership: true });

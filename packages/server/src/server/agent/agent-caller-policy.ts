@@ -58,8 +58,8 @@ export interface AgentCallerPolicy {
   /** Returns whether the target agent is a descendant of the caller (excluding self). */
   isDescendant(target: LineageTarget): Promise<boolean>;
 
-  /** Rejects the action unless the target is a descendant of the caller (excluding self). */
-  assertDescendant(target: LineageTarget, action: string): Promise<void>;
+  /** Rejects the action unless the target is a direct child of the caller. */
+  assertDirectChild(target: LineageTarget, action: string): Promise<void>;
 
   /**
    * When the caller targets itself, rejects a mode or option change that is more permissive
@@ -134,7 +134,7 @@ const OWNER_POLICY: AgentCallerPolicy = {
   async isDescendant() {
     return true;
   },
-  async assertDescendant() {},
+  async assertDirectChild() {},
   async assertSelfWithinCeiling() {},
 };
 
@@ -223,14 +223,15 @@ export function createAgentCallerPolicy(input: CreateAgentCallerPolicyInput): Ag
     return (await lineageOf(target)) === "descendant";
   }
 
-  async function assertDescendant(target: LineageTarget, action: string): Promise<void> {
-    const lineage = await lineageOf(target);
-    if (lineage === "self") {
+  async function assertDirectChild(target: LineageTarget, action: string): Promise<void> {
+    if (target.agentId === callerAgentId) {
       throw new PaseoToolInputError(`Agent ${callerAgentId} cannot ${action} itself`);
     }
-    if (lineage !== "descendant") {
+    const labels = target.labels ?? (await lookupLocalAgent(target.agentId))?.labels;
+    const parent = labels && getParentAddressFromLabels(labels, localServerId);
+    if (parent?.serverId !== localServerId || parent.agentId !== callerAgentId) {
       throw new PaseoToolInputError(
-        `Agent ${callerAgentId} is not allowed to ${action} agent ${target.agentId}: target must be a descendant agent`,
+        `Agent ${callerAgentId} is not allowed to ${action} agent ${target.agentId}: target must be a direct child agent`,
       );
     }
   }
@@ -263,5 +264,5 @@ export function createAgentCallerPolicy(input: CreateAgentCallerPolicyInput): Ag
     }
   }
 
-  return { assertMutableLabels, isDescendant, assertDescendant, assertSelfWithinCeiling };
+  return { assertMutableLabels, isDescendant, assertDirectChild, assertSelfWithinCeiling };
 }

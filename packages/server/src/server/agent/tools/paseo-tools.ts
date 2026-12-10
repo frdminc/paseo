@@ -27,6 +27,7 @@ import type { AgentManager, ManagedAgent } from "../agent-manager.js";
 import {
   AgentActiveTurnBehaviorSchema,
   AgentProfileSchema,
+  type AgentSnapshotPayload,
   type DaemonPermission,
 } from "@getpaseo/protocol/messages";
 import type { DaemonConfigStore } from "../../daemon-config-store.js";
@@ -150,6 +151,7 @@ import {
 import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-config";
 import { isPaseoToolEnabled } from "../paseo-tool-policy.js";
 import { createAgentCallerPolicy } from "../agent-caller-policy.js";
+import { isOperatorQuestionPermission } from "../operator-question-permission.js";
 
 export interface PaseoToolHostDependencies {
   resolveTargetUsageReports?: (
@@ -664,6 +666,14 @@ const TerminalSummarySchema = z.object({
   cwd: z.string(),
 });
 
+const StatusPermissionClassificationSchema = z.object({
+  id: z.string(),
+  kind: z.enum(["tool", "plan", "question", "mode", "other"]),
+  name: z.string(),
+  title: z.string().nullish(),
+  metadata: z.record(z.string(), z.unknown()).nullish(),
+});
+
 interface TerminalKeyTokenInput {
   key: string;
   literal: boolean;
@@ -1001,7 +1011,9 @@ function createToolCatalog(
           if (response.isError) await remoteNotification?.reject();
           else remoteNotification?.accept();
           await registerRemoteCreation(name, destination, input, response);
-          return annotateHostResponse(response, destination, Boolean(remoteNotification));
+          const visibleResponse =
+            name === "get_agent_status" ? statusResponseForCaller(response) : response;
+          return annotateHostResponse(visibleResponse, destination, Boolean(remoteNotification));
         } catch (error) {
           // A lost response does not establish whether the remote daemon admitted the prompt.
           // Reconcile the child rather than silently dropping notification intent.
@@ -2585,6 +2597,44 @@ function createToolCatalog(
     return projectStoredAgentSnapshot({ agentManager, providerSnapshotManager }, record);
   }
 
+  function statusSnapshotForCaller(snapshot: AgentSnapshotPayload): AgentSnapshotPayload {
+    if (!callerAgentId) return snapshot;
+    return {
+      ...snapshot,
+      pendingPermissions: snapshot.pendingPermissions.filter(
+        (request) => !isOperatorQuestionPermission(request),
+      ),
+    };
+  }
+
+  function statusResponseForCaller(response: PaseoToolResult): PaseoToolResult {
+    if (!callerAgentId || response.isError) return response;
+    const payload = z
+      .object({ snapshot: z.object({ pendingPermissions: z.array(z.unknown()) }).passthrough() })
+      .passthrough()
+      .parse(response.structuredContent);
+    const pendingPermissions = payload.snapshot.pendingPermissions.filter((request) => {
+      const parsed = StatusPermissionClassificationSchema.safeParse(request);
+      return (
+        parsed.success &&
+        !isOperatorQuestionPermission({
+          id: parsed.data.id,
+          kind: parsed.data.kind,
+          name: parsed.data.name,
+          title: parsed.data.title ?? undefined,
+          metadata: parsed.data.metadata ?? undefined,
+        })
+      );
+    });
+    return {
+      ...response,
+      structuredContent: ensureValidJson({
+        ...payload,
+        snapshot: { ...payload.snapshot, pendingPermissions },
+      }),
+    };
+  }
+
   registerTool(
     "get_agent_status",
     {
@@ -2608,7 +2658,7 @@ function createToolCatalog(
           content: [],
           structuredContent: ensureValidJson({
             status: snapshot.lifecycle,
-            snapshot: structuredSnapshot,
+            snapshot: statusSnapshotForCaller(structuredSnapshot),
           }),
         };
       }
@@ -2623,7 +2673,7 @@ function createToolCatalog(
         content: [],
         structuredContent: ensureValidJson({
           status: structuredSnapshot.status,
-          snapshot: structuredSnapshot,
+          snapshot: statusSnapshotForCaller(structuredSnapshot),
         }),
       };
     },
@@ -3962,11 +4012,13 @@ function createToolCatalog(
       }
       const permissions = visibleAgents.flatMap((agent) => {
         const payload = toAgentPayload(agent);
-        return payload.pendingPermissions.map((request) => ({
-          agentId: agent.id,
-          status: payload.status,
-          request: sanitizePermissionRequest(request),
-        }));
+        return payload.pendingPermissions
+          .filter((request) => !callerAgentId || !isOperatorQuestionPermission(request))
+          .map((request) => ({
+            agentId: agent.id,
+            status: payload.status,
+            request: sanitizePermissionRequest(request),
+          }));
       });
 
       return {
@@ -3993,7 +4045,17 @@ function createToolCatalog(
     },
     async ({ agentId: requestedAgentId, requestId, response }) => {
       const agentId = await resolveToolAgentId(requestedAgentId);
-      await callerPolicy.assertDescendant({ agentId }, "respond to permissions for");
+      await callerPolicy.assertDirectChild({ agentId }, "respond to permissions for");
+      if (callerAgentId) {
+        const request = agentManager
+          .getPendingPermissions(agentId)
+          .find((entry) => entry.id === requestId);
+        if (!request || isOperatorQuestionPermission(request)) {
+          throw new PaseoToolInputError(
+            "Agent callers cannot respond to operator questions or unknown permission requests",
+          );
+        }
+      }
       await respondToAgentPermission({
         agentManager,
         agentId,
