@@ -7,8 +7,8 @@ describe("fork build marker", () => {
   });
 
   it("is build 12", () => {
-    expect(FORK_BUILD.build).toBe(12);
-    expect(formatForkBuild(FORK_BUILD)).toBe("djbclark fork 12");
+    expect(FORK_BUILD.build).toBe(13);
+    expect(formatForkBuild(FORK_BUILD)).toBe("djbclark fork 13");
   });
 
   it("follows the version text on the About line", () => {
