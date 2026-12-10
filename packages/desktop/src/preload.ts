@@ -47,6 +47,9 @@ contextBridge.exposeInMainWorld("paseoDesktop", {
   browserHostInstanceId: readArgValue("--paseo-browser-host-instance-id="),
   invoke: (command: string, args?: Record<string, unknown>) =>
     ipcRenderer.invoke("paseo:invoke", command, args),
+  operatorCreate: {
+    attest: (intent: unknown) => ipcRenderer.invoke("paseo:operator-create:attest", intent),
+  },
   getPendingOpenProject: () =>
     ipcRenderer.invoke("paseo:get-pending-open-project") as Promise<string | null>,
   agentNavigation: {

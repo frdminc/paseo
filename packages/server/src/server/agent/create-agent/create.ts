@@ -15,6 +15,7 @@ import type { AgentManager, CreateAgentOptions, ManagedAgent } from "../agent-ma
 import type { AgentPromptInput, AgentRunOptions, AgentSessionConfig } from "../agent-sdk-types.js";
 import type { AgentStorage } from "../agent-storage.js";
 import type { AgentOwner } from "../agent-owner.js";
+import type { OperatorCreateOrigin } from "@getpaseo/protocol/messages";
 import type { ProviderSnapshotManager } from "../provider-snapshot-manager.js";
 import { startCreatedAgentInitialPrompt } from "../agent-prompt.js";
 import { resolveCreateAgentTitles } from "../create-agent-title.js";
@@ -75,6 +76,7 @@ export interface CreateAgentFromSessionInput {
   env?: Record<string, string>;
   provisionalTitle: string | null;
   firstAgentContext: FirstAgentContext;
+  operatorOrigin?: OperatorCreateOrigin;
 }
 
 export interface CreateAgentFromMcpInput {
@@ -285,6 +287,7 @@ async function resolveSessionCreateAgent(
       ...(sessionConfig.internal ? { persistSession: false } : {}),
       workspaceId: requireResolvedWorkspaceId(workspaceId),
       background: input.background,
+      operatorOrigin: input.operatorOrigin,
     },
     prompt: hasPromptContent ? prompt : undefined,
     ...(uploadedImages.length > 0 ? { uploadedImages } : {}),

@@ -168,6 +168,8 @@ import type {
   ManagedAgent,
 } from "./agent/agent-manager.js";
 import { createAgentCommand } from "./agent/create-agent/create.js";
+import { verifyOperatorCreateAttestation } from "./operator-create-provenance.js";
+import type { OperatorCreateOrigin } from "@getpaseo/protocol/messages";
 import {
   inheritAgentBackground,
   inheritWorkspaceBackground,
@@ -5041,7 +5043,19 @@ export class Session {
     request: AgentCreateRequest,
     observer?: (snapshot: CreationSnapshot) => void,
   ): Promise<CreationSnapshot> {
-    const { requestId, type: _type, subscribe: _subscribe, idempotencyKey, ...intent } = request;
+    const {
+      requestId,
+      type: _type,
+      subscribe: _subscribe,
+      idempotencyKey,
+      operatorCreateAttestation,
+      ...intent
+    } = request;
+    const operatorOrigin = verifyOperatorCreateAttestation(operatorCreateAttestation, {
+      target: "agent",
+      workspaceId: request.workspaceId,
+      idempotencyKey,
+    });
     return this.creationService.create(
       {
         kind: "agent",
@@ -5059,9 +5073,11 @@ export class Session {
         createAgent: async (id, _workspace, onReady) => {
           try {
             return await this.createSessionAgent(
-              { ...request, type: "create_agent_request" },
+              { ...intent, type: "create_agent_request", requestId },
               id,
               onReady,
+              undefined,
+              operatorOrigin,
             );
           } catch (error) {
             throw new WorktreeRequestError(toWorktreeWireError(error));
@@ -5114,7 +5130,19 @@ export class Session {
     request: Extract<SessionInboundMessage, { type: "workspace.create.request" }>,
     source?: object,
   ): Promise<void> {
-    const { requestId, subscribe, type: _type, idempotencyKey, ...intent } = request;
+    const {
+      requestId,
+      subscribe,
+      type: _type,
+      idempotencyKey,
+      operatorCreateAttestation,
+      ...intent
+    } = request;
+    const operatorOrigin = verifyOperatorCreateAttestation(operatorCreateAttestation, {
+      target: "workspace",
+      workspaceId: request.workspaceId,
+      idempotencyKey,
+    });
     const progress = subscribe
       ? this.delivery.operation(
           (message) =>
@@ -5200,6 +5228,7 @@ export class Session {
                   id,
                   onReady,
                   preResolvedAgentPrompt,
+                  operatorOrigin,
                 );
               }
             : undefined,
@@ -5313,7 +5342,12 @@ export class Session {
     agentId?: string,
     onAgentReady?: (agent: AgentSnapshotPayload) => Promise<void>,
     preResolvedPrompt?: ResolvedAgentPrompt,
+    operatorOrigin?: OperatorCreateOrigin,
   ): Promise<CreatedAgent> {
+    const resolvedOperatorOrigin =
+      operatorOrigin && !operatorOrigin.workspaceId && msg.workspaceId
+        ? { ...operatorOrigin, workspaceId: msg.workspaceId }
+        : operatorOrigin;
     const {
       config,
       worktreeName,
@@ -5413,6 +5447,7 @@ export class Session {
           env,
           provisionalTitle,
           firstAgentContext,
+          operatorOrigin: resolvedOperatorOrigin,
         },
       );
       createdAgentId = snapshot.id;
@@ -8179,11 +8214,13 @@ export class Session {
       );
     if (request.agent?.background !== undefined)
       throw new Error("Configure background on the workspace, not its initial agent.");
-    let creationRequest = request;
+    const { operatorCreateAttestation: _operatorCreateAttestation, ...requestWithoutAttestation } =
+      request;
+    let creationRequest = requestWithoutAttestation;
     // Hooks belong to the operation: retries fingerprint the caller's input
     // and must not rerun hooks or compare their potentially changing output.
     if (this.pluginRuntime) {
-      const { type, requestId, ...input } = request;
+      const { type, requestId, ...input } = requestWithoutAttestation;
       const transformed = await this.pluginRuntime.before("workspace.create.before", input);
       creationRequest = { ...transformed, type, requestId };
     }

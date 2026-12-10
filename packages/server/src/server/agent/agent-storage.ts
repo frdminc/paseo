@@ -3,6 +3,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { Logger } from "pino";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import { OperatorCreateOriginSchema } from "@getpaseo/protocol/messages";
 
 import { writeJsonFileAtomic } from "../atomic-file.js";
 import {
@@ -91,6 +92,7 @@ const RAW_STORED_AGENT_SCHEMA = z.object({
   background: z.boolean().optional(),
   archivedAt: z.string().nullable().optional(),
   pendingNativeRestore: z.boolean().optional(),
+  operatorOrigin: OperatorCreateOriginSchema.optional(),
   owner: AgentOwnerSchema.optional(),
 });
 
@@ -181,6 +183,7 @@ function mergeStoredAgentSnapshot(
   },
 ): StoredAgentRecord {
   const record = toStoredAgentRecord(agent, resolveSnapshotFields(agent, existing, overrides));
+  if (existing?.operatorOrigin) record.operatorOrigin = existing.operatorOrigin;
   if (existing && existing.archivedAt !== undefined) {
     record.archivedAt = existing.archivedAt;
   }

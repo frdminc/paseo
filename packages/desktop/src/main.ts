@@ -33,6 +33,8 @@ import {
   webContents,
 } from "electron";
 import { registerDaemonManager } from "./daemon/daemon-manager.js";
+import { OperatorCreateIntentSchema } from "@getpaseo/protocol/messages";
+import { signDesktopOperatorCreateIntent } from "./operator-create-capability.js";
 import { createDesktopAttachmentManager } from "./features/attachments.js";
 import { parsePassthroughCliArgsFromArgv, runPassthroughCli } from "./daemon/cli/passthrough.js";
 import { closeAllTransportSessions } from "./daemon/local-transport.js";
@@ -429,6 +431,7 @@ let pendingInternalNavigation = parseInternalLinkFromArgv(process.argv);
 // in-app "Open in new window" action) land on the right project without
 // racing a global.
 let desktopWindowOwner: DesktopWindowOwner<PaseoInternalLinkTarget>;
+const operatorCreateUiSessions = new Map<number, string>();
 
 if (PASEO_DEBUG) {
   log.info("[open-project] argv:", process.argv);
@@ -1242,6 +1245,24 @@ async function bootstrap(): Promise<void> {
   });
   ensureNotificationCenterRegistration();
   registerDaemonManager({ attachments: desktopAttachments });
+  ipcMain.handle("paseo:operator-create:attest", async (event, rawIntent: unknown) => {
+    if (
+      event.senderFrame !== event.sender.mainFrame ||
+      APP_TRUSTED_ORIGIN === null ||
+      extractOrigin(event.senderFrame.url) !== APP_TRUSTED_ORIGIN ||
+      !BrowserWindow.fromWebContents(event.sender)
+    ) {
+      throw new Error("Operator-create attestations are available to the native Paseo window only");
+    }
+    const intent = OperatorCreateIntentSchema.parse(rawIntent);
+    let uiSessionId = operatorCreateUiSessions.get(event.sender.id);
+    if (!uiSessionId) {
+      uiSessionId = randomUUID();
+      operatorCreateUiSessions.set(event.sender.id, uiSessionId);
+      event.sender.once("destroyed", () => operatorCreateUiSessions.delete(event.sender.id));
+    }
+    return await signDesktopOperatorCreateIntent(intent, uiSessionId);
+  });
   registerWindowManager({ mode: DESKTOP_WINDOW_CHROME_MODE });
   registerDialogHandlers();
   registerNotificationHandlers();
