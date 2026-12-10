@@ -4059,6 +4059,48 @@ export class AgentManager {
   }
 
   /**
+   * Runs `agent.prompt.before` plugins synchronously before a prompt starts or steers a turn.
+   * Skipped for internal agents or when no plugin lifecycle is configured.
+   */
+  async runPromptBeforeHook(
+    agentId: string,
+    input: {
+      prompt: AgentPromptInput;
+      sessionMode?: string;
+      activeTurnBehavior?: "interrupt" | "steer" | "queue";
+    },
+  ): Promise<{
+    prompt: AgentPromptInput;
+    sessionMode?: string;
+    options?: ProviderOptionsPatch;
+  }> {
+    if (!this.pluginLifecycle) {
+      return { prompt: input.prompt, sessionMode: input.sessionMode };
+    }
+    const agent = this.agents.get(agentId);
+    if (!agent || agent.internal) {
+      return { prompt: input.prompt, sessionMode: input.sessionMode };
+    }
+    const request = await this.pluginLifecycle.before("agent.prompt.before", {
+      agentId: agent.id,
+      workspaceId: agent.workspaceId ?? null,
+      provider: agent.provider,
+      cwd: agent.config.cwd,
+      labels: { ...(agent.labels ?? {}) },
+      ...(input.activeTurnBehavior !== undefined
+        ? { activeTurnBehavior: input.activeTurnBehavior }
+        : {}),
+      prompt: input.prompt,
+      ...(input.sessionMode !== undefined ? { sessionMode: input.sessionMode } : {}),
+    });
+    return {
+      prompt: request.prompt as AgentPromptInput,
+      sessionMode: request.sessionMode,
+      options: request.options as ProviderOptionsPatch | undefined,
+    };
+  }
+
+  /**
    * Applies an options patch to a running agent (see `AgentSession.applyOptions`). The provider
    * gets each key the patch touches, resolved against the `config.json` defaults, with `null`
    * where nothing is set. The patch and whatever the provider says it ended up with are stored in

@@ -26,9 +26,10 @@ export type AgentRunController = Pick<
   | "replaceAgentRun"
   | "steerOrReplaceActiveTurn"
   | "streamAgent"
-> & {
-  reloadAgentSession(agentId: string): Promise<unknown>;
-};
+> &
+  Partial<Pick<AgentManager, "runPromptBeforeHook" | "setAgentMode" | "setAgentOptions">> & {
+    reloadAgentSession(agentId: string): Promise<unknown>;
+  };
 
 export class AgentTurnBusyError extends Error {}
 
@@ -53,6 +54,7 @@ export interface StartAgentRunOptions {
   onDispatch?: (disposition: PromptDispatchDisposition) => void;
   replaceRunning?: boolean;
   activeTurnBehavior?: ActiveTurnBehavior;
+  sessionMode?: string;
   runOptions?: AgentRunOptions;
   /** Daemon timeline metadata for uploaded image attachments; never forwarded to providers. */
   uploadedImages?: readonly UploadedImage[];
@@ -213,12 +215,27 @@ export async function startAgentRun(
     options?.onDispatch?.("out_of_band");
     return { disposition: "out_of_band" };
   }
+  let effectivePrompt = prompt;
+  if (agentManager.runPromptBeforeHook) {
+    const hooked = await agentManager.runPromptBeforeHook(agentId, {
+      prompt,
+      sessionMode: options?.sessionMode,
+      activeTurnBehavior: options?.activeTurnBehavior,
+    });
+    effectivePrompt = hooked.prompt;
+    if (hooked.sessionMode && hooked.sessionMode !== options?.sessionMode) {
+      await agentManager.setAgentMode?.(agentId, hooked.sessionMode);
+    }
+    if (hooked.options && Object.keys(hooked.options).length > 0) {
+      await agentManager.setAgentOptions?.(agentId, hooked.options);
+    }
+  }
   const promptStart = new ForegroundPromptStart(agentId, admit, options?.switchReservationToken);
   try {
     return await startAgentRunWithPluginRecovery(
       agentManager,
       agentId,
-      prompt,
+      effectivePrompt,
       logger,
       options,
       promptStart,
@@ -570,6 +587,7 @@ export async function sendPreparedPromptToAgent(
     admit: params.admit,
     onDispatch: params.onDispatch,
     activeTurnBehavior: params.activeTurnBehavior,
+    sessionMode: params.sessionMode,
     clearPendingPermissions: params.clearPendingPermissions,
     runOptions: params.runOptions,
     uploadedImages: params.uploadedImages,

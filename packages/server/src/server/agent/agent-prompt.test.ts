@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { AgentManager } from "./agent-manager.js";
-import { waitForAgentRunStartWithTimeout } from "./agent-prompt.js";
+import { startAgentRun, waitForAgentRunStartWithTimeout } from "./agent-prompt.js";
 import { ForegroundPromptStart } from "./agent-run-state.js";
 import type {
   AgentClient,
@@ -244,4 +244,81 @@ test("waiting for a run start still gives up at the run start budget", async () 
     vi.useRealTimers();
     await scenario.cleanup();
   }
+});
+
+test("startAgentRun runs agent.prompt.before after out-of-band check and applies options before turn start", async () => {
+  const order: string[] = [];
+  let seenPrompt: unknown = null;
+  const controller = {
+    getAgent: () => undefined,
+    tryRunOutOfBand: vi.fn(async () => false),
+    hasInFlightRun: () => false,
+    reloadStalePluginSession: vi.fn(async () => {}),
+    reloadAgentSession: vi.fn(async () => {}),
+    replaceAgentRun: vi.fn(),
+    steerOrReplaceActiveTurn: vi.fn(),
+    runPromptBeforeHook: vi.fn(async (_agentId: string, input: { prompt: unknown }) => {
+      order.push("hook");
+      return {
+        prompt: `${String(input.prompt)} --checked`,
+        sessionMode: "full-access",
+        options: { plan_mode: true },
+      };
+    }),
+    setAgentMode: vi.fn(async () => {
+      order.push("setAgentMode");
+    }),
+    setAgentOptions: vi.fn(async () => {
+      order.push("setAgentOptions");
+    }),
+    streamAgent: vi.fn((_agentId: string, prompt: unknown) => {
+      order.push("streamAgent");
+      seenPrompt = prompt;
+      async function* empty() {
+        yield { type: "turn_started" as const, provider: "codex" as const, turnId: "t1" };
+      }
+      return empty();
+    }),
+  };
+
+  const result = await startAgentRun(controller as never, "agt_1", "/steps", createTestLogger());
+  expect(result.disposition).toBe("turn_started");
+  expect(order).toEqual(["hook", "setAgentMode", "setAgentOptions", "streamAgent"]);
+  expect(seenPrompt).toBe("/steps --checked");
+  expect(controller.setAgentOptions).toHaveBeenCalledWith("agt_1", { plan_mode: true });
+});
+
+test("startAgentRun skips agent.prompt.before for out-of-band commands and aborts when hook throws", async () => {
+  const runPromptBeforeHook = vi.fn(async () => {
+    throw new Error("refused by policy");
+  });
+  const base = {
+    getAgent: () => undefined,
+    hasInFlightRun: () => false,
+    reloadStalePluginSession: vi.fn(async () => {}),
+    reloadAgentSession: vi.fn(async () => {}),
+    replaceAgentRun: vi.fn(),
+    steerOrReplaceActiveTurn: vi.fn(),
+    runPromptBeforeHook,
+    streamAgent: vi.fn(),
+  };
+
+  const oob = await startAgentRun(
+    { ...base, tryRunOutOfBand: vi.fn(async () => true) } as never,
+    "agt_1",
+    "/goal pause",
+    createTestLogger(),
+  );
+  expect(oob.disposition).toBe("out_of_band");
+  expect(runPromptBeforeHook).not.toHaveBeenCalled();
+
+  await expect(
+    startAgentRun(
+      { ...base, tryRunOutOfBand: vi.fn(async () => false) } as never,
+      "agt_1",
+      "/loose",
+      createTestLogger(),
+    ),
+  ).rejects.toThrow("refused by policy");
+  expect(base.streamAgent).not.toHaveBeenCalled();
 });

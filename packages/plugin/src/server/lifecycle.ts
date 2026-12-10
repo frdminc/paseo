@@ -6,7 +6,7 @@ import type {
   JsonValue,
 } from "@getpaseo/protocol/agent-types";
 import type { PaseoApi } from "@getpaseo/client";
-import type { WorkspaceCreateRequest } from "@getpaseo/protocol/messages";
+import type { AgentAttachment, WorkspaceCreateRequest } from "@getpaseo/protocol/messages";
 
 export interface PluginHookContext {
   paseo: PaseoApi;
@@ -153,6 +153,24 @@ export interface PluginSessionOpenRequest {
   wrap?: PluginLaunchWrap;
 }
 
+export type PluginAgentPromptBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string }
+  | AgentAttachment;
+
+export interface PluginAgentPromptRequest {
+  readonly agentId: string;
+  readonly workspaceId: string | null;
+  readonly provider: string;
+  readonly cwd: string;
+  readonly labels: Readonly<Record<string, string>>;
+  readonly activeTurnBehavior?: "interrupt" | "steer" | "queue";
+  prompt: string | PluginAgentPromptBlock[];
+  sessionMode?: string;
+  /** Live provider options patch applied before the turn starts (e.g. `{ plan_mode: true }`). */
+  options?: Record<string, JsonValue>;
+}
+
 export type PluginTurnOutcome =
   | { kind: "completed" }
   | { kind: "failed"; error: { message: string; code?: string } }
@@ -195,6 +213,7 @@ export interface PluginHookRequests {
     readonly workspaceId: string | null;
   };
   "agent.open.before": PluginSessionOpenRequest;
+  "agent.prompt.before": PluginAgentPromptRequest;
   "workspace.create.before": Omit<WorkspaceCreateRequest, "type" | "requestId">;
   "terminal.create.before": PluginTerminalCreateRequest;
   "command.run.before": PluginCommandRunRequest;
@@ -274,6 +293,7 @@ export const pluginHookRegistry = {
   "agent.create.before": { waits: true },
   "agent.create.after": { waits: false },
   "agent.open.before": { waits: true },
+  "agent.prompt.before": { waits: true },
   "agent.close.after": { waits: false },
   "agent.archive.after": { waits: false },
   "agent.turn.before": { waits: false },
