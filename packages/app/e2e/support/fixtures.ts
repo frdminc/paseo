@@ -1,4 +1,5 @@
 import { test as base, expect, type Page } from "@playwright/test";
+import { orderScopeKey, ordersEqual } from "@getpaseo/protocol/ordering";
 import { hideDeveloperToasts } from "./developer-ui.mjs";
 import { startOutdatedDaemon, type OutdatedDaemon } from "./helpers/daemon-update";
 import { startE2EWorker } from "./helpers/e2e-worker";
@@ -32,6 +33,37 @@ const metroTest = base.extend({
     await provide(`http://localhost:${metroPort}`);
   },
 });
+
+async function resetSidebarOrders(
+  client: Awaited<ReturnType<typeof connectSeedClient>>,
+  sidebarBefore: ReadonlyMap<string, string[]>,
+): Promise<void> {
+  const afterOrders = await client.listOrders();
+  for (const record of afterOrders.records) {
+    if (record.scope.kind !== "sidebar") continue;
+    const scope = record.scope;
+    const targetOrder = sidebarBefore.get(orderScopeKey(scope)) ?? [];
+    if (ordersEqual(record.order, targetOrder)) continue;
+    const firstAttempt = await client.setOrder({
+      scope,
+      expectedRevision: record.revision,
+      order: targetOrder,
+    });
+    if (firstAttempt.accepted) continue;
+    const freshRecord = (await client.listOrders()).records.find(
+      (candidate) => orderScopeKey(candidate.scope) === orderScopeKey(scope),
+    );
+    if (!freshRecord || ordersEqual(freshRecord.order, targetOrder)) continue;
+    const retry = await client.setOrder({
+      scope,
+      expectedRevision: freshRecord.revision,
+      order: targetOrder,
+    });
+    if (!retry.accepted && !ordersEqual(retry.record.order, targetOrder)) {
+      throw new Error(`Failed to reset sidebar order for ${orderScopeKey(scope)}`);
+    }
+  }
+}
 
 const daemonTest = metroTest.extend<
   { projectOwnership: void },
@@ -85,8 +117,17 @@ const daemonTest = metroTest.extend<
       const before = new Set(
         (await e2eWorkerClient.fetchWorkspaces()).entries.map((workspace) => workspace.projectId),
       );
+      const sidebarBefore = new Map(
+        (await e2eWorkerClient.listOrders()).records
+          .filter((record) => record.scope.kind === "sidebar")
+          .map((record) => [orderScopeKey(record.scope), record.order]),
+      );
 
-      await provide();
+      try {
+        await provide();
+      } finally {
+        await resetSidebarOrders(e2eWorkerClient, sidebarBefore);
+      }
 
       const leaked = [
         ...new Set(

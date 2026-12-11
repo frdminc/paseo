@@ -235,6 +235,18 @@ export interface SeedDaemonClient {
     handler: (event: { terminalId: string; type: string; data?: Uint8Array }) => void,
   ): () => void;
   killTerminal(terminalId: string): Promise<{ error: string | null }>;
+  listOrders(): Promise<{
+    records: import("@getpaseo/protocol/ordering").OrderRecord[];
+    deviceRevision?: number;
+  }>;
+  setOrder(input: {
+    scope: import("@getpaseo/protocol/ordering").OrderScope;
+    expectedRevision: number;
+    order: string[];
+  }): Promise<{
+    accepted: boolean;
+    record: import("@getpaseo/protocol/ordering").OrderRecord;
+  }>;
   scheduleCreate(input: {
     name?: string;
     prompt: string;

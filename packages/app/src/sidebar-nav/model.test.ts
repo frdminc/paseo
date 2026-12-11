@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { PluginSidebarGroup } from "@/plugins/sidebar-groups";
 import {
+  applySharedSidebarNavOrder,
   builtinSidebarNavShortcutAction,
+  isSidebarNavSectionKey,
   moveSidebarNavItem,
   pluginSidebarNavKey,
   resolveSidebarNavItems,
   setSidebarNavItemVisible,
+  sidebarNavPreferencesEqual,
   type SidebarNavItem,
   type SidebarNavPreference,
 } from "./model";
@@ -400,5 +403,88 @@ describe("footer section", () => {
       { key: syncKey, visible: true },
       { key: "usage", visible: true },
     ]);
+  });
+});
+
+describe("applySharedSidebarNavOrder", () => {
+  it("applies shared order while preserving per-device visibility", () => {
+    const previous: SidebarNavPreference[] = [
+      { key: "new-workspace", visible: true },
+      { key: "search", visible: false },
+      { key: "schedules", visible: true },
+    ];
+    const next = applySharedSidebarNavOrder({
+      section: "header",
+      pluginGroups: [],
+      previous,
+      order: ["new-workspace", "schedules", "search"],
+    });
+    expect(next).toEqual([
+      { key: "new-workspace", visible: true },
+      { key: "schedules", visible: true },
+      { key: "search", visible: false },
+    ]);
+  });
+
+  it("retains remote unloaded plugin items in their shared slot and keeps local-only plugins in place", () => {
+    const previous: SidebarNavPreference[] = [
+      { key: "new-workspace", visible: true },
+      { key: "plugin:local-only:panel", visible: false },
+      { key: "search", visible: true },
+      { key: "schedules", visible: true },
+    ];
+    const sharedOrder = ["new-workspace", "schedules", "plugin:pr-radar:inbox", "search"];
+    const next = applySharedSidebarNavOrder({
+      section: "header",
+      pluginGroups: [],
+      previous,
+      order: sharedOrder,
+    });
+    expect(next).toEqual([
+      { key: "new-workspace", visible: true },
+      { key: "plugin:local-only:panel", visible: false },
+      { key: "schedules", visible: true },
+      { key: "plugin:pr-radar:inbox", visible: true },
+      { key: "search", visible: true },
+    ]);
+
+    const resolved = resolveSidebarNavItems({
+      section: "header",
+      pluginGroups: [group("pr-radar", "inbox")],
+      preferences: next,
+    });
+    expect(resolved.map((item) => item.key)).toEqual([
+      "new-workspace",
+      "schedules",
+      "plugin:pr-radar:inbox",
+      "search",
+    ]);
+  });
+
+  it("validates section-scoped keys and ignores empty or cross-section entries", () => {
+    expect(isSidebarNavSectionKey("header", "schedules")).toBe(true);
+    expect(isSidebarNavSectionKey("header", "history")).toBe(false);
+    expect(isSidebarNavSectionKey("header", "usage")).toBe(false);
+    expect(isSidebarNavSectionKey("footer", "usage")).toBe(true);
+    expect(isSidebarNavSectionKey("footer", "schedules")).toBe(false);
+    expect(isSidebarNavSectionKey("header", "plugin:pr-radar:inbox")).toBe(true);
+    expect(isSidebarNavSectionKey("header", "not-a-valid-key")).toBe(false);
+
+    const previous: SidebarNavPreference[] = [
+      { key: "new-workspace", visible: true },
+      { key: "search", visible: true },
+      { key: "schedules", visible: true },
+    ];
+    expect(
+      sidebarNavPreferencesEqual(
+        applySharedSidebarNavOrder({
+          section: "header",
+          pluginGroups: [],
+          previous,
+          order: ["usage", "invalid"],
+        }),
+        previous,
+      ),
+    ).toBe(true);
   });
 });

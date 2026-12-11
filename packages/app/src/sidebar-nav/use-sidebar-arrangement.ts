@@ -2,11 +2,13 @@ import { useCallback, useMemo } from "react";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useAppSettings } from "@/hooks/use-settings";
 import type { AppSettings } from "@/hooks/use-settings/storage";
+import { performOrderGesture } from "@/ordering/intents";
 import { useInstalledPlugins } from "@/plugins/registry";
 import { groupPluginSidebarItems } from "@/plugins/sidebar-groups";
 import {
   arrangeSidebarItems,
   moveSidebarItem,
+  resolveSidebarMoveOrderIntent,
   setSidebarItemVisible,
   type SidebarArrangement,
   type SidebarItemSources,
@@ -107,19 +109,30 @@ export function useSidebarArrangement<L extends SidebarLayout>(
 
   const move = useCallback(
     (place: SidebarPlace, item: SidebarNavItem, direction: "up" | "down") => {
-      void updateSettings((current) =>
-        toSettings(
-          moveSidebarItem({
-            layout,
-            sources: sourcesFrom(current, pluginGroups),
-            placeId: place.id,
-            key: item.key,
-            direction,
-          }),
-        ),
-      );
+      const intent = resolveSidebarMoveOrderIntent({
+        layout,
+        sources: sourcesFrom({ sidebarNavItems, sidebarFooterItems }, pluginGroups),
+        placeId: place.id,
+        key: item.key,
+        direction,
+      });
+      if (!intent) return;
+
+      performOrderGesture(intent, () => {
+        void updateSettings((current) =>
+          toSettings(
+            moveSidebarItem({
+              layout,
+              sources: sourcesFrom(current, pluginGroups),
+              placeId: place.id,
+              key: item.key,
+              direction,
+            }),
+          ),
+        );
+      });
     },
-    [layout, pluginGroups, updateSettings],
+    [layout, pluginGroups, sidebarFooterItems, sidebarNavItems, updateSettings],
   );
 
   return { arrangement, setVisible, move };

@@ -1,7 +1,8 @@
 import { expect, test } from "../support/fixtures";
-import type { Page } from "@playwright/test";
+import type { BrowserContext, Page } from "@playwright/test";
 import { openAddProjectFlow, addProjectFlow } from "../support/helpers/add-project-flow";
 import { installUsageReportsFixture } from "../support/helpers/usage-reports";
+import { openIndependentCompactClient } from "../support/helpers/shared-order";
 import {
   claudeAndCodexReports,
   expectPinnedUsage,
@@ -284,5 +285,60 @@ test.describe("Sidebar footer rows in Appearance settings", () => {
       await openSidebarNavSettings(page);
       await expectFooterSettingsKeys(page, [syncKey, "usage", brokenKey]);
     });
+  });
+
+  test("syncs sidebar footer item order across clients while preserving sync toggles", async ({
+    browser,
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    await installUsageReportsFixture(page, { lists: [() => claudeAndCodexReports()] });
+    await gotoAppShell(page);
+    await approveSidebarPluginsInUi(page);
+    await expectFooterOrder(page, ["usage", syncKey]);
+
+    const secondClient = await openIndependentCompactClient({ browser, page });
+    const secondPage: Page = secondClient.page;
+    const contextToClose: BrowserContext = secondClient.context;
+    try {
+      await secondPage.setViewportSize({ width: 1280, height: 900 });
+      await installUsageReportsFixture(secondPage, { lists: [() => claudeAndCodexReports()] });
+      await gotoAppShell(secondPage);
+      await expectFooterOrder(secondPage, ["usage", syncKey]);
+
+      await openSidebarNavSettings(page);
+      await moveFooterItemUp(page, syncKey);
+      await leaveSettings(page);
+      await expectFooterOrder(page, [syncKey, "usage"]);
+      await expectFooterOrder(secondPage, [syncKey, "usage"]);
+
+      await openSidebarNavSettings(page);
+      const navSyncToggle = page.getByTestId("sidebar-order-sync-navigation-toggle");
+      const workspacesSyncToggle = page.getByTestId("sidebar-order-sync-workspaces-toggle");
+      await expect(navSyncToggle).toHaveAttribute("aria-checked", "true");
+      await expect(workspacesSyncToggle).toHaveAttribute("aria-checked", "true");
+
+      await navSyncToggle.click();
+      await expect(navSyncToggle).toHaveAttribute("aria-checked", "false");
+      await moveFooterItemUp(page, "usage");
+      await leaveSettings(page);
+      await expectFooterOrder(page, ["usage", syncKey]);
+      await expectFooterOrder(secondPage, [syncKey, "usage"]);
+
+      await openSidebarNavSettings(page);
+      await workspacesSyncToggle.click();
+      await expect(workspacesSyncToggle).toHaveAttribute("aria-checked", "false");
+      await page.reload();
+      await expect(page.getByTestId("sidebar-order-sync-workspaces-toggle")).toHaveAttribute(
+        "aria-checked",
+        "false",
+      );
+      await expect(page.getByTestId("sidebar-order-sync-navigation-toggle")).toHaveAttribute(
+        "aria-checked",
+        "false",
+      );
+    } finally {
+      await contextToClose.close();
+    }
   });
 });

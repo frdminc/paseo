@@ -3,6 +3,7 @@ import type { PluginSidebarGroup } from "@/plugins/sidebar-groups";
 import {
   arrangeSidebarItems,
   moveSidebarItem,
+  resolveSidebarMoveOrderIntent,
   setSidebarItemVisible,
   shownSidebarItems,
   sidebarPlaces,
@@ -254,5 +255,54 @@ describe("arrangeSidebarItems on wide", () => {
 
     expectTypeOf(shownSidebarItems(arrangement.header)).toEqualTypeOf<PluginSidebarNavItem[]>();
     expectTypeOf(shownSidebarItems(arrangement.footer)).toEqualTypeOf<SidebarNavItem<"footer">[]>();
+  });
+
+  it("derives shared-ordering intents for wide and compact place moves and skips no-op boundary moves", () => {
+    const from = sources({
+      headerPlugins: [inbox, deploys],
+      footerPlugins: [linear],
+    });
+
+    expect(
+      resolveSidebarMoveOrderIntent({
+        layout: "wide",
+        sources: from,
+        placeId: "footer",
+        key: linearKey,
+        direction: "up",
+      }),
+    ).toEqual({
+      kind: "sidebar",
+      section: "footer",
+      moved: linearKey,
+      before: ["usage", linearKey],
+      after: [linearKey, "usage"],
+    });
+
+    expect(
+      resolveSidebarMoveOrderIntent({
+        layout: "compact",
+        sources: from,
+        placeId: "plugins",
+        key: deploysKey,
+        direction: "up",
+      }),
+    ).toEqual({
+      kind: "sidebar",
+      section: "header",
+      moved: deploysKey,
+      before: ["new-workspace", "search", "schedules", inboxKey, deploysKey],
+      after: ["new-workspace", "search", "schedules", deploysKey, inboxKey],
+    });
+
+    expect(
+      resolveSidebarMoveOrderIntent({
+        layout: "wide",
+        sources: from,
+        placeId: "footer",
+        key: "usage",
+        direction: "up",
+      }),
+    ).toBeNull();
   });
 });

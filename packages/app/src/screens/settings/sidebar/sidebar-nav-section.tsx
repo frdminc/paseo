@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Shortcut } from "@/components/ui/shortcut";
 import { Switch } from "@/components/ui/switch";
 import { useShortcutKeys } from "@/keyboard";
+import { useAppSettings } from "@/hooks/use-settings";
 import { SettingsCard, SettingsRow, SettingsSection } from "@/components/settings";
 import {
   builtinSidebarNavIcon,
@@ -149,6 +150,57 @@ function SidebarPlaceCard({
   );
 }
 
+function SidebarOrderSyncCard(): ReactElement {
+  const { t } = useTranslation();
+  const { settings, updateSettings } = useAppSettings();
+
+  const handleWorkspacesSyncChange = useCallback(
+    (syncWorkspaceOrder: boolean) => {
+      void updateSettings({ syncWorkspaceOrder });
+    },
+    [updateSettings],
+  );
+  const handleNavigationSyncChange = useCallback(
+    (syncSidebarNavOrder: boolean) => {
+      void updateSettings({ syncSidebarNavOrder });
+    },
+    [updateSettings],
+  );
+
+  return (
+    <SettingsSection
+      title={t("settings.appearance.sidebar.sync.title")}
+      info={t("settings.appearance.sidebar.sync.description")}
+      testID="sidebar-order-sync-section"
+    >
+      <SettingsCard>
+        <SettingsRow
+          label={t("settings.appearance.sidebar.sync.workspacesTitle")}
+          hint={t("settings.appearance.sidebar.sync.workspacesHint")}
+        >
+          <Switch
+            value={settings.syncWorkspaceOrder}
+            onValueChange={handleWorkspacesSyncChange}
+            accessibilityLabel={t("settings.appearance.sidebar.sync.workspacesTitle")}
+            testID="sidebar-order-sync-workspaces-toggle"
+          />
+        </SettingsRow>
+        <SettingsRow
+          label={t("settings.appearance.sidebar.sync.navigationTitle")}
+          hint={t("settings.appearance.sidebar.sync.navigationHint")}
+        >
+          <Switch
+            value={settings.syncSidebarNavOrder}
+            onValueChange={handleNavigationSyncChange}
+            accessibilityLabel={t("settings.appearance.sidebar.sync.navigationTitle")}
+            testID="sidebar-order-sync-navigation-toggle"
+          />
+        </SettingsRow>
+      </SettingsCard>
+    </SettingsSection>
+  );
+}
+
 /**
  * Settings › Sidebar: one card per place of the layout on screen that holds something, listing
  * what the user can switch and order there.
@@ -161,6 +213,7 @@ export function SidebarNavSection(): ReactElement {
       {sidebarPlaces(arrangement).map((place) => (
         <SidebarPlaceCard key={place.id} place={place} onMove={move} onSetVisible={setVisible} />
       ))}
+      <SidebarOrderSyncCard />
     </>
   );
 }

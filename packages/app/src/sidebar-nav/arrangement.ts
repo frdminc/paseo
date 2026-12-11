@@ -1,3 +1,4 @@
+import { ordersEqual } from "@getpaseo/protocol/ordering";
 import type { PluginSidebarGroup } from "@/plugins/sidebar-groups";
 import {
   isBuiltinSidebarItemId,
@@ -230,5 +231,56 @@ export function moveSidebarItem(input: {
       direction: input.direction,
       previous: input.sources.preferences[found.section],
     }),
+  };
+}
+
+export interface SidebarMoveOrderIntent {
+  kind: "sidebar";
+  section: SidebarSection;
+  moved: string;
+  before: string[];
+  after: string[];
+}
+
+/**
+ * Computes the shared-ordering intent for moving one item inside a layout place, or null if the
+ * move is a no-op (e.g. already at the boundary or not reorderable in that place).
+ */
+export function resolveSidebarMoveOrderIntent(input: {
+  layout: SidebarLayout;
+  sources: SidebarItemSources;
+  placeId: string;
+  key: string;
+  direction: "up" | "down";
+}): SidebarMoveOrderIntent | null {
+  const nextChange = moveSidebarItem(input);
+  let section: SidebarSection | null = null;
+  if (nextChange.header) {
+    section = "header";
+  } else if (nextChange.footer) {
+    section = "footer";
+  }
+  if (!section) return null;
+  const nextPreferences = nextChange[section];
+  if (!nextPreferences) return null;
+
+  const before = resolveSidebarNavItems({
+    section,
+    pluginGroups: input.sources.pluginGroups[section],
+    preferences: input.sources.preferences[section],
+  }).map((entry) => entry.key);
+  const after = resolveSidebarNavItems({
+    section,
+    pluginGroups: input.sources.pluginGroups[section],
+    preferences: nextPreferences,
+  }).map((entry) => entry.key);
+  if (ordersEqual(before, after)) return null;
+
+  return {
+    kind: "sidebar",
+    section,
+    moved: input.key,
+    before,
+    after,
   };
 }

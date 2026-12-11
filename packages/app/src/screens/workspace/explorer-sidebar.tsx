@@ -14,7 +14,7 @@ import {
 import type { WorkspacePaneContentModel } from "@/screens/workspace/workspace-pane-content";
 import type { WorkspaceTabDescriptor } from "@/screens/workspace/workspace-tabs-types";
 import type { SplitPane } from "@/stores/workspace-layout-store";
-import type { WorkspaceTab } from "@/workspace-tabs/model";
+import type { PaneTabOrderInput, WorkspaceTab } from "@/workspace-tabs/model";
 import { controlSizingForLayout, ICON_BUTTON_SIZES } from "@/components/ui/control-geometry";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useTrailingRegionLayout } from "@/shell-layout/provider";
@@ -45,7 +45,7 @@ interface ExplorerSidebarDockProps extends Pick<
   closingTabIds: ReadonlySet<string>;
   onSelectTab: (paneId: string, tabId: string) => void;
   onCloseTab: (tabId: string) => Promise<void> | void;
-  onReorderTabsInPane: (paneId: string, tabIds: string[]) => void;
+  onReorderTabsInPane: (input: PaneTabOrderInput) => void;
   buildPaneContentModel: (input: {
     paneId: string;
     tab: WorkspaceTabDescriptor;
@@ -105,11 +105,12 @@ export function ExplorerSidebarDock({
     [onSelectTab, pane.id],
   );
   const handleReorderTabs = useCallback(
-    (nextTabs: WorkspaceTabDescriptor[]) => {
-      onReorderTabsInPane(
-        pane.id,
-        nextTabs.map((tab) => tab.tabId),
-      );
+    (nextTabs: WorkspaceTabDescriptor[], movedTabId: string) => {
+      onReorderTabsInPane({
+        paneId: pane.id,
+        tabIds: nextTabs.map((tab) => tab.tabId),
+        movedTabId,
+      });
     },
     [onReorderTabsInPane, pane.id],
   );
