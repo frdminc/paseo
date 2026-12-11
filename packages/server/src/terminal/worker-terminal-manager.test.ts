@@ -747,10 +747,11 @@ it("keeps registered cwd env inheritance behind the worker manager interface", a
       workspaceId: "ws-test",
       cwd,
       ...nodeTerminalCommand(`
-      require("node:fs").writeFileSync(
-        ${JSON.stringify(markerPath)},
-        process.env.PASEO_WORKER_TERMINAL_TEST ?? "",
-      );
+      const { writeFileSync, renameSync } = require("node:fs");
+      const markerPath = ${JSON.stringify(markerPath)};
+      const pendingPath = markerPath + ".tmp";
+      writeFileSync(pendingPath, process.env.PASEO_WORKER_TERMINAL_TEST ?? "");
+      renameSync(pendingPath, markerPath);
       setInterval(() => {}, 1000);
     `),
     }),
@@ -775,8 +776,11 @@ it("injects parent-minted terminal activity env through the worker", async () =>
       workspaceId: "ws-test",
       cwd,
       ...nodeTerminalCommand(`
-        require("node:fs").writeFileSync(
-          ${JSON.stringify(envPath)},
+        const { writeFileSync, renameSync } = require("node:fs");
+        const envPath = ${JSON.stringify(envPath)};
+        const pendingPath = envPath + ".tmp";
+        writeFileSync(
+          pendingPath,
           JSON.stringify({
             terminalId: process.env.PASEO_TERMINAL_ID,
             token: process.env.PASEO_ACTIVITY_TOKEN,
@@ -785,6 +789,7 @@ it("injects parent-minted terminal activity env through the worker", async () =>
             path: process.env.PATH ?? process.env.Path,
           }),
         );
+        renameSync(pendingPath, envPath);
         setInterval(() => {}, 1000);
       `),
     }),
