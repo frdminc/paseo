@@ -3625,9 +3625,10 @@ test("Stop after an unread direct steer preserves queued items: human prompts st
   });
 
   // Explicit promote still delivers the held human prompt on demand.
-  await expect(recipient.delivery.promote("recipient", "human-stop", "steer")).resolves.toBe(
-    "promoted",
-  );
+  const promoted = await recipient.delivery.promote("recipient", "human-stop", "steer");
+  expect(promoted.status).toBe("promoted");
+  if (promoted.status !== "promoted") throw new Error("expected promoted");
+  await expect(promoted.dispatched).resolves.toEqual(["human-stop"]);
   await expect(humanQueued.dispatched).resolves.toBe("turn_started");
   expect(recipient.sent.at(-1)).toMatchObject({ ids: ["human-stop"] });
   await recipient.delivery.close();
