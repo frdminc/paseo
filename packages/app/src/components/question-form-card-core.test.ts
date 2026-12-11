@@ -79,6 +79,7 @@ describe("question form card core", () => {
     );
     expect(buildQuestionFormAnswers(questions, { 0: new Set([1]) }, {})).toEqual({
       Response: "1. Second",
+      "Pick one": "1. Second",
     });
   });
 

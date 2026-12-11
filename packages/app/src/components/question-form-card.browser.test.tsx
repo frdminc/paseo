@@ -131,7 +131,10 @@ describe("QuestionFormCard other answers", () => {
     expect(card.view.getByRole("radio", { name: "First" })).toBeTruthy();
     card.check("1. Second");
     card.submit();
-    expect(card.submittedAnswers()).toEqual({ Provider: "1. Second" });
+    expect(card.submittedAnswers()).toEqual({
+      Provider: "1. Second",
+      "Which provider?": "1. Second",
+    });
   });
 
   it("keeps checked options when the other answer is typed afterwards (multi-select)", () => {
