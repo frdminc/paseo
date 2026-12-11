@@ -1231,6 +1231,67 @@ class LinuxPromoteTests(unittest.TestCase):
         ).stdout.strip()
         self.assertEqual(remote_head, self.prev_sha)
 
+    def test_baseline_lookup_timeout_revokes_local_and_authoritative_and_blocks_sibling(self) -> None:
+        """A subprocess.TimeoutExpired during rollback baseline lookup (`git ls-remote`) MUST
+        make zero pushes, revoke BOTH local and authoritative controller states, and cause a
+        subsequent sibling (`dann`) pre-promote grant request to be refused."""
+        calls: list[str] = []
+        base_runner = self._hybrid_runner(host="vps-hub", calls=calls)
+
+        def runner_timeout_on_lookup(argv, *, label, capture=True, timeout=360, env=None):
+            if label == "record pre-promote deploy branch SHA":
+                calls.append(label)
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=timeout)
+            return base_runner(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=runner_timeout_on_lookup,
+                hostname_fn=lambda: "vps-hub",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
+                now=self.now,
+            )
+
+        self.assertNotIn("deploy branch promotion push", calls)
+        self.assertNotIn("nixos-upgrade activation", calls)
+
+        local_state = json.loads((self.vps_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        auth_state = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(local_state["status"], "REVOKED")
+        self.assertTrue(local_state["revoked"])
+        self.assertEqual(auth_state["status"], "REVOKED")
+        self.assertTrue(auth_state["revoked"])
+        self.assertEqual(auth_state["revoked_by_host"], "vps-hub")
+
+        # Subsequent sibling dann pre-promote grant MUST be refused!
+        with self.assertRaisesRegex(ValueError, "revoked by vps-hub"):
+            mcr.issue_controller_grant(
+                control_dir=self.auth_ctrl,
+                host="dann",
+                target_sha=self.target_sha,
+                phase="pre-promote",
+                repo_root=self.repo,
+                now=self.now,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
