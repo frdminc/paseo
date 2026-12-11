@@ -1121,10 +1121,24 @@ def run_linux_promote(
 
     before_path = run_dir / "readiness-before.json"
     after_path = run_dir / "readiness-after.json"
-    pre_promote_sha_path: Path | None = None
+    # Prepare/validate immutable push-URL-bound rollback SHA receipt BEFORE acquiring/consuming
+    # the final pre-promote grant, so controller-consume is the literal last call before git push
+    # (zero intervening locks, ls-remote calls, or disk syncs) while keeping existing S0 receipts immutable.
+    pre_promote_sha_path = _record_pre_promote_deploy_sha(
+        host=host,
+        rollout_id=admission["rollout_id"],
+        run_dir=run_dir,
+        deploy_repo=deploy_repo,
+        deploy_remote=deploy_remote,
+        push_url=observed_remote_url,
+        deploy_branch=deploy_branch,
+        target_sha=target_sha,
+        runner=runner,
+        now=now,
+    )
     active_in_flight: tuple[str, str] | None = None
     try:
-        # Step A: Serialized controller-consume (pre-promote) BEFORE any receipt write or push!
+        # Step A: VERY LAST pre-push call -> serialized controller-consume (pre-promote)
         pre_promote_consumed = _acquire_and_consume_grant(
             controller_cmd=controller_cmd,
             controller_dir=controller_dir,
@@ -1138,19 +1152,6 @@ def run_linux_promote(
             now=now,
         )
         active_in_flight = ("pre-promote", pre_promote_consumed["grant_id"])
-        # Record (create-exclusive) or validate immutable rollback SHA against the exact verified push URL
-        pre_promote_sha_path = _record_pre_promote_deploy_sha(
-            host=host,
-            rollout_id=admission["rollout_id"],
-            run_dir=run_dir,
-            deploy_repo=deploy_repo,
-            deploy_remote=deploy_remote,
-            push_url=observed_remote_url,
-            deploy_branch=deploy_branch,
-            target_sha=target_sha,
-            runner=runner,
-            now=now,
-        )
         runner(
             [
                 "git", "-C", str(deploy_repo), "push", observed_remote_url,

@@ -624,16 +624,17 @@ class LinuxPromoteTests(unittest.TestCase):
         ).stdout.strip()
         self.assertEqual(remote_head, self.target_sha)
 
-        # Confirm exact gate order: timer exclusion + quiet BEFORE pre-promote consume -> immutable SHA capture -> push
+        # Confirm exact gate order: timer exclusion + quiet + immutable SHA capture BEFORE
+        # pre-promote consume, which is IMMEDIATELY followed by git push (zero intervening I/O!)
         idx_timer = calls.index("check nixos-upgrade.timer excluded")
         idx_quiet1 = calls.index("fork10_quiet_gate --check")
-        idx_consume_prom = calls.index("authoritative controller-consume (pre-promote)")
         idx_rec_sha = calls.index("record pre-promote deploy branch SHA")
+        idx_consume_prom = calls.index("authoritative controller-consume (pre-promote)")
         idx_push = calls.index("deploy branch promotion push")
         self.assertLess(idx_timer, idx_consume_prom)
         self.assertLess(idx_quiet1, idx_consume_prom)
-        self.assertLess(idx_consume_prom, idx_rec_sha)
-        self.assertEqual(idx_rec_sha + 1, idx_push)
+        self.assertLess(idx_rec_sha, idx_consume_prom)
+        self.assertEqual(idx_consume_prom + 1, idx_push)
 
         # Confirm pre-upgrade quiet + capture BEFORE pre-activate consume IMMEDIATELY before upgrade
         idx_quiet2 = calls.index("fork10_quiet_gate --check (pre-upgrade)")
@@ -1167,6 +1168,68 @@ class LinuxPromoteTests(unittest.TestCase):
             )
         self.assertNotIn("deploy branch promotion push", calls)
         self.assertFalse((empty_run / "pre-promote-deploy-sha.json").exists())
+
+    def test_sibling_revocation_during_baseline_lookup_blocks_first_push(self) -> None:
+        """If sibling `dann` revokes the authoritative controller WHILE `vps-hub` is running
+        its `git ls-remote` baseline lookup (remote still at S0), `vps-hub` MUST fail closed
+        at the post-baseline `controller-grant`/`controller-consume` transition with ZERO
+        pushes, ZERO upgrade starts, and `refs/heads/deploy-vps-hub` still at S0."""
+        calls: list[str] = []
+        base_runner = self._hybrid_runner(host="vps-hub", calls=calls)
+        revoked_during_lookup = [False]
+
+        def runner_revoking_in_lookup(argv, *, label, capture=True, timeout=360, env=None):
+            res = base_runner(argv, label=label, capture=capture, timeout=timeout, env=env)
+            if label == "record pre-promote deploy branch SHA" and not revoked_during_lookup[0]:
+                revoked_during_lookup[0] = True
+                # Sibling dann revokes the authoritative controller via the real controller CLI!
+                lp._run_cmd(
+                    [
+                        *shlex.split(self.controller_cmd),
+                        "controller-revoke",
+                        "--control-dir", str(self.auth_ctrl),
+                        "--host", "dann",
+                        "--reason", "sibling dann failed during vps-hub baseline lookup",
+                        "--rollout-id", self.rollout_id,
+                    ],
+                    label="sibling dann controller-revoke",
+                )
+            return res
+
+        with self.assertRaisesRegex(lp.ControllerRefusedError, "revoked by dann"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=runner_revoking_in_lookup,
+                hostname_fn=lambda: "vps-hub",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
+                now=self.now,
+            )
+        self.assertTrue(revoked_during_lookup[0])
+        self.assertNotIn("deploy branch promotion push", calls)
+        self.assertNotIn("nixos-upgrade activation", calls)
+        # Remote deploy branch MUST STILL BE AT S0 (never moved to S1!)
+        remote_head = subprocess.run(
+            ["git", "--git-dir", str(self.bare_vps), "rev-parse", "refs/heads/deploy-vps-hub"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(remote_head, self.prev_sha)
 
 
 if __name__ == "__main__":
