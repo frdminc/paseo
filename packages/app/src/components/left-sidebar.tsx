@@ -18,7 +18,15 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { BackHandler, Platform, Pressable, ScrollView, Text, View } from "react-native";
+import {
+  BackHandler,
+  Platform,
+  Pressable,
+  ScrollView,
+  Text,
+  View,
+  type LayoutChangeEvent,
+} from "react-native";
 import { Gesture, ScrollView as GHScrollView } from "react-native-gesture-handler";
 import { useSharedValue } from "react-native-reanimated";
 import { scheduleOnRN } from "react-native-worklets";
@@ -39,7 +47,10 @@ import {
   SIDEBAR_CONTENT_END_INSET,
   trailingRailMargin,
 } from "@/components/sidebar/sidebar-metrics";
-import { SidebarSeparator } from "@/components/sidebar/sidebar-separator";
+import { ResizeHandle } from "@/components/resize-handle";
+import { resolveDraggedShare } from "@/components/resize-handle-share";
+import { useAppSettings } from "@/hooks/use-settings";
+import { clampSidebarNavShare } from "@/sidebar-nav/share";
 import { SidebarListTopScrimProvider } from "@/components/sidebar/sidebar-list-scroll";
 import { SidebarToastRegion, SidebarToastStage } from "@/components/sidebar/sidebar-toast-region";
 import { SidebarSelectionHost } from "@/sidebar-selection";
@@ -373,6 +384,17 @@ export const LeftSidebar = memo(function LeftSidebar({ active }: { active: boole
     ],
   );
 
+  // The nav viewport's percentage cap resolves against this view's content box, so the divider
+  // drag measures against the same box: the laid-out height less the safe-area padding.
+  const [sidebarHeight, setSidebarHeight] = useState(0);
+  const handleSidebarLayout = useCallback((event: LayoutChangeEvent) => {
+    setSidebarHeight(event.nativeEvent.layout.height);
+  }, []);
+  const navContainerHeight = Math.max(
+    0,
+    sidebarHeight - leading.insets.top - (isCompactLayout ? 0 : leading.insets.bottom),
+  );
+
   const hasDesktopNavRows = useVisibleSidebarNavItems().length > 0;
   let desktopTopScrimHeight = 0;
   if (!isCompactLayout) {
@@ -387,7 +409,12 @@ export const LeftSidebar = memo(function LeftSidebar({ active }: { active: boole
       }
       return (
         <>
-          {!isCompactLayout ? <DesktopSidebarNavRows onBeforeNavigate={closeSidebar} /> : null}
+          {!isCompactLayout ? (
+            <DesktopSidebarNavRows
+              containerHeight={navContainerHeight}
+              onBeforeNavigate={closeSidebar}
+            />
+          ) : null}
 
           <SidebarListTopScrimProvider height={desktopTopScrimHeight}>
             <SidebarWorkspaceBody
@@ -431,6 +458,7 @@ export const LeftSidebar = memo(function LeftSidebar({ active }: { active: boole
       hasDesktopNavRows,
       isCompactLayout,
       labels,
+      navContainerHeight,
       openImportSession,
     ],
   );
@@ -450,7 +478,7 @@ export const LeftSidebar = memo(function LeftSidebar({ active }: { active: boole
             dragging={isDragging}
             dragWidth={dragWidth}
           >
-            <View style={sidebarSurfaceStyle}>
+            <View style={sidebarSurfaceStyle} onLayout={handleSidebarLayout}>
               <SidebarTopChrome
                 isCompact={isCompactLayout}
                 isDocked={isDocked}
@@ -487,13 +515,17 @@ export const LeftSidebar = memo(function LeftSidebar({ active }: { active: boole
 
 type SidebarWorkspaceListProps = React.ComponentProps<typeof SidebarWorkspaceList>;
 
-function DesktopSidebarNavRows({ onBeforeNavigate }: { onBeforeNavigate: () => void }) {
+function DesktopSidebarNavRows({
+  containerHeight,
+  onBeforeNavigate,
+}: {
+  containerHeight: number;
+  onBeforeNavigate: () => void;
+}) {
   const hasNavRows = useVisibleSidebarNavItems().length > 0;
   if (!hasNavRows) return null;
   return (
-    <SidebarNavScroll>
-      <SidebarNavRows style={styles.sidebarHeaderGroup} onBeforeNavigate={onBeforeNavigate} />
-    </SidebarNavScroll>
+    <DesktopSidebarNav containerHeight={containerHeight} onBeforeNavigate={onBeforeNavigate} />
   );
 }
 
@@ -960,33 +992,127 @@ function SidebarFooterRows({ onBeforeNavigate }: { onBeforeNavigate?: () => void
   );
 }
 
-// The capped, scrolling nav block above the wide list, with the divider below it. The divider is
-// a sibling because Unistyles does not patch the gesture-handler ScrollView.
-function SidebarNavScroll({ children }: { children: ReactNode }) {
+interface SidebarNavViewportProps {
+  /** Share of the parent's height the viewport may take; the default cap is half. */
+  maxShare?: number;
+  onLayout?: (event: LayoutChangeEvent) => void;
+  onContentSizeChange?: (width: number, height: number) => void;
+  children: ReactNode;
+}
+
+// The capped, scrolling nav block above the wide list. The divider is the caller's sibling
+// because Unistyles does not patch the gesture-handler ScrollView.
+function SidebarNavViewport({
+  maxShare,
+  onLayout,
+  onContentSizeChange,
+  children,
+}: SidebarNavViewportProps) {
+  const viewportStyle = useMemo(
+    () =>
+      maxShare === undefined
+        ? styles.navScroll
+        : [styles.navScroll, { maxHeight: `${maxShare * 100}%` as const }],
+    [maxShare],
+  );
+  return platformIsNative ? (
+    <GHScrollView
+      // Keep vertical scroll and the sidebar close pan mutually exclusive: whichever activates
+      // first cancels the other so slow vertical drift during a close drag never scrolls nav rows.
+      style={viewportStyle}
+      showsVerticalScrollIndicator={false}
+      alwaysBounceVertical={false}
+      onLayout={onLayout}
+      onContentSizeChange={onContentSizeChange}
+      testID="sidebar-nav-scroll"
+    >
+      {children}
+    </GHScrollView>
+  ) : (
+    <ScrollView
+      style={viewportStyle}
+      showsVerticalScrollIndicator={false}
+      alwaysBounceVertical={false}
+      onLayout={onLayout}
+      onContentSizeChange={onContentSizeChange}
+      testID="sidebar-nav-scroll"
+    >
+      {children}
+    </ScrollView>
+  );
+}
+
+const SIDEBAR_NAV_GROUP_ID = "sidebar-nav";
+
+// The desktop nav block. Its divider drags: a smaller share gives the Workspaces list more room
+// and the nav rows scroll inside what is left. The share is saved in app settings.
+function DesktopSidebarNav({
+  containerHeight,
+  onBeforeNavigate,
+}: {
+  /** Height the viewport's percentage cap resolves against; 0 until measured. */
+  containerHeight: number;
+  onBeforeNavigate: () => void;
+}) {
+  const { settings, updateSettings } = useAppSettings();
+  const savedShare = settings.sidebarNavShare;
+  // The pointer's share while a drag is in progress. The saved share is decided once, when the
+  // drag ends, so moves along the way cannot overwrite the share the nav had before it.
+  const [dragShare, setDragShare] = useState<number | null>(null);
+  const [navHeight, setNavHeight] = useState(0);
+  const [contentHeight, setContentHeight] = useState(0);
+
+  const handleViewportLayout = useCallback((event: LayoutChangeEvent) => {
+    setNavHeight(event.nativeEvent.layout.height);
+  }, []);
+  const handleContentSizeChange = useCallback((_width: number, height: number) => {
+    setContentHeight(height);
+  }, []);
+  const handlePreviewResize = useCallback((_groupId: string, sizes: number[]) => {
+    const [share] = sizes;
+    if (share !== undefined) setDragShare(clampSidebarNavShare(share));
+  }, []);
+  const handleResize = useCallback(
+    (_groupId: string, sizes: number[]) => {
+      setDragShare(null);
+      const [share] = sizes;
+      if (share === undefined || containerHeight <= 0) return;
+      const contentShare = contentHeight / containerHeight;
+      const next = clampSidebarNavShare(resolveDraggedShare(share, savedShare, contentShare));
+      if (next === savedShare) return;
+      updateSettings({ sidebarNavShare: next }).catch((error: unknown) => {
+        console.error("[Sidebar] Failed to save the nav share:", error);
+      });
+    },
+    [containerHeight, contentHeight, savedShare, updateSettings],
+  );
+
+  // The viewport stops at its content height, so a drag starts from where the divider is drawn
+  // rather than from the share the viewport may grow to.
+  const separatorSizes = useMemo(() => {
+    const share = containerHeight > 0 ? navHeight / containerHeight : savedShare;
+    return [share, 1 - share];
+  }, [containerHeight, navHeight, savedShare]);
+
   return (
     <>
-      {platformIsNative ? (
-        <GHScrollView
-          // Keep vertical scroll and the sidebar close pan mutually exclusive: whichever activates
-          // first cancels the other so slow vertical drift during a close drag never scrolls nav rows.
-          style={styles.navScroll}
-          showsVerticalScrollIndicator={false}
-          alwaysBounceVertical={false}
-          testID="sidebar-nav-scroll"
-        >
-          {children}
-        </GHScrollView>
-      ) : (
-        <ScrollView
-          style={styles.navScroll}
-          showsVerticalScrollIndicator={false}
-          alwaysBounceVertical={false}
-          testID="sidebar-nav-scroll"
-        >
-          {children}
-        </ScrollView>
-      )}
-      <SidebarSeparator testID="sidebar-nav-separator" />
+      <SidebarNavViewport
+        maxShare={dragShare ?? savedShare}
+        onLayout={handleViewportLayout}
+        onContentSizeChange={handleContentSizeChange}
+      >
+        <SidebarNavRows style={styles.sidebarHeaderGroup} onBeforeNavigate={onBeforeNavigate} />
+      </SidebarNavViewport>
+      <ResizeHandle
+        testID="sidebar-nav-separator"
+        direction="vertical"
+        groupId={SIDEBAR_NAV_GROUP_ID}
+        index={0}
+        sizes={separatorSizes}
+        containerSize={containerHeight}
+        onPreviewResizeSplit={handlePreviewResize}
+        onResizeSplit={handleResize}
+      />
     </>
   );
 }

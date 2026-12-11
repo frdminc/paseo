@@ -89,6 +89,11 @@ export interface CommandCenterWorkspaceResult {
   activityAt: Date | null;
   /** The workspace's agents, most recent first. Part of what the workspace matches on. */
   agents: readonly CommandCenterWorkspaceAgent[];
+  /**
+   * Untitled agents, most recent first. Searched only by agent ID, never by text; their `title`
+   * is their ID so the matched line can show it.
+   */
+  untitledAgents: readonly CommandCenterWorkspaceAgent[];
   /** The agent the query matched better than the workspace's own text. Drawn as a third line. */
   matchedAgent: CommandCenterWorkspaceAgent | null;
   archived: boolean;

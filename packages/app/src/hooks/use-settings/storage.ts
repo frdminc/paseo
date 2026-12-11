@@ -9,6 +9,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import type { DesktopSettings } from "@/desktop/settings/desktop-settings";
 import type { AppLanguage } from "@/i18n/locales";
 import type { SidebarNavPreference } from "@/sidebar-nav";
+import { DEFAULT_SIDEBAR_NAV_SHARE, parseSidebarNavShare } from "@/sidebar-nav/share";
 import {
   DEFAULT_USAGE_PREFERENCES,
   UsagePreferencesSchema,
@@ -120,6 +121,12 @@ export interface AppSettings {
   sidebarNavItems: SidebarNavPreference[];
   /** Sidebar footer items in display order; empty means the default order, all visible. */
   sidebarFooterItems: SidebarNavPreference[];
+  /** Sync pinned workspaces, manual workspace order, and workspace tab order across devices. */
+  syncWorkspaceOrder: boolean;
+  /** Sync sidebar Header and Footer navigation item order across devices. */
+  syncSidebarNavOrder: boolean;
+  /** Largest share of the desktop sidebar's height the top nav block takes before it scrolls. */
+  sidebarNavShare: number;
   /** How usage reads and which windows the sidebar summary shows. */
   usage: UsagePreferences;
   autoExpandReasoning: boolean;
@@ -181,6 +188,9 @@ export const DEFAULT_CLIENT_SETTINGS: AppSettings = {
   sidebarPluginRowBadgeItems: {},
   sidebarNavItems: [],
   sidebarFooterItems: [],
+  syncWorkspaceOrder: true,
+  syncSidebarNavOrder: true,
+  sidebarNavShare: DEFAULT_SIDEBAR_NAV_SHARE,
   usage: DEFAULT_USAGE_PREFERENCES,
   autoExpandReasoning: false,
   chatDisplay: "collapseTurns",
@@ -285,6 +295,13 @@ const StoredAppSettingsSchema = z
     sidebarPluginRowBadgeItems: z.record(z.string(), z.boolean()).catch({}),
     sidebarNavItems: z.array(z.object({ key: z.string(), visible: z.boolean() })).catch([]),
     sidebarFooterItems: z.array(z.object({ key: z.string(), visible: z.boolean() })).catch([]),
+    syncWorkspaceOrder: z.boolean().catch(true),
+    syncSidebarNavOrder: z.boolean().catch(true),
+    sidebarNavShare: z
+      .unknown()
+      .transform(parseSidebarNavShare)
+      .pipe(z.number())
+      .catch(DEFAULT_SIDEBAR_NAV_SHARE),
     usage: UsagePreferencesSchema,
     autoExpandReasoning: z.boolean().catch(false),
     chatDisplay: z.enum(["full", "collapseToolCalls", "collapseTurns"]).optional().catch("full"),
@@ -397,6 +414,23 @@ export interface SettingsDeps {
   desktop: DesktopSettingsBridge;
 }
 
+const pendingSettingsWrites = new WeakMap<KeyValueStorage, Promise<void>>();
+
+function enqueueSettingsWrite(storage: KeyValueStorage, task: () => Promise<void>): Promise<void> {
+  const previous = pendingSettingsWrites.get(storage) ?? Promise.resolve();
+  const run = previous.then(task, task);
+  const settled = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  pendingSettingsWrites.set(storage, settled);
+  return run.finally(() => {
+    if (pendingSettingsWrites.get(storage) === settled) {
+      pendingSettingsWrites.delete(storage);
+    }
+  });
+}
+
 export async function saveAppSettings(input: {
   queryClient: QueryClient;
   updates: AppSettingsUpdate;
@@ -411,12 +445,15 @@ export async function saveAppSettings(input: {
   const next =
     merged.theme === PLUGIN_THEME_PREFERENCE ? merged : { ...merged, pluginThemeSnapshot: null };
   input.queryClient.setQueryData<AppSettings>(APP_SETTINGS_QUERY_KEY, next);
-  await writeAppSettings(
-    input.deps.storage,
-    (await readSettingsObject(input.deps.storage, APP_SETTINGS_KEY)) ??
-      StoredAppSettingsSchema.parse({}),
-    next,
-  );
+  await enqueueSettingsWrite(input.deps.storage, async () => {
+    const latest = input.queryClient.getQueryData<AppSettings>(APP_SETTINGS_QUERY_KEY) ?? next;
+    await writeAppSettings(
+      input.deps.storage,
+      (await readSettingsObject(input.deps.storage, APP_SETTINGS_KEY)) ??
+        StoredAppSettingsSchema.parse({}),
+      normalizeAppSettings(latest),
+    );
+  });
 }
 
 export async function loadAppSettingsFromStorage(deps: SettingsDeps): Promise<AppSettings> {
