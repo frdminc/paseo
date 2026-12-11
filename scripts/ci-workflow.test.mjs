@@ -787,6 +787,38 @@ test("desktop release creates release-manifests before entering it and uses the 
   assert.match(workflow, /mkdir -p release-manifests\s*\n\s+cd release-manifests/);
 });
 
+test("fork Mac release verifies Apple Development signing and public assets", () => {
+  const workflow = readFileSync(
+    new URL(".github/workflows/android-fork-release.yml", repoRoot),
+    "utf8",
+  );
+  const jobs = jobBlocks(workflow);
+  const mac = jobs.get("build-macos").join("\n");
+  assert.match(mac, /environment: macos-fork-release/);
+  assert.match(mac, /github\.ref_protected/);
+  assert.deepEqual(
+    [...mac.matchAll(/secrets\.(\w+)/g)].map((match) => match[1]),
+    ["MACOS_FORK_CERTIFICATE", "MACOS_FORK_CERTIFICATE_PASSWORD"],
+  );
+  assert.match(mac, /CSC_NAME: "Apple Development:"/);
+  assert.match(mac, /-c\.mac\.type=development -c\.mac\.notarize=false -c\.forceCodeSigning=true/);
+  assert.match(mac, /codesign --verify --deep --strict/);
+  assert.match(mac, /TeamIdentifier=\$EXPECTED_TEAM/);
+  assert.match(mac, /Authority=Apple Development:/);
+  assert.match(mac, /disable-app-updates/);
+  assert.match(mac, /app-update\.yml/);
+  assert.doesNotMatch(mac, /xcrun stapler|spctl --assess/);
+
+  const publish = jobs.get("publish").join("\n");
+  assert.match(publish, /Apple Development signed and unnotarized/);
+  assert.match(publish, /Privacy & Security.*Open Anyway/);
+  assert.match(
+    publish,
+    /https:\/\/github\.com\/\$GITHUB_REPOSITORY\/releases\/download\/\$TAG\/\$asset/,
+  );
+  assert.match(publish, /cmp "out\/\$asset" "\$public_dir\/\$asset"/);
+});
+
 test("desktop release stamps an 18-hour rollout on a tag push and by default on a manual run", () => {
   const workflow = readFileSync(new URL(".github/workflows/desktop-release.yml", repoRoot), "utf8");
   const manualRunDefault = /\n {6}rollout_hours:\n(?: {8}.*\n)*? {8}default: "(\d+)"/.exec(

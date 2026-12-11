@@ -14,27 +14,28 @@ Set up before the first tag:
 - Keep the tag-only `android-release` environment with a required reviewer and
   the existing escrowed Android signing key/certificate pin.
 - Create a tag-only `macos-fork-release` environment with a required reviewer.
-  Scope `MACOS_FORK_CERTIFICATE` (Developer ID Application PKCS#12, base64),
-  `MACOS_FORK_CERTIFICATE_PASSWORD`, `MACOS_FORK_APPLE_ID`, and
-  `MACOS_FORK_APP_PASSWORD` to this environment only, not to repository secrets.
-  Set its `MACOS_FORK_TEAM_ID` variable to the expected signing/notarization team.
-  Require approval for the exact tagged commit before granting credentials.
-  Do not reuse an upstream or unrelated identity.
-- If you later change the signing team or notarization account, verify app trust
-  and upgrade behavior first. This ZIP is a manual installer, not a fork
-  updater feed.
+  Store the base64 Apple Development PKCS#12 as `MACOS_FORK_CERTIFICATE` and
+  its password as `MACOS_FORK_CERTIFICATE_PASSWORD` in that environment. Keep
+  both names exclusive to the environment. Set its `MACOS_FORK_TEAM_ID`
+  variable to the signing team. Require approval for the exact tagged commit
+  before granting credentials.
+- Verify app trust and upgrade behavior before changing the signing identity.
 
-The canonical workflow publishes one signed Android APK, one Developer ID signed
-and notarized Apple Silicon (macOS 13+) ZIP, `SHA256SUMS` and
-`fork-release-manifest.json`. It verifies the exact extracted ZIP's architecture,
-bundle identity, team, signature, stapled ticket, Gatekeeper acceptance and
-packaged smoke test. The extracted app must contain a regular `disable-app-updates`
-marker, and the bundle must be free of `app-update.yml`. Both installers must
-match the protected tag, commit and current run attempt. The finalizer uploads
-to a draft, downloads the four
-assets to verify their bytes and checks the tag again before making it public.
-Beta tags still publish as prereleases. By default an absent, failing or unverified
-Mac build intentionally blocks Android publication too.
+The canonical release contains the production-signed Android APK, an Apple Silicon
+(macOS 13+) ZIP, `SHA256SUMS`, and `fork-release-manifest.json`. The Mac ZIP is
+Apple Development signed and unnotarized. CI verifies its architecture, bundle
+identity, version, Apple Development authority, signing team, and packaged launch.
+The extracted app must contain a regular `disable-app-updates` marker and no
+`app-update.yml`. Both installers must match the protected tag, commit and current
+run attempt. The finalizer verifies bytes in the draft, checks the tag before
+publishing, and verifies the public downloads. Beta tags publish as prereleases.
+By default the Mac build must pass before either installer publishes.
+
+For self-use, verify `SHA256SUMS` before extracting the ZIP and check the app's
+signature and team before opening it. Gatekeeper may block the first launch of
+this unnotarized app. If you trust the verified download, use **Open Anyway** in
+**System Settings → Privacy & Security** if macOS offers it. Install future fork
+updates manually. [Apple's instructions for opening apps](https://support.apple.com/en-us/102445).
 
 For an Android-only release, set the repository variable `FORK_RELEASE_MACOS=skip`
 before pushing the release tag. The workflow skips the macOS build and publishes

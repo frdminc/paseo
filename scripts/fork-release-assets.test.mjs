@@ -66,6 +66,8 @@ test("packages the two verified assets and manifest, ignoring extras", (t) => {
   assert.equal(manifest.attempt, "2");
   assert.deepEqual(Object.keys(manifest.assets), ["android", "macos"]);
   assert.equal(manifest.assets.macos.name, macAsset);
+  assert.equal(manifest.assets.macos.signing, "apple-development");
+  assert.equal(manifest.assets.macos.notarized, false);
   assert.match(readFileSync(join(f.out, "SHA256SUMS"), "utf8"), /^[a-f0-9]{64}  paseo-fork-v/m);
 });
 
@@ -104,7 +106,7 @@ test("assemble-android refuses modified APK bytes", (t) => {
   writeFileSync(f.apk, "synthetic apk");
   const result = f.assembleAndroid();
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /Asset bytes do not match/);
+  assert.match(result.stderr, /Asset bytes or signing metadata do not match/);
   assert.deepEqual(readdirSync(f.out), []);
 });
 
@@ -138,6 +140,20 @@ test("refuses modified Mac ZIP bytes", (t) => {
   writeFileSync(f.zip, "synthetic MAC ZIP");
   const result = f.assemble();
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /Asset bytes do not match/);
+  assert.match(result.stderr, /Asset bytes or signing metadata do not match/);
+  assert.deepEqual(readdirSync(f.out), []);
+});
+
+test("refuses Mac evidence with different signing metadata", (t) => {
+  const f = fixture(t);
+  f.record("android", f.apk);
+  f.record("macos", f.zip);
+  const proofPath = join(f.root, "macos", "macos-provenance.json");
+  const proof = JSON.parse(readFileSync(proofPath, "utf8"));
+  proof.asset.notarized = true;
+  writeFileSync(proofPath, JSON.stringify(proof));
+  const result = f.assemble();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /signing metadata do not match/);
   assert.deepEqual(readdirSync(f.out), []);
 });

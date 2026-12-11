@@ -1,6 +1,6 @@
 name: Paseo Fork Release
 
-# Publish the fork APK (Obtainium) and notarized Apple Silicon Mac ZIP together.
+# Publish the fork APK (Obtainium) and development-signed Apple Silicon Mac ZIP together.
 # The macOS leg is required by default. Only the repository variable
 # FORK_RELEASE_MACOS=skip (read once per run by the `plan` job) makes a release
 # Android-only; any other non-empty value other than `required` fails the run.
@@ -383,31 +383,28 @@ jobs:
           npm run build:server:clean
           npm run build:main --workspace=@getpaseo/desktop
 
-      - name: Sign and notarize with the protected fork environment
+      - name: Sign with Apple Development in the protected fork environment
         shell: bash
         env:
           CSC_LINK: ${{ secrets.MACOS_FORK_CERTIFICATE }}
           CSC_KEY_PASSWORD: ${{ secrets.MACOS_FORK_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.MACOS_FORK_APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.MACOS_FORK_APP_PASSWORD }}
-          APPLE_TEAM_ID: ${{ vars.MACOS_FORK_TEAM_ID }}
+          CSC_NAME: "Apple Development:"
           EP_GH_IGNORE_TIME: "true"
           NODE_OPTIONS: --max-old-space-size=4096
         run: |
           set -euo pipefail
-          for variable in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+          for variable in CSC_LINK CSC_KEY_PASSWORD; do
             if [[ -z "${!variable}" ]]; then
               echo "::error::Missing $variable in the protected macos-fork-release environment"
               exit 1
             fi
           done
-          export PASEO_REAL_XCRUN="$(command -v xcrun)"
-          xcrun_bin="$(mktemp -d)"
-          trap 'rm -rf "$xcrun_bin"' EXIT
-          cp scripts/macos-xcrun-retry.sh "$xcrun_bin/xcrun"
-          chmod +x "$xcrun_bin/xcrun"
-          export PATH="$xcrun_bin:$PATH"
-          (cd packages/desktop && npm exec --offline -- electron-builder --config electron-builder.yml --publish never --mac --arm64 --dir)
+          (
+            cd packages/desktop
+            npm exec --offline -- electron-builder --config electron-builder.yml \
+              --publish never --mac --arm64 --dir \
+              -c.mac.type=development -c.mac.notarize=false -c.forceCodeSigning=true
+          )
 
       - name: Package, then validate the exact ZIP to be released
         shell: bash
@@ -438,9 +435,10 @@ jobs:
             exit 1
           fi
           codesign --verify --deep --strict "$app"
-          codesign -dv --verbose=4 "$app" 2>&1 | grep -Fx "TeamIdentifier=$EXPECTED_TEAM"
-          xcrun stapler validate "$app"
-          spctl --assess --type execute --verbose=2 "$app"
+          [[ "$EXPECTED_TEAM" =~ ^[A-Z0-9]{10}$ ]]
+          signature="$(codesign -dv --verbose=4 "$app" 2>&1)"
+          grep -Fx "TeamIdentifier=$EXPECTED_TEAM" <<< "$signature"
+          grep -q '^Authority=Apple Development: ' <<< "$signature"
           node packages/desktop/e2e/packaged-app-smoke.js --app "$app"
           node scripts/fork-release-assets.mjs record macos "out/$MAC_ASSET"
 
@@ -484,7 +482,7 @@ jobs:
           name: fork-macos-signed-${{ github.run_attempt }}
           path: macos
 
-      - name: Verify same-source assets, upload to a draft, then publish
+      - name: Verify and publish same-source assets
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -496,7 +494,7 @@ jobs:
             true)
               mac_asset="paseo-fork-v$PACKAGE_VERSION-r${TAG##*-r}-macos-arm64.zip"
               node scripts/fork-release-assets.mjs assemble "android/$ASSET" "macos/$mac_asset" out
-              mac_line="macOS (Apple Silicon, 13+): $mac_asset. Verify SHA256SUMS before extracting it. This manual installer does not configure a fork updater feed."
+              mac_line="macOS (Apple Silicon, 13+): $mac_asset. This self-use ZIP is Apple Development signed and unnotarized. Gatekeeper may block the first launch. After verifying SHA256SUMS and the signature, use Privacy & Security → Open Anyway if macOS offers it. Install fork updates manually."
               assets=("$ASSET" "$mac_asset" SHA256SUMS fork-release-manifest.json)
               ;;
             false)
@@ -562,3 +560,14 @@ jobs:
           verify_tag
           gh api --method PATCH "$draft_path" --field draft=false --field "prerelease=$prerelease" \
             --jq 'select(.draft == false) | .id' | grep -Fx "$draft_id"
+          if [[ "$INCLUDE_MACOS" == "true" ]]; then
+            test "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .id)" = "$draft_id"
+            public_dir="$(mktemp -d)"
+            trap 'rm -rf "$public_dir"' EXIT
+            for asset in "${assets[@]}"; do
+              curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+                "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$asset" \
+                --output "$public_dir/$asset"
+              cmp "out/$asset" "$public_dir/$asset"
+            done
+          fi

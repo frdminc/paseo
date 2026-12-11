@@ -36,7 +36,10 @@ async function describe(release, platform, file) {
   expect(fileStat.isFile() && fileStat.size > 0, "Expected nonempty " + platform + " asset");
   const hash = createHash("sha256");
   for await (const block of createReadStream(file)) hash.update(block);
-  return { name, size: fileStat.size, sha256: hash.digest("hex") };
+  const asset = { name, size: fileStat.size, sha256: hash.digest("hex") };
+  return platform === "macos"
+    ? { ...asset, signing: "apple-development", notarized: false }
+    : asset;
 }
 
 const recordPath = (platform, file) => join(dirname(file), platform + "-provenance.json");
@@ -60,7 +63,7 @@ async function verify(release, platform, file) {
   );
   expect(
     Object.entries(asset).every(([key, value]) => proof.asset?.[key] === value),
-    "Asset bytes do not match the CI receipt: " + platform,
+    "Asset bytes or signing metadata do not match the CI receipt: " + platform,
   );
   return asset;
 }
