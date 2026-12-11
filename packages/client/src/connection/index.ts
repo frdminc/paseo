@@ -159,7 +159,6 @@ export const DEFAULT_CLIENT_CAPABILITIES = {
   [CLIENT_CAPS.explicitEventSubscriptions]: true,
   [CLIENT_CAPS.sharedOrderingSidebar]: true,
   [CLIENT_CAPS.workspaceWaitingStatus]: true,
-  [CLIENT_CAPS.sharedOrderingSidebar]: true,
 } satisfies Record<
   Exclude<ClientCapability, typeof CLIENT_CAPS.browserHost | typeof CLIENT_CAPS.frameCodecs>,
   true

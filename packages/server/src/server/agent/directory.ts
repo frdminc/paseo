@@ -70,6 +70,28 @@ export const FETCH_AGENTS_SORT_KEYS = [
 
 export type FetchAgentsSortKey = (typeof FETCH_AGENTS_SORT_KEYS)[number];
 
+function getStoredAgentSortValue(
+  record: StoredAgentRecord,
+  key: FetchAgentsSortKey,
+): number | string {
+  switch (key) {
+    case "status_priority":
+      return getAgentStatusPriority({
+        status: record.lastStatus,
+        requiresAttention: record.requiresAttention ?? false,
+        attentionReason: record.attentionReason ?? null,
+      });
+    case "created_at":
+      return Date.parse(record.createdAt);
+    case "updated_at":
+      return Date.parse(resolveStoredAgentUpdatedAt(record));
+    case "title":
+      return record.title?.toLocaleLowerCase() ?? "";
+    case "archived_at":
+      return record.archivedAt ? Date.parse(record.archivedAt) : 0;
+  }
+}
+
 export function createFetchAgentsPager(): SortablePager<
   AgentDirectoryCandidate,
   FetchAgentsSortKey
@@ -80,24 +102,8 @@ export function createFetchAgentsPager(): SortablePager<
     label: "fetch_agents",
     getId: (candidate) => agentCandidateRecord(candidate).id,
     getSortValue: (candidate, key): number | string => {
-      if ("stored" in candidate) {
-        const record = candidate.stored;
-        switch (key) {
-          case "status_priority":
-            return getAgentStatusPriority({
-              status: record.lastStatus,
-              requiresAttention: record.requiresAttention ?? false,
-              attentionReason: record.attentionReason ?? null,
-            });
-          case "created_at":
-            return Date.parse(record.createdAt);
-          case "updated_at":
-            return Date.parse(resolveStoredAgentUpdatedAt(record));
-          case "title":
-            return record.title?.toLocaleLowerCase() ?? "";
-        }
-      }
-      const agent = agentCandidateSnapshot(candidate);
+      if ("stored" in candidate) return getStoredAgentSortValue(candidate.stored, key);
+      const agent = candidate;
       switch (key) {
         case "status_priority":
           return getAgentStatusPriority({

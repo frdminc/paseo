@@ -173,7 +173,7 @@ const beforeSchemas = {
       sessionMode: z.string().optional(),
       options: z.record(z.string(), z.custom<JsonValue>()).optional(),
     })
-    .strict(),
+    .strip(),
   "workspace.create.before": WorkspaceCreateRequestSchema.omit({
     type: true,
     requestId: true,
@@ -213,6 +213,7 @@ const WORKTREE_RESULT_KEYS_BY_KIND = Object.fromEntries(
 const BEFORE_RESULT_KEYS = {
   "agent.create.before": new Set(Object.keys(beforeSchemas["agent.create.before"].shape)),
   "agent.open.before": new Set(Object.keys(beforeSchemas["agent.open.before"].shape)),
+  "agent.prompt.before": new Set(Object.keys(beforeSchemas["agent.prompt.before"].shape)),
   "workspace.create.before": new Set(Object.keys(beforeSchemas["workspace.create.before"].shape)),
   "terminal.create.before": new Set(Object.keys(beforeSchemas["terminal.create.before"].shape)),
   "command.run.before": new Set(Object.keys(beforeSchemas["command.run.before"].shape)),

@@ -766,6 +766,23 @@ test("agent.prompt.before allows prompt, sessionMode, and options patches while 
       cwd: "/elsewhere",
     }),
   ).rejects.toThrow("agent.prompt.before hooks can only change prompt, sessionMode, and options");
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await expect(
+      validateBeforeResult("agent.prompt.before", promptRequest, {
+        ...promptRequest,
+        customField: true,
+      }),
+    ).resolves.toEqual(promptRequest);
+    expect(warn).toHaveBeenCalledWith(
+      "[Plugins] agent.prompt.before ignored unknown fields: customField",
+    );
+    await expect(
+      validateBeforeResult("agent.prompt.before", promptRequest, { ...promptRequest, env: {} }),
+    ).rejects.toThrow("agent.prompt.before does not support env");
+  } finally {
+    warn.mockRestore();
+  }
 });
 
 test("agent.open.before preserves omitted capabilities and rejects mutating capabilities", async () => {

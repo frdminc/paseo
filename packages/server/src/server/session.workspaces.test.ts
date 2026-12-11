@@ -3258,7 +3258,7 @@ test("fetch_agent_history_request lists a workspace's archived agents and search
     title,
     archivedAt,
   });
-  session.listAgentPayloads = async () => [
+  session.listAgentCandidates = session.listAgentPayloads = async () => [
     agent("active", "ws-archived-only", null, "Fix relay reconnect"),
     // Written to after it was archived, so its update time is later than the newer archive.
     agent(
@@ -3357,7 +3357,7 @@ test("fetch_agent_history_request pages a workspace's archived agents without th
     archivedAt,
   });
   // The parent archive cascades to its children at the same instant; a detached agent has no parent.
-  session.listAgentPayloads = async () => [
+  session.listAgentCandidates = async () => [
     archived("standalone", "2026-03-02T12:00:00.000Z"),
     archived("detached", "2026-03-03T12:00:00.000Z"),
     archived("parent", "2026-03-04T12:00:00.000Z"),

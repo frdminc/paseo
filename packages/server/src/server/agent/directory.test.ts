@@ -9,6 +9,7 @@ import { buildStoredAgentPayload } from "./agent-projections.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent-storage.js";
 import {
   AgentDirectory,
+  agentCandidateRecord,
   agentCandidateSnapshot,
   createFetchAgentsPager,
   type BackgroundVisibility,
@@ -97,7 +98,7 @@ test("archived directory candidates sort before materializing a memoized snapsho
     archivedAt: "2026-03-03T00:00:00.000Z",
     lastStatus: "idle" as const,
   };
-  await storage.upsert({ ...base, id: "old" });
+  await storage.upsert({ ...base, id: "old", archivedAt: "2026-03-04T00:00:00.000Z" });
   await storage.upsert({ ...base, id: "recent", lastActivityAt: "2026-03-02T00:00:00.000Z" });
   const projectStored = vi.fn((record: StoredAgentRecord) =>
     buildStoredAgentPayload(record, ["codex"], (_provider, own) => own ?? {}),
@@ -119,6 +120,11 @@ test("archived directory candidates sort before materializing a memoized snapsho
     workspaceIds: ["archive"],
     includeArchived: true,
   });
+  const archiveOrder = pager.sorted(candidates, [{ key: "archived_at", direction: "desc" }]);
+  expect(archiveOrder.map((candidate) => agentCandidateRecord(candidate).id)).toEqual([
+    "old",
+    "recent",
+  ]);
   const first = pager.sorted(candidates, pager.normalizeSort(undefined))[0]!;
   expect(projectStored).not.toHaveBeenCalled();
   const snapshot = agentCandidateSnapshot(first);
