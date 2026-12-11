@@ -77,6 +77,9 @@ export const CLIENT_CAPS = {
   // Older clients validate workspace `status` against a closed enum and drop a workspace carrying
   // "waiting"; the daemon sends them "running", which is what they showed for this state before.
   workspaceWaitingStatus: "workspace_waiting_status",
+  // COMPAT(sharedOrderingSidebar): added after v0.18.2, remove gate after 2027-06-01 once client floor supports sidebar order scopes.
+  // Sources without it never receive scope.kind === "sidebar" records in ui.order.list.response or ui.order.update.
+  sharedOrderingSidebar: "shared_ordering_sidebar",
 } as const;
 
 export type ClientCapability = (typeof CLIENT_CAPS)[keyof typeof CLIENT_CAPS];

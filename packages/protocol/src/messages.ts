@@ -84,6 +84,17 @@ export {
 } from "./notification-preferences.js";
 import { z } from "zod";
 import { defineSyncCollectionSchemas } from "./sync/schemas.js";
+import {
+  OrderTargetsSetRequestSchema,
+  OrderDeviceForgetRequestSchema,
+  OrderListRequestSchema,
+  OrderSetRequestSchema,
+  OrderTargetsSetResponseSchema,
+  OrderDeviceForgetResponseSchema,
+  OrderListResponseSchema,
+  OrderSetResponseSchema,
+  OrderUpdateSchema,
+} from "./ordering.js";
 import { TerminalActivitySchema } from "./terminal-activity.js";
 import { CLIENT_CAPS } from "./client-capabilities.js";
 import { AGENT_LIFECYCLE_STATUSES } from "./agent-lifecycle.js";
@@ -3978,6 +3989,10 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   AgentMetadataUpdateRequestSchema,
   WorkspaceMetadataUpdateRequestSchema,
   WorkspacePinSetRequestSchema,
+  OrderTargetsSetRequestSchema,
+  OrderDeviceForgetRequestSchema,
+  OrderListRequestSchema,
+  OrderSetRequestSchema,
   WorkspaceBaseBranchSetRequestSchema,
   WorkspaceLabelListRequestSchema,
   WorkspaceLabelAssignmentSetRequestSchema,
@@ -4399,6 +4414,12 @@ export const ServerInfoStatusPayloadSchema = z
         directorySync: z.boolean().optional(),
         // COMPAT(workspaceLabels): added in v0.5.0, remove after 2027-08-14.
         workspaceLabels: z.boolean().optional(),
+        // COMPAT(sharedOrdering): added in v0.11.x, remove optional parsing after 2027-04-12.
+        sharedOrdering: z.boolean().optional(),
+        // COMPAT(sharedOrderingTargets): added in v0.11.x, remove optional parsing after 2027-04-17.
+        sharedOrderingTargets: z.boolean().optional(),
+        // COMPAT(sharedOrderingSidebar): added after v0.18.2, remove optional parsing after 2027-06-01.
+        sharedOrderingSidebar: z.boolean().optional(),
         // COMPAT(archivedAgentsFilter): added in v0.21.0, remove gate after 2027-06-08.
         archivedAgentsFilter: z.boolean().optional(),
         terminalCollection: z.boolean().optional(),
@@ -8461,6 +8482,11 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   ArtifactMessageSchema,
   AgentUpdateMessageSchema,
   WorkspaceUpdateMessageSchema,
+  OrderTargetsSetResponseSchema,
+  OrderDeviceForgetResponseSchema,
+  OrderListResponseSchema,
+  OrderSetResponseSchema,
+  OrderUpdateSchema,
   WorkspaceLabelListResponseSchema,
   WorkspaceLabelUpdateSchema,
   WorkspaceLabelAssignmentSetResponseSchema,
@@ -9211,7 +9237,14 @@ export const WSHelloMessageSchema = z.object({
   routed: z.boolean().optional(),
   hostLink: z.boolean().optional(),
   producer: z
-    .object({ serverId: z.string().min(1).max(256), sourceId: z.string().min(1).max(1024) })
+    .object({
+      serverId: z.string().min(1).max(256),
+      sourceId: z.string().min(1).max(1024),
+      // COMPAT(routedOrderingDevice): added after v0.19.2, remove optional parsing after 2027-06-01.
+      // The origin's stable device id for the app behind a routed link. Older origins omit it and
+      // older destinations ignore it; a destination then keys ordering devices by the transient clientId.
+      deviceId: z.string().min(1).max(1024).optional(),
+    })
     .optional(),
   clientId: z.string().min(1),
   clientType: WSClientTypeSchema,
@@ -9247,6 +9280,7 @@ export const WSHelloMessageSchema = z.object({
       [CLIENT_CAPS.pluginTimelineItems]: z.boolean().optional(),
       [CLIENT_CAPS.timelineProviderSwitches]: z.boolean().optional(),
       [CLIENT_CAPS.backgroundAgents]: z.boolean().optional(),
+      [CLIENT_CAPS.sharedOrderingSidebar]: z.boolean().optional(),
       [CLIENT_CAPS.browserHost]: BrowserAutomationHostCapabilitySchema.optional(),
       // COMPAT(frameCodecs): added in v0.20.0, keep optional while older clients omit frame codecs.
       [CLIENT_CAPS.frameCodecs]: z.array(z.string().min(1)).optional(),
