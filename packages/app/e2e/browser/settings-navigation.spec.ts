@@ -1,4 +1,5 @@
 import { writeFile } from "node:fs/promises";
+import { formatForkBuild } from "@/utils/fork-build";
 import { test, expect } from "../support/fixtures";
 import {
   buildHostWorkspaceRoute,
@@ -310,6 +311,7 @@ test.describe("Settings sidebar navigation", () => {
     await openSettingsSection(page, "about");
     await expectSettingsHeader(page, "About");
     await expectAboutContent(page);
+    await expect(page.getByText(`· ${formatForkBuild()}`)).toBeVisible();
     await expectDiagnosticsContent(page);
 
     await openSettingsSection(page, "general");
