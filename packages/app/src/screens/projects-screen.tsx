@@ -13,6 +13,7 @@ import type { ProjectHostEntry, ProjectSummary } from "@/utils/projects";
 
 interface ProjectsScreenProps {
   serverId: string;
+  onSelectProject?: () => void;
 }
 
 interface HostProject {
@@ -20,7 +21,7 @@ interface HostProject {
   host: ProjectHostEntry;
 }
 
-export default function ProjectsScreen({ serverId }: ProjectsScreenProps) {
+export default function ProjectsScreen({ serverId, onSelectProject }: ProjectsScreenProps) {
   const { t } = useTranslation();
   const { projects, hostErrors, isLoading } = useProjects();
   const hostProjects = useMemo<HostProject[]>(
@@ -74,6 +75,7 @@ export default function ProjectsScreen({ serverId }: ProjectsScreenProps) {
             project={project}
             host={host}
             iconDataUri={iconDataByProjectViewKey.get(project.viewKey) ?? null}
+            onSelectProject={onSelectProject}
           />
         ))}
       </SettingsCard>
@@ -101,15 +103,17 @@ interface ProjectRowProps {
   project: ProjectSummary;
   host: ProjectHostEntry;
   iconDataUri: string | null;
+  onSelectProject?: () => void;
 }
 
-function ProjectRow({ project, host, iconDataUri }: ProjectRowProps) {
+function ProjectRow({ project, host, iconDataUri, onSelectProject }: ProjectRowProps) {
   const { t } = useTranslation();
   const { viewKey } = project;
   const { projectName } = host;
   const handleNavigate = useCallback(() => {
+    onSelectProject?.();
     openProjectSettings(host.serverId, host.projectId);
-  }, [host.projectId, host.serverId]);
+  }, [host.projectId, host.serverId, onSelectProject]);
 
   const leading = useMemo(
     () => (

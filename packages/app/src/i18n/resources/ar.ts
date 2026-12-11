@@ -2,6 +2,15 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ar: TranslationResources = {
+  sharedOrdering: {
+    permissionLost: "أصبح هذا المضيف للقراءة فقط. أُلغيت تغييرات الترتيب المعلّقة.",
+    removed: "أُزيلت العناصر غير المتاحة من الترتيب المعلّق.",
+    unsupported: "حدّث هذا المضيف لمزامنة ترتيب مساحات العمل وعلامات التبويب بين الأجهزة.",
+    unsupportedSidebar: "حدّث هذا المضيف لمزامنة ترتيب تنقل الشريط الجانبي بين الأجهزة.",
+    failed: "الترتيب بانتظار المزامنة. أعد الاتصال أو حرّك عنصراً للمحاولة مجدداً.",
+    conflict:
+      "الترتيب بانتظار المزامنة بعد تغييرات متعارضة. أعد الاتصال أو حرّك عنصراً للمحاولة مجدداً.",
+  },
   pluginCombobox: {
     searching: "جارٍ البحث…",
     empty: "لا توجد نتائج",
@@ -2711,6 +2720,7 @@ export const ar: TranslationResources = {
   },
   settings: {
     title: "إعدادات",
+    searchResults: "نتائج البحث",
     loading: "جارٍ تحميل الإعدادات...",
     groups: {
       app: "هذا الجهاز",
@@ -3169,6 +3179,17 @@ export const ar: TranslationResources = {
         },
         more: {
           title: "قائمة المزيد",
+        },
+        sync: {
+          title: "مزامنة الترتيب",
+          description:
+            "اختر تغييرات الترتيب اليدوي التي تتم مزامنتها عبر الأجهزة المتصلة بالمضيف نفسه",
+          workspacesTitle: "مساحات العمل وعلامات التبويب",
+          workspacesHint:
+            "مزامنة مساحات العمل المثبتة والترتيب اليدوي لمساحات العمل وترتيب علامات التبويب بين الأجهزة",
+          navigationTitle: "تنقل الشريط الجانبي",
+          navigationHint:
+            "مزامنة ترتيب عناصر الرأس والتذييل بين الأجهزة مع إبقاء الظهور لكل جهاز على حدة",
         },
         moveUp: "نقل لأعلى",
         moveDown: "نقل لأسفل",

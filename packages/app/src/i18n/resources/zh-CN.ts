@@ -2,6 +2,14 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const zhCN: TranslationResources = {
+  sharedOrdering: {
+    permissionLost: "此主机现为只读。待同步的排序修改已取消。",
+    removed: "已从待同步顺序中移除不可用项。",
+    unsupported: "请更新此主机，以跨设备同步 workspace 和 tab 排序。",
+    unsupportedSidebar: "请更新此主机，以跨设备同步侧边栏导航排序。",
+    failed: "排序仍待同步。请重新连接或移动条目以重试。",
+    conflict: "排序因并发修改仍待同步。请重新连接或移动条目以重试。",
+  },
   pluginCombobox: {
     searching: "搜索中…",
     empty: "无结果",
@@ -2644,6 +2652,7 @@ export const zhCN: TranslationResources = {
   },
   settings: {
     title: "设置",
+    searchResults: "搜索结果",
     loading: "正在加载设置...",
     groups: {
       app: "此设备",
@@ -3093,6 +3102,14 @@ export const zhCN: TranslationResources = {
         },
         more: {
           title: "“更多”菜单",
+        },
+        sync: {
+          title: "排序同步",
+          description: "选择在连接到同一主机的设备之间同步哪些手动排序更改",
+          workspacesTitle: "工作区与标签页",
+          workspacesHint: "跨设备同步置顶工作区、手动工作区顺序以及工作区标签页顺序",
+          navigationTitle: "侧边栏导航",
+          navigationHint: "跨设备同步顶部和底部导航项顺序，同时按设备各自保留显示/隐藏状态",
         },
         moveUp: "上移",
         moveDown: "下移",

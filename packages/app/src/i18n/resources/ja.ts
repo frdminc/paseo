@@ -2,6 +2,18 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ja: TranslationResources = {
+  sharedOrdering: {
+    permissionLost:
+      "このホストは読み取り専用になりました。同期待ちの並び順の変更をキャンセルしました。",
+    removed: "保留中の並び順から、利用できない項目を削除しました。",
+    unsupported:
+      "ワークスペースとタブの順序をデバイス間で同期するには、このホストを更新してください。",
+    unsupportedSidebar:
+      "サイドバーのナビゲーション順序をデバイス間で同期するには、このホストを更新してください。",
+    failed: "順序は同期待ちです。再接続するか、項目を移動して再試行してください。",
+    conflict:
+      "変更が競合したため順序は同期待ちです。再接続するか、項目を移動して再試行してください。",
+  },
   pluginCombobox: {
     searching: "検索中…",
     empty: "結果がありません",
@@ -2697,6 +2709,7 @@ export const ja: TranslationResources = {
   },
   settings: {
     title: "設定",
+    searchResults: "検索結果",
     loading: "設定を読み込み中...",
     groups: {
       app: "このデバイス",
@@ -3156,6 +3169,16 @@ export const ja: TranslationResources = {
         },
         more: {
           title: "「その他」メニュー",
+        },
+        sync: {
+          title: "並び順の同期",
+          description: "同じホストに接続されたデバイス間で同期する手動並び替えの種類を選択します",
+          workspacesTitle: "ワークスペースとタブ",
+          workspacesHint:
+            "ピン留めしたワークスペース、手動ワークスペース順序、タブ順序をデバイス間で同期します",
+          navigationTitle: "サイドバーのナビゲーション",
+          navigationHint:
+            "表示/非表示はデバイスごとに保ったまま、ヘッダーとフッター項目の順序をデバイス間で同期します",
         },
         moveUp: "上に移動",
         moveDown: "下に移動",

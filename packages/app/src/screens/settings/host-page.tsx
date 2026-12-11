@@ -66,6 +66,15 @@ import { HostAgentToolsRow } from "./agent-tools-row";
 import { RestartRecoveryRow } from "./restart-recovery-card";
 import { IdleRuntimeCleanupRow } from "./idle-runtime-cleanup-card";
 import { restartDaemonFromSettings, updateDaemonFromSettings } from "./daemon-lifecycle";
+import {
+  TERMINAL_AGENTS_TITLE,
+  TERMINAL_AGENT_HOOKS_HINT,
+  TERMINAL_AGENT_HOOKS_TITLE,
+} from "./terminal-agents-copy";
+import {
+  AUTO_ARCHIVE_MERGED_WORKSPACES_HINT,
+  AUTO_ARCHIVE_MERGED_WORKSPACES_TITLE,
+} from "./workspaces-copy";
 
 const ThemedRestart = withUnistyles(RotateCw);
 const ThemedUpdate = withUnistyles(ArrowUpToLine);
@@ -260,7 +269,7 @@ export function HostDevicesPage({ serverId }: { serverId: string }) {
   );
 }
 
-export function HostToolsPage({ serverId }: { serverId: string }) {
+export function HostToolsConfigSection({ serverId }: { serverId: string }) {
   const { t } = useTranslation();
   const host = useHostProfile(serverId);
   const isConnected = useHostRuntimeIsConnected(serverId);
@@ -269,26 +278,36 @@ export function HostToolsPage({ serverId }: { serverId: string }) {
     return <HostNotFound />;
   }
 
+  return isConnected ? (
+    <>
+      <SettingsSection title={t("settings.host.tools.instructionsTitle")}>
+        <SettingsCard>
+          <AppendSystemPromptRow serverId={serverId} />
+        </SettingsCard>
+      </SettingsSection>
+      <SettingsSection title={t("settings.host.tools.toolsTitle")}>
+        <SettingsCard testID="host-page-inject-mcp-card">
+          <HostAgentToolsRow serverId={serverId} />
+        </SettingsCard>
+      </SettingsSection>
+    </>
+  ) : (
+    <View style={[settingsStyles.card, styles.emptyCard]}>
+      <Text style={styles.emptyText}>{t("settings.host.agents.unavailable")}</Text>
+    </View>
+  );
+}
+
+export function HostToolsPage({ serverId }: { serverId: string }) {
+  const host = useHostProfile(serverId);
+
+  if (!host) {
+    return <HostNotFound />;
+  }
+
   return (
     <View>
-      {isConnected ? (
-        <>
-          <SettingsSection title={t("settings.host.tools.instructionsTitle")}>
-            <SettingsCard>
-              <AppendSystemPromptRow serverId={serverId} />
-            </SettingsCard>
-          </SettingsSection>
-          <SettingsSection title={t("settings.host.tools.toolsTitle")}>
-            <SettingsCard testID="host-page-inject-mcp-card">
-              <HostAgentToolsRow serverId={serverId} />
-            </SettingsCard>
-          </SettingsSection>
-        </>
-      ) : (
-        <View style={[settingsStyles.card, styles.emptyCard]}>
-          <Text style={styles.emptyText}>{t("settings.host.agents.unavailable")}</Text>
-        </View>
-      )}
+      <HostToolsConfigSection serverId={serverId} />
       <AgentSkillsSection serverId={serverId} />
     </View>
   );
@@ -327,8 +346,27 @@ export function HostAgentProfilesPage({
   );
 }
 
-export function HostWorkspacesPage({ serverId }: { serverId: string }) {
+export function HostWorkspacesArchiveSection({ serverId }: { serverId: string }) {
   const { t } = useTranslation();
+  const host = useHostProfile(serverId);
+  const isConnected = useHostRuntimeIsConnected(serverId);
+
+  if (!host) {
+    return <HostNotFound />;
+  }
+
+  return isConnected ? (
+    <SettingsSection title={t("settings.hostSections.workspaces")}>
+      <AutoArchiveMergedWorkspacesCard serverId={serverId} />
+    </SettingsSection>
+  ) : (
+    <View style={[settingsStyles.card, styles.emptyCard]}>
+      <Text style={styles.emptyText}>{t("settings.host.workspaces.unavailable")}</Text>
+    </View>
+  );
+}
+
+export function HostWorkspacesPage({ serverId }: { serverId: string }) {
   const host = useHostProfile(serverId);
   const isConnected = useHostRuntimeIsConnected(serverId);
 
@@ -339,27 +377,26 @@ export function HostWorkspacesPage({ serverId }: { serverId: string }) {
   return (
     <View>
       <HostConnectionError serverId={serverId} />
-      {isConnected ? (
-        <>
-          <SettingsSection title={t("settings.hostSections.workspaces")}>
-            <AutoArchiveMergedWorkspacesCard serverId={serverId} />
-          </SettingsSection>
-          <MetadataGenerationPage serverId={serverId} />
-        </>
-      ) : (
-        <View style={[settingsStyles.card, styles.emptyCard]}>
-          <Text style={styles.emptyText}>{t("settings.host.workspaces.unavailable")}</Text>
-        </View>
-      )}
+      <HostWorkspacesArchiveSection serverId={serverId} />
+      {isConnected ? <MetadataGenerationPage serverId={serverId} /> : null}
     </View>
   );
 }
 
-export function HostProvidersPage({ serverId }: { serverId: string }) {
+export function HostProvidersPage({
+  serverId,
+  onNavigate,
+}: {
+  serverId: string;
+  onNavigate?: () => void;
+}) {
   const host = useHostProfile(serverId);
   const openProvider = useCallback(
-    (providerId: string) => openProviderSettings(serverId, providerId),
-    [serverId],
+    (providerId: string) => {
+      onNavigate?.();
+      openProviderSettings(serverId, providerId);
+    },
+    [onNavigate, serverId],
   );
 
   if (!host) {
@@ -431,6 +468,44 @@ export function HostDaemonPage({ serverId }: { serverId: string }) {
       <SettingsSection title={t("settings.host.daemon.dangerZone")}>
         <RestartDaemonCard host={host} />
       </SettingsSection>
+    </View>
+  );
+}
+
+export type HostDaemonSearchGroup = "runtime" | "danger";
+
+export function HostDaemonSearchPage({
+  serverId,
+  group,
+}: {
+  serverId: string;
+  group: HostDaemonSearchGroup;
+}) {
+  const { t } = useTranslation();
+  const host = useHostProfile(serverId);
+  const isLocalDaemon = useIsLocalDaemon(serverId);
+
+  if (!host) {
+    return <HostNotFound />;
+  }
+
+  if (group === "danger") {
+    return (
+      <View>
+        <SettingsSection title={t("settings.host.daemon.dangerZone")}>
+          <RestartDaemonCard host={host} />
+        </SettingsSection>
+      </View>
+    );
+  }
+
+  return (
+    <View>
+      <HostStatusBadges serverId={serverId} />
+      <HostConnectionError serverId={serverId} />
+      {isLocalDaemon ? <LocalDaemonSection /> : null}
+      {!isLocalDaemon ? <UpdateDaemonCard key={host.serverId} host={host} /> : null}
+      <HostAgentRuntimeSection serverId={serverId} />
     </View>
   );
 }
@@ -796,13 +871,13 @@ function AutoArchiveMergedWorkspacesCard({ serverId }: { serverId: string }) {
   return (
     <SettingsCard testID="host-page-auto-archive-merged-workspaces-card">
       <SettingsRow
-        label="Archive merged PR workspaces"
-        hint="Automatically archive clean Paseo workspaces after their pull request is merged"
+        label={AUTO_ARCHIVE_MERGED_WORKSPACES_TITLE}
+        hint={AUTO_ARCHIVE_MERGED_WORKSPACES_HINT}
       >
         <Switch
           value={config?.autoArchiveAfterMerge === true}
           onValueChange={handleValueChange}
-          accessibilityLabel="Archive merged PR workspaces"
+          accessibilityLabel={AUTO_ARCHIVE_MERGED_WORKSPACES_TITLE}
           testID="host-page-auto-archive-merged-workspaces-switch"
         />
       </SettingsRow>
@@ -831,14 +906,11 @@ function EnableTerminalAgentHooksCard({ serverId }: { serverId: string }) {
 
   return (
     <SettingsCard testID="host-page-terminal-agent-hooks-card">
-      <SettingsRow
-        label="Enable terminal agent hooks"
-        hint="Get notifications and status from terminal agents. This installs hooks in your agent config files."
-      >
+      <SettingsRow label={TERMINAL_AGENT_HOOKS_TITLE} hint={TERMINAL_AGENT_HOOKS_HINT}>
         <Switch
           value={config?.enableTerminalAgentHooks === true}
           onValueChange={handleValueChange}
-          accessibilityLabel="Enable terminal agent hooks"
+          accessibilityLabel={TERMINAL_AGENT_HOOKS_TITLE}
           testID="host-page-terminal-agent-hooks-switch"
         />
       </SettingsRow>
@@ -1290,6 +1362,30 @@ function TerminalProfilesSection({ serverId }: { serverId: string }) {
   );
 }
 
+export function HostTerminalAgentsSection({ serverId }: { serverId: string }) {
+  const host = useHostProfile(serverId);
+
+  if (!host) {
+    return <HostNotFound />;
+  }
+
+  return (
+    <SettingsSection title={TERMINAL_AGENTS_TITLE}>
+      <EnableTerminalAgentHooksCard serverId={serverId} />
+    </SettingsSection>
+  );
+}
+
+export function HostTerminalProfilesSection({ serverId }: { serverId: string }) {
+  const host = useHostProfile(serverId);
+
+  if (!host) {
+    return <HostNotFound />;
+  }
+
+  return <TerminalProfilesSection serverId={serverId} />;
+}
+
 export function HostTerminalsPage({ serverId }: { serverId: string }) {
   const host = useHostProfile(serverId);
 
@@ -1299,10 +1395,8 @@ export function HostTerminalsPage({ serverId }: { serverId: string }) {
 
   return (
     <View>
-      <SettingsSection title="Terminal agents">
-        <EnableTerminalAgentHooksCard serverId={serverId} />
-      </SettingsSection>
-      <TerminalProfilesSection serverId={serverId} />
+      <HostTerminalAgentsSection serverId={serverId} />
+      <HostTerminalProfilesSection serverId={serverId} />
     </View>
   );
 }

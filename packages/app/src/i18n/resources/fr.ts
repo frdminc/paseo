@@ -2,6 +2,19 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const fr: TranslationResources = {
+  sharedOrdering: {
+    permissionLost:
+      "Cet hôte est désormais en lecture seule. Les modifications d’ordre en attente ont été annulées.",
+    removed: "Les éléments indisponibles ont été retirés de l’ordre en attente.",
+    unsupported:
+      "Mettez à jour cet hôte pour synchroniser l’ordre des espaces de travail et des onglets entre appareils.",
+    unsupportedSidebar:
+      "Mettez à jour cet hôte pour synchroniser l’ordre de navigation de la barre latérale entre appareils.",
+    failed:
+      "L’ordre attend la synchronisation. Reconnectez-vous ou déplacez un élément pour réessayer.",
+    conflict:
+      "L’ordre reste en attente après des modifications concurrentes. Reconnectez-vous ou déplacez un élément pour réessayer.",
+  },
   pluginCombobox: {
     searching: "Recherche…",
     empty: "Aucun résultat",
@@ -2729,6 +2742,7 @@ export const fr: TranslationResources = {
   },
   settings: {
     title: "Paramètres",
+    searchResults: "Résultats de recherche",
     loading: "Chargement des paramètres…",
     groups: {
       app: "Cet appareil",
@@ -3199,6 +3213,17 @@ export const fr: TranslationResources = {
         },
         more: {
           title: "Menu Plus",
+        },
+        sync: {
+          title: "Synchronisation de l’ordre",
+          description:
+            "Choisissez quels réarrangements manuels sont synchronisés entre les appareils connectés au même hôte",
+          workspacesTitle: "Espaces de travail et onglets",
+          workspacesHint:
+            "Synchroniser les espaces de travail épinglés, l’ordre manuel et l’ordre des onglets entre appareils",
+          navigationTitle: "Navigation de la barre latérale",
+          navigationHint:
+            "Synchroniser l’ordre des éléments de l’en-tête et du pied de page entre appareils tout en gardant la visibilité par appareil",
         },
         moveUp: "Monter",
         moveDown: "Descendre",

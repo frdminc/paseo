@@ -2,6 +2,18 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const es: TranslationResources = {
+  sharedOrdering: {
+    permissionLost:
+      "Este host ahora es de solo lectura. Se cancelaron los cambios de orden pendientes.",
+    removed: "Se quitaron los elementos no disponibles del orden pendiente.",
+    unsupported:
+      "Actualiza este host para sincronizar el orden de espacios de trabajo y pestañas entre dispositivos.",
+    unsupportedSidebar:
+      "Actualiza este host para sincronizar el orden de navegación de la barra lateral entre dispositivos.",
+    failed: "El orden sigue pendiente. Vuelve a conectar o mueve un elemento para reintentar.",
+    conflict:
+      "El orden sigue pendiente tras cambios en conflicto. Vuelve a conectar o mueve un elemento para reintentar.",
+  },
   pluginCombobox: {
     searching: "Buscando…",
     empty: "Sin resultados",
@@ -2730,6 +2742,7 @@ export const es: TranslationResources = {
   },
   settings: {
     title: "Ajustes",
+    searchResults: "Resultados de búsqueda",
     loading: "Cargando configuración...",
     groups: {
       app: "Este dispositivo",
@@ -3197,6 +3210,17 @@ export const es: TranslationResources = {
         },
         more: {
           title: "Menú Más",
+        },
+        sync: {
+          title: "Sincronización del orden",
+          description:
+            "Elige qué cambios de orden manual se sincronizan entre dispositivos conectados al mismo host",
+          workspacesTitle: "Espacios de trabajo y pestañas",
+          workspacesHint:
+            "Sincroniza los espacios de trabajo fijados, el orden manual y el orden de pestañas entre dispositivos",
+          navigationTitle: "Navegación de la barra lateral",
+          navigationHint:
+            "Sincroniza el orden de los elementos del encabezado y pie entre dispositivos manteniendo la visibilidad por dispositivo",
         },
         moveUp: "Mover hacia arriba",
         moveDown: "Mover hacia abajo",

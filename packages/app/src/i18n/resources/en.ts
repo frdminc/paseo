@@ -1,6 +1,15 @@
 import { pluginGallery } from "./plugin-gallery";
 
 export const en = {
+  sharedOrdering: {
+    permissionLost: "This host is now read-only. Pending order changes were cancelled.",
+    removed: "Unavailable items were removed from the pending order.",
+    unsupported: "Update this host to sync workspace and tab order across devices.",
+    unsupportedSidebar: "Update this host to sync sidebar navigation order across devices.",
+    failed: "Order is still pending. Reconnect or move an item to retry.",
+    conflict:
+      "Order is still pending after conflicting changes. Reconnect or move an item to retry.",
+  },
   pluginCombobox: {
     searching: "Searching…",
     empty: "No results",
@@ -2703,6 +2712,7 @@ export const en = {
   },
   settings: {
     title: "Settings",
+    searchResults: "Search results",
     loading: "Loading settings...",
     groups: {
       app: "This device",
@@ -3290,6 +3300,17 @@ export const en = {
         },
         more: {
           title: "More menu",
+        },
+        sync: {
+          title: "Order sync",
+          description:
+            "Choose which manual ordering changes sync across devices connected to the same host",
+          workspacesTitle: "Workspaces and tabs",
+          workspacesHint:
+            "Sync pinned workspaces, manual workspace order, and workspace tab order across devices",
+          navigationTitle: "Sidebar navigation",
+          navigationHint:
+            "Sync Header and Footer item order across devices while keeping visibility per device",
         },
         moveUp: "Move up",
         moveDown: "Move down",
