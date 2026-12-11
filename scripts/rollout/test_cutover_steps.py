@@ -3148,5 +3148,114 @@ class T(unittest.TestCase):
         self.assertIn('no swap occurred', out)
         self.assertEqual(cs.manifest(f.app), live)
 
+    def test_bigmac_forward_admission_gate_blocks_stale_revoked_and_allows_rollback(self):
+        import mac_canary_receipt as mcr
+        f = self.f
+        f.set_procs([])
+        self.record_stopped()
+        repo = f.tmp / 'admit-repo'
+        (repo / '.ade').mkdir(parents=True)
+        (repo / 'docs/rollout').mkdir(parents=True)
+        (repo / 'scripts/rollout').mkdir(parents=True)
+        (repo / '.ade/rollout.toml').write_text('schema = 1\n')
+        (repo / 'docs/rollout/RUNBOOK.md').write_text('# rb\n')
+        (repo / 'docs/rollout/lessons.md').write_text('# l\n')
+        (repo / 'scripts/rollout/cs.sh').write_text('#!/bin/sh\n')
+        (repo / 'scripts/rollout/x.py').write_text('x = 1\n')
+        ctrl = f.tmp / 'ctrl'
+        ctrl.mkdir(mode=0o700)
+        km = ctrl / 'kit-manifest.json'
+        kit_sha = mcr.build_kit_manifest(repo_root=repo, out_path=km)['kit_manifest_sha256']
+        now = datetime.datetime(2026, 12, 11, 14, 30, 0, tzinfo=datetime.timezone.utc)
+        rid = 'paseo-v0.21.1-fork13-test'
+        pins_file = ctrl / 'pins.json'
+        pins = {
+            'rollout_id': rid, 'source_sha': 'a' * 40, 'tree_sha': 'b' * 40,
+            'release_tag': 'v0.21.1-fork13', 'new_version': '0.21.1', 'new_fork_build': 'djbclark fork 13',
+            'macos_zip_sha256': '1' * 64, 'macos_asar_sha256': '2' * 64,
+            'macos_cdhash': 'c' * 40, 'macos_team_id': 'XWZC8G497C', 'kit_manifest_sha256': kit_sha,
+        }
+        pins_file.write_text(json.dumps(pins))
+        cs_file = ctrl / 'control_state.json'
+        mcr.write_control_state(
+            control_state_path=cs_file, pins_file=pins_file,
+            admitted_hosts=['bigmac'], offline_handoff_approved_hosts=['bigmac'], now=now,
+        )
+        ev = f.tmp / 'ev'; ev.mkdir()
+        mrun = str(f.tmp / 'mrun'); morun = str(f.tmp / 'morun')
+        (ev / 'r.json').write_text(json.dumps({
+            'ok': True, 'server_id': 'srv_Tx7RCZhoP1fs', 'restarts': 0,
+            'before_supervisor': {'pid': 101, 'start_time': 1700000000},
+            'after_supervisor': {'pid': 202, 'start_time': 1700000100, 'worker_pid': 203},
+        }))
+        (ev / 's.json').write_text(json.dumps({
+            'ok': True, 'host': 'mac', 'server_id': 'srv_Tx7RCZhoP1fs', 'run_dir': mrun,
+            'version': '0.21.1', 'fork_build': 'djbclark fork 13',
+            'cdhash': pins['macos_cdhash'], 'asar_sha256': pins['macos_asar_sha256'],
+        }))
+        (ev / 'i.json').write_text(json.dumps({'ok': True, 'match': True, 'server_id': 'srv_Tx7RCZhoP1fs', 'differences': []}))
+        (ev / 'pqr.json').write_text(json.dumps({
+            'ok': True, 'server_id': 'srv_Tx7RCZhoP1fs', 'restarts': 0,
+            'before_supervisor': {'pid': 202, 'start_time': 1700000100},
+            'after_supervisor': {'pid': 303, 'start_time': 1700000500, 'worker_pid': 304},
+        }))
+        pqr_sha = hashlib.sha256((ev / 'pqr.json').read_bytes()).hexdigest()
+        (ev / 'oq.json').write_text(json.dumps({
+            'ok': True, 'updater_inert': True, 'online_run_dir': morun, 'server_id': 'srv_Tx7RCZhoP1fs',
+            'cdhash': pins['macos_cdhash'], 'asar_sha256': pins['macos_asar_sha256'],
+            'post_quit_readiness_sha256': pqr_sha,
+        }))
+        (ev / 'p.json').write_text(json.dumps({
+            'ok': True, 'status': 'PASS', 'host': 'mac', 'server_id': 'srv_Tx7RCZhoP1fs',
+            'plugins': [{'id': 'vitals', 'outcome': 'current', 'version': '1.3.1'}],
+        }))
+        rec_file = ctrl / 'mac-canary-pass.json'
+        mcr.produce_receipt(
+            rollout_id=rid, run_dir=mrun, pins_file=pins_file,
+            readiness_after=ev / 'r.json', smoke_receipt=ev / 's.json',
+            identity_compare=ev / 'i.json', online_quit_receipt=ev / 'oq.json',
+            post_quit_readiness=ev / 'pqr.json', plugin_inventory=ev / 'p.json',
+            out_path=rec_file, now=now,
+        )
+        ctrl_env = {
+            'PASEO_ROLLOUT_CONTROL_STATE': str(cs_file),
+            'PASEO_ROLLOUT_CANARY_RECEIPT': str(rec_file),
+            'PASEO_ROLLOUT_PINS_FILE': str(pins_file),
+            'PASEO_ROLLOUT_KIT_MANIFEST': str(km),
+        }
+
+        def attach(when):
+            def hook(ctx):
+                ctx.enforce_admission = True
+                ctx.admission_repo_root = repo
+                ctx.admission_now = when
+                ctx.environ.update(ctrl_env)
+            return hook
+
+        # 1. Missing env vars when enforced -> exit 2 Refused
+        rc_miss, out_miss = self.apply('snapshot', hook=lambda c: setattr(c, 'enforce_admission', True))
+        self.assertEqual(rc_miss, 2, out_miss)
+        self.assertIn('requires rollout control env vars', out_miss)
+
+        # 2. Stale control state (>15m) -> exit 2 Refused
+        rc_stale, out_stale = self.apply('snapshot', hook=attach(now + datetime.timedelta(minutes=20)))
+        self.assertEqual(rc_stale, 2, out_stale)
+        self.assertIn('controller state is stale', out_stale)
+
+        # 3. Valid fresh control state -> snapshot, stage, swap succeed
+        for step in ('snapshot', 'stage', 'swap'):
+            self.ok(self.apply(step, hook=attach(now)), step)
+
+        # 4. Revoke control state -> forward launch --apply is Refused (exit 2),
+        #    while rollback --apply and launch-old --apply remain runnable!
+        mcr.revoke_admission(control_state_path=cs_file, host='vps-hub', reason='sibling failed', rollout_id=rid, now=now)
+        rc_rev, out_rev = self.apply('launch', hook=attach(now))
+        self.assertEqual(rc_rev, 2, out_rev)
+        self.assertIn('revoked by vps-hub', out_rev)
+
+        f.set_net(offline=True)
+        self.ok(self.apply('rollback', hook=attach(now)))
+        self.ok(self.apply('launch-old', hook=attach(now)))
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

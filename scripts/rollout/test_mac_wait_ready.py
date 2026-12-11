@@ -112,6 +112,14 @@ class ReadinessTests(unittest.TestCase):
         self.tick = publish_on_second_poll
         result = self.wait()
         self.assertEqual(self.elapsed, 10)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["server_id"], "srv_test")
+        self.assertEqual(result["before_supervisor"], {"pid": self.old.pid, "start_time": self.old.started})
+        self.assertEqual(
+            result["after_supervisor"],
+            {"pid": self.sup.pid, "start_time": self.sup.started, "worker_pid": self.worker.pid},
+        )
+        self.assertEqual(result["restarts"], 0)
         self.assertEqual(result["supervisor_pid"], self.sup.pid)
         self.assertEqual(result["worker_pid"], self.worker.pid)
         self.assertEqual(result["observed_after_start_seconds"], 20)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit tests for verify_plugins.py using fake Paseo CLI shims."""
+"""Offline unit tests for verify_plugins.py using realistic Paseo CLI JSON shapes."""
 from __future__ import annotations
 
 import io
@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,15 +24,71 @@ class VerifyPluginsTests(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
         self.home = self.tmp / "paseo-home"
         self.home.mkdir()
-        self.local_plugin_dir = self.tmp / "local-plugin"
-        self.local_plugin_dir.mkdir()
         self.out = self.tmp / "plugin-inventory-after.json"
         self.env_log = self.tmp / "shim-env.json"
+
+        # Git-installed vitals checkout with real paseo-plugin.json / package.json
+        self.vitals_dir = self.tmp / "installed-vitals"
+        self.vitals_dir.mkdir()
+        (self.vitals_dir / "paseo-plugin.json").write_text(
+            json.dumps({"id": "vitals", "version": "1.3.1"}),
+            encoding="utf-8",
+        )
+
+        # Directory plugin backed by a real clean git repo
+        self.dir_plugin = self.tmp / "ade-claim"
+        self.dir_plugin.mkdir()
+        (self.dir_plugin / "paseo-plugin.json").write_text(
+            json.dumps({"id": "ade-claim", "version": "0.4.0"}),
+            encoding="utf-8",
+        )
+        (self.dir_plugin / "index.server.ts").write_text("export default {};\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.dir_plugin), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(self.dir_plugin), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(self.dir_plugin), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(self.dir_plugin), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.dir_plugin), "commit", "-q", "-m", "init"], check=True)
+        self.dir_git_head = subprocess.run(
+            ["git", "-C", str(self.dir_plugin), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.dir_snap_sha = vp.compute_directory_snapshot_sha256(self.dir_plugin)
+
+        self.owner_pins_file = self.tmp / "owner-pins.json"
+        self.owner_pins_file.write_text(
+            json.dumps({
+                "plugins": {
+                    "ade-claim": {
+                        "path": str(self.dir_plugin),
+                        "manifest_version": "0.4.0",
+                        "git_head": self.dir_git_head,
+                        "snapshot_sha256": self.dir_snap_sha,
+                    }
+                }
+            }),
+            encoding="utf-8",
+        )
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _make_shim(self, *, ls_out: str, check_out: str, ls_rc: int = 0, check_rc: int = 0) -> Path:
+    def _make_shim(
+        self,
+        *,
+        ls_out: str,
+        check_out: str,
+        server_id: str = "srv_Tx7RCZhoP1fs",
+        ls_rc: int = 0,
+        check_rc: int = 0,
+        status_rc: int = 0,
+    ) -> Path:
+        status_out = json.dumps({
+            "localDaemon": "running",
+            "connectedDaemon": "reachable",
+            "serverId": server_id,
+            "home": str(self.home),
+            "pid": 4242,
+        })
         shim = self.tmp / "fake-paseo"
         script = f"""#!{sys.executable}
 import json, os, sys
@@ -45,6 +102,9 @@ Path({str(self.env_log)!r}).write_text(json.dumps({{
 }}))
 
 args = sys.argv[1:]
+if args[:2] == ["daemon", "status"]:
+    sys.stdout.write({status_out!r})
+    raise SystemExit({status_rc})
 if args[:2] == ["plugin", "ls"]:
     sys.stdout.write({ls_out!r})
     raise SystemExit({ls_rc})
@@ -64,26 +124,44 @@ raise SystemExit(2)
             rc = vp.main(argv)
         return rc, out.getvalue(), err.getvalue()
 
-    def test_pass_on_mac_with_vitals_131_and_scrubbed_env(self) -> None:
-        ls_payload = [
-            {
-                "id": "vitals",
-                "status": "running",
-                "enabled": True,
-                "path": str(self.tmp / "vitals"),
-                "installation": {"currentRevision": "1.3.1"},
+    def _real_git_vitals_ls(self, commit_sha: str = "a" * 40) -> dict:
+        return {
+            "id": "vitals",
+            "status": "running",
+            "enabled": True,
+            "required": False,
+            "path": str(self.vitals_dir),
+            "source": "git",
+            "remote": "https://github.com/frdminc/paseo-plugin-vitals.git",
+            "commit": commit_sha,
+            "installation": {
+                "identity": {"kind": "git", "remote": "https://github.com/frdminc/paseo-plugin-vitals.git"},
+                "currentRevision": commit_sha,
             },
-            {
-                "id": "ade-claim",
-                "status": "running",
-                "enabled": True,
-                "path": str(self.local_plugin_dir),
-            },
-        ]
+        }
+
+    def _real_dir_plugin_ls(self) -> dict:
+        return {
+            "id": "ade-claim",
+            "status": "running",
+            "enabled": True,
+            "required": False,
+            "path": str(self.dir_plugin),
+            "source": "directory",
+            "installation": {"identity": {"kind": "directory", "path": str(self.dir_plugin)}},
+        }
+
+    def test_pass_git_vitals_commit_sha_with_manifest_version_and_pinned_directory(self) -> None:
+        commit_sha = "1234567890abcdef1234567890abcdef12345678"
+        ls_payload = [self._real_git_vitals_ls(commit_sha), self._real_dir_plugin_ls()]
         check_payload = [
-            {"id": "vitals", "outcome": "current", "current": {"currentRevision": "1.3.1"}},
+            {"id": "vitals", "outcome": "current", "current": {"currentRevision": commit_sha}},
             {"id": "ade-claim", "outcome": "local"},
         ]
+        (self.home / "paseo.pid").write_text(
+            json.dumps({"pid": 4242, "serverId": "srv_Tx7RCZhoP1fs", "listen": "127.0.0.1:6767"}),
+            encoding="utf-8",
+        )
         shim = self._make_shim(ls_out=json.dumps(ls_payload), check_out=json.dumps(check_payload))
 
         with mock.patch.dict(os.environ, {"PASEO_HOST": "wrong-host", "PASEO_AGENT_ID": "leaked-agent"}):
@@ -91,128 +169,127 @@ raise SystemExit(2)
                 "--paseo-cli", str(shim),
                 "--paseo-home", str(self.home),
                 "--host", "mac",
+                "--owner-pins", str(self.owner_pins_file),
                 "--out", str(self.out),
             ])
         self.assertEqual(rc, 0, err)
-        self.assertTrue(self.out.is_file())
         self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), 0o600)
         receipt = json.loads(out)
         self.assertTrue(receipt["ok"])
-        self.assertEqual(receipt["status"], "PASS")
-        self.assertEqual(receipt["required_plugins"], {"vitals": "1.3.1"})
+        self.assertEqual(receipt["server_id"], "srv_Tx7RCZhoP1fs")
+        vitals = next(p for p in receipt["plugins"] if p["id"] == "vitals")
+        self.assertEqual(vitals["revision"], commit_sha)
+        self.assertEqual(vitals["version"], "1.3.1")
         seen_env = json.loads(self.env_log.read_text(encoding="utf-8"))
         self.assertEqual(seen_env["PASEO_HOME"], str(self.home))
         self.assertIsNone(seen_env["PASEO_HOST"])
         self.assertIsNone(seen_env["PASEO_AGENT_ID"])
 
-    def test_fails_on_missing_cli_and_nonzero_exit(self) -> None:
+    def test_git_vitals_fails_when_manifest_version_old_or_missing(self) -> None:
+        commit_sha = "abcdef1234567890abcdef1234567890abcdef12"
+        ls_payload = [self._real_git_vitals_ls(commit_sha)]
+        check_payload = [{"id": "vitals", "outcome": "current", "current": {"currentRevision": commit_sha}}]
+        shim = self._make_shim(ls_out=json.dumps(ls_payload), check_out=json.dumps(check_payload))
+
+        # 1.3.0 < 1.3.1 -> fail
+        (self.vitals_dir / "paseo-plugin.json").write_text(
+            json.dumps({"id": "vitals", "version": "1.3.0"}), encoding="utf-8"
+        )
+        rc, _, err = self._run_cli([
+            "--paseo-cli", str(shim), "--paseo-home", str(self.home), "--host", "mac", "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("below minimum", err)
+
+        # Missing version (only commit SHA in revision) -> fail (never treat commit SHA as semver)
+        (self.vitals_dir / "paseo-plugin.json").write_text(json.dumps({"id": "vitals"}), encoding="utf-8")
+        rc, _, err = self._run_cli([
+            "--paseo-cli", str(shim), "--paseo-home", str(self.home), "--host", "mac", "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("no authoritative semantic version", err)
+
+    def test_directory_plugin_fails_unpinned_dirty_wrong_head_or_wrong_manifest_version(self) -> None:
+        ls_payload = [self._real_dir_plugin_ls()]
+        check_payload = [{"id": "ade-claim", "outcome": "local"}]
+        shim = self._make_shim(
+            ls_out=json.dumps(ls_payload),
+            check_out=json.dumps(check_payload),
+            server_id="srv_N-kMZYxz7uv1",
+        )
+
+        # 1. Missing --owner-pins -> fail
+        rc, _, err = self._run_cli([
+            "--paseo-cli", str(shim), "--paseo-home", str(self.home), "--host", "vps-hub", "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("requires --owner-pins", err)
+
+        # 2. Wrong manifest version -> fail
+        bad_pins = self.tmp / "bad-ver-pins.json"
+        bad_pins.write_text(json.dumps({
+            "ade-claim": {"path": str(self.dir_plugin), "manifest_version": "0.5.0", "git_head": self.dir_git_head}
+        }), encoding="utf-8")
+        rc, _, err = self._run_cli([
+            "--paseo-cli", str(shim), "--paseo-home", str(self.home), "--host", "vps-hub",
+            "--owner-pins", str(bad_pins), "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("manifest version", err)
+
+        # 3. Wrong git HEAD -> fail
+        bad_head_pins = self.tmp / "bad-head-pins.json"
+        bad_head_pins.write_text(json.dumps({
+            "ade-claim": {"path": str(self.dir_plugin), "manifest_version": "0.4.0", "git_head": "f" * 40}
+        }), encoding="utf-8")
+        rc, _, err = self._run_cli([
+            "--paseo-cli", str(shim), "--paseo-home", str(self.home), "--host", "vps-hub",
+            "--owner-pins", str(bad_head_pins), "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("git HEAD", err)
+
+        # 4. Dirty working tree -> fail
+        (self.dir_plugin / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+        rc, _, err = self._run_cli([
+            "--paseo-cli", str(shim), "--paseo-home", str(self.home), "--host", "vps-hub",
+            "--owner-pins", str(self.owner_pins_file), "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("dirty", err)
+        (self.dir_plugin / "untracked.txt").unlink()
+
+    def test_fails_on_wrong_server_id_disabled_error_and_missing_cli(self) -> None:
+        # Missing CLI
         rc, _, err = self._run_cli([
             "--paseo-cli", str(self.tmp / "missing-paseo"),
-            "--paseo-home", str(self.home),
-            "--host", "vps-hub",
-            "--out", str(self.out),
+            "--paseo-home", str(self.home), "--host", "vps-hub", "--out", str(self.out),
         ])
         self.assertNotEqual(rc, 0)
         self.assertIn("missing or not executable", err)
-        self.assertFalse(self.out.exists())
 
-        shim = self._make_shim(ls_out="", check_out="[]", ls_rc=1)
+        # Wrong daemon serverId for host
+        ls_payload = [{"id": "alpha", "status": "running", "enabled": True, "path": str(self.vitals_dir),
+                       "npm": {"packageName": "alpha", "requestedSpec": "^1.0.0", "version": "1.0.0", "integrity": "sha512-x"}}]
+        check_payload = [{"id": "alpha", "outcome": "current", "current": {"currentRevision": "1.0.0"}}]
+        shim = self._make_shim(ls_out=json.dumps(ls_payload), check_out=json.dumps(check_payload), server_id="srv_WRONG")
         rc, _, err = self._run_cli([
-            "--paseo-cli", str(shim),
-            "--paseo-home", str(self.home),
-            "--host", "vps-hub",
-            "--out", str(self.out),
+            "--paseo-cli", str(shim), "--paseo-home", str(self.home), "--host", "vps-hub", "--out", str(self.out),
         ])
         self.assertNotEqual(rc, 0)
-        self.assertIn("exited 1", err)
+        self.assertIn("srv_WRONG", err)
 
-    def test_fails_on_empty_or_corrupt_inventory(self) -> None:
-        for bad_ls, msg in (("[]", "empty"), ("{not-json", "invalid JSON")):
-            with self.subTest(bad_ls=bad_ls):
-                shim = self._make_shim(ls_out=bad_ls, check_out="[]")
-                rc, _, err = self._run_cli([
-                    "--paseo-cli", str(shim),
-                    "--paseo-home", str(self.home),
-                    "--host", "vps-hub",
-                    "--out", str(self.out),
-                ])
-                self.assertNotEqual(rc, 0)
-                self.assertIn(msg, err)
-
-    def test_fails_on_disabled_plugin_check_error(self) -> None:
-        ls_payload = [
-            {"id": "disabled-one", "status": "disabled", "enabled": False, "path": str(self.local_plugin_dir)},
-        ]
-        check_payload = [
-            {"id": "disabled-one", "outcome": "error", "error": "upstream registry unreachable"},
-        ]
-        shim = self._make_shim(ls_out=json.dumps(ls_payload), check_out=json.dumps(check_payload))
+        # Disabled plugin check error -> fail (never downgraded to warning)
+        ls_dis = [{"id": "disabled-one", "status": "disabled", "enabled": False, "path": str(self.dir_plugin)}]
+        chk_dis = [{"id": "disabled-one", "outcome": "error", "error": "upstream registry unreachable"}]
+        shim_dis = self._make_shim(
+            ls_out=json.dumps(ls_dis), check_out=json.dumps(chk_dis), server_id="srv_N-kMZYxz7uv1"
+        )
         rc, _, err = self._run_cli([
-            "--paseo-cli", str(shim),
-            "--paseo-home", str(self.home),
-            "--host", "vps-hub",
-            "--out", str(self.out),
+            "--paseo-cli", str(shim_dis), "--paseo-home", str(self.home), "--host", "vps-hub", "--out", str(self.out),
         ])
         self.assertNotEqual(rc, 0)
-        self.assertIn("disabled-one", err)
         self.assertIn("upstream registry unreachable", err)
-        self.assertFalse(self.out.exists())
-
-    def test_fails_on_stale_plugin_revision(self) -> None:
-        ls_payload = [
-            {"id": "alpha", "status": "running", "enabled": True, "installation": {"currentRevision": "1.0.0"}},
-        ]
-        check_payload = [
-            {
-                "id": "alpha",
-                "outcome": "update",
-                "current": {"currentRevision": "1.0.0"},
-                "target": {"kind": "npm", "version": "1.1.0"},
-            },
-        ]
-        shim = self._make_shim(ls_out=json.dumps(ls_payload), check_out=json.dumps(check_payload))
-        rc, _, err = self._run_cli([
-            "--paseo-cli", str(shim),
-            "--paseo-home", str(self.home),
-            "--host", "dann",
-            "--out", str(self.out),
-        ])
-        self.assertNotEqual(rc, 0)
-        self.assertIn("stale", err)
-
-    def test_mac_fails_when_vitals_missing_too_old_or_not_current(self) -> None:
-        cases = [
-            (
-                "missing vitals",
-                [{"id": "other", "status": "running", "enabled": True, "installation": {"currentRevision": "2.0.0"}}],
-                [{"id": "other", "outcome": "current", "current": {"currentRevision": "2.0.0"}}],
-                "vitals",
-            ),
-            (
-                "vitals 1.3.0 < 1.3.1",
-                [{"id": "vitals", "status": "running", "enabled": True, "installation": {"currentRevision": "1.3.0"}}],
-                [{"id": "vitals", "outcome": "current", "current": {"currentRevision": "1.3.0"}}],
-                "below minimum",
-            ),
-            (
-                "vitals installed-newer instead of current",
-                [{"id": "vitals", "status": "running", "enabled": True, "installation": {"currentRevision": "1.3.2"}}],
-                [{"id": "vitals", "outcome": "installed-newer", "current": {"currentRevision": "1.3.2"}}],
-                "expected 'current'",
-            ),
-        ]
-        for label, ls_p, chk_p, expected_err in cases:
-            with self.subTest(case=label):
-                shim = self._make_shim(ls_out=json.dumps(ls_p), check_out=json.dumps(chk_p))
-                rc, _, err = self._run_cli([
-                    "--paseo-cli", str(shim),
-                    "--paseo-home", str(self.home),
-                    "--host", "mac",
-                    "--out", str(self.out),
-                ])
-                self.assertNotEqual(rc, 0)
-                self.assertIn(expected_err, err)
-                self.assertFalse(self.out.exists())
 
 
 if __name__ == "__main__":

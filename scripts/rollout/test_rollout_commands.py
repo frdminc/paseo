@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Offline parser exercise for every command declared in .ade/rollout.toml.
+"""Offline parser exercise for EVERY command in .ade/rollout.toml AND docs/rollout/RUNBOOK.md.
 
 Verifies:
-1. Every `$KIT/...` script referenced by `.ade/rollout.toml` exists in `scripts/rollout/`.
-2. Zero `<placeholder>` tokens appear in any `run` or `readiness` command.
+1. Every `$KIT/...` script referenced by `.ade/rollout.toml` or `docs/rollout/RUNBOOK.md`
+   exists in `scripts/rollout/`.
+2. Zero `<placeholder>` tokens appear in any TOML command or copyable fenced `$KIT`/`CS` command.
 3. Every shell wrapper passes `/bin/sh -n` and every helper passes `--help`.
-4. Every `$KIT/...` command in `.ade/rollout.toml` (splitting `&&` chains and stripping
-   redirections) parses cleanly through the target script's REAL `argparse` option parser
-   without executing any live host or daemon side effects.
+4. Every `$KIT/...` or `CS ...` command in BOTH `.ade/rollout.toml` AND `docs/rollout/RUNBOOK.md`
+   (including Step 9b and all macOS/NixOS recovery & rollback commands) parses cleanly through
+   the target script's REAL `argparse` option parser without executing any live side effects.
 """
 from __future__ import annotations
 
@@ -32,7 +33,9 @@ except ModuleNotFoundError:  # pragma: no cover - Python <3.11 fallback
 KIT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = KIT_DIR.parents[1]
 HOOK_PATH = REPO_ROOT / ".ade" / "rollout.toml"
+RUNBOOK_PATH = REPO_ROOT / "docs" / "rollout" / "RUNBOOK.md"
 PLACEHOLDER_RE = re.compile(r"<[A-Za-z][A-Za-z0-9_.-]*>")
+FENCE_RE = re.compile(r"```(?:sh|bash|shell)\n(.*?)```", re.DOTALL)
 
 
 class _ParsedOK(Exception):
@@ -43,18 +46,27 @@ class _ParsedOK(Exception):
 def _dummy_vars() -> dict[str, str]:
     return {
         "KIT": str(KIT_DIR),
+        "REPO_ROOT": str(REPO_ROOT),
         "RUN": "/tmp/dummy-run",
         "ONLINE_RUN": "/tmp/dummy-online-run",
         "DATA_ROOT": "/tmp/dummy-paseo-home",
         "SERVICE_HOME": "/tmp/dummy-service-home",
         "TESTED_SOURCE": str(REPO_ROOT),
         "BEFORE": "/tmp/dummy-run/pre-stop-agents.pre-quit.json",
-        "HOST_NAME": "mac",
+        "HOST_NAME": "vps-hub",
         "ROLLOUT_ID": "paseo-v0.21.1-fork13-test",
         "PINS_FILE": "/tmp/dummy-pins.json",
+        "KIT_MANIFEST": "/tmp/dummy-kit-manifest.json",
+        "CONTROL_STATE": "/tmp/dummy-control-state.json",
         "CANARY_RECEIPT": "/tmp/dummy-canary-pass.json",
-        "HOLD_FILE": "/tmp/dummy-rollout.hold.json",
+        "OWNER_PINS": "/tmp/dummy-owner-pins.json",
+        "APPROVAL_FILE": "/tmp/dummy-approval.json",
+        "TARGET_SHA": "d" * 40,
+        "REASON": "dummy-failure-reason",
         "PASEO_CLI": "/tmp/dummy-paseo-cli",
+        "ADE": "/tmp/dummy-ade",
+        "HOME": "/tmp/dummy-home",
+        "B": "/tmp/dummy-base",
     }
 
 
@@ -102,6 +114,31 @@ def _strip_redirections(tokens: list[str]) -> list[str]:
     return out
 
 
+def _extract_runbook_shell_commands(markdown: str) -> list[tuple[str, str]]:
+    commands: list[tuple[str, str]] = []
+    for block_idx, match in enumerate(FENCE_RE.finditer(markdown)):
+        block = match.group(1)
+        joined: list[str] = []
+        buf = ""
+        for raw_line in block.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.endswith("\\"):
+                buf += line[:-1].rstrip() + " "
+            else:
+                joined.append((buf + line).strip())
+                buf = ""
+        if buf.strip():
+            joined.append(buf.strip())
+        for line_idx, cmd in enumerate(joined):
+            if cmd.startswith(("CS()", "export ", "umask ", "B=", "RUN=", "ONLINE_RUN=", "mkdir ")):
+                continue
+            if "$KIT" in cmd or cmd.startswith("CS "):
+                commands.append((f"runbook.block[{block_idx}].cmd[{line_idx}]", cmd))
+    return commands
+
+
 def _load_module(script_path: Path):
     mod_name = f"_rollout_cmd_test_{script_path.stem}"
     spec = importlib.util.spec_from_file_location(mod_name, script_path)
@@ -115,6 +152,11 @@ def _load_module(script_path: Path):
 def _parse_with_real_script(script_path: Path, script_argv: list[str]) -> argparse.Namespace:
     if script_path.name == "cs.sh":
         script_path = KIT_DIR / "cutover_steps.py"
+    if script_path.name == "mac-offline.sh":
+        # mac-offline.sh takes exact positional HOST RUN_DIR (HOST in mac|bigmac)
+        if len(script_argv) != 2 or script_argv[0] not in ("mac", "bigmac"):
+            raise AssertionError(f"Invalid mac-offline.sh invocation: {script_argv}")
+        return argparse.Namespace(host=script_argv[0], run_dir=script_argv[1])
     mod = _load_module(script_path)
     if hasattr(mod, "build_parser"):
         parser = mod.build_parser()
@@ -135,11 +177,19 @@ def _parse_with_real_script(script_path: Path, script_argv: list[str]) -> argpar
     raise AssertionError(f"{script_path.name} main() did not invoke ArgumentParser.parse_args")
 
 
+def _host_for_command(label: str, raw_cmd: str) -> str:
+    if "cs.sh" in raw_cmd or raw_cmd.startswith("CS ") or "mac-offline.sh" in raw_cmd:
+        return "mac"
+    if "linux_promote.py" in raw_cmd or "fork10_wait_ready.py" in raw_cmd:
+        return "vps-hub"
+    return "vps-hub"
+
+
 class RolloutCommandsParserTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.hook = tomllib.loads(HOOK_PATH.read_text(encoding="utf-8"))
-        cls.commands: list[tuple[str, str]] = []
+        cls.toml_commands: list[tuple[str, str]] = []
         for host in cls.hook.get("hosts", []):
             if host.get("skip"):
                 continue
@@ -147,15 +197,17 @@ class RolloutCommandsParserTests(unittest.TestCase):
             for key in ("capture", "run", "rollback_capture", "rollback_run"):
                 cmd = readiness.get(key)
                 if cmd:
-                    cls.commands.append((f"host.{host['name']}.readiness.{key}", cmd))
+                    cls.toml_commands.append((f"host.{host['name']}.readiness.{key}", cmd))
         for check in cls.hook.get("checks", []):
             cmd = check.get("run")
             if cmd:
-                cls.commands.append((f"check.{check['id']}.run", cmd))
+                cls.toml_commands.append((f"check.{check['id']}.run", cmd))
+        cls.runbook_commands = _extract_runbook_shell_commands(RUNBOOK_PATH.read_text(encoding="utf-8"))
 
     def test_no_placeholders_in_any_command(self) -> None:
-        self.assertGreater(len(self.commands), 15)
-        for label, cmd in self.commands:
+        self.assertGreater(len(self.toml_commands), 15)
+        self.assertGreater(len(self.runbook_commands), 25)
+        for label, cmd in [*self.toml_commands, *self.runbook_commands]:
             with self.subTest(label=label):
                 self.assertIsNone(PLACEHOLDER_RE.search(cmd), f"Placeholder in {label}: {cmd}")
 
@@ -172,6 +224,7 @@ class RolloutCommandsParserTests(unittest.TestCase):
         helpers = (
             "cs.sh",
             "cutover_steps.py",
+            "linux_promote.py",
             "mac_wait_ready.py",
             "fork10_wait_ready.py",
             "fork10_quiet_gate.py",
@@ -190,12 +243,16 @@ class RolloutCommandsParserTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, f"{name} --help failed: {res.stderr}")
                 self.assertIn("usage:", (res.stdout + res.stderr).lower())
 
-    def test_every_rollout_toml_kit_command_parses_with_real_parser(self) -> None:
-        mapping = _dummy_vars()
+    def _exercise_commands(self, items: list[tuple[str, str]]) -> int:
         kit_prefix = str(KIT_DIR) + "/"
         exercised = 0
-        for label, raw_cmd in self.commands:
-            expanded = _expand_vars(raw_cmd, mapping)
+        for label, raw_cmd in items:
+            mapping = _dummy_vars()
+            mapping["HOST_NAME"] = _host_for_command(label, raw_cmd)
+            cmd_norm = raw_cmd
+            if cmd_norm.startswith("CS "):
+                cmd_norm = f'"{KIT_DIR}/cs.sh" --host "$HOST_NAME" ' + cmd_norm[3:]
+            expanded = _expand_vars(cmd_norm, mapping)
             lexer = shlex.shlex(expanded, posix=True, punctuation_chars=True)
             lexer.whitespace_split = True
             tokens = list(lexer)
@@ -213,7 +270,15 @@ class RolloutCommandsParserTests(unittest.TestCase):
                         ns = _parse_with_real_script(script_path, script_argv)
                     self.assertIsInstance(ns, argparse.Namespace)
                     exercised += 1
-        self.assertGreaterEqual(exercised, 25, "Expected to exercise >=25 kit commands from .ade/rollout.toml")
+        return exercised
+
+    def test_every_rollout_toml_kit_command_parses_with_real_parser(self) -> None:
+        count = self._exercise_commands(self.toml_commands)
+        self.assertGreaterEqual(count, 26, "Expected to exercise >=26 kit commands from .ade/rollout.toml")
+
+    def test_every_runbook_fenced_kit_command_parses_with_real_parser(self) -> None:
+        count = self._exercise_commands(self.runbook_commands)
+        self.assertGreaterEqual(count, 35, "Expected to exercise >=35 kit/CS commands from docs/rollout/RUNBOOK.md")
 
 
 if __name__ == "__main__":

@@ -1,20 +1,32 @@
 #!/usr/bin/env python3
-"""Strict daemon-bound Paseo plugin inventory and currency verifier.
+"""Strict source-aware, daemon-bound Paseo plugin inventory and currency verifier.
 
-Runs `<paseo-cli> plugin ls --json` and `<paseo-cli> plugin update --all --check --json`
-with `PASEO_HOME` pinned to `--paseo-home` and inherited `PASEO_HOST` / `PASEO_AGENT_ID`
-removed. Fails closed (exit 1) on unavailable CLI, empty/corrupt inventory, any error on
-enabled OR disabled plugins, stale/unverifiable plugins, or unmet version requirements
-(including automatic `vitals>=1.3.1` with `outcome == "current"` on `mac`).
+Verifies against the live host daemon CLI (`PASEO_HOME` pinned, `PASEO_HOST` and
+`PASEO_AGENT_ID` stripped):
+1. Observed daemon `serverId` (`paseo daemon status --json`, cross-checked against
+   `paseo.pid` when present) matches `--expected-server-id` (or fleet default).
+2. `paseo plugin ls --json` returns a non-empty valid inventory with zero errors
+   on enabled OR disabled plugins.
+3. `paseo plugin update --all --check --json` accounts for every plugin with zero
+   errors (including disabled plugins) and zero stale (`outcome == "update"`) entries.
+4. Directory plugins (`source == "directory"` / `installation.identity.kind == "directory"` /
+   `outcome == "local"`) match `--owner-pins` (`manifest_version` + clean `git_head`
+   OR deterministic `snapshot_sha256`).
+5. Required plugins (`--require-plugin NAME=MIN_VERSION`, plus automatic `vitals=1.3.1`
+   on `mac`) report `outcome == "current"` and an authoritative semantic version
+   (from `npm.version`, CLI manifest/version, or on-disk `paseo-plugin.json` /
+   `plugin.json` / `package.json`, NEVER treating a Git commit SHA as semver).
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,9 +34,18 @@ from typing import Any
 
 SCHEMA = 1
 SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 VALID_OUTCOMES = {"current", "installed-newer", "local"}
 BAD_PLUGIN_STATUSES = {"error", "failed", "crash", "crashed"}
 MAC_DEFAULT_REQUIREMENTS = (("vitals", "1.3.1"),)
+FLEET_SERVER_IDS = {
+    "mac": "srv_Tx7RCZhoP1fs",
+    "bigmac": "srv_3QHQeiJniWBD",
+    "vps-hub": "srv_N-kMZYxz7uv1",
+    "dann": "srv_DIviLykMZPIM",
+}
+SNAPSHOT_SKIP_DIRS = {".git", "__pycache__", "node_modules"}
 
 
 def _utc_now_str() -> str:
@@ -34,7 +55,10 @@ def _utc_now_str() -> str:
 def _parse_semver(value: Any) -> tuple[int, int, int] | None:
     if not isinstance(value, str):
         return None
-    m = SEMVER_RE.match(value.strip())
+    raw = value.strip()
+    if HEX40_RE.match(raw):
+        return None
+    m = SEMVER_RE.match(raw)
     if not m:
         return None
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
@@ -116,6 +140,22 @@ def _extract_list(raw: Any, label: str) -> list[dict[str, Any]]:
     return items
 
 
+def _source_kind(ls_item: dict[str, Any] | None, citem: dict[str, Any] | None) -> str:
+    if isinstance(ls_item, dict):
+        inst = ls_item.get("installation")
+        if isinstance(inst, dict):
+            ident = inst.get("identity")
+            if isinstance(ident, dict) and isinstance(ident.get("kind"), str):
+                return ident["kind"]
+        if isinstance(ls_item.get("npm"), dict):
+            return "npm"
+        if isinstance(ls_item.get("source"), str):
+            return ls_item["source"]
+    if isinstance(citem, dict) and citem.get("outcome") == "local":
+        return "directory"
+    return "unknown"
+
+
 def _extract_revision(ls_item: dict[str, Any] | None, check_item: dict[str, Any] | None) -> str | None:
     for obj in (check_item, ls_item):
         if not isinstance(obj, dict):
@@ -126,11 +166,187 @@ def _extract_revision(ls_item: dict[str, Any] | None, check_item: dict[str, Any]
         inst = obj.get("installation")
         if isinstance(inst, dict) and isinstance(inst.get("currentRevision"), str) and inst["currentRevision"].strip():
             return inst["currentRevision"].strip()
-        for key in ("currentRevision", "version"):
+        for key in ("commit", "currentRevision"):
             val = obj.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
+        npm = obj.get("npm")
+        if isinstance(npm, dict) and isinstance(npm.get("version"), str) and npm["version"].strip():
+            return npm["version"].strip()
     return None
+
+
+def _read_disk_manifest_version(plugin_dir: Path) -> str | None:
+    if not plugin_dir.is_dir():
+        return None
+    for fname in ("paseo-plugin.json", "plugin.json", "package.json"):
+        mf = plugin_dir / fname
+        if mf.is_file() and not mf.is_symlink():
+            try:
+                data = json.loads(mf.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(data, dict) and isinstance(data.get("version"), str) and data["version"].strip():
+                return data["version"].strip()
+    return None
+
+
+def _extract_authoritative_version(
+    ls_item: dict[str, Any] | None,
+    citem: dict[str, Any] | None,
+    source_kind: str,
+) -> str | None:
+    if isinstance(ls_item, dict):
+        npm = ls_item.get("npm")
+        if isinstance(npm, dict) and _parse_semver(npm.get("version")) is not None:
+            return str(npm["version"]).strip()
+        if _parse_semver(ls_item.get("version")) is not None:
+            return str(ls_item["version"]).strip()
+        mf = ls_item.get("manifest")
+        if isinstance(mf, dict) and _parse_semver(mf.get("version")) is not None:
+            return str(mf["version"]).strip()
+        p_path = ls_item.get("path")
+        if isinstance(p_path, str) and p_path.strip():
+            disk_ver = _read_disk_manifest_version(Path(p_path))
+            if _parse_semver(disk_ver) is not None:
+                return disk_ver
+    if isinstance(citem, dict) and _parse_semver(citem.get("version")) is not None:
+        return str(citem["version"]).strip()
+    # Only fall back to installation.currentRevision for non-git (e.g. npm) installs;
+    # a Git commit SHA in currentRevision is never an authoritative semantic version.
+    if source_kind == "npm":
+        rev = _extract_revision(ls_item, citem)
+        if _parse_semver(rev) is not None:
+            return rev
+    return None
+
+
+def compute_directory_snapshot_sha256(directory: Path) -> str:
+    root = directory.resolve()
+    if not root.is_dir():
+        raise ValueError(f"directory does not exist: {directory}")
+    lines: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SNAPSHOT_SKIP_DIRS)
+        for fname in sorted(filenames):
+            full = Path(dirpath) / fname
+            if full.is_symlink():
+                raise ValueError(f"symlink not allowed in pinned plugin snapshot: {full}")
+            st = full.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            h = hashlib.sha256()
+            with full.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(65536), b""):
+                    h.update(chunk)
+            rel = full.relative_to(root).as_posix()
+            lines.append(f"{rel}\0{h.hexdigest()}\n")
+    return hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()
+
+
+def _verify_directory_owner_pin(pid: str, plugin_dir: Path, owner_pins: dict[str, Any] | None) -> dict[str, Any]:
+    if owner_pins is None:
+        raise ValueError(f"directory plugin {pid!r} requires --owner-pins")
+    pin = owner_pins.get(pid)
+    if not isinstance(pin, dict):
+        raise ValueError(f"directory plugin {pid!r} is missing from --owner-pins")
+    if not plugin_dir.is_dir():
+        raise ValueError(f"directory plugin {pid!r} path does not exist: {plugin_dir}")
+
+    pinned_path = pin.get("path")
+    if isinstance(pinned_path, str) and pinned_path.strip():
+        if plugin_dir.resolve() != Path(pinned_path).resolve():
+            raise ValueError(
+                f"directory plugin {pid!r} path {plugin_dir.resolve()} != pinned {Path(pinned_path).resolve()}"
+            )
+
+    expected_ver = pin.get("manifest_version")
+    if not isinstance(expected_ver, str) or not expected_ver.strip():
+        raise ValueError(f"owner pin for directory plugin {pid!r} missing manifest_version")
+    actual_ver = _read_disk_manifest_version(plugin_dir)
+    if actual_ver != expected_ver.strip():
+        raise ValueError(
+            f"directory plugin {pid!r} manifest version {actual_ver!r} != pinned {expected_ver!r}"
+        )
+
+    git_head = pin.get("git_head")
+    snap_sha = pin.get("snapshot_sha256")
+    if not git_head and not snap_sha:
+        raise ValueError(f"owner pin for directory plugin {pid!r} must set git_head or snapshot_sha256")
+
+    result: dict[str, Any] = {"manifest_version": actual_ver}
+    if git_head is not None:
+        if not isinstance(git_head, str) or not HEX40_RE.match(git_head):
+            raise ValueError(f"owner pin for {pid!r} has invalid 40-hex git_head {git_head!r}")
+        head_proc = subprocess.run(
+            ["git", "-C", str(plugin_dir), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        if head_proc.returncode != 0:
+            raise ValueError(f"directory plugin {pid!r} git rev-parse HEAD failed: {head_proc.stderr.strip()}")
+        actual_head = head_proc.stdout.strip()
+        if actual_head != git_head:
+            raise ValueError(f"directory plugin {pid!r} git HEAD {actual_head} != pinned {git_head}")
+        status_proc = subprocess.run(
+            ["git", "-C", str(plugin_dir), "status", "--porcelain"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        if status_proc.returncode != 0 or status_proc.stdout.strip():
+            raise ValueError(f"directory plugin {pid!r} git working tree is dirty")
+        result["git_head"] = actual_head
+
+    if snap_sha is not None:
+        if not isinstance(snap_sha, str) or not SHA256_RE.match(snap_sha):
+            raise ValueError(f"owner pin for {pid!r} has invalid 64-hex snapshot_sha256 {snap_sha!r}")
+        actual_snap = compute_directory_snapshot_sha256(plugin_dir)
+        if actual_snap != snap_sha:
+            raise ValueError(f"directory plugin {pid!r} snapshot_sha256 {actual_snap} != pinned {snap_sha}")
+        result["snapshot_sha256"] = actual_snap
+
+    return result
+
+
+def _observe_daemon_server_id(cli: Path, paseo_home: Path, env: dict[str, str], timeout: int) -> str:
+    status = _run_cli_json(cli, ["daemon", "status", "--json"], env, timeout)
+    if not isinstance(status, dict):
+        raise ValueError("daemon status --json did not return a JSON object")
+    if status.get("localDaemon") != "running" or status.get("connectedDaemon") != "reachable":
+        raise ValueError(
+            f"daemon not running/reachable: localDaemon={status.get('localDaemon')!r}, "
+            f"connectedDaemon={status.get('connectedDaemon')!r}"
+        )
+    server_id = status.get("serverId")
+    if not isinstance(server_id, str) or not server_id.strip():
+        raise ValueError("daemon status --json missing serverId")
+    server_id = server_id.strip()
+
+    pid_file = paseo_home / "paseo.pid"
+    if pid_file.is_file() and not pid_file.is_symlink():
+        try:
+            lock = json.loads(pid_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"cannot read paseo.pid for serverId cross-check: {exc}") from exc
+        if isinstance(lock, dict) and isinstance(lock.get("serverId"), str) and lock["serverId"].strip():
+            if lock["serverId"].strip() != server_id:
+                raise ValueError(
+                    f"daemon status serverId {server_id!r} disagrees with paseo.pid {lock['serverId']!r}"
+                )
+    return server_id
+
+
+def _load_owner_pins(path: Path | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"owner pins file missing or invalid: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"owner pins file is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("owner pins file must be a JSON object")
+    plugins_map = data.get("plugins") if isinstance(data.get("plugins"), dict) else data
+    return plugins_map
 
 
 def verify_plugins(
@@ -139,6 +355,8 @@ def verify_plugins(
     paseo_home: Path,
     host: str,
     out_path: Path,
+    expected_server_id: str | None = None,
+    owner_pins_path: Path | None = None,
     require_plugins: list[str] | None = None,
     timeout: int = 45,
 ) -> dict[str, Any]:
@@ -148,6 +366,8 @@ def verify_plugins(
         raise ValueError(f"paseo CLI is missing or not executable: {paseo_cli}")
     if not paseo_home.is_dir():
         raise ValueError(f"paseo_home is not an existing directory: {paseo_home}")
+
+    owner_pins = _load_owner_pins(owner_pins_path)
 
     reqs: dict[str, tuple[str, tuple[int, int, int]]] = {}
     for spec in require_plugins or []:
@@ -161,6 +381,13 @@ def verify_plugins(
                 reqs[name] = (raw_ver, parsed)
 
     env = _scrubbed_env(paseo_home)
+    observed_server_id = _observe_daemon_server_id(paseo_cli, paseo_home, env, timeout)
+    target_server_id = expected_server_id or FLEET_SERVER_IDS.get(host)
+    if target_server_id is not None and observed_server_id != target_server_id:
+        raise ValueError(
+            f"observed daemon serverId {observed_server_id!r} != expected {target_server_id!r} for host {host!r}"
+        )
+
     ls_items = _extract_list(_run_cli_json(paseo_cli, ["plugin", "ls", "--json"], env, timeout), "plugin ls")
     if not ls_items:
         raise ValueError("plugin ls returned an empty plugin inventory")
@@ -192,7 +419,11 @@ def verify_plugins(
         enabled = ls_item.get("enabled") if ls_item else None
         outcome = citem.get("outcome")
         err = citem.get("error")
+        kind = _source_kind(ls_item, citem)
         rev = _extract_revision(ls_item, citem)
+        auth_ver = _extract_authoritative_version(ls_item, citem, kind)
+        dir_proof: dict[str, Any] | None = None
+
         if isinstance(err, str) and err.strip():
             failures.append(f"plugin {pid} (enabled={enabled}) update check error: {err.strip()}")
         if outcome == "error":
@@ -202,22 +433,33 @@ def verify_plugins(
             failures.append(f"plugin {pid} is stale (outcome={outcome!r}, current={rev!r}, target={target!r})")
         elif outcome not in VALID_OUTCOMES:
             failures.append(f"plugin {pid} has unverifiable update outcome {outcome!r}")
-        elif outcome == "local":
+        elif outcome == "local" or kind == "directory":
             p_path = ls_item.get("path") if ls_item else None
-            if not isinstance(p_path, str) or not Path(p_path).is_dir():
-                failures.append(f"local plugin {pid} directory is missing or unverifiable: {p_path!r}")
+            if not isinstance(p_path, str) or not p_path.strip():
+                failures.append(f"directory plugin {pid} missing path in plugin ls")
+            else:
+                try:
+                    dir_proof = _verify_directory_owner_pin(pid, Path(p_path), owner_pins)
+                except ValueError as exc:
+                    failures.append(str(exc))
         else:
             if not rev:
                 failures.append(f"plugin {pid} has no verifiable installed revision")
 
-        summary.append({
+        entry: dict[str, Any] = {
             "id": pid,
             "enabled": enabled,
             "status": ls_item.get("status") if ls_item else None,
+            "source_kind": kind,
             "outcome": outcome,
             "revision": rev,
-        })
+            "version": auth_ver,
+        }
+        if dir_proof is not None:
+            entry["directory_pin"] = dir_proof
+        summary.append(entry)
 
+    summary_by_id = {entry["id"]: entry for entry in summary}
     for req_name, (req_raw, req_tuple) in sorted(reqs.items()):
         ls_item = ls_by_id.get(req_name)
         citem = check_by_id.get(req_name)
@@ -233,12 +475,17 @@ def verify_plugins(
             failures.append(
                 f"required plugin {req_name!r} update --check outcome is {citem.get('outcome')!r}, expected 'current'"
             )
-        rev = _extract_revision(ls_item, citem)
-        rev_tuple = _parse_semver(rev)
-        if rev_tuple is None:
-            failures.append(f"required plugin {req_name!r} has unparseable version {rev!r} (need >= {req_raw})")
-        elif rev_tuple < req_tuple:
-            failures.append(f"required plugin {req_name!r} version {rev!r} is below minimum {req_raw!r}")
+        auth_ver = summary_by_id.get(req_name, {}).get("version")
+        ver_tuple = _parse_semver(auth_ver)
+        if ver_tuple is None:
+            failures.append(
+                f"required plugin {req_name!r} has no authoritative semantic version (got {auth_ver!r}; "
+                f"git commit SHAs in revision are not accepted as semver; need >= {req_raw})"
+            )
+        elif ver_tuple < req_tuple:
+            failures.append(
+                f"required plugin {req_name!r} authoritative version {auth_ver!r} is below minimum {req_raw!r}"
+            )
 
     if failures:
         raise ValueError("; ".join(failures))
@@ -248,6 +495,7 @@ def verify_plugins(
         "ok": True,
         "status": "PASS",
         "host": host,
+        "server_id": observed_server_id,
         "paseo_cli": str(paseo_cli),
         "paseo_home": str(paseo_home),
         "checked_at": _utc_now_str(),
@@ -265,6 +513,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--paseo-home", required=True, type=Path, help="Effective host PASEO_HOME data root")
     parser.add_argument("--host", required=True, help="Target host name (mac enforces vitals>=1.3.1 current)")
     parser.add_argument("--out", required=True, type=Path, help="Path to write atomic 0600 PASS JSON receipt")
+    parser.add_argument("--expected-server-id", default=None, help="Expected live daemon serverId (defaults by host)")
+    parser.add_argument("--owner-pins", type=Path, default=None, help="JSON owner pins for directory plugins")
     parser.add_argument(
         "--require-plugin",
         action="append",
@@ -284,6 +534,8 @@ def main(argv: list[str] | None = None) -> int:
             paseo_home=args.paseo_home,
             host=args.host,
             out_path=args.out,
+            expected_server_id=args.expected_server_id,
+            owner_pins_path=args.owner_pins,
             require_plugins=args.require_plugin,
             timeout=args.timeout,
         )

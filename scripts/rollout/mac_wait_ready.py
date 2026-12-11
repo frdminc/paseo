@@ -249,8 +249,21 @@ def wait_ready(home, before, probe=processes, mono=time.monotonic, sleep=time.sl
             if not 0 <= elapsed <= TIMEOUT_SECONDS:
                 raise ReadinessError("the worker's recorded publication was outside its 300 s activation window")
             return {
+                "ok": True,
+                "server_id": lock["serverId"].strip(),
+                "listen": lock["listen"].strip(),
+                "paseo_home": str(home),
+                "before_supervisor": (
+                    {"pid": old.pid, "start_time": old.started} if old else None
+                ),
+                "after_supervisor": {
+                    "pid": supervisor.pid,
+                    "start_time": supervisor.started,
+                    "worker_pid": worker.pid,
+                },
                 "supervisor_pid": supervisor.pid, "supervisor_start_epoch": supervisor.started,
                 "worker_pid": worker.pid, "worker_start_epoch": worker.started,
+                "restarts": 0,
                 "worker_restarts": 0, "observed_after_start_seconds": round(elapsed, 1),
                 "observed_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             }

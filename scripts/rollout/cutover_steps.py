@@ -12,12 +12,12 @@ RUNBOOK = HERE.parents[1] / 'docs' / 'rollout' / 'RUNBOOK.md'
 QUIET_HELPER = HERE / 'fork10_quiet_gate.py'
 QUIET_HELPER_SHA256 = '793654e88acf9c5ba9cd7553e39471f77e47524a340395c01c86ff0508c3ca38'
 READY_HELPER = HERE / 'mac_wait_ready.py'
-READY_HELPER_SHA256 = 'fe6719e6c9e4ee7a1039cf7cdba1bc2be11b263697133dae2d479505902e0932'
+READY_HELPER_SHA256 = '2ebf3acd998a098f3262751242fb29ac72a299308773ce742ad9034c372a79ef'
 
 OFFLINE_HELPER = HERE / 'mac_offline.py'
 OFFLINE_HELPER_SHA256 = '527222630269876fd38eab1b277391216287d2c659332a159423fdb9184c2d49'
 
-RUNBOOK_SHA256 = '40fbc9811d7eae8b2a7a39b4703cd228dbd0b050450247f5659c0cfe17e46b3e'  # refresh after artifact pin changes
+RUNBOOK_SHA256 = '0277c18b83add3abd3328d74d8d4428a6ea0521b37e2e08e4bcb1fc733a33f5e'  # refresh after artifact pin changes
 ZIP_REAL = pathlib.Path(
     '/Users/djbclark/.local/state/paseo-staging/20261211-fork13-0.21.1/Paseo-main-arm64-signed.zip'
 )
@@ -80,6 +80,13 @@ CLEAN_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
 PY = '/Users/djbclark/.local/bin/python3'
 ENV_PREFIXES = ('PASEO_', 'CODEX_', 'CLAUDE_CODE_')
 ENV_EXACT = ('CLAUDECODE',)
+ROLLOUT_CONTROL_ENV = frozenset({
+    'PASEO_ROLLOUT_CONTROL_STATE',
+    'PASEO_ROLLOUT_CANARY_RECEIPT',
+    'PASEO_ROLLOUT_PINS_FILE',
+    'PASEO_ROLLOUT_KIT_MANIFEST',
+})
+FORWARD_APPLY_CMDS = frozenset({'stop', 'snapshot', 'stage', 'swap', 'launch'})
 LIVE_FILE_RE = re.compile(r'(\.db|-wal|-shm|-journal)$|\.sqlite|^paseo\.pid$|^daemon\.log$')
 # M-1: rotated daemon logs (rotating-file-stream renames daemon.log to <yyyymmdd-hhmm-nn>-daemon.log and prunes the
 # oldest); electron-log renames main.log to main.old.log. Neither counts as a missing profile entry in check 1c.
@@ -1069,7 +1076,10 @@ def refuse_operator_terminal(ctx, what):
     """M3.4: shared operator-terminal check (TTY, no agent env markers, no Paseo ancestry). Raises Refused (exit 2)."""
     if not ctx.tty():
         raise Refused(f'{what} needs an operator terminal (stdin and stdout must be a TTY)')
-    marks = sorted(k for k in ctx.environ if k.startswith(ENV_PREFIXES) or k in ENV_EXACT)
+    marks = sorted(
+        k for k in ctx.environ
+        if (k.startswith(ENV_PREFIXES) and k not in ROLLOUT_CONTROL_ENV) or k in ENV_EXACT
+    )
     if marks:
         raise Refused(f'refusing inside an agent context ({", ".join(marks)} set); run through the clean-shell wrapper '
                       'CS of RUNBOOK step 0 (env -i)')
@@ -2735,6 +2745,38 @@ def require_pinned_host(ctx, a):
         raise Refused('the local Paseo profile does not match the host server-ID pin')
 
 
+def require_downstream_forward_admission(ctx, a):
+    """Enforce external kit manifest + fresh controller state + mac canary PASS receipt
+    before any forward apply mutation on bigmac. Never gates rollback or launch-old."""
+    if a.host != 'bigmac' or a.cmd not in FORWARD_APPLY_CMDS or not getattr(a, 'apply', False):
+        return
+    env = ctx.environ
+    has_any = any((env.get(k) or '').strip() for k in ROLLOUT_CONTROL_ENV)
+    if ctx.test and not getattr(ctx, 'enforce_admission', False) and not has_any:
+        return
+    missing = [k for k in sorted(ROLLOUT_CONTROL_ENV) if not (env.get(k) or '').strip()]
+    if missing:
+        raise Refused(
+            f'bigmac forward {a.cmd} --apply requires rollout control env vars: {", ".join(missing)}'
+        )
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import mac_canary_receipt as mcr
+    try:
+        mcr.verify_downstream_admission(
+            host='bigmac',
+            receipt_path=pathlib.Path(env['PASEO_ROLLOUT_CANARY_RECEIPT']),
+            pins_file=pathlib.Path(env['PASEO_ROLLOUT_PINS_FILE']),
+            control_state_path=pathlib.Path(env['PASEO_ROLLOUT_CONTROL_STATE']),
+            kit_manifest_path=pathlib.Path(env['PASEO_ROLLOUT_KIT_MANIFEST']),
+            repo_root=getattr(ctx, 'admission_repo_root', None),
+            require_offline_handoff=True,
+            now=getattr(ctx, 'admission_now', None),
+        )
+    except ValueError as exc:
+        raise Refused(f'downstream admission gate failed before {a.cmd} --apply: {exc}') from None
+
+
 def main(argv=None, _ctx=None):
     """_ctx is the import-only test hook (Ctx.for_test); the command line has no way to set it."""
     ap = build_parser()
@@ -2759,6 +2801,7 @@ def main(argv=None, _ctx=None):
             require_pinned_host(ctx, a)
             if a.cmd == 'smoke':
                 a.seconds = max(30, a.seconds)
+        require_downstream_forward_admission(ctx, a)
         fn = {'quiet-gate': cmd_quiet_gate, 'quiet-check': cmd_quiet_check, 'stop-check': cmd_stop_check, 'stop': cmd_stop, 'snapshot': cmd_snapshot, 'stage': cmd_stage,
               'readiness-capture': cmd_readiness_capture, 'readiness': cmd_readiness,
               'swap': cmd_swap, 'launch': cmd_launch, 'launch-old': cmd_launch_old, 'smoke': cmd_smoke, 'quit-gate': cmd_quit_gate,

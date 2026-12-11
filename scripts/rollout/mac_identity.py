@@ -110,7 +110,17 @@ def main():
         if args.compare:
             baseline = json.loads(args.compare.read_text())
             changes = [key for key in IDENTITY_FIELDS if baseline[key] != identity[key]]
-            print(json.dumps({"status": "same" if not changes else "mismatch", "differences": changes}))
+            matched = not changes
+            print(json.dumps({
+                "ok": matched,
+                "match": matched,
+                "status": "same" if matched else "mismatch",
+                "server_id": identity["server_id"],
+                "paseo_home": identity["paseo_home"],
+                "daemon_version": identity["daemon_version"],
+                "fork_build": identity.get("fork_build"),
+                "differences": changes,
+            }))
             return int(bool(changes))
         print(json.dumps(identity, indent=2))
         return 0
