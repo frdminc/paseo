@@ -1527,6 +1527,7 @@ test("advertises client capabilities in hello", async () => {
       hello_rejection: true,
       evolvable_hello_rejection: true,
       background_agents: true,
+      shared_ordering_sidebar: true,
       browser_host: {
         supportedCommands: ["list_tabs"],
         hostKind: "desktop app",
