@@ -241,7 +241,7 @@ class MacCanaryReceiptTests(unittest.TestCase):
                 now=t_grant + dt.timedelta(seconds=121),
             )
 
-        # vps-hub consumes while valid -> enters in_flight; single-use prevents replay
+        # vps-hub consumes while valid -> enters in_flight; exact same-grant retry is idempotent
         consumed = mcr.consume_controller_grant(
             control_dir=self.control_dir, host="vps-hub", grant_id=g_vps["grant_id"],
             target_sha=sha, phase="pre-promote", repo_root=self.repo,
@@ -249,12 +249,14 @@ class MacCanaryReceiptTests(unittest.TestCase):
         )
         self.assertTrue(consumed["ok"])
         self.assertEqual(consumed["status"], "CONSUMED")
-        with self.assertRaisesRegex(ValueError, "already consumed"):
-            mcr.consume_controller_grant(
-                control_dir=self.control_dir, host="vps-hub", grant_id=g_vps["grant_id"],
-                target_sha=sha, phase="pre-promote", repo_root=self.repo,
-                now=t_grant + dt.timedelta(seconds=11),
-            )
+        self.assertFalse(consumed["idempotent_retry"])
+        retry = mcr.consume_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", grant_id=g_vps["grant_id"],
+            target_sha=sha, phase="pre-promote", repo_root=self.repo,
+            now=t_grant + dt.timedelta(seconds=11),
+        )
+        self.assertTrue(retry["idempotent_retry"])
+        self.assertEqual(retry["grant_id"], g_vps["grant_id"])
 
         # vps-hub fails -> revokes controller (bumping generation); dann tries to consume its
         # ALREADY-HELD unexpired grant -> IMMEDIATELY REJECTED!
@@ -587,6 +589,74 @@ class MacCanaryReceiptTests(unittest.TestCase):
                 kit_manifest_path=self.kit_manifest,
                 repo_root=self.repo,
                 now=self.t0 + dt.timedelta(minutes=21),
+            )
+
+    def test_rejects_conflicting_same_host_grant_overwrite_and_allows_idempotent_retry(self) -> None:
+        self._produce()
+        t_ops = self.t0 + dt.timedelta(minutes=21)
+        sha = _hex("f", 40)
+
+        # Issue TWO distinct valid pre-promote grants (G1, G2) for vps-hub BEFORE consuming either
+        g1 = mcr.issue_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", target_sha=sha,
+            phase="pre-promote", repo_root=self.repo, ttl_seconds=120, now=t_ops,
+        )
+        g2 = mcr.issue_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", target_sha=sha,
+            phase="pre-promote", repo_root=self.repo, ttl_seconds=120, now=t_ops,
+        )
+        self.assertNotEqual(g1["grant_id"], g2["grant_id"])
+
+        # Consume G1 -> enters in_flight["vps-hub"]
+        c1 = mcr.consume_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", grant_id=g1["grant_id"],
+            target_sha=sha, phase="pre-promote", repo_root=self.repo, now=t_ops + dt.timedelta(seconds=5),
+        )
+        self.assertFalse(c1["idempotent_retry"])
+
+        # Attempting to issue a new grant for vps-hub while G1 is in_flight MUST FAIL CLOSED
+        with self.assertRaisesRegex(ValueError, "already has an unresolved in_flight operation"):
+            mcr.issue_controller_grant(
+                control_dir=self.control_dir, host="vps-hub", target_sha=sha,
+                phase="pre-promote", repo_root=self.repo, ttl_seconds=120,
+                now=t_ops + dt.timedelta(seconds=6),
+            )
+
+        # Attempting to consume G2 (different grant_id) while G1 is in_flight MUST FAIL CLOSED
+        # and leave in_flight["vps-hub"]["grant_id"] == G1 intact!
+        with self.assertRaisesRegex(ValueError, "refusing to overwrite"):
+            mcr.consume_controller_grant(
+                control_dir=self.control_dir, host="vps-hub", grant_id=g2["grant_id"],
+                target_sha=sha, phase="pre-promote", repo_root=self.repo,
+                now=t_ops + dt.timedelta(seconds=7),
+            )
+        state = json.loads(self.control_state.read_text(encoding="utf-8"))
+        self.assertEqual(state["in_flight"]["vps-hub"]["grant_id"], g1["grant_id"])
+
+        # Exact same-grant retry of G1 while G1 is still in_flight -> safe idempotent success
+        retry = mcr.consume_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", grant_id=g1["grant_id"],
+            target_sha=sha, phase="pre-promote", repo_root=self.repo,
+            now=t_ops + dt.timedelta(seconds=8),
+        )
+        self.assertTrue(retry["ok"])
+        self.assertTrue(retry["idempotent_retry"])
+        self.assertEqual(retry["grant_id"], g1["grant_id"])
+
+        # Complete G1 -> succeeds and clears in_flight["vps-hub"]
+        comp = mcr.complete_controller_operation(
+            control_dir=self.control_dir, host="vps-hub", grant_id=g1["grant_id"],
+            phase="pre-promote", outcome="succeeded", observed_revision=sha,
+            now=t_ops + dt.timedelta(seconds=10),
+        )
+        self.assertEqual(comp["in_flight_remaining"], [])
+
+        # Replaying G1 AFTER completion MUST FAIL CLOSED ("already consumed")!
+        with self.assertRaisesRegex(ValueError, "already consumed"):
+            mcr.consume_controller_grant(
+                control_dir=self.control_dir, host="vps-hub", grant_id=g1["grant_id"],
+                target_sha=sha, phase="pre-promote", repo_root=self.repo,
+                now=t_ops + dt.timedelta(seconds=12),
             )
 
 

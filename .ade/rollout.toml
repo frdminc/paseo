@@ -4,7 +4,8 @@
 #   - macOS executor & helpers: `cs.sh` (clean-env wrapper for `cutover_steps.py`), `mac_wait_ready.py`,
 #     `mac_offline.py`, `mac-offline.sh`, `fork10_quiet_gate.py`, `drain_check.py`, `mac_identity.py`,
 #     `mac_profile_baseline.py`.
-#   - Linux helpers: `linux_promote.py`, `fork10_wait_ready.py`, `fork10_quiet_gate.py`, `drain_check.py`.
+#   - Linux helpers: `linux_promote.py`, `nix_timer_hold.sh`, `fork10_wait_ready.py`, `fork10_quiet_gate.py`,
+#     `drain_check.py`.
 #   - Cross-host verifiers & assemblers: `mac_canary_receipt.py` (kit-manifest / verify-kit / admit /
 #     controller-readmit / issue-approval / inspect-updater-bundle / record-smoke / record-online-quit /
 #     produce / verify / revoke / controller-grant / controller-consume / controller-complete /
@@ -392,8 +393,8 @@ phase = "apply"
 platforms = ["nixos"]
 mutates = true
 approval = "operator-message"
-run = 'sudo systemctl stop nixos-upgrade.timer && sudo systemctl mask --runtime nixos-upgrade.timer'
-describe = "Scheduled-activation boundary guard BEFORE nix-promote: stops and runtime-masks persistent nixos-upgrade.timer so the scheduled upgrade cannot consume a newly pushed deploy branch ahead of the manual pre-activate grant (linux_promote.py also enforces timer inactive+masked, nixos-upgrade.service inactive, and zero queued nixos-upgrade.* jobs before BOTH push and activation)."
+run = 'sudo /bin/sh "$KIT"/nix_timer_hold.sh quiesce'
+describe = "Effective NixOS scheduled-activation boundary guard BEFORE nix-promote (never uses shadowed `systemctl mask --runtime`, which /etc/systemd/system overrides on NixOS): writes /run/systemd/system/nixos-upgrade.timer.d/99-paseo-rollout-hold.conf clearing all timer triggers (OnCalendar=, OnActiveSec=, OnBootSec=, OnStartupSec=, OnUnitActiveSec=, OnUnitInactiveSec=) and setting Persistent=false, runs systemctl daemon-reload, and stops nixos-upgrade.timer. linux_promote.py enforces effective manager state (ActiveState=inactive, LoadState=masked OR effective drop-in hold with empty TimersCalendar and NextElapseUSec*, rejecting LoadState=loaded + UnitFileState=masked-runtime), inactive nixos-upgrade.service, zero queued jobs, and local time outside the 02:30-05:30 no-reboot guard window (rebootWindow 03:00-05:00 +/- 30m) BEFORE both push and activation."
 on_fail = "hold"
 
 [[checks]]
@@ -403,7 +404,7 @@ platforms = ["nixos"]
 mutates = true
 approval = "operator-message"
 run = 'python3 -I -B "$KIT"/linux_promote.py --host "$HOST_NAME" --run-dir "$RUN" --paseo-home "$SERVICE_HOME" --paseo-cli /run/current-system/sw/bin/paseo --deploy-repo "$DEPLOY_REPO" --deploy-branch "$DEPLOY_BRANCH" --deploy-remote "$DEPLOY_REMOTE" --target-sha "$TARGET_SHA" --approval-file "$APPROVAL_FILE" --receipt "$CANARY_RECEIPT" --pins-file "$PINS_FILE" --control-state "$CONTROL_STATE" --kit-manifest "$KIT_MANIFEST" --controller-cmd "$CONTROLLER_CMD" --controller-dir "$CONTROLLER_DIR" --apply'
-describe = "Executable NixOS forward promotion & activation entry point (runs only while bigmac's controlling lead is live). Enforces external $KIT_MANIFEST, controller-issued question-card $APPROVAL_FILE (+ mandatory .sha256, bound to host/deploy_remote_url/deploy_branch/target_sha), verified git push remote URL, live executing hostname + paseo.pid + daemon server_id, stock NixOS systemctl cat nixos-upgrade.service effective ExecStart referenced store-script --flake target (repo, branch, and #host), scheduled-activation exclusion (nixos-upgrade.timer inactive+masked, nixos-upgrade.service inactive, zero queued jobs), fresh fork10_quiet_gate.py --check and two-phase fork10_wait_ready.py capture BEFORE the final serialized authoritative controller-consume (flock + generation + post-lock/post-validation clock + IN_FLIGHT) immediately preceding git push and immediately preceding nixos-upgrade.service, remote git ls-remote SHA check, post-activation nixos-version --configuration-revision check, and terminal controller-complete reconciliation. On any host/mutation failure, reconciles in_flight + revokes the authoritative controller and local $CONTROL_STATE while keeping nixos-upgrade.timer masked and nix-rollback separately runnable."
+describe = "Executable NixOS forward promotion & activation entry point (runs only while bigmac's controlling lead is live). Enforces external $KIT_MANIFEST, controller-issued question-card $APPROVAL_FILE (+ mandatory .sha256, bound to host/deploy_remote_url/deploy_branch/target_sha), verified git push remote URL, live executing hostname + paseo.pid + daemon server_id, stock NixOS systemctl cat nixos-upgrade.service effective ExecStart referenced store-script --flake target (repo, branch, and #host), effective scheduled-activation exclusion (rejects shadowed LoadState=loaded + UnitFileState=masked-runtime; requires effective drop-in hold with cleared TimersCalendar/NextElapseUSec* or LoadState=masked, inactive service, zero queued jobs), no-reboot guard window (outside 02:30-05:30 local), pre-push SHA capture ($RUN/pre-promote-deploy-sha.json), fresh fork10_quiet_gate.py --check and two-phase fork10_wait_ready.py capture BEFORE the final serialized authoritative controller-consume (flock + generation + post-lock/post-validation clock + conflict-free in_flight) immediately preceding git push and immediately preceding nixos-upgrade.service, remote git ls-remote SHA check, post-activation nixos-version --configuration-revision check, and terminal controller-complete reconciliation. On any host/mutation failure, reconciles in_flight + revokes the authoritative controller and local $CONTROL_STATE while keeping the timer drop-in hold intact; operator must reconcile/revert the deploy branch to previous_deploy_sha before any reboot or next 03:00-05:00 window."
 on_fail = "rollback"
 
 [[checks]]
@@ -507,8 +508,8 @@ phase = "post"
 platforms = ["nixos"]
 mutates = true
 approval = "operator-message"
-run = 'sudo systemctl unmask --runtime nixos-upgrade.timer && sudo systemctl start nixos-upgrade.timer'
-describe = "Restore persistent nixos-upgrade.timer ONLY after linux-verify passes on the promoted generation OR after nix-rollback restores and verifies the previous deploy branch and generation. NEVER unmask while the host is failed or the rollout is REVOKED, so the persistent timer cannot auto-retry a failed deploy branch."
+run = 'sudo /bin/sh "$KIT"/nix_timer_hold.sh restore'
+describe = "Remove /run/systemd/system/nixos-upgrade.timer.d/99-paseo-rollout-hold.conf, reload systemd, and start nixos-upgrade.timer ONLY after linux-verify passes on the promoted generation OR after nix-rollback restores and verifies the previous deploy branch and generation. NEVER restore while the host is failed or the rollout is REVOKED, and always revert/reconcile a failed deploy branch back to $RUN/pre-promote-deploy-sha.json before any reboot or next 03:00-05:00 window."
 on_fail = "hold"
 
 [[checks]]

@@ -252,6 +252,11 @@ class LinuxPromoteTests(unittest.TestCase):
         self.controller_cmd = (
             f"{shlex.quote(sys.executable)} -I -B {shlex.quote(str(lp.HERE / 'mac_canary_receipt.py'))}"
         )
+        self.valid_dropin_body = (
+            "[Timer]\nOnCalendar=\nOnActiveSec=\nOnBootSec=\n"
+            "OnStartupSec=\nOnUnitActiveSec=\nOnUnitInactiveSec=\nPersistent=false\n"
+        )
+        self.safe_local_clock = lambda: dt.datetime(2026, 12, 11, 14, 0, 0, tzinfo=dt.timezone.utc)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -279,7 +284,16 @@ class LinuxPromoteTests(unittest.TestCase):
             "[Service]\n"
             f"ExecStart={unit_script}\n"
         )
-        default_timer = "ActiveState=inactive\nSubState=dead\nUnitFileState=masked-runtime\nLoadState=masked\n"
+        default_timer = (
+            "ActiveState=inactive\n"
+            "SubState=dead\n"
+            "LoadState=loaded\n"
+            "UnitFileState=enabled\n"
+            f"DropInPaths={lp.HOLD_DROPIN_PATH}\n"
+            "TimersCalendar=\n"
+            "NextElapseUSecRealtime=n/a\n"
+            "NextElapseUSecMonotonic=n/a\n"
+        )
         default_service = "ActiveState=inactive\nSubState=dead\nLoadState=loaded\n"
         effective_unit = default_unit if unit_text is None else unit_text
         effective_timer = default_timer if timer_state is None else timer_state
@@ -406,28 +420,85 @@ class LinuxPromoteTests(unittest.TestCase):
             )
 
     def test_scheduled_timer_and_queued_jobs_block_before_push_and_activation(self) -> None:
-        """Active or unmasked persistent nixos-upgrade.timer OR active/queued nixos-upgrade.service
-        MUST fail closed BEFORE git push (zero push!)."""
-        for label, kw, pattern in (
+        """Shadowed runtime mask (LoadState=loaded + UnitFileState=masked-runtime), active timer,
+        non-empty TimersCalendar/NextElapse, active/queued service, and reboot-window local time
+        MUST ALL fail closed BEFORE git push (zero push!)."""
+        for label, kw, clock_fn, pattern in (
+            (
+                "shadowed runtime mask on NixOS (LoadState=loaded + UnitFileState=masked-runtime)",
+                {
+                    "timer_state": (
+                        "ActiveState=inactive\nSubState=dead\nLoadState=loaded\n"
+                        "UnitFileState=masked-runtime\nDropInPaths=\nTimersCalendar=*-*-* 04:00:00\n"
+                        "NextElapseUSecRealtime=Sat 2026-12-12 04:21:00 UTC\nNextElapseUSecMonotonic=n/a\n"
+                    )
+                },
+                self.safe_local_clock,
+                "NOT effectively excluded",
+            ),
             (
                 "active timer",
-                {"timer_state": "ActiveState=active\nSubState=waiting\nUnitFileState=enabled\nLoadState=loaded\n"},
+                {
+                    "timer_state": (
+                        "ActiveState=active\nSubState=waiting\nLoadState=loaded\nUnitFileState=enabled\n"
+                        "DropInPaths=\nTimersCalendar=*-*-* 04:00:00\nNextElapseUSecRealtime=n/a\nNextElapseUSecMonotonic=n/a\n"
+                    )
+                },
+                self.safe_local_clock,
                 "nixos-upgrade.timer must be inactive",
             ),
             (
-                "stopped but unmasked timer",
-                {"timer_state": "ActiveState=inactive\nSubState=dead\nUnitFileState=enabled\nLoadState=loaded\n"},
-                "nixos-upgrade.timer must be masked",
+                "stopped but unmasked without drop-in",
+                {
+                    "timer_state": (
+                        "ActiveState=inactive\nSubState=dead\nLoadState=loaded\nUnitFileState=enabled\n"
+                        "DropInPaths=\nTimersCalendar=*-*-* 04:00:00\nNextElapseUSecRealtime=n/a\nNextElapseUSecMonotonic=n/a\n"
+                    )
+                },
+                self.safe_local_clock,
+                "NOT effectively excluded",
+            ),
+            (
+                "drop-in present but TimersCalendar still non-empty",
+                {
+                    "timer_state": (
+                        f"ActiveState=inactive\nSubState=dead\nLoadState=loaded\nUnitFileState=enabled\n"
+                        f"DropInPaths={lp.HOLD_DROPIN_PATH}\nTimersCalendar=*-*-* 04:00:00\n"
+                        "NextElapseUSecRealtime=n/a\nNextElapseUSecMonotonic=n/a\n"
+                    )
+                },
+                self.safe_local_clock,
+                "TimersCalendar is still non-empty",
+            ),
+            (
+                "drop-in present but NextElapseUSecRealtime still set",
+                {
+                    "timer_state": (
+                        f"ActiveState=inactive\nSubState=dead\nLoadState=loaded\nUnitFileState=enabled\n"
+                        f"DropInPaths={lp.HOLD_DROPIN_PATH}\nTimersCalendar=\n"
+                        "NextElapseUSecRealtime=Sat 2026-12-12 04:10:00 UTC\nNextElapseUSecMonotonic=n/a\n"
+                    )
+                },
+                self.safe_local_clock,
+                "NextElapseUSecRealtime",
             ),
             (
                 "active upgrade service",
                 {"service_state": "ActiveState=activating\nSubState=start\nLoadState=loaded\n"},
+                self.safe_local_clock,
                 "nixos-upgrade.service must be inactive",
             ),
             (
                 "queued upgrade job",
                 {"list_jobs": "42 nixos-upgrade.service start waiting\n"},
+                self.safe_local_clock,
                 "queued systemd job conflicts",
+            ),
+            (
+                "local time inside 02:30-05:30 reboot guard window",
+                {},
+                lambda: dt.datetime(2026, 12, 11, 3, 15, 0, tzinfo=dt.timezone.utc),
+                "02:30-05:30 no-reboot guard window",
             ),
         ):
             calls: list[str] = []
@@ -453,10 +524,42 @@ class LinuxPromoteTests(unittest.TestCase):
                         apply=True,
                         runner=self._hybrid_runner(host="vps-hub", calls=calls, **kw),
                         hostname_fn=lambda: "vps-hub",
+                        dropin_reader=lambda _p: self.valid_dropin_body,
+                        local_clock=clock_fn,
                         now=self.now,
                     )
                 self.assertNotIn("deploy branch promotion push", calls)
                 self.assertNotIn("nixos-upgrade activation", calls)
+
+    def test_effective_dropin_bad_setting_and_true_masked_shapes_pass_exclusion(self) -> None:
+        # 1. LoadState=bad-setting with effective drop-in hold + cleared timers -> PASS
+        bad_setting_timer = (
+            "ActiveState=inactive\nSubState=dead\nLoadState=bad-setting\nUnitFileState=enabled\n"
+            f"DropInPaths={lp.HOLD_DROPIN_PATH}\nTimersCalendar=\n"
+            "NextElapseUSecRealtime=0\nNextElapseUSecMonotonic=0\n"
+        )
+        res_bs = lp._verify_scheduled_activation_excluded(
+            timer_state_cmd=lp.DEFAULT_TIMER_STATE_CMD,
+            service_state_cmd="systemctl show nixos-upgrade.service",
+            list_jobs_cmd="systemctl list-jobs --no-legend",
+            runner=self._hybrid_runner(host="vps-hub", timer_state=bad_setting_timer),
+            dropin_reader=lambda _p: self.valid_dropin_body,
+        )
+        self.assertEqual(res_bs["exclusion_mode"], "dropin-hold")
+
+        # 2. True effective LoadState=masked + ActiveState=inactive -> PASS
+        true_masked_timer = (
+            "ActiveState=inactive\nSubState=dead\nLoadState=masked\nUnitFileState=masked\n"
+            "DropInPaths=\nTimersCalendar=\nNextElapseUSecRealtime=n/a\nNextElapseUSecMonotonic=n/a\n"
+        )
+        res_m = lp._verify_scheduled_activation_excluded(
+            timer_state_cmd=lp.DEFAULT_TIMER_STATE_CMD,
+            service_state_cmd="systemctl show nixos-upgrade.service",
+            list_jobs_cmd="systemctl list-jobs --no-legend",
+            runner=self._hybrid_runner(host="vps-hub", timer_state=true_masked_timer),
+            dropin_reader=lambda _p: self.valid_dropin_body,
+        )
+        self.assertEqual(res_m["exclusion_mode"], "masked")
 
     def test_apply_promotes_verifies_store_script_timer_order_and_reconciles_controller(self) -> None:
         calls: list[str] = []
@@ -481,12 +584,20 @@ class LinuxPromoteTests(unittest.TestCase):
             apply=True,
             runner=self._hybrid_runner(host="vps-hub", calls=calls),
             hostname_fn=lambda: "vps-hub.example.org",
+            dropin_reader=lambda _p: self.valid_dropin_body,
+            local_clock=self.safe_local_clock,
             now=self.now,
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["promoted_sha"], self.target_sha)
         self.assertEqual(res["activated_revision"], self.target_sha)
         self.assertEqual(res["server_id"], "srv_N-kMZYxz7uv1")
+        # Confirm pre-promote deploy SHA record was written before push
+        pre_sha_file = Path(res["pre_promote_deploy_sha_file"])
+        self.assertTrue(pre_sha_file.is_file())
+        pre_sha_data = json.loads(pre_sha_file.read_text(encoding="utf-8"))
+        self.assertEqual(pre_sha_data["deploy_branch"], "deploy-vps-hub")
+        self.assertEqual(pre_sha_data["target_sha"], self.target_sha)
 
         # Confirm real bare remote branch head equals target_sha
         remote_head = subprocess.run(
@@ -627,6 +738,8 @@ class LinuxPromoteTests(unittest.TestCase):
                 apply=True,
                 runner=self._hybrid_runner(host="vps-hub", calls=calls, activated_rev=_hex("9", 40)),
                 hostname_fn=lambda: "vps-hub",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
                 now=self.now,
             )
         auth_state = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
@@ -680,6 +793,8 @@ class LinuxPromoteTests(unittest.TestCase):
                 apply=True,
                 runner=self._hybrid_runner(host="vps-hub", fail_label="nixos-upgrade activation"),
                 hostname_fn=lambda: "vps-hub",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
                 pre_held_grants={"pre-promote": g_vps["grant_id"]},
                 now=self.now,
             )
@@ -710,6 +825,8 @@ class LinuxPromoteTests(unittest.TestCase):
                 apply=True,
                 runner=self._hybrid_runner(host="dann", calls=dann_calls),
                 hostname_fn=lambda: "dann",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
                 pre_held_grants={"pre-promote": g_dann["grant_id"]},
                 now=self.now,
             )
@@ -750,6 +867,8 @@ class LinuxPromoteTests(unittest.TestCase):
                 apply=True,
                 runner=self._hybrid_runner(host="vps-hub", calls=calls),
                 hostname_fn=lambda: "vps-hub",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
                 pre_held_grants={"pre-promote": expired_grant["grant_id"]},
                 now=self.now,
             )

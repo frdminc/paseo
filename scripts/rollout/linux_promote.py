@@ -67,6 +67,17 @@ REV_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 DEFAULT_APPROVAL_MAX_AGE_MINUTES = 30.0
 MAX_FUTURE_SKEW_SECONDS = 300
 SYSTEMD_EXEC_PREFIXES = ("@", "-", ":", "+", "!")
+HOLD_DROPIN_PATH = "/run/systemd/system/nixos-upgrade.timer.d/99-paseo-rollout-hold.conf"
+EMPTY_ELAPSE_VALUES = frozenset({"", "0", "n/a", "infinity"})
+# Both vps-hub and dann configure allowReboot=true with rebootWindow 03:00-05:00 local time.
+# Fail closed inside 02:30-05:30 (+/- 30m buffer) so a /run drop-in cannot disappear on auto-reboot.
+REBOOT_GUARD_START_MIN = 2 * 60 + 30
+REBOOT_GUARD_END_MIN = 5 * 60 + 30
+DEFAULT_TIMER_STATE_CMD = (
+    "systemctl show -p ActiveState -p SubState -p LoadState -p UnitFileState "
+    "-p DropInPaths -p TimersCalendar -p NextElapseUSecRealtime -p NextElapseUSecMonotonic "
+    "nixos-upgrade.timer"
+)
 
 
 class ControllerRefusedError(RuntimeError):
@@ -411,29 +422,104 @@ def _parse_systemd_kv(stdout: str) -> dict[str, str]:
     return out
 
 
+def _default_dropin_reader(path: str) -> str:
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"nixos-upgrade.timer hold drop-in file does not exist: {path!r}")
+    try:
+        return p.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"cannot read nixos-upgrade.timer hold drop-in {path!r}: {exc}") from exc
+
+
+def _verify_hold_dropin_contents(body: str) -> None:
+    in_timer = False
+    clears_on_calendar = False
+    disables_persistent = False
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_timer = line == "[Timer]"
+            continue
+        if not in_timer:
+            continue
+        if re.match(r"^OnCalendar\s*=\s*$", line):
+            clears_on_calendar = True
+        elif re.match(r"^Persistent\s*=\s*(?:false|no|0)\s*$", line, re.IGNORECASE):
+            disables_persistent = True
+    if not clears_on_calendar or not disables_persistent:
+        raise ValueError(
+            f"hold drop-in {HOLD_DROPIN_PATH!r} must contain [Timer] with empty OnCalendar= and Persistent=false"
+        )
+
+
+def _verify_outside_reboot_window(
+    local_clock: Callable[[], dt.datetime] | None = None,
+) -> dict[str, Any]:
+    """Fail closed if host local time is inside 02:30-05:30 (rebootWindow 03:00-05:00 +/- 30m)."""
+    local_now = local_clock() if local_clock is not None else dt.datetime.now().astimezone()
+    minutes = local_now.hour * 60 + local_now.minute
+    if REBOOT_GUARD_START_MIN <= minutes <= REBOOT_GUARD_END_MIN:
+        raise ValueError(
+            f"host local time {local_now.strftime('%H:%M')} falls inside the 02:30-05:30 no-reboot "
+            "guard window (rebootWindow 03:00-05:00 +/- 30m); a /run drop-in does not survive automatic reboot"
+        )
+    return {"local_time": local_now.strftime("%H:%M"), "outside_reboot_window": True}
+
+
 def _verify_scheduled_activation_excluded(
     *,
     timer_state_cmd: str,
     service_state_cmd: str,
     list_jobs_cmd: str,
     runner,
+    dropin_reader: Callable[[str], str] = _default_dropin_reader,
 ) -> dict[str, Any]:
-    """Fail closed unless persistent `nixos-upgrade.timer` is inactive AND masked,
-    `nixos-upgrade.service` is inactive, and zero `nixos-upgrade.*` jobs are queued."""
+    """Fail closed unless persistent `nixos-upgrade.timer` is effectively excluded in the running
+    systemd manager (NOT a shadowed /run mask while LoadState=loaded!), `nixos-upgrade.service`
+    is inactive, and zero `nixos-upgrade.*` jobs are queued."""
     timer_proc = runner(shlex.split(timer_state_cmd), label="check nixos-upgrade.timer excluded")
     timer_kv = _parse_systemd_kv(timer_proc.stdout or "")
     t_active = timer_kv.get("ActiveState", "")
     t_load = timer_kv.get("LoadState", "")
     t_unit_file = timer_kv.get("UnitFileState", "")
+    t_dropins = timer_kv.get("DropInPaths", "").split()
+    t_cal = timer_kv.get("TimersCalendar", "").strip()
+    t_next_rt = timer_kv.get("NextElapseUSecRealtime", "").strip().lower()
+    t_next_mono = timer_kv.get("NextElapseUSecMonotonic", "").strip().lower()
+
     if t_active != "inactive":
         raise ValueError(
             f"scheduled nixos-upgrade.timer must be inactive before promotion/activation (ActiveState={t_active!r}); "
-            "run nix-timer-quiesce (stop + mask --runtime) first"
+            "run nix-timer-quiesce first"
         )
-    if t_load != "masked" and t_unit_file not in ("masked", "masked-runtime"):
+
+    exclusion_mode: str | None = None
+    if t_load == "masked":
+        exclusion_mode = "masked"
+    elif t_load in ("loaded", "bad-setting") and HOLD_DROPIN_PATH in t_dropins:
+        if t_cal != "":
+            raise ValueError(
+                f"nixos-upgrade.timer drop-in {HOLD_DROPIN_PATH!r} present but TimersCalendar is still non-empty: {t_cal!r}"
+            )
+        if t_next_rt not in EMPTY_ELAPSE_VALUES:
+            raise ValueError(
+                f"nixos-upgrade.timer still has NextElapseUSecRealtime={timer_kv.get('NextElapseUSecRealtime')!r}"
+            )
+        if t_next_mono not in EMPTY_ELAPSE_VALUES:
+            raise ValueError(
+                f"nixos-upgrade.timer still has NextElapseUSecMonotonic={timer_kv.get('NextElapseUSecMonotonic')!r}"
+            )
+        _verify_hold_dropin_contents(dropin_reader(HOLD_DROPIN_PATH))
+        exclusion_mode = "dropin-hold"
+    else:
         raise ValueError(
-            f"persistent nixos-upgrade.timer must be masked before promotion/activation "
-            f"(LoadState={t_load!r}, UnitFileState={t_unit_file!r}); run `sudo systemctl mask --runtime nixos-upgrade.timer`"
+            f"persistent nixos-upgrade.timer is NOT effectively excluded in the running systemd manager "
+            f"(LoadState={t_load!r}, UnitFileState={t_unit_file!r}, DropInPaths={t_dropins!r}); "
+            f"note that `systemctl mask --runtime` is shadowed by /etc/systemd/system on NixOS — "
+            f"install effective drop-in {HOLD_DROPIN_PATH!r} via nix-timer-quiesce"
         )
 
     svc_proc = runner(shlex.split(service_state_cmd), label="check nixos-upgrade.service inactive")
@@ -450,9 +536,11 @@ def _verify_scheduled_activation_excluded(
             raise ValueError(f"queued systemd job conflicts with rollout boundary: {line.strip()!r}")
 
     return {
+        "exclusion_mode": exclusion_mode,
         "timer_active_state": t_active,
         "timer_load_state": t_load,
         "timer_unit_file_state": t_unit_file,
+        "dropin_paths": t_dropins,
         "service_active_state": s_active,
         "queued_upgrade_jobs": 0,
     }
@@ -720,6 +808,44 @@ def _revoke_authoritative_controller(
     runner(argv, label="authoritative controller-revoke")
 
 
+def _record_pre_promote_deploy_sha(
+    *,
+    host: str,
+    run_dir: Path,
+    deploy_repo: Path,
+    deploy_remote: str,
+    deploy_remote_url: str,
+    deploy_branch: str,
+    target_sha: str,
+    runner,
+    now: dt.datetime | None = None,
+) -> Path:
+    proc = runner(
+        ["git", "-C", str(deploy_repo), "ls-remote", "--heads", deploy_remote, deploy_branch],
+        label="record pre-promote deploy branch SHA",
+    )
+    target_ref = f"refs/heads/{deploy_branch}"
+    prev_sha: str | None = None
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == target_ref:
+            prev_sha = parts[0].strip()
+            break
+    out_path = run_dir / "pre-promote-deploy-sha.json"
+    record = {
+        "schema": 1,
+        "host": host,
+        "deploy_remote": deploy_remote,
+        "deploy_remote_url": deploy_remote_url,
+        "deploy_branch": deploy_branch,
+        "previous_deploy_sha": prev_sha,
+        "target_sha": target_sha,
+        "recorded_at": mcr._format_utc(now or mcr._utc_now()),
+    }
+    mcr._atomic_write_0600(out_path, (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return out_path
+
+
 def _verify_remote_deploy_sha(
     *,
     deploy_repo: Path,
@@ -766,7 +892,7 @@ def run_linux_promote(
     repo_root: Path | None = None,
     upgrade_cmd: str = "systemctl start nixos-upgrade.service",
     upgrade_unit_inspect_cmd: str = "systemctl cat nixos-upgrade.service",
-    timer_state_cmd: str = "systemctl show -p ActiveState -p SubState -p UnitFileState -p LoadState nixos-upgrade.timer",
+    timer_state_cmd: str = DEFAULT_TIMER_STATE_CMD,
     service_state_cmd: str = "systemctl show -p ActiveState -p SubState -p LoadState nixos-upgrade.service",
     list_jobs_cmd: str = "systemctl list-jobs --no-legend",
     verify_revision_cmd: str = "nixos-version --configuration-revision",
@@ -777,6 +903,8 @@ def run_linux_promote(
     runner=_run_cmd,
     hostname_fn: Callable[[], str] = socket.gethostname,
     script_reader: Callable[[str], str] = _default_script_reader,
+    dropin_reader: Callable[[str], str] = _default_dropin_reader,
+    local_clock: Callable[[], dt.datetime] | None = None,
     pre_held_grants: dict[str, str] | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -853,12 +981,14 @@ def run_linux_promote(
         script_reader=script_reader,
     )
 
-    # Gate 6: Verify persistent nixos-upgrade.timer is inactive+masked and no upgrade job is active/queued
+    # Gate 6: Enforce no-reboot window (outside 02:30-05:30 local) AND effective timer/job exclusion
+    window_info = _verify_outside_reboot_window(local_clock)
     timer_info = _verify_scheduled_activation_excluded(
         timer_state_cmd=timer_state_cmd,
         service_state_cmd=service_state_cmd,
         list_jobs_cmd=list_jobs_cmd,
         runner=runner,
+        dropin_reader=dropin_reader,
     )
 
     # Gate 7: Fresh quiet-gate check BEFORE acquiring/consuming any grant
@@ -891,6 +1021,7 @@ def run_linux_promote(
             "deploy_remote_url": observed_remote_url,
             "deploy_branch": deploy_branch,
             "flake_uri": unit_info["flake_uri"],
+            "reboot_window": window_info,
             "timer_excluded": timer_info,
             "target_sha": target_sha,
             "rollout_id": admission["rollout_id"],
@@ -901,6 +1032,17 @@ def run_linux_promote(
 
     before_path = run_dir / "readiness-before.json"
     after_path = run_dir / "readiness-after.json"
+    pre_promote_sha_path = _record_pre_promote_deploy_sha(
+        host=host,
+        run_dir=run_dir,
+        deploy_repo=deploy_repo,
+        deploy_remote=deploy_remote,
+        deploy_remote_url=expected_remote_url,
+        deploy_branch=deploy_branch,
+        target_sha=target_sha,
+        runner=runner,
+        now=now,
+    )
     active_in_flight: tuple[str, str] | None = None
     try:
         # Step A: VERY LAST pre-push call -> serialized controller-consume (pre-promote)
@@ -960,11 +1102,13 @@ def run_linux_promote(
             runner=runner,
             script_reader=script_reader,
         )
+        _verify_outside_reboot_window(local_clock)
         _verify_scheduled_activation_excluded(
             timer_state_cmd=timer_state_cmd,
             service_state_cmd=service_state_cmd,
             list_jobs_cmd=list_jobs_cmd,
             runner=runner,
+            dropin_reader=dropin_reader,
         )
         runner(quiet_argv, label="fork10_quiet_gate --check (pre-upgrade)")
         cap_proc = runner(
@@ -1079,6 +1223,7 @@ def run_linux_promote(
         "question_card_id": approval["question_card_id"],
         "pre_promote_grant_id": pre_promote_consumed["grant_id"],
         "pre_activate_grant_id": pre_activate_consumed["grant_id"],
+        "pre_promote_deploy_sha_file": str(pre_promote_sha_path),
         "readiness_before": str(before_path),
         "readiness_after": str(after_path),
     }
@@ -1106,7 +1251,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--upgrade-unit-inspect-cmd", default="systemctl cat nixos-upgrade.service")
     parser.add_argument(
         "--timer-state-cmd",
-        default="systemctl show -p ActiveState -p SubState -p UnitFileState -p LoadState nixos-upgrade.timer",
+        default=DEFAULT_TIMER_STATE_CMD,
     )
     parser.add_argument(
         "--service-state-cmd",

@@ -171,6 +171,10 @@ def _parse_with_real_script(script_path: Path, script_argv: list[str]) -> argpar
         if len(script_argv) != 2 or script_argv[0] not in ("mac", "bigmac"):
             raise AssertionError(f"Invalid mac-offline.sh invocation: {script_argv}")
         return argparse.Namespace(host=script_argv[0], run_dir=script_argv[1])
+    if script_path.name == "nix_timer_hold.sh":
+        if len(script_argv) != 1 or script_argv[0] not in ("quiesce", "restore"):
+            raise AssertionError(f"Invalid nix_timer_hold.sh invocation: {script_argv}")
+        return argparse.Namespace(action=script_argv[0])
     mod = _load_module(script_path)
     if hasattr(mod, "build_parser"):
         parser = mod.build_parser()
@@ -233,7 +237,7 @@ class RolloutCommandsParserTests(unittest.TestCase):
                 self.assertIsNone(PLACEHOLDER_RE.search(cmd), f"Placeholder in {label}: {cmd}")
 
     def test_shell_wrappers_syntax_and_executable(self) -> None:
-        for name in ("cs.sh", "mac-offline.sh"):
+        for name in ("cs.sh", "mac-offline.sh", "nix_timer_hold.sh"):
             wrapper = KIT_DIR / name
             with self.subTest(wrapper=name):
                 self.assertTrue(wrapper.is_file(), f"Missing wrapper {wrapper}")
@@ -244,6 +248,7 @@ class RolloutCommandsParserTests(unittest.TestCase):
     def test_all_kit_helpers_support_help_without_side_effects(self) -> None:
         helpers = (
             "cs.sh",
+            "nix_timer_hold.sh",
             "cutover_steps.py",
             "linux_promote.py",
             "mac_wait_ready.py",

@@ -1496,6 +1496,13 @@ def issue_controller_grant(
             clock=clock,
         )
         state, _ = _read_regular_json(cs_path, "controller state")
+        in_flight = state.get("in_flight")
+        if isinstance(in_flight, dict) and host in in_flight:
+            raise ValueError(
+                f"host {host!r} already has an unresolved in_flight operation "
+                f"(grant_id={in_flight[host].get('grant_id')!r}, phase={in_flight[host].get('phase')!r}); "
+                "reconcile via controller-complete before issuing a new grant"
+            )
         generation = state.get("generation", 1)
         current = _now_utc(clock, now)
         grant_id = f"grt_{secrets.token_hex(8)}"
@@ -1561,15 +1568,13 @@ def consume_controller_grant(
             now=now,
             clock=clock,
         )
-        state, _ = _read_regular_json(cs_path, "controller state")
+        state, cs_digest = _read_regular_json(cs_path, "controller state")
         grants = state.get("grants")
         if not isinstance(grants, dict) or grant_id not in grants:
             raise ValueError(f"grant {grant_id!r} not found or invalidated in authoritative controller state")
         grant = grants[grant_id]
         if not isinstance(grant, dict):
             raise ValueError(f"malformed grant {grant_id!r}")
-        if grant.get("consumed") is True:
-            raise ValueError(f"grant {grant_id!r} was already consumed at {grant.get('consumed_at')}")
         if grant.get("generation") != state.get("generation"):
             raise ValueError(
                 f"grant generation {grant.get('generation')!r} != current controller generation {state.get('generation')!r}"
@@ -1579,7 +1584,7 @@ def consume_controller_grant(
         if grant.get("rollout_id") != verdict["rollout_id"]:
             raise ValueError("grant rollout_id mismatch")
 
-        # Sample clock AFTER lock acquisition AND AFTER all validation right before expiry check!
+        # Sample clock AFTER lock acquisition AND AFTER all validation!
         current = _now_utc(clock, now)
         updated_at = _parse_utc(state.get("updated_at"), "controller updated_at")
         if (current - updated_at).total_seconds() > control_max_age_minutes * 60.0:
@@ -1587,6 +1592,45 @@ def consume_controller_grant(
                 f"controller state became stale before grant consume: age "
                 f"{(current - updated_at).total_seconds() / 60.0:.2f}m exceeds {control_max_age_minutes:g}m"
             )
+
+        # Check existing in_flight[host] BEFORE consumed check:
+        # - Exact same grant_id/phase/target_sha/generation already in_flight -> safe idempotent retry
+        # - Any other unresolved slot for this host -> FAIL CLOSED (never overwrite in_flight[host]!)
+        in_flight = state.get("in_flight")
+        if not isinstance(in_flight, dict):
+            in_flight = {}
+        if host in in_flight:
+            existing = in_flight[host]
+            if (
+                isinstance(existing, dict)
+                and existing.get("grant_id") == grant_id
+                and existing.get("phase") == phase
+                and existing.get("generation") == state.get("generation")
+                and existing.get("target_sha") == target_sha
+            ):
+                return {
+                    "schema": SCHEMA,
+                    "ok": True,
+                    "status": "CONSUMED",
+                    "idempotent_retry": True,
+                    "grant_id": grant_id,
+                    "host": host,
+                    "phase": phase,
+                    "target_sha": target_sha,
+                    "generation": state.get("generation"),
+                    "rollout_id": verdict["rollout_id"],
+                    "entered_at": existing["entered_at"],
+                    "control_state_sha256": cs_digest,
+                }
+            raise ValueError(
+                f"host {host!r} already has an unresolved in_flight operation "
+                f"(grant_id={existing.get('grant_id')!r}, phase={existing.get('phase')!r}); "
+                f"refusing to overwrite with grant {grant_id!r}"
+            )
+
+        if grant.get("consumed") is True:
+            raise ValueError(f"grant {grant_id!r} was already consumed at {grant.get('consumed_at')}")
+
         expires = _parse_utc(grant.get("expires_at"), "grant.expires_at")
         if current > expires:
             raise ValueError(f"grant {grant_id!r} expired at {grant.get('expires_at')} before mutation")
@@ -1594,9 +1638,6 @@ def consume_controller_grant(
         now_str = _format_utc(current)
         grant["consumed"] = True
         grant["consumed_at"] = now_str
-        in_flight = state.get("in_flight")
-        if not isinstance(in_flight, dict):
-            in_flight = {}
         in_flight[host] = {
             "phase": phase,
             "grant_id": grant_id,
@@ -1610,6 +1651,7 @@ def consume_controller_grant(
         "schema": SCHEMA,
         "ok": True,
         "status": "CONSUMED",
+        "idempotent_retry": False,
         "grant_id": grant_id,
         "host": host,
         "phase": phase,
