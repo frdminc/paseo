@@ -2,25 +2,33 @@
 """Executable Linux NixOS forward promotion & activation entry point.
 
 Binds EVERY step of a NixOS host rollout to the approved target SHA, the
-approved deploy destination, the executing host's live daemon identity, and
-the single authoritative controller:
+approved deploy destination, the executing host's live daemon identity, the
+excluded scheduled-upgrade timer boundary, and the single authoritative controller:
 1. External kit manifest (`kit-manifest.json` + mandatory `.sha256`),
-2. Local controller state (`control_state.json` + `.sha256`) and mac canary PASS receipt,
+2. Local controller state (`control_state.json` + `.sha256`, with mandatory
+   `expected_canary_run_dir`) and mac canary PASS receipt,
 3. Controller-issued `question-card` approval receipt (+ mandatory `.sha256` sidecar)
    bound to host, deploy_remote_url, deploy_branch, target_sha, and rollout_id,
 4. Host-specific deploy contract (`vps-hub` -> `deploy-vps-hub` / `srv_N-kMZYxz7uv1`,
    `dann` -> `deploy-dann` / `srv_DIviLykMZPIM`) verifying:
    - `git remote get-url --push` matches `pins.json` & approval `deploy_remote_url`,
    - executing hostname + `paseo.pid` + live `paseo daemon status --json` match `expected_server_id`,
-   - `systemctl cat nixos-upgrade.service` consumes the approved deploy repo and branch,
+   - stock NixOS `systemctl cat nixos-upgrade.service` effective `ExecStart` (handling drop-in
+     `ExecStart=` resets and systemd command prefixes) -> referenced store script body `--flake`
+     URI matches approved deploy repo, `deploy_branch`, and `#<host>` attribute,
+   - scheduled-activation exclusion (`nixos-upgrade.timer` inactive + masked/masked-runtime,
+     `nixos-upgrade.service` inactive, zero queued `nixos-upgrade.*` jobs) BEFORE push AND
+     BEFORE manual activation,
    - deterministic `git push <target_sha>:refs/heads/<deploy_branch>` + `git ls-remote` head equality,
    - post-activation `nixos-version --configuration-revision` matches `target_sha`,
-5. Gate ordering: quiet checks, host identity checks, unit inspection, and readiness
-   baseline capture run BEFORE the final serialized authoritative `controller-consume`
-   (`IN_FLIGHT` transition) immediately preceding `git push` and immediately preceding
-   `systemctl start nixos-upgrade.service`, and
-6. Synchronous `controller-revoke` on the authoritative controller + local revocation
-   on any host/mutation failure (leaving `nix-rollback` separately runnable).
+5. Gate ordering: quiet checks, host identity checks, unit store-script inspection,
+   timer/job exclusion, and readiness baseline capture all complete BEFORE the final
+   serialized authoritative `controller-consume` (`IN_FLIGHT` transition) immediately
+   preceding `git push` and immediately preceding `systemctl start nixos-upgrade.service`,
+6. Terminal reconciliation via `controller-complete` on both `pre-promote` and `pre-activate`
+   outcomes (clearing `in_flight` on success, or atomically clearing `in_flight` + revoking
+   the authoritative controller on failure while leaving `nixos-upgrade.timer` masked and
+   `nix-rollback` separately runnable).
 """
 from __future__ import annotations
 
@@ -35,6 +43,7 @@ import socket
 import subprocess
 import sys
 from typing import Any, Callable
+from urllib.parse import parse_qs
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -57,6 +66,7 @@ SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 REV_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 DEFAULT_APPROVAL_MAX_AGE_MINUTES = 30.0
 MAX_FUTURE_SKEW_SECONDS = 300
+SYSTEMD_EXEC_PREFIXES = ("@", "-", ":", "+", "!")
 
 
 class ControllerRefusedError(RuntimeError):
@@ -77,8 +87,18 @@ def _canonical_repo_identity(url: str) -> str:
     norm = _normalize_git_url(url)
     if norm.startswith("git+"):
         norm = norm[4:]
+    if norm.startswith("github:"):
+        parts = [p for p in norm[len("github:"):].split("?", 1)[0].split("#", 1)[0].split("/") if p]
+        if len(parts) >= 2:
+            return f"github.com/{parts[0]}/{parts[1]}"
+    if norm.startswith("gitlab:"):
+        parts = [p for p in norm[len("gitlab:"):].split("?", 1)[0].split("#", 1)[0].split("/") if p]
+        if len(parts) >= 2:
+            return f"gitlab.com/{parts[0]}/{parts[1]}"
     if "://" in norm:
-        rest = norm.split("://", 1)[1]
+        scheme, rest = norm.split("://", 1)
+        if scheme == "file":
+            return rest.split("?", 1)[0].split("#", 1)[0]
         host_part = rest.split("/", 1)[0]
         if "@" in host_part:
             rest = rest.split("@", 1)[1]
@@ -176,6 +196,268 @@ def _run_cmd(
     return proc
 
 
+def _default_script_reader(exec_path: str) -> str:
+    p = Path(exec_path)
+    if not p.is_file():
+        raise ValueError(f"nixos-upgrade ExecStart script does not exist or is not a file: {exec_path!r}")
+    try:
+        return p.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"cannot read nixos-upgrade ExecStart script {exec_path!r}: {exc}") from exc
+
+
+def _extract_effective_exec_starts(unit_text: str) -> list[str]:
+    """Parse `systemctl cat` respecting [Service] and drop-in `ExecStart=` reset semantics."""
+    # Join systemd backslash line continuations first
+    logical_lines: list[str] = []
+    buf = ""
+    for raw in unit_text.splitlines():
+        stripped = raw.strip()
+        if not buf and (not stripped or stripped.startswith(("#", ";"))):
+            continue
+        if raw.endswith("\\"):
+            buf += raw[:-1] + " "
+        else:
+            logical_lines.append((buf + raw).strip())
+            buf = ""
+    if buf.strip():
+        logical_lines.append(buf.strip())
+
+    in_service = False
+    exec_starts: list[str] = []
+    for line in logical_lines:
+        if line.startswith("[") and line.endswith("]"):
+            in_service = line == "[Service]"
+            continue
+        if not in_service:
+            continue
+        m = re.match(r"^ExecStart\s*=\s*(.*)$", line)
+        if not m:
+            continue
+        val = m.group(1).strip()
+        if val == "":
+            exec_starts = []
+        else:
+            exec_starts.append(val)
+    return exec_starts
+
+
+def _strip_systemd_exec_prefixes(first_token: str) -> tuple[str, bool]:
+    """Strip systemd ExecStart prefixes (@, -, :, +, !, !!). Returns (exec_path, has_at_prefix)."""
+    has_at = False
+    tok = first_token
+    while tok and tok[0] in SYSTEMD_EXEC_PREFIXES:
+        if tok[0] == "@":
+            has_at = True
+        tok = tok[1:]
+    return tok, has_at
+
+
+def _extract_flake_uris_from_tokens(tokens: list[str]) -> list[str]:
+    uris: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--flake" and i + 1 < len(tokens):
+            uris.append(tokens[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--flake="):
+            uris.append(tok[len("--flake="):])
+        i += 1
+    return uris
+
+
+def _extract_flake_uris_from_script(script_text: str) -> list[str]:
+    """Extract all `--flake <uri>` / `--flake=<uri>` arguments passed to `nixos-rebuild` in script body."""
+    # Join shell backslash continuations
+    joined = re.sub(r"\\\r?\n", " ", script_text)
+    uris: list[str] = []
+    for raw_line in joined.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "nixos-rebuild" not in line and "--flake" not in line:
+            continue
+        try:
+            tokens = shlex.split(line, comments=False)
+        except ValueError:
+            # Fallback regex if shell script contains complex subshell syntax on the same line
+            for m in re.finditer(r"""--flake(?:=|\s+)(?:'([^']+)'|"([^"]+)"|([^\s;&|]+))""", line):
+                uri = m.group(1) or m.group(2) or m.group(3)
+                if uri:
+                    uris.append(uri)
+            continue
+        if any(Path(t).name == "nixos-rebuild" or t == "nixos-rebuild" for t in tokens):
+            uris.extend(_extract_flake_uris_from_tokens(tokens))
+    return uris
+
+
+def _parse_flake_uri(flake_uri: str) -> tuple[str, str, str]:
+    """Parse a NixOS flake URI into (canonical_repo, branch_ref, host_attr)."""
+    raw = flake_uri.strip()
+    if "#" not in raw:
+        raise ValueError(f"flake URI {flake_uri!r} missing required #<host> attribute")
+    base_and_q, attr = raw.rsplit("#", 1)
+    attr = attr.strip()
+    if not attr:
+        raise ValueError(f"flake URI {flake_uri!r} has empty #<host> attribute")
+
+    if "?" in base_and_q:
+        base, query_str = base_and_q.split("?", 1)
+        qs = parse_qs(query_str)
+    else:
+        base, qs = base_and_q, {}
+
+    ref_from_query = qs.get("ref", [None])[0]
+
+    # github:<owner>/<repo>[/<ref>] (exact fleet shape: github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub)
+    if base.startswith(("github:", "gitlab:")):
+        provider, rest = base.split(":", 1)
+        host_domain = "github.com" if provider == "github" else "gitlab.com"
+        parts = [p for p in rest.split("/") if p]
+        if len(parts) < 2:
+            raise ValueError(f"malformed {provider}: flake URI {flake_uri!r}")
+        canonical_repo = f"{host_domain}/{parts[0]}/{parts[1]}"
+        ref_from_path = "/".join(parts[2:]) if len(parts) > 2 else None
+        branch = ref_from_path or ref_from_query
+        if not branch:
+            raise ValueError(f"flake URI {flake_uri!r} does not pin a deploy branch")
+        return canonical_repo, branch, attr
+
+    # git+https://..., git+ssh://..., git+file://..., https://...
+    canonical_repo = _canonical_repo_identity(base)
+    if not ref_from_query:
+        raise ValueError(f"flake URI {flake_uri!r} missing ?ref=<deploy_branch>")
+    return canonical_repo, ref_from_query, attr
+
+
+def _verify_upgrade_unit_target(
+    *,
+    host: str,
+    deploy_remote_url: str,
+    deploy_branch: str,
+    upgrade_unit_inspect_cmd: str,
+    runner,
+    script_reader: Callable[[str], str] = _default_script_reader,
+) -> dict[str, str]:
+    """Inspect `systemctl cat nixos-upgrade.service` AND its referenced store script body."""
+    proc = runner(shlex.split(upgrade_unit_inspect_cmd), label="inspect nixos-upgrade unit")
+    unit_text = (proc.stdout or "").strip()
+    if not unit_text:
+        raise ValueError("nixos-upgrade unit inspection returned empty output")
+
+    exec_starts = _extract_effective_exec_starts(unit_text)
+    if not exec_starts:
+        raise ValueError("nixos-upgrade.service has no effective ExecStart= line")
+
+    flake_uris: list[str] = []
+    inspected_scripts: list[str] = []
+    for entry in exec_starts:
+        tokens = shlex.split(entry)
+        if not tokens:
+            continue
+        exec_path, _has_at = _strip_systemd_exec_prefixes(tokens[0])
+        if not exec_path:
+            raise ValueError(f"malformed ExecStart entry in nixos-upgrade.service: {entry!r}")
+        if Path(exec_path).name == "nixos-rebuild":
+            flake_uris.extend(_extract_flake_uris_from_tokens(tokens[1:]))
+            inspected_scripts.append(exec_path)
+        else:
+            body = script_reader(exec_path)
+            inspected_scripts.append(exec_path)
+            flake_uris.extend(_extract_flake_uris_from_script(body))
+
+    distinct_uris = sorted(set(flake_uris))
+    if not distinct_uris:
+        raise ValueError(
+            f"no --flake target found in nixos-upgrade ExecStart script(s): {inspected_scripts!r}"
+        )
+    if len(distinct_uris) != 1:
+        raise ValueError(f"ambiguous multiple --flake targets in nixos-upgrade unit: {distinct_uris!r}")
+
+    flake_uri = distinct_uris[0]
+    observed_repo, observed_branch, observed_attr = _parse_flake_uri(flake_uri)
+    expected_repo = _canonical_repo_identity(deploy_remote_url)
+
+    if observed_repo != expected_repo:
+        raise ValueError(
+            f"nixos-upgrade flake repo {observed_repo!r} (from {flake_uri!r}) != approved {expected_repo!r}"
+        )
+    if observed_branch != deploy_branch:
+        raise ValueError(
+            f"nixos-upgrade flake branch {observed_branch!r} (from {flake_uri!r}) != approved {deploy_branch!r}"
+        )
+    if observed_attr != host:
+        raise ValueError(
+            f"nixos-upgrade flake attribute #{observed_attr} (from {flake_uri!r}) != target host #{host}"
+        )
+
+    return {
+        "exec_scripts": ",".join(inspected_scripts),
+        "flake_uri": flake_uri,
+        "canonical_repo": observed_repo,
+        "deploy_branch": observed_branch,
+        "flake_attr": observed_attr,
+    }
+
+
+def _parse_systemd_kv(stdout: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in (stdout or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _verify_scheduled_activation_excluded(
+    *,
+    timer_state_cmd: str,
+    service_state_cmd: str,
+    list_jobs_cmd: str,
+    runner,
+) -> dict[str, Any]:
+    """Fail closed unless persistent `nixos-upgrade.timer` is inactive AND masked,
+    `nixos-upgrade.service` is inactive, and zero `nixos-upgrade.*` jobs are queued."""
+    timer_proc = runner(shlex.split(timer_state_cmd), label="check nixos-upgrade.timer excluded")
+    timer_kv = _parse_systemd_kv(timer_proc.stdout or "")
+    t_active = timer_kv.get("ActiveState", "")
+    t_load = timer_kv.get("LoadState", "")
+    t_unit_file = timer_kv.get("UnitFileState", "")
+    if t_active != "inactive":
+        raise ValueError(
+            f"scheduled nixos-upgrade.timer must be inactive before promotion/activation (ActiveState={t_active!r}); "
+            "run nix-timer-quiesce (stop + mask --runtime) first"
+        )
+    if t_load != "masked" and t_unit_file not in ("masked", "masked-runtime"):
+        raise ValueError(
+            f"persistent nixos-upgrade.timer must be masked before promotion/activation "
+            f"(LoadState={t_load!r}, UnitFileState={t_unit_file!r}); run `sudo systemctl mask --runtime nixos-upgrade.timer`"
+        )
+
+    svc_proc = runner(shlex.split(service_state_cmd), label="check nixos-upgrade.service inactive")
+    svc_kv = _parse_systemd_kv(svc_proc.stdout or "")
+    s_active = svc_kv.get("ActiveState", "")
+    if s_active != "inactive":
+        raise ValueError(
+            f"nixos-upgrade.service must be inactive before promotion/activation (ActiveState={s_active!r})"
+        )
+
+    jobs_proc = runner(shlex.split(list_jobs_cmd), label="check no queued nixos-upgrade jobs")
+    for line in (jobs_proc.stdout or "").splitlines():
+        if "nixos-upgrade.service" in line or "nixos-upgrade.timer" in line:
+            raise ValueError(f"queued systemd job conflicts with rollout boundary: {line.strip()!r}")
+
+    return {
+        "timer_active_state": t_active,
+        "timer_load_state": t_load,
+        "timer_unit_file_state": t_unit_file,
+        "service_active_state": s_active,
+        "queued_upgrade_jobs": 0,
+    }
+
+
 def _verify_deploy_remote_url(
     *,
     deploy_repo: Path,
@@ -208,9 +490,7 @@ def _verify_local_host_identity(
     expected_server_id = HOST_DEPLOY_CONTRACTS[host]["expected_server_id"]
     observed_hostname = (hostname_fn() or "").strip().split(".", 1)[0]
     if observed_hostname != host:
-        raise ValueError(
-            f"executing hostname {observed_hostname!r} != target host {host!r}"
-        )
+        raise ValueError(f"executing hostname {observed_hostname!r} != target host {host!r}")
 
     pid_data, _ = mcr._read_regular_json(paseo_home / "paseo.pid", "local paseo.pid")
     pid_server_id = pid_data.get("serverId") or pid_data.get("server_id")
@@ -246,39 +526,6 @@ def _verify_local_host_identity(
             f"live daemon server_id {observed_sid!r} != expected {expected_server_id!r} for {host!r}"
         )
     return observed_sid
-
-
-def _verify_upgrade_unit_target(
-    *,
-    host: str,
-    deploy_remote_url: str,
-    deploy_branch: str,
-    upgrade_unit_inspect_cmd: str,
-    runner,
-) -> None:
-    proc = runner(shlex.split(upgrade_unit_inspect_cmd), label="inspect nixos-upgrade unit")
-    unit_text = (proc.stdout or "").strip()
-    if not unit_text:
-        raise ValueError("nixos-upgrade unit inspection returned empty output")
-    canonical_repo = _canonical_repo_identity(deploy_remote_url)
-    if canonical_repo not in unit_text:
-        raise ValueError(
-            f"nixos-upgrade unit does not reference approved deploy repo {canonical_repo!r}"
-        )
-    branch_pat = re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(deploy_branch)}(?![A-Za-z0-9_.-])")
-    if not branch_pat.search(unit_text):
-        raise ValueError(
-            f"nixos-upgrade unit does not reference approved deploy branch {deploy_branch!r}"
-        )
-    for other_host, contract in HOST_DEPLOY_CONTRACTS.items():
-        if other_host == host:
-            continue
-        other_branch = contract["deploy_branch"]
-        other_pat = re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(other_branch)}(?![A-Za-z0-9_.-])")
-        if other_pat.search(unit_text):
-            raise ValueError(
-                f"nixos-upgrade unit references foreign deploy branch {other_branch!r} for host {host!r}"
-            )
 
 
 def _verify_activated_revision(
@@ -425,6 +672,34 @@ def _acquire_and_consume_grant(
     )
 
 
+def _complete_authoritative_operation(
+    *,
+    controller_cmd: str,
+    controller_dir: str,
+    host: str,
+    grant_id: str,
+    phase: str,
+    outcome: str,
+    observed_revision: str,
+    reason: str | None,
+    runner,
+) -> dict[str, Any]:
+    argv = [
+        *shlex.split(controller_cmd),
+        "controller-complete",
+        "--control-dir", controller_dir,
+        "--host", host,
+        "--grant-id", grant_id,
+        "--phase", phase,
+        "--outcome", outcome,
+        "--observed-revision", observed_revision,
+    ]
+    if reason:
+        argv.extend(["--reason", reason])
+    proc = runner(argv, label=f"authoritative controller-complete ({phase}:{outcome})")
+    return json.loads(proc.stdout)
+
+
 def _revoke_authoritative_controller(
     *,
     controller_cmd: str,
@@ -491,6 +766,9 @@ def run_linux_promote(
     repo_root: Path | None = None,
     upgrade_cmd: str = "systemctl start nixos-upgrade.service",
     upgrade_unit_inspect_cmd: str = "systemctl cat nixos-upgrade.service",
+    timer_state_cmd: str = "systemctl show -p ActiveState -p SubState -p UnitFileState -p LoadState nixos-upgrade.timer",
+    service_state_cmd: str = "systemctl show -p ActiveState -p SubState -p LoadState nixos-upgrade.service",
+    list_jobs_cmd: str = "systemctl list-jobs --no-legend",
     verify_revision_cmd: str = "nixos-version --configuration-revision",
     apply: bool = False,
     control_max_age_minutes: float = mcr.DEFAULT_CONTROL_MAX_AGE_MINUTES,
@@ -498,6 +776,7 @@ def run_linux_promote(
     python_bin: str = sys.executable,
     runner=_run_cmd,
     hostname_fn: Callable[[], str] = socket.gethostname,
+    script_reader: Callable[[str], str] = _default_script_reader,
     pre_held_grants: dict[str, str] | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -564,16 +843,25 @@ def run_linux_promote(
         hostname_fn=hostname_fn,
     )
 
-    # Gate 5: Verify nixos-upgrade unit consumes approved repo & deploy_branch
-    _verify_upgrade_unit_target(
+    # Gate 5: Inspect stock NixOS unit ExecStart store script --flake target
+    unit_info = _verify_upgrade_unit_target(
         host=host,
         deploy_remote_url=expected_remote_url,
         deploy_branch=deploy_branch,
         upgrade_unit_inspect_cmd=upgrade_unit_inspect_cmd,
         runner=runner,
+        script_reader=script_reader,
     )
 
-    # Gate 6: Fresh quiet-gate check BEFORE acquiring/consuming any grant
+    # Gate 6: Verify persistent nixos-upgrade.timer is inactive+masked and no upgrade job is active/queued
+    timer_info = _verify_scheduled_activation_excluded(
+        timer_state_cmd=timer_state_cmd,
+        service_state_cmd=service_state_cmd,
+        list_jobs_cmd=list_jobs_cmd,
+        runner=runner,
+    )
+
+    # Gate 7: Fresh quiet-gate check BEFORE acquiring/consuming any grant
     quiet_argv = [
         python_bin, "-I", "-B", str(HERE / "fork10_quiet_gate.py"),
         "--run-dir", str(run_dir),
@@ -602,6 +890,8 @@ def run_linux_promote(
             "server_id": observed_server_id,
             "deploy_remote_url": observed_remote_url,
             "deploy_branch": deploy_branch,
+            "flake_uri": unit_info["flake_uri"],
+            "timer_excluded": timer_info,
             "target_sha": target_sha,
             "rollout_id": admission["rollout_id"],
             "approval_id": approval["approval_id"],
@@ -611,6 +901,7 @@ def run_linux_promote(
 
     before_path = run_dir / "readiness-before.json"
     after_path = run_dir / "readiness-after.json"
+    active_in_flight: tuple[str, str] | None = None
     try:
         # Step A: VERY LAST pre-push call -> serialized controller-consume (pre-promote)
         pre_promote_consumed = _acquire_and_consume_grant(
@@ -625,6 +916,7 @@ def run_linux_promote(
             pre_held_grants=pre_held_grants,
             now=now,
         )
+        active_in_flight = ("pre-promote", pre_promote_consumed["grant_id"])
         runner(
             [
                 "git", "-C", str(deploy_repo), "push", deploy_remote,
@@ -639,6 +931,18 @@ def run_linux_promote(
             expected_sha=target_sha,
             runner=runner,
         )
+        _complete_authoritative_operation(
+            controller_cmd=controller_cmd,
+            controller_dir=controller_dir,
+            host=host,
+            grant_id=pre_promote_consumed["grant_id"],
+            phase="pre-promote",
+            outcome="succeeded",
+            observed_revision=verified_sha,
+            reason=None,
+            runner=runner,
+        )
+        active_in_flight = None
 
         # Step B: Pre-activation checks ALL complete BEFORE acquiring/consuming pre-activate grant
         _verify_local_host_identity(
@@ -653,6 +957,13 @@ def run_linux_promote(
             deploy_remote_url=expected_remote_url,
             deploy_branch=deploy_branch,
             upgrade_unit_inspect_cmd=upgrade_unit_inspect_cmd,
+            runner=runner,
+            script_reader=script_reader,
+        )
+        _verify_scheduled_activation_excluded(
+            timer_state_cmd=timer_state_cmd,
+            service_state_cmd=service_state_cmd,
+            list_jobs_cmd=list_jobs_cmd,
             runner=runner,
         )
         runner(quiet_argv, label="fork10_quiet_gate --check (pre-upgrade)")
@@ -679,9 +990,10 @@ def run_linux_promote(
             pre_held_grants=pre_held_grants,
             now=now,
         )
+        active_in_flight = ("pre-activate", pre_activate_consumed["grant_id"])
         runner(shlex.split(upgrade_cmd), label="nixos-upgrade activation")
 
-        # Step D: Readiness wait + post-activation configuration-revision verification
+        # Step D: Readiness wait + post-activation configuration-revision verification + terminal reconcile
         wait_proc = runner(
             [
                 python_bin, "-I", "-B", str(HERE / "fork10_wait_ready.py"),
@@ -696,6 +1008,18 @@ def run_linux_promote(
             verify_revision_cmd=verify_revision_cmd,
             runner=runner,
         )
+        _complete_authoritative_operation(
+            controller_cmd=controller_cmd,
+            controller_dir=controller_dir,
+            host=host,
+            grant_id=pre_activate_consumed["grant_id"],
+            phase="pre-activate",
+            outcome="succeeded",
+            observed_revision=activated_rev,
+            reason=None,
+            runner=runner,
+        )
+        active_in_flight = None
     except ControllerRefusedError as exc:
         # Authoritative controller refused pre-mutation (already revoked, stale, or expired).
         # Sync local copy to REVOKED without overwriting a sibling's authoritative revocation record.
@@ -716,14 +1040,28 @@ def run_linux_promote(
             rollout_id=admission["rollout_id"],
             now=now,
         )
-        _revoke_authoritative_controller(
-            controller_cmd=controller_cmd,
-            controller_dir=controller_dir,
-            host=host,
-            reason=reason,
-            rollout_id=admission["rollout_id"],
-            runner=runner,
-        )
+        if active_in_flight is not None:
+            phase_name, gid = active_in_flight
+            _complete_authoritative_operation(
+                controller_cmd=controller_cmd,
+                controller_dir=controller_dir,
+                host=host,
+                grant_id=gid,
+                phase=phase_name,
+                outcome="failed",
+                observed_revision="failed",
+                reason=reason,
+                runner=runner,
+            )
+        else:
+            _revoke_authoritative_controller(
+                controller_cmd=controller_cmd,
+                controller_dir=controller_dir,
+                host=host,
+                reason=reason,
+                rollout_id=admission["rollout_id"],
+                runner=runner,
+            )
         raise
 
     return {
@@ -733,6 +1071,7 @@ def run_linux_promote(
         "server_id": observed_server_id,
         "deploy_remote_url": observed_remote_url,
         "deploy_branch": deploy_branch,
+        "flake_uri": unit_info["flake_uri"],
         "promoted_sha": verified_sha,
         "activated_revision": activated_rev,
         "rollout_id": admission["rollout_id"],
@@ -765,6 +1104,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo-root", type=Path, default=None)
     parser.add_argument("--upgrade-cmd", default="systemctl start nixos-upgrade.service")
     parser.add_argument("--upgrade-unit-inspect-cmd", default="systemctl cat nixos-upgrade.service")
+    parser.add_argument(
+        "--timer-state-cmd",
+        default="systemctl show -p ActiveState -p SubState -p UnitFileState -p LoadState nixos-upgrade.timer",
+    )
+    parser.add_argument(
+        "--service-state-cmd",
+        default="systemctl show -p ActiveState -p SubState -p LoadState nixos-upgrade.service",
+    )
+    parser.add_argument("--list-jobs-cmd", default="systemctl list-jobs --no-legend")
     parser.add_argument("--verify-revision-cmd", default="nixos-version --configuration-revision")
     parser.add_argument("--control-max-age-minutes", type=float, default=mcr.DEFAULT_CONTROL_MAX_AGE_MINUTES)
     parser.add_argument("--approval-max-age-minutes", type=float, default=DEFAULT_APPROVAL_MAX_AGE_MINUTES)
@@ -794,6 +1142,9 @@ def main(argv: list[str] | None = None) -> int:
             repo_root=args.repo_root,
             upgrade_cmd=args.upgrade_cmd,
             upgrade_unit_inspect_cmd=args.upgrade_unit_inspect_cmd,
+            timer_state_cmd=args.timer_state_cmd,
+            service_state_cmd=args.service_state_cmd,
+            list_jobs_cmd=args.list_jobs_cmd,
             verify_revision_cmd=args.verify_revision_cmd,
             apply=args.apply,
             control_max_age_minutes=args.control_max_age_minutes,

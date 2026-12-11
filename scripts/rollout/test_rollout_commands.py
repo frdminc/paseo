@@ -59,6 +59,9 @@ def _dummy_vars() -> dict[str, str]:
         "KIT_MANIFEST": "/tmp/dummy-kit-manifest.json",
         "CONTROL_STATE": "/tmp/dummy-control-state.json",
         "CANARY_RECEIPT": "/tmp/dummy-canary-pass.json",
+        "MAC_CANARY_RUN": "/tmp/dummy-mac-canary-run",
+        "REVOKED_GEN": "2",
+        "RECOVERY_REASON": "rolled back and verified",
         "OWNER_PINS": "/tmp/dummy-owner-pins.json",
         "APPROVAL_FILE": "/tmp/dummy-approval.json",
         "DEPLOY_REPO": "/tmp/dummy-deploy-repo",
@@ -317,6 +320,45 @@ class RolloutCommandsParserTests(unittest.TestCase):
         # mac-canary-only checks MUST be explicitly scoped to hosts=["mac"]
         for cid in ("mac-canary-record-smoke", "mac-canary-record-online-quit", "mac-canary-produce"):
             self.assertEqual(by_id[cid].get("hosts"), ["mac"], f"{cid} must be scoped to hosts=['mac']")
+
+        # Scheduled NixOS timer exclusion: nix-timer-quiesce before nix-promote; nix-timer-restore in post
+        self.assertEqual(by_id["nix-timer-quiesce"]["phase"], "apply")
+        self.assertEqual(by_id["nix-promote"]["phase"], "apply")
+        self.assertLess(ids.index("nix-timer-quiesce"), ids.index("nix-promote"))
+        self.assertEqual(by_id["nix-timer-restore"]["phase"], "post")
+
+    def test_admit_readmit_and_verify_commands_bind_expected_canary_run_dir(self) -> None:
+        all_cmds = [*self.toml_commands, *self.runbook_commands]
+        admit_seen = 0
+        readmit_seen = 0
+        verify_seen = 0
+        for label, raw_cmd in all_cmds:
+            if "mac_canary_receipt.py" not in raw_cmd:
+                continue
+            if " admit " in raw_cmd:
+                admit_seen += 1
+                self.assertIn(
+                    "--expected-canary-run-dir",
+                    raw_cmd,
+                    f"{label} admit command must pass --expected-canary-run-dir",
+                )
+            if " controller-readmit " in raw_cmd:
+                readmit_seen += 1
+                self.assertIn(
+                    "--expected-canary-run-dir",
+                    raw_cmd,
+                    f"{label} controller-readmit command must pass --expected-canary-run-dir",
+                )
+            if " verify " in raw_cmd:
+                verify_seen += 1
+                self.assertIn(
+                    "--expected-run-dir",
+                    raw_cmd,
+                    f"{label} verify command must pass --expected-run-dir",
+                )
+        self.assertGreaterEqual(admit_seen, 1)
+        self.assertGreaterEqual(readmit_seen, 1)
+        self.assertGreaterEqual(verify_seen, 2)
 
     def test_every_rollout_toml_kit_command_parses_with_real_parser(self) -> None:
         count = self._exercise_commands(self.toml_commands)

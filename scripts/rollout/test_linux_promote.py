@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Offline unit tests for linux_promote.py:
+- stock NixOS ExecStart referenced store-script --flake verification for BOTH vps-hub and dann
+  (including drop-in ExecStart= resets, systemd prefixes, github:owner/repo/branch?dir=nixos#host),
+- scheduled-activation exclusion (nixos-upgrade.timer inactive+masked, service inactive, zero queued jobs),
 - verified push remote URL, executing host identity (hostname + paseo.pid + daemon status),
-- consumed nixos-upgrade.service unit inspection, post-activation configuration-revision,
-- strict gate order (quiet/capture BEFORE final controller-consume immediately before mutation),
+- strict gate order (quiet/capture/timer-exclusion BEFORE final controller-consume immediately before mutation),
+- terminal controller-complete reconciliation for both pre-promote and pre-activate,
 - held-grant sibling revocation race across distinct host-local state copies, and
 - delayed grant expiry rejection at controller-consume.
 """
@@ -69,13 +72,30 @@ class LinuxPromoteTests(unittest.TestCase):
             check=True,
         )
 
+        # Stock NixOS unit-script files on disk for both vps-hub and dann
+        self.vps_unit_script = self.tmp / "nix-store-vps-unit-script-nixos-upgrade-start" / "bin" / "nixos-upgrade-start"
+        self.vps_unit_script.parent.mkdir(parents=True)
+        self.vps_unit_script.write_text(
+            "#!/nix/store/fake-bash/bin/bash\n"
+            "set -e\n"
+            f"/nix/store/fake-nixos-rebuild/bin/nixos-rebuild switch --flake 'git+file://{self.bare_vps}?ref=deploy-vps-hub#vps-hub' --refresh\n",
+            encoding="utf-8",
+        )
+        self.dann_unit_script = self.tmp / "nix-store-dann-unit-script-nixos-upgrade-start" / "bin" / "nixos-upgrade-start"
+        self.dann_unit_script.parent.mkdir(parents=True)
+        self.dann_unit_script.write_text(
+            "#!/nix/store/fake-bash/bin/bash\n"
+            "set -e\n"
+            f"/nix/store/fake-nixos-rebuild/bin/nixos-rebuild switch --flake 'git+file://{self.bare_dann}?ref=deploy-dann#dann' --refresh\n",
+            encoding="utf-8",
+        )
+
         # Single authoritative controller directory (simulating live bigmac controller)
         self.auth_ctrl = self.tmp / "authoritative-controller"
         self.auth_ctrl.mkdir(mode=0o700)
         self.kit_manifest = self.auth_ctrl / "kit-manifest.json"
         km = mcr.build_kit_manifest(repo_root=self.repo, out_path=self.kit_manifest)
 
-        # Real fake bundle files for inspect-updater-bundle fixture
         self.now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
         self.rollout_id = "paseo-v0.21.1-fork13-20261211"
         mhome_dir = self.tmp / "mac-paseo-home"
@@ -244,17 +264,26 @@ class LinuxPromoteTests(unittest.TestCase):
         calls: list[str] | None = None,
         daemon_server_id: str | None = None,
         unit_text: str | None = None,
+        timer_state: str | None = None,
+        service_state: str | None = None,
+        list_jobs: str = "",
         activated_rev: str | None = None,
     ):
-        """Runs REAL git and REAL authoritative controller commands; stubs systemd/daemon/quiet/wait."""
+        """Runs REAL git & REAL authoritative controller cmds; stubs systemd with stock NixOS store-script layout."""
         expected_sid = daemon_server_id or lp.HOST_DEPLOY_CONTRACTS[host]["expected_server_id"]
-        remote_url = str(self.bare_vps if host == "vps-hub" else self.bare_dann)
-        branch = lp.HOST_DEPLOY_CONTRACTS[host]["deploy_branch"]
+        unit_script = self.vps_unit_script if host == "vps-hub" else self.dann_unit_script
         default_unit = (
+            "# /etc/systemd/system/nixos-upgrade.service\n"
+            "[Unit]\n"
+            "Description=NixOS Upgrade\n"
             "[Service]\n"
-            f"ExecStart=/run/current-system/sw/bin/nixos-rebuild switch --flake git+file://{remote_url}?ref={branch}#{host}\n"
+            f"ExecStart={unit_script}\n"
         )
+        default_timer = "ActiveState=inactive\nSubState=dead\nUnitFileState=masked-runtime\nLoadState=masked\n"
+        default_service = "ActiveState=inactive\nSubState=dead\nLoadState=loaded\n"
         effective_unit = default_unit if unit_text is None else unit_text
+        effective_timer = default_timer if timer_state is None else timer_state
+        effective_service = default_service if service_state is None else service_state
         effective_rev = self.target_sha if activated_rev is None else activated_rev
 
         def runner(argv, *, label, capture=True, timeout=360, env=None):
@@ -270,13 +299,166 @@ class LinuxPromoteTests(unittest.TestCase):
                 )
             if label == "inspect nixos-upgrade unit":
                 return subprocess.CompletedProcess(argv, 0, effective_unit, "")
+            if label == "check nixos-upgrade.timer excluded":
+                return subprocess.CompletedProcess(argv, 0, effective_timer, "")
+            if label == "check nixos-upgrade.service inactive":
+                return subprocess.CompletedProcess(argv, 0, effective_service, "")
+            if label == "check no queued nixos-upgrade jobs":
+                return subprocess.CompletedProcess(argv, 0, list_jobs, "")
             if label == "verify activated configuration-revision":
                 return subprocess.CompletedProcess(argv, 0, effective_rev + "\n", "")
             return subprocess.CompletedProcess(argv, 0, '{"status":"ready"}', "")
 
         return runner
 
-    def test_apply_promotes_verifies_identity_unit_revision_and_gate_order(self) -> None:
+    def test_stock_nixos_unit_store_script_verification_both_fleet_hosts(self) -> None:
+        """Directly test stock NixOS generated unit + store script shapes matching BOTH
+        site-djbclark/nixos/vps-hub/configuration.nix and site-dann/nixos/dann/configuration.nix,
+        including drop-in ExecStart= reset and systemd prefixes."""
+        store = self.tmp / "nix-store"
+        vps_script = store / "abc123-unit-script-nixos-upgrade-start" / "bin" / "nixos-upgrade-start"
+        vps_script.parent.mkdir(parents=True)
+        vps_script.write_text(
+            "#!/nix/store/bash/bin/bash\n"
+            "set -e\n"
+            "exec /nix/store/nr/bin/nixos-rebuild switch --flake 'github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub' --refresh\n",
+            encoding="utf-8",
+        )
+        dann_script = store / "def456-unit-script-nixos-upgrade-start" / "bin" / "nixos-upgrade-start"
+        dann_script.parent.mkdir(parents=True)
+        dann_script.write_text(
+            "#!/nix/store/bash/bin/bash\n"
+            "set -e\n"
+            "/nix/store/nr/bin/nixos-rebuild switch \\\n"
+            "  --flake github:djbclark/site-dann/deploy-dann?dir=nixos#dann\n",
+            encoding="utf-8",
+        )
+
+        # 1. vps-hub stock unit with drop-in ExecStart= override + `+` prefix -> PASS
+        vps_unit = (
+            "[Service]\n"
+            "ExecStart=/nix/store/old-wrong-script/bin/wrong\n"
+            "# /etc/systemd/system/nixos-upgrade.service.d/override.conf\n"
+            "[Service]\n"
+            "ExecStart=\n"
+            f"ExecStart=+{vps_script}\n"
+        )
+        info_vps = lp._verify_upgrade_unit_target(
+            host="vps-hub",
+            deploy_remote_url="git@github.com:djbclark/site-djbclark.git",
+            deploy_branch="deploy-vps-hub",
+            upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+            runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, vps_unit, ""),
+        )
+        self.assertEqual(info_vps["canonical_repo"], "github.com/djbclark/site-djbclark")
+        self.assertEqual(info_vps["deploy_branch"], "deploy-vps-hub")
+        self.assertEqual(info_vps["flake_attr"], "vps-hub")
+
+        # 2. dann stock unit -> PASS
+        dann_unit = f"[Service]\nExecStart={dann_script}\n"
+        info_dann = lp._verify_upgrade_unit_target(
+            host="dann",
+            deploy_remote_url="https://github.com/djbclark/site-dann.git",
+            deploy_branch="deploy-dann",
+            upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+            runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, dann_unit, ""),
+        )
+        self.assertEqual(info_dann["canonical_repo"], "github.com/djbclark/site-dann")
+        self.assertEqual(info_dann["deploy_branch"], "deploy-dann")
+        self.assertEqual(info_dann["flake_attr"], "dann")
+
+        # 3. Wrong repo (site-djbclark script inspected for dann) -> FAIL
+        with self.assertRaisesRegex(ValueError, "flake repo .* != approved"):
+            lp._verify_upgrade_unit_target(
+                host="dann",
+                deploy_remote_url="https://github.com/djbclark/site-dann.git",
+                deploy_branch="deploy-dann",
+                upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, vps_unit, ""),
+            )
+
+        # 4. Wrong host attr (#dann on vps-hub) -> FAIL
+        bad_attr = store / "bad-attr" / "bin" / "nixos-upgrade-start"
+        bad_attr.parent.mkdir(parents=True)
+        bad_attr.write_text(
+            "#!/bin/sh\nnixos-rebuild switch --flake 'github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#dann'\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "flake attribute #dann .* != target host #vps-hub"):
+            lp._verify_upgrade_unit_target(
+                host="vps-hub",
+                deploy_remote_url="https://github.com/djbclark/site-djbclark.git",
+                deploy_branch="deploy-vps-hub",
+                upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, f"[Service]\nExecStart={bad_attr}\n", ""),
+            )
+
+        # 5. Missing ExecStart store script -> FAIL
+        with self.assertRaisesRegex(ValueError, "ExecStart script does not exist"):
+            lp._verify_upgrade_unit_target(
+                host="vps-hub",
+                deploy_remote_url="https://github.com/djbclark/site-djbclark.git",
+                deploy_branch="deploy-vps-hub",
+                upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                runner=lambda argv, **kw: subprocess.CompletedProcess(
+                    argv, 0, "[Service]\nExecStart=/nix/store/nonexistent/bin/nixos-upgrade-start\n", ""
+                ),
+            )
+
+    def test_scheduled_timer_and_queued_jobs_block_before_push_and_activation(self) -> None:
+        """Active or unmasked persistent nixos-upgrade.timer OR active/queued nixos-upgrade.service
+        MUST fail closed BEFORE git push (zero push!)."""
+        for label, kw, pattern in (
+            (
+                "active timer",
+                {"timer_state": "ActiveState=active\nSubState=waiting\nUnitFileState=enabled\nLoadState=loaded\n"},
+                "nixos-upgrade.timer must be inactive",
+            ),
+            (
+                "stopped but unmasked timer",
+                {"timer_state": "ActiveState=inactive\nSubState=dead\nUnitFileState=enabled\nLoadState=loaded\n"},
+                "nixos-upgrade.timer must be masked",
+            ),
+            (
+                "active upgrade service",
+                {"service_state": "ActiveState=activating\nSubState=start\nLoadState=loaded\n"},
+                "nixos-upgrade.service must be inactive",
+            ),
+            (
+                "queued upgrade job",
+                {"list_jobs": "42 nixos-upgrade.service start waiting\n"},
+                "queued systemd job conflicts",
+            ),
+        ):
+            calls: list[str] = []
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    lp.run_linux_promote(
+                        host="vps-hub",
+                        run_dir=self.vps_run,
+                        paseo_home=self.vps_home,
+                        paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                        deploy_repo=self.deploy_repo,
+                        deploy_branch="deploy-vps-hub",
+                        deploy_remote="origin",
+                        target_sha=self.target_sha,
+                        approval_file=self.vps_approval,
+                        receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                        pins_file=self.vps_ctrl / "pins.json",
+                        control_state_path=self.vps_ctrl / "control_state.json",
+                        kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                        controller_cmd=self.controller_cmd,
+                        controller_dir=str(self.auth_ctrl),
+                        repo_root=self.repo,
+                        apply=True,
+                        runner=self._hybrid_runner(host="vps-hub", calls=calls, **kw),
+                        hostname_fn=lambda: "vps-hub",
+                        now=self.now,
+                    )
+                self.assertNotIn("deploy branch promotion push", calls)
+                self.assertNotIn("nixos-upgrade activation", calls)
+
+    def test_apply_promotes_verifies_store_script_timer_order_and_reconciles_controller(self) -> None:
         calls: list[str] = []
         res = lp.run_linux_promote(
             host="vps-hub",
@@ -306,23 +488,23 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertEqual(res["activated_revision"], self.target_sha)
         self.assertEqual(res["server_id"], "srv_N-kMZYxz7uv1")
 
-        # Confirm the REAL bare remote branch head now equals target_sha
+        # Confirm real bare remote branch head equals target_sha
         remote_head = subprocess.run(
             ["git", "--git-dir", str(self.bare_vps), "rev-parse", "refs/heads/deploy-vps-hub"],
             capture_output=True, text=True, check=True,
         ).stdout.strip()
         self.assertEqual(remote_head, self.target_sha)
 
-        # CRITICAL ORDER ASSERTIONS (Finding 3):
-        # 1. quiet check runs BEFORE pre-promote consume, which is IMMEDIATELY before git push
+        # Confirm exact gate order: timer exclusion + quiet BEFORE pre-promote consume IMMEDIATELY before push
+        idx_timer = calls.index("check nixos-upgrade.timer excluded")
         idx_quiet1 = calls.index("fork10_quiet_gate --check")
         idx_consume_prom = calls.index("authoritative controller-consume (pre-promote)")
         idx_push = calls.index("deploy branch promotion push")
+        self.assertLess(idx_timer, idx_consume_prom)
         self.assertLess(idx_quiet1, idx_consume_prom)
         self.assertEqual(idx_consume_prom + 1, idx_push)
 
-        # 2. unit inspect, pre-upgrade quiet, and readiness capture ALL run BEFORE pre-activate consume,
-        #    which is IMMEDIATELY before nixos-upgrade activation!
+        # Confirm pre-upgrade quiet + capture BEFORE pre-activate consume IMMEDIATELY before upgrade
         idx_quiet2 = calls.index("fork10_quiet_gate --check (pre-upgrade)")
         idx_capture = calls.index("fork10_wait_ready --capture")
         idx_consume_act = calls.index("authoritative controller-consume (pre-activate)")
@@ -330,6 +512,13 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertLess(idx_quiet2, idx_consume_act)
         self.assertLess(idx_capture, idx_consume_act)
         self.assertEqual(idx_consume_act + 1, idx_upgrade)
+
+        # Confirm terminal controller-complete reconciled BOTH phases and left in_flight empty!
+        auth_state = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_state["in_flight"], {})
+        self.assertEqual(len(auth_state["completed_operations"]), 2)
+        self.assertEqual([op["phase"] for op in auth_state["completed_operations"]], ["pre-promote", "pre-activate"])
+        self.assertTrue(all(op["outcome"] == "succeeded" for op in auth_state["completed_operations"]))
 
     def test_rejects_wrong_remote_url_before_push(self) -> None:
         wrong_bare = self.tmp / "wrong-remote.git"
@@ -366,7 +555,6 @@ class LinuxPromoteTests(unittest.TestCase):
 
     def test_rejects_wrong_local_server_id_and_hostname_before_mutation(self) -> None:
         calls: list[str] = []
-        # Wrong live daemon server_id (dann's serverId reported while targeting vps-hub)
         with self.assertRaisesRegex(ValueError, "live daemon server_id"):
             lp.run_linux_promote(
                 host="vps-hub",
@@ -392,7 +580,6 @@ class LinuxPromoteTests(unittest.TestCase):
             )
         self.assertNotIn("deploy branch promotion push", calls)
 
-        # Wrong executing hostname
         with self.assertRaisesRegex(ValueError, "executing hostname 'dann' != target host 'vps-hub'"):
             lp.run_linux_promote(
                 host="vps-hub",
@@ -417,35 +604,8 @@ class LinuxPromoteTests(unittest.TestCase):
                 now=self.now,
             )
 
-    def test_rejects_mistargeted_upgrade_unit_before_start(self) -> None:
+    def test_wrong_activated_revision_revokes_and_reconciles_without_unmasking_timer(self) -> None:
         calls: list[str] = []
-        bad_unit = f"[Service]\nExecStart=nixos-rebuild switch --flake git+file://{self.bare_dann}?ref=deploy-dann\n"
-        with self.assertRaisesRegex(ValueError, "nixos-upgrade unit does not reference approved deploy repo"):
-            lp.run_linux_promote(
-                host="vps-hub",
-                run_dir=self.vps_run,
-                paseo_home=self.vps_home,
-                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
-                deploy_repo=self.deploy_repo,
-                deploy_branch="deploy-vps-hub",
-                deploy_remote="origin",
-                target_sha=self.target_sha,
-                approval_file=self.vps_approval,
-                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
-                pins_file=self.vps_ctrl / "pins.json",
-                control_state_path=self.vps_ctrl / "control_state.json",
-                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
-                controller_cmd=self.controller_cmd,
-                controller_dir=str(self.auth_ctrl),
-                repo_root=self.repo,
-                apply=True,
-                runner=self._hybrid_runner(host="vps-hub", calls=calls, unit_text=bad_unit),
-                hostname_fn=lambda: "vps-hub",
-                now=self.now,
-            )
-        self.assertNotIn("nixos-upgrade activation", calls)
-
-    def test_wrong_activated_revision_revokes_authoritative_controller(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "configuration-revision .* does not match approved target_sha"):
             lp.run_linux_promote(
                 host="vps-hub",
@@ -465,7 +625,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 controller_dir=str(self.auth_ctrl),
                 repo_root=self.repo,
                 apply=True,
-                runner=self._hybrid_runner(host="vps-hub", activated_rev=_hex("9", 40)),
+                runner=self._hybrid_runner(host="vps-hub", calls=calls, activated_rev=_hex("9", 40)),
                 hostname_fn=lambda: "vps-hub",
                 now=self.now,
             )
@@ -473,6 +633,8 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertEqual(auth_state["status"], "REVOKED")
         self.assertTrue(auth_state["revoked"])
         self.assertEqual(auth_state["revoked_by_host"], "vps-hub")
+        self.assertEqual(auth_state["in_flight"], {})
+        self.assertFalse(any("unmask" in c for c in calls))
 
     def test_held_grant_sibling_race_blocks_dann_at_consume_before_mutation(self) -> None:
         """Both vps-hub and dann ALREADY hold unexpired pre-promote grants at generation G,
@@ -497,7 +659,6 @@ class LinuxPromoteTests(unittest.TestCase):
         )
         self.assertEqual(g_vps["generation"], g_dann["generation"])
 
-        # 1. vps-hub consumes its grant, then fails during nixos-upgrade -> revokes authoritative controller
         with self.assertRaisesRegex(RuntimeError, "injected failure at nixos-upgrade activation"):
             lp.run_linux_promote(
                 host="vps-hub",
@@ -523,12 +684,10 @@ class LinuxPromoteTests(unittest.TestCase):
                 now=self.now,
             )
 
-        # Verify dann's OWN local copy still says ADMITTED (simulating stale local copy!)
         dann_local = json.loads((self.dann_ctrl / "control_state.json").read_text(encoding="utf-8"))
         self.assertEqual(dann_local["status"], "ADMITTED")
         self.assertFalse(dann_local["revoked"])
 
-        # 2. dann attempts forward promote using its ALREADY-HELD unexpired grant -> blocked at controller-consume!
         dann_calls: list[str] = []
         with self.assertRaisesRegex(lp.ControllerRefusedError, "revoked by vps-hub"):
             lp.run_linux_promote(
@@ -556,12 +715,10 @@ class LinuxPromoteTests(unittest.TestCase):
             )
         self.assertNotIn("deploy branch promotion push", dann_calls)
         self.assertNotIn("nixos-upgrade activation", dann_calls)
-        # Authoritative controller still preserves vps-hub's revocation attribution
         auth_state = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
         self.assertEqual(auth_state["revoked_by_host"], "vps-hub")
 
     def test_delayed_grant_expiry_blocks_at_consume_before_mutation(self) -> None:
-        """Grant issued before an intervening delay expires before controller-consume -> rejected!"""
         expired_grant = mcr.issue_controller_grant(
             control_dir=self.auth_ctrl,
             host="vps-hub",

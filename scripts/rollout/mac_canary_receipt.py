@@ -34,7 +34,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Callable
 
 SCHEMA = 1
 CANARY_HOST = "mac"
@@ -879,6 +879,17 @@ def produce_receipt(
     return receipt
 
 
+def _now_utc(
+    clock: Callable[[], dt.datetime] | None = None,
+    now: dt.datetime | None = None,
+) -> dt.datetime:
+    if clock is not None:
+        return clock().astimezone(dt.timezone.utc)
+    if now is not None:
+        return now.astimezone(dt.timezone.utc)
+    return _utc_now()
+
+
 def verify_control_state(
     *,
     control_state_path: Path,
@@ -889,6 +900,7 @@ def verify_control_state(
     require_offline_handoff: bool = False,
     expect_rollout_id: str | None = None,
     now: dt.datetime | None = None,
+    clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
     if max_age_minutes <= 0:
         raise ValueError("control_max_age_minutes must be > 0")
@@ -900,16 +912,6 @@ def verify_control_state(
 
     if state.get("schema") != SCHEMA:
         raise ValueError(f"unsupported controller state schema: {state.get('schema')!r}")
-
-    updated_at = _parse_utc(state.get("updated_at"), "controller updated_at")
-    current = (now or _utc_now()).astimezone(dt.timezone.utc)
-    age_seconds = (current - updated_at).total_seconds()
-    if age_seconds < -MAX_FUTURE_SKEW_SECONDS:
-        raise ValueError(f"controller state timestamp is in the future: {state.get('updated_at')!r}")
-    if age_seconds > max_age_minutes * 60.0:
-        raise ValueError(
-            f"controller state is stale: age {age_seconds / 60.0:.2f}m exceeds {max_age_minutes:g}m"
-        )
 
     if state.get("revoked") is True or state.get("status") != "ADMITTED":
         who = state.get("revoked_by_host") or "controller"
@@ -926,6 +928,10 @@ def verify_control_state(
     if state.get("kit_manifest_sha256") != pins["kit_manifest_sha256"]:
         raise ValueError("controller kit_manifest_sha256 disagrees with pins")
 
+    expected_canary_run_dir = state.get("expected_canary_run_dir")
+    if not isinstance(expected_canary_run_dir, str) or not expected_canary_run_dir.strip():
+        raise ValueError("controller state missing mandatory non-empty expected_canary_run_dir")
+
     admitted = state.get("admitted_hosts")
     if not isinstance(admitted, list) or host not in admitted:
         raise ValueError(f"host {host!r} is not in controller admitted_hosts {admitted!r}")
@@ -933,13 +939,28 @@ def verify_control_state(
         handoff = state.get("offline_handoff_approved_hosts")
         if not isinstance(handoff, list) or host not in handoff:
             raise ValueError(f"host {host!r} is not in controller offline_handoff_approved_hosts {handoff!r}")
+        in_flight = state.get("in_flight")
+        if isinstance(in_flight, dict) and in_flight:
+            raise ValueError(
+                f"cannot execute {host!r} offline handoff while hosts are in_flight: {sorted(in_flight.keys())}"
+            )
+
+    updated_at = _parse_utc(state.get("updated_at"), "controller updated_at")
+    current = _now_utc(clock, now)
+    age_seconds = (current - updated_at).total_seconds()
+    if age_seconds < -MAX_FUTURE_SKEW_SECONDS:
+        raise ValueError(f"controller state timestamp is in the future: {state.get('updated_at')!r}")
+    if age_seconds > max_age_minutes * 60.0:
+        raise ValueError(
+            f"controller state is stale: age {age_seconds / 60.0:.2f}m exceeds {max_age_minutes:g}m"
+        )
 
     return {
         "control_state_sha256": digest,
         "control_generation": state.get("generation", 1),
         "control_age_seconds": round(max(0.0, age_seconds), 2),
         "admitted_hosts": admitted,
-        "expected_canary_run_dir": state.get("expected_canary_run_dir"),
+        "expected_canary_run_dir": expected_canary_run_dir.strip(),
     }
 
 
@@ -957,6 +978,7 @@ def verify_downstream_admission(
     expect_rollout_id: str | None = None,
     expected_run_dir: str | None = None,
     now: dt.datetime | None = None,
+    clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
     if max_age_hours <= 0:
         raise ValueError("max_age_hours must be > 0")
@@ -977,6 +999,7 @@ def verify_downstream_admission(
         require_offline_handoff=require_offline_handoff,
         expect_rollout_id=expect_rollout_id,
         now=now,
+        clock=clock,
     )
 
     receipt, digest = _read_regular_json(receipt_path, "canary receipt")
@@ -993,12 +1016,24 @@ def verify_downstream_admission(
     if receipt.get("pins_sha256") != pins_sha:
         raise ValueError(f"canary receipt pins_sha256 {receipt.get('pins_sha256')!r} != actual {pins_sha!r}")
 
-    # Bind intended run identity (prevents replaying a receipt from another run)
+    # Mandatory intended canary run binding (never optional; prevents cross-run replay)
     receipt_run_dir = receipt.get("run_dir")
     if not isinstance(receipt_run_dir, str) or not receipt_run_dir.strip():
         raise ValueError("canary receipt missing non-empty run_dir")
-    bound_run_dir = expected_run_dir or ctrl_info.get("expected_canary_run_dir") or pins.get("expected_canary_run_dir")
-    if bound_run_dir is not None and receipt_run_dir != bound_run_dir:
+    bound_run_dir = ctrl_info["expected_canary_run_dir"]
+    if expected_run_dir is not None:
+        if not isinstance(expected_run_dir, str) or not expected_run_dir.strip():
+            raise ValueError("expected_run_dir must be a non-empty string")
+        if expected_run_dir.strip() != bound_run_dir:
+            raise ValueError(
+                f"expected_run_dir {expected_run_dir!r} != controller expected_canary_run_dir {bound_run_dir!r}"
+            )
+    pins_run_dir = pins.get("expected_canary_run_dir")
+    if pins_run_dir is not None and pins_run_dir != bound_run_dir:
+        raise ValueError(
+            f"pins expected_canary_run_dir {pins_run_dir!r} != controller expected_canary_run_dir {bound_run_dir!r}"
+        )
+    if receipt_run_dir != bound_run_dir:
         raise ValueError(f"canary receipt run_dir {receipt_run_dir!r} != expected {bound_run_dir!r}")
 
     rollout_id = receipt.get("rollout_id")
@@ -1008,14 +1043,14 @@ def verify_downstream_admission(
         if receipt.get(key) != pins[key]:
             raise ValueError(f"pin mismatch for {key}: receipt={receipt.get(key)!r}, pins={pins[key]!r}")
 
-    # Enforce BOTH produced_at freshness AND final_observed_at freshness!
+    # Enforce BOTH produced_at freshness AND final_observed_at freshness using post-validation clock!
     produced_at = _parse_utc(receipt.get("produced_at"), "produced_at")
     final_observed_at = _parse_utc(receipt.get("final_observed_at"), "final_observed_at")
     if produced_at < final_observed_at:
         raise ValueError(
             f"canary receipt produced_at ({receipt.get('produced_at')}) precedes final_observed_at ({receipt.get('final_observed_at')})"
         )
-    current = (now or _utc_now()).astimezone(dt.timezone.utc)
+    current = _now_utc(clock, now)
     prod_age = (current - produced_at).total_seconds()
     obs_age = (current - final_observed_at).total_seconds()
     if prod_age < -MAX_FUTURE_SKEW_SECONDS or obs_age < -MAX_FUTURE_SKEW_SECONDS:
@@ -1058,6 +1093,26 @@ def verify_downstream_admission(
     }
 
 
+def _prune_active_grants(grants: Any, current: dt.datetime, generation: int) -> dict[str, Any]:
+    if not isinstance(grants, dict):
+        return {}
+    kept: dict[str, Any] = {}
+    for gid, grant in grants.items():
+        if not isinstance(grant, dict):
+            continue
+        if grant.get("consumed") is True:
+            continue
+        if grant.get("generation") != generation:
+            continue
+        try:
+            expires = _parse_utc(grant.get("expires_at"), "grant.expires_at")
+        except ValueError:
+            continue
+        if current <= expires:
+            kept[gid] = grant
+    return kept
+
+
 def write_control_state(
     *,
     control_state_path: Path,
@@ -1066,8 +1121,25 @@ def write_control_state(
     offline_handoff_approved_hosts: list[str] | None = None,
     expected_canary_run_dir: str | None = None,
     now: dt.datetime | None = None,
+    clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
+    """Create initial ADMITTED control state or refresh an existing ADMITTED state.
+
+    Safety invariants under `.control.lock`:
+    - `expected_canary_run_dir` is mandatory (never optional).
+    - NEVER silently clears a `REVOKED` state (use `readmit_control_state` / `controller-readmit`).
+    - Preserves active `in_flight`, valid unconsumed `grants`, and `completed_operations` across refresh.
+    - Refuses `bigmac` offline handoff if ANY host is currently in `in_flight`.
+    """
     pins, pins_sha = load_pins(pins_file)
+    if not isinstance(expected_canary_run_dir, str) or not expected_canary_run_dir.strip():
+        raise ValueError("--expected-canary-run-dir is required and must be a non-empty string")
+    expected_run = expected_canary_run_dir.strip()
+    pins_run = pins.get("expected_canary_run_dir")
+    if pins_run is not None and pins_run != expected_run:
+        raise ValueError(
+            f"expected_canary_run_dir {expected_run!r} disagrees with pins expected_canary_run_dir {pins_run!r}"
+        )
     for host in admitted_hosts:
         if host not in DOWNSTREAM_HOSTS:
             raise ValueError(f"invalid downstream host {host!r}")
@@ -1075,31 +1147,140 @@ def write_control_state(
     for host in handoff:
         if host not in admitted_hosts:
             raise ValueError(f"offline handoff host {host!r} must also be in admitted_hosts")
+
     with _control_lock(control_state_path.parent):
-        prev_gen = 0
-        if control_state_path.is_file() and not control_state_path.is_symlink():
-            try:
-                old = json.loads(control_state_path.read_text(encoding="utf-8"))
-                if isinstance(old, dict) and type(old.get("generation")) is int:
-                    prev_gen = old["generation"]
-            except Exception:
-                prev_gen = 0
+        generation = 1
+        preserved_in_flight: dict[str, Any] = {}
+        preserved_grants: dict[str, Any] = {}
+        preserved_completed: list[Any] = []
+        readmitted_from = None
+        recovery_reason = None
+
+        if control_state_path.exists() or control_state_path.is_symlink():
+            old, old_digest = _read_regular_json(control_state_path, "existing controller state")
+            _verify_mandatory_sidecar(control_state_path, old_digest, "existing controller state")
+            if old.get("revoked") is True or old.get("status") == "REVOKED":
+                raise ValueError(
+                    f"cannot refresh REVOKED controller state (generation={old.get('generation')}) via ordinary admit; "
+                    "reconcile in_flight operations and use explicit controller-readmit --from-revoked-generation"
+                )
+            old_gen = old.get("generation")
+            generation = old_gen if type(old_gen) is int and old_gen >= 1 else 1
+            if isinstance(old.get("in_flight"), dict):
+                preserved_in_flight = dict(old["in_flight"])
+            if isinstance(old.get("completed_operations"), list):
+                preserved_completed = list(old["completed_operations"])
+            readmitted_from = old.get("readmitted_from_generation")
+            recovery_reason = old.get("recovery_reason")
+            if preserved_in_flight:
+                if old.get("pins_sha256") != pins_sha or old.get("expected_canary_run_dir") != expected_run:
+                    raise ValueError(
+                        "cannot change pins or expected_canary_run_dir while operations are in_flight: "
+                        f"{sorted(preserved_in_flight.keys())}"
+                    )
+            current = _now_utc(clock, now)
+            preserved_grants = _prune_active_grants(old.get("grants"), current, generation)
+        else:
+            current = _now_utc(clock, now)
+
+        if "bigmac" in handoff and preserved_in_flight:
+            raise ValueError(
+                f"cannot approve bigmac offline handoff while hosts are in_flight: {sorted(preserved_in_flight.keys())}"
+            )
+        if "bigmac" in preserved_in_flight and any(h in ("vps-hub", "dann") for h in admitted_hosts):
+            raise ValueError("cannot admit NixOS hosts while bigmac is in_flight")
+
         state: dict[str, Any] = {
             "schema": SCHEMA,
-            "generation": prev_gen + 1,
+            "generation": generation,
             "rollout_id": pins["rollout_id"],
             "status": "ADMITTED",
             "revoked": False,
             "revoked_by_host": None,
             "revoked_reason": None,
-            "updated_at": _format_utc(now or _utc_now()),
+            "readmitted_from_generation": readmitted_from,
+            "recovery_reason": recovery_reason,
+            "updated_at": _format_utc(current),
             "pins_sha256": pins_sha,
             "kit_manifest_sha256": pins["kit_manifest_sha256"],
             "admitted_hosts": list(admitted_hosts),
             "offline_handoff_approved_hosts": handoff,
-            "expected_canary_run_dir": expected_canary_run_dir,
+            "expected_canary_run_dir": expected_run,
+            "grants": preserved_grants,
+            "in_flight": preserved_in_flight,
+            "completed_operations": preserved_completed,
+        }
+        digest = _write_json_with_sidecar(control_state_path, state)
+    return {**state, "control_state_sha256": digest}
+
+
+def readmit_control_state(
+    *,
+    control_state_path: Path,
+    pins_file: Path,
+    from_revoked_generation: int,
+    recovery_reason: str,
+    admitted_hosts: list[str],
+    offline_handoff_approved_hosts: list[str] | None = None,
+    expected_canary_run_dir: str | None = None,
+    now: dt.datetime | None = None,
+    clock: Callable[[], dt.datetime] | None = None,
+) -> dict[str, Any]:
+    """Explicit operator recovery clearing a REVOKED state after reconciling in_flight ops."""
+    pins, pins_sha = load_pins(pins_file)
+    if not isinstance(recovery_reason, str) or not recovery_reason.strip():
+        raise ValueError("--recovery-reason must be a non-empty string")
+    if not isinstance(expected_canary_run_dir, str) or not expected_canary_run_dir.strip():
+        raise ValueError("--expected-canary-run-dir is required and must be a non-empty string")
+    expected_run = expected_canary_run_dir.strip()
+    pins_run = pins.get("expected_canary_run_dir")
+    if pins_run is not None and pins_run != expected_run:
+        raise ValueError(
+            f"expected_canary_run_dir {expected_run!r} disagrees with pins expected_canary_run_dir {pins_run!r}"
+        )
+    for host in admitted_hosts:
+        if host not in DOWNSTREAM_HOSTS:
+            raise ValueError(f"invalid downstream host {host!r}")
+    handoff = list(offline_handoff_approved_hosts or [])
+    for host in handoff:
+        if host not in admitted_hosts:
+            raise ValueError(f"offline handoff host {host!r} must also be in admitted_hosts")
+
+    with _control_lock(control_state_path.parent):
+        old, old_digest = _read_regular_json(control_state_path, "revoked controller state")
+        _verify_mandatory_sidecar(control_state_path, old_digest, "revoked controller state")
+        if old.get("revoked") is not True or old.get("status") != "REVOKED":
+            raise ValueError(f"controller-readmit requires REVOKED state, got status={old.get('status')!r}")
+        if old.get("generation") != from_revoked_generation:
+            raise ValueError(
+                f"from_revoked_generation {from_revoked_generation!r} != current generation {old.get('generation')!r}"
+            )
+        in_flight = old.get("in_flight")
+        if isinstance(in_flight, dict) and in_flight:
+            raise ValueError(
+                f"cannot readmit rollout while hosts remain in_flight (reconcile via controller-complete first): "
+                f"{sorted(in_flight.keys())}"
+            )
+        current = _now_utc(clock, now)
+        state: dict[str, Any] = {
+            "schema": SCHEMA,
+            "generation": from_revoked_generation + 1,
+            "rollout_id": pins["rollout_id"],
+            "status": "ADMITTED",
+            "revoked": False,
+            "revoked_by_host": None,
+            "revoked_reason": None,
+            "readmitted_from_generation": from_revoked_generation,
+            "recovery_reason": recovery_reason.strip(),
+            "updated_at": _format_utc(current),
+            "pins_sha256": pins_sha,
+            "kit_manifest_sha256": pins["kit_manifest_sha256"],
+            "admitted_hosts": list(admitted_hosts),
+            "offline_handoff_approved_hosts": handoff,
+            "expected_canary_run_dir": expected_run,
             "grants": {},
             "in_flight": {},
+            "completed_operations": list(old.get("completed_operations") or []),
         }
         digest = _write_json_with_sidecar(control_state_path, state)
     return {**state, "control_state_sha256": digest}
@@ -1112,6 +1293,7 @@ def revoke_admission(
     reason: str,
     rollout_id: str | None = None,
     now: dt.datetime | None = None,
+    clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(host, str) or not host.strip():
         raise ValueError("host must be a non-empty string")
@@ -1127,6 +1309,7 @@ def revoke_admission(
             except Exception:
                 existing = {}
         prev_gen = existing.get("generation") if type(existing.get("generation")) is int else 0
+        current = _now_utc(clock, now)
         state: dict[str, Any] = {
             "schema": SCHEMA,
             "generation": prev_gen + 1,
@@ -1135,7 +1318,7 @@ def revoke_admission(
             "revoked": True,
             "revoked_by_host": host.strip(),
             "revoked_reason": reason.strip(),
-            "updated_at": _format_utc(now or _utc_now()),
+            "updated_at": _format_utc(current),
             "pins_sha256": existing.get("pins_sha256"),
             "kit_manifest_sha256": existing.get("kit_manifest_sha256"),
             "admitted_hosts": [],
@@ -1143,9 +1326,95 @@ def revoke_admission(
             "expected_canary_run_dir": existing.get("expected_canary_run_dir"),
             "grants": {},
             "in_flight": existing.get("in_flight") if isinstance(existing.get("in_flight"), dict) else {},
+            "completed_operations": list(existing.get("completed_operations") or []),
         }
         digest = _write_json_with_sidecar(control_state_path, state)
     return {**state, "control_state_sha256": digest}
+
+
+def complete_controller_operation(
+    *,
+    control_dir: Path,
+    host: str,
+    grant_id: str,
+    phase: str,
+    outcome: str,
+    observed_revision: str,
+    reason: str | None = None,
+    now: dt.datetime | None = None,
+    clock: Callable[[], dt.datetime] | None = None,
+) -> dict[str, Any]:
+    """Terminal transition for an in_flight operation with observed outcome.
+
+    Runnable even when state is already REVOKED so an in-flight sibling can reconcile
+    its slot before operator recovery or bigmac offline handoff. If outcome != 'succeeded',
+    atomically transitions the controller to REVOKED and increments generation.
+    """
+    if host not in DOWNSTREAM_HOSTS:
+        raise ValueError(f"host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
+    if phase not in ("pre-promote", "pre-activate"):
+        raise ValueError(f"phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
+    if outcome not in ("succeeded", "failed"):
+        raise ValueError(f"outcome must be 'succeeded' or 'failed', got {outcome!r}")
+    if not isinstance(observed_revision, str) or not observed_revision.strip():
+        raise ValueError("observed_revision must be a non-empty string")
+
+    cs_path = control_dir / "control_state.json"
+    with _control_lock(control_dir):
+        state, digest = _read_regular_json(cs_path, "controller state")
+        _verify_mandatory_sidecar(cs_path, digest, "controller state")
+        in_flight = state.get("in_flight")
+        if not isinstance(in_flight, dict) or host not in in_flight:
+            raise ValueError(f"no active in_flight operation for host {host!r}")
+        entry = in_flight[host]
+        if not isinstance(entry, dict) or entry.get("grant_id") != grant_id or entry.get("phase") != phase:
+            raise ValueError(
+                f"in_flight entry for {host!r} ({entry!r}) does not match grant_id={grant_id!r}, phase={phase!r}"
+            )
+        current = _now_utc(clock, now)
+        now_str = _format_utc(current)
+        in_flight.pop(host)
+        state["in_flight"] = in_flight
+        completed = list(state.get("completed_operations") or [])
+        record = {
+            "host": host,
+            "phase": phase,
+            "grant_id": grant_id,
+            "generation": entry.get("generation"),
+            "target_sha": entry.get("target_sha"),
+            "outcome": outcome,
+            "observed_revision": observed_revision.strip(),
+            "reason": reason.strip() if isinstance(reason, str) and reason.strip() else None,
+            "entered_at": entry.get("entered_at"),
+            "completed_at": now_str,
+        }
+        completed.append(record)
+        state["completed_operations"] = completed
+
+        if outcome != "succeeded":
+            prev_gen = state.get("generation") if type(state.get("generation")) is int else 0
+            state["generation"] = prev_gen + 1
+            if state.get("status") != "REVOKED":
+                state["revoked_by_host"] = host
+                state["revoked_reason"] = record["reason"] or f"{phase} failed on {host}"
+            state["status"] = "REVOKED"
+            state["revoked"] = True
+            state["admitted_hosts"] = []
+            state["offline_handoff_approved_hosts"] = []
+            state["grants"] = {}
+            state["updated_at"] = now_str
+
+        new_digest = _write_json_with_sidecar(cs_path, state)
+    return {
+        "schema": SCHEMA,
+        "ok": True,
+        "status": "COMPLETED",
+        "controller_status": state["status"],
+        "generation": state.get("generation"),
+        "in_flight_remaining": sorted(state["in_flight"].keys()),
+        "record": record,
+        "control_state_sha256": new_digest,
+    }
 
 
 def issue_approval_receipt(
@@ -1205,6 +1474,7 @@ def issue_controller_grant(
     control_max_age_minutes: float = DEFAULT_CONTROL_MAX_AGE_MINUTES,
     out_path: Path | None = None,
     now: dt.datetime | None = None,
+    clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
     if phase not in ("pre-promote", "pre-activate"):
         raise ValueError(f"grant phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
@@ -1212,7 +1482,6 @@ def issue_controller_grant(
         raise ValueError(f"target_sha must be 40-char lowercase hex, got {target_sha!r}")
     if ttl_seconds <= 0 or ttl_seconds > 600:
         raise ValueError("ttl_seconds must be in 1..600")
-    current = (now or _utc_now()).astimezone(dt.timezone.utc)
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
         verdict = verify_downstream_admission(
@@ -1223,10 +1492,12 @@ def issue_controller_grant(
             kit_manifest_path=control_dir / "kit-manifest.json",
             repo_root=repo_root,
             control_max_age_minutes=control_max_age_minutes,
-            now=current,
+            now=now,
+            clock=clock,
         )
         state, _ = _read_regular_json(cs_path, "controller state")
         generation = state.get("generation", 1)
+        current = _now_utc(clock, now)
         grant_id = f"grt_{secrets.token_hex(8)}"
         grant = {
             "schema": SCHEMA,
@@ -1265,13 +1536,18 @@ def consume_controller_grant(
     repo_root: Path | None = None,
     control_max_age_minutes: float = DEFAULT_CONTROL_MAX_AGE_MINUTES,
     now: dt.datetime | None = None,
+    clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
-    """Serialized atomic grant consumption + IN_FLIGHT transition immediately before mutation."""
+    """Serialized atomic grant consumption + IN_FLIGHT transition immediately before mutation.
+
+    Samples real clock time ONLY AFTER acquiring `.control.lock` AND AFTER completing
+    manifest/state/receipt validation, immediately before checking grant expiry and
+    recording the atomic `in_flight` transition.
+    """
     if phase not in ("pre-promote", "pre-activate"):
         raise ValueError(f"consume phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
     if not re.match(r"^[0-9a-f]{40}$", target_sha):
         raise ValueError(f"target_sha must be 40-char lowercase hex, got {target_sha!r}")
-    current = (now or _utc_now()).astimezone(dt.timezone.utc)
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
         verdict = verify_downstream_admission(
@@ -1282,7 +1558,8 @@ def consume_controller_grant(
             kit_manifest_path=control_dir / "kit-manifest.json",
             repo_root=repo_root,
             control_max_age_minutes=control_max_age_minutes,
-            now=current,
+            now=now,
+            clock=clock,
         )
         state, _ = _read_regular_json(cs_path, "controller state")
         grants = state.get("grants")
@@ -1300,7 +1577,16 @@ def consume_controller_grant(
         if grant.get("host") != host or grant.get("target_sha") != target_sha or grant.get("phase") != phase:
             raise ValueError(f"grant {grant_id!r} binding mismatch")
         if grant.get("rollout_id") != verdict["rollout_id"]:
-            raise ValueError(f"grant rollout_id mismatch")
+            raise ValueError("grant rollout_id mismatch")
+
+        # Sample clock AFTER lock acquisition AND AFTER all validation right before expiry check!
+        current = _now_utc(clock, now)
+        updated_at = _parse_utc(state.get("updated_at"), "controller updated_at")
+        if (current - updated_at).total_seconds() > control_max_age_minutes * 60.0:
+            raise ValueError(
+                f"controller state became stale before grant consume: age "
+                f"{(current - updated_at).total_seconds() / 60.0:.2f}m exceeds {control_max_age_minutes:g}m"
+            )
         expires = _parse_utc(grant.get("expires_at"), "grant.expires_at")
         if current > expires:
             raise ValueError(f"grant {grant_id!r} expired at {grant.get('expires_at')} before mutation")
@@ -1348,12 +1634,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_vk.add_argument("--manifest", required=True, type=Path)
     p_vk.add_argument("--expect-sha256", default=None)
 
-    p_adm = sub.add_parser("admit", help="Write fresh ADMITTED controller state + .sha256 for downstream hosts.")
+    p_adm = sub.add_parser("admit", help="Create or refresh ADMITTED controller state + .sha256 (preserves in_flight, never clears REVOKED).")
     p_adm.add_argument("--control-state", required=True, type=Path)
     p_adm.add_argument("--pins-file", required=True, type=Path)
     p_adm.add_argument("--admit-host", action="append", required=True, choices=DOWNSTREAM_HOSTS)
     p_adm.add_argument("--approve-offline-handoff", action="append", default=[], choices=DOWNSTREAM_HOSTS)
-    p_adm.add_argument("--expected-canary-run-dir", default=None)
+    p_adm.add_argument("--expected-canary-run-dir", required=True)
+
+    p_radm = sub.add_parser("controller-readmit", help="Explicit operator recovery re-admitting a REVOKED controller after reconciling in_flight ops.")
+    p_radm.add_argument("--control-state", required=True, type=Path)
+    p_radm.add_argument("--pins-file", required=True, type=Path)
+    p_radm.add_argument("--from-revoked-generation", required=True, type=int)
+    p_radm.add_argument("--recovery-reason", required=True)
+    p_radm.add_argument("--admit-host", action="append", required=True, choices=DOWNSTREAM_HOSTS)
+    p_radm.add_argument("--approve-offline-handoff", action="append", default=[], choices=DOWNSTREAM_HOSTS)
+    p_radm.add_argument("--expected-canary-run-dir", required=True)
 
     p_apr = sub.add_parser("issue-approval", help="Issue controller-signed question-card approval receipt + .sha256.")
     p_apr.add_argument("--out", required=True, type=Path)
@@ -1449,6 +1744,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_cc.add_argument("--repo-root", type=Path, default=None)
     p_cc.add_argument("--control-max-age-minutes", type=float, default=DEFAULT_CONTROL_MAX_AGE_MINUTES)
 
+    p_comp = sub.add_parser("controller-complete", help="Terminal reconciliation of an in_flight operation with observed outcome.")
+    p_comp.add_argument("--control-dir", required=True, type=Path)
+    p_comp.add_argument("--host", required=True, choices=DOWNSTREAM_HOSTS)
+    p_comp.add_argument("--grant-id", required=True)
+    p_comp.add_argument("--phase", required=True, choices=("pre-promote", "pre-activate"))
+    p_comp.add_argument("--outcome", required=True, choices=("succeeded", "failed"))
+    p_comp.add_argument("--observed-revision", required=True)
+    p_comp.add_argument("--reason", default=None)
+
     p_cr = sub.add_parser("controller-revoke", help="Synchronously revoke the single authoritative controller directory.")
     p_cr.add_argument("--control-dir", required=True, type=Path)
     p_cr.add_argument("--host", required=True)
@@ -1473,6 +1777,16 @@ def main(argv: list[str] | None = None) -> int:
             result = write_control_state(
                 control_state_path=args.control_state,
                 pins_file=args.pins_file,
+                admitted_hosts=args.admit_host,
+                offline_handoff_approved_hosts=args.approve_offline_handoff,
+                expected_canary_run_dir=args.expected_canary_run_dir,
+            )
+        elif args.cmd == "controller-readmit":
+            result = readmit_control_state(
+                control_state_path=args.control_state,
+                pins_file=args.pins_file,
+                from_revoked_generation=args.from_revoked_generation,
+                recovery_reason=args.recovery_reason,
                 admitted_hosts=args.admit_host,
                 offline_handoff_approved_hosts=args.approve_offline_handoff,
                 expected_canary_run_dir=args.expected_canary_run_dir,
@@ -1579,6 +1893,16 @@ def main(argv: list[str] | None = None) -> int:
                 phase=args.phase,
                 repo_root=args.repo_root,
                 control_max_age_minutes=args.control_max_age_minutes,
+            )
+        elif args.cmd == "controller-complete":
+            result = complete_controller_operation(
+                control_dir=args.control_dir,
+                host=args.host,
+                grant_id=args.grant_id,
+                phase=args.phase,
+                outcome=args.outcome,
+                observed_revision=args.observed_revision,
+                reason=args.reason,
             )
         elif args.cmd == "controller-revoke":
             result = revoke_admission(

@@ -2,14 +2,17 @@
 """Offline unit tests for mac_canary_receipt.py (controller-consume, real updater inspection, freshness, SemVer)."""
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
+import io
 import json
 from pathlib import Path
 import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mac_canary_receipt as mcr  # noqa: E402
@@ -407,6 +410,184 @@ class MacCanaryReceiptTests(unittest.TestCase):
         self.plugins.write_text(json.dumps(bad_p), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "broken supervisor lineage"):
             self._produce()
+
+    def test_refresh_preserves_in_flight_blocks_revoked_clear_and_gates_bigmac_handoff(self) -> None:
+        self._produce()
+        t_ops = self.t0 + dt.timedelta(minutes=21)
+        sha = _hex("d", 40)
+
+        # vps-hub obtains & consumes grant -> enters in_flight; dann also holds an active grant
+        g_vps = mcr.issue_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", target_sha=sha,
+            phase="pre-promote", repo_root=self.repo, ttl_seconds=120, now=t_ops,
+        )
+        g_dann = mcr.issue_controller_grant(
+            control_dir=self.control_dir, host="dann", target_sha=sha,
+            phase="pre-promote", repo_root=self.repo, ttl_seconds=120, now=t_ops,
+        )
+        mcr.consume_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", grant_id=g_vps["grant_id"],
+            target_sha=sha, phase="pre-promote", repo_root=self.repo, now=t_ops + dt.timedelta(seconds=5),
+        )
+
+        # Ordinary refresh preserves in_flight["vps-hub"] and dann's unexpired grant!
+        refreshed = mcr.write_control_state(
+            control_state_path=self.control_state,
+            pins_file=self.pins_file,
+            admitted_hosts=["vps-hub", "dann"],
+            expected_canary_run_dir=self.run_dir,
+            now=t_ops + dt.timedelta(seconds=10),
+        )
+        self.assertIn("vps-hub", refreshed["in_flight"])
+        self.assertIn(g_dann["grant_id"], refreshed["grants"])
+
+        # Approving bigmac offline handoff while vps-hub is in_flight MUST fail closed!
+        with self.assertRaisesRegex(ValueError, "cannot approve bigmac offline handoff while hosts are in_flight"):
+            mcr.write_control_state(
+                control_state_path=self.control_state,
+                pins_file=self.pins_file,
+                admitted_hosts=["bigmac"],
+                offline_handoff_approved_hosts=["bigmac"],
+                expected_canary_run_dir=self.run_dir,
+                now=t_ops + dt.timedelta(seconds=12),
+            )
+
+        # Terminal reconciliation via controller-complete clears in_flight["vps-hub"]
+        comp = mcr.complete_controller_operation(
+            control_dir=self.control_dir,
+            host="vps-hub",
+            grant_id=g_vps["grant_id"],
+            phase="pre-promote",
+            outcome="succeeded",
+            observed_revision=sha,
+            now=t_ops + dt.timedelta(seconds=15),
+        )
+        self.assertEqual(comp["in_flight_remaining"], [])
+        self.assertEqual(comp["record"]["outcome"], "succeeded")
+
+        # Now bigmac offline handoff succeeds!
+        bigmac_ok = mcr.write_control_state(
+            control_state_path=self.control_state,
+            pins_file=self.pins_file,
+            admitted_hosts=["bigmac"],
+            offline_handoff_approved_hosts=["bigmac"],
+            expected_canary_run_dir=self.run_dir,
+            now=t_ops + dt.timedelta(seconds=20),
+        )
+        self.assertIn("bigmac", bigmac_ok["offline_handoff_approved_hosts"])
+
+        # Revoke -> ordinary admit MUST FAIL CLOSED (never silently clears REVOKED!)
+        rev = mcr.revoke_admission(
+            control_state_path=self.control_state,
+            host="vps-hub",
+            reason="upgrade failed",
+            rollout_id=self.rollout_id,
+            now=t_ops + dt.timedelta(seconds=25),
+        )
+        with self.assertRaisesRegex(ValueError, "cannot refresh REVOKED controller state"):
+            mcr.write_control_state(
+                control_state_path=self.control_state,
+                pins_file=self.pins_file,
+                admitted_hosts=["vps-hub"],
+                expected_canary_run_dir=self.run_dir,
+                now=t_ops + dt.timedelta(seconds=30),
+            )
+
+        # Wrong generation on controller-readmit fails; exact revoked generation succeeds & bumps generation
+        with self.assertRaisesRegex(ValueError, "from_revoked_generation"):
+            mcr.readmit_control_state(
+                control_state_path=self.control_state,
+                pins_file=self.pins_file,
+                from_revoked_generation=rev["generation"] - 1,
+                recovery_reason="rolled back and verified",
+                admitted_hosts=["vps-hub"],
+                expected_canary_run_dir=self.run_dir,
+                now=t_ops + dt.timedelta(seconds=35),
+            )
+        readmitted = mcr.readmit_control_state(
+            control_state_path=self.control_state,
+            pins_file=self.pins_file,
+            from_revoked_generation=rev["generation"],
+            recovery_reason="rolled back and verified",
+            admitted_hosts=["vps-hub"],
+            expected_canary_run_dir=self.run_dir,
+            now=t_ops + dt.timedelta(seconds=35),
+        )
+        self.assertEqual(readmitted["status"], "ADMITTED")
+        self.assertEqual(readmitted["generation"], rev["generation"] + 1)
+        self.assertEqual(readmitted["readmitted_from_generation"], rev["generation"])
+
+    def test_consume_samples_clock_after_lock_and_validation(self) -> None:
+        self._produce()
+        t_grant = self.t0 + dt.timedelta(minutes=21)
+        sha = _hex("e", 40)
+        grant = mcr.issue_controller_grant(
+            control_dir=self.control_dir,
+            host="vps-hub",
+            target_sha=sha,
+            phase="pre-promote",
+            repo_root=self.repo,
+            ttl_seconds=60,
+            now=t_grant,
+        )
+
+        # Simulate clock staying valid before/during verify_kit_manifest, then advancing past
+        # grant.expires_at INSIDE the lock/validation boundary!
+        current_time = [t_grant + dt.timedelta(seconds=10)]
+        orig_verify_kit = mcr.verify_kit_manifest
+
+        def slow_verify_kit(*args, **kwargs):
+            res = orig_verify_kit(*args, **kwargs)
+            current_time[0] = t_grant + dt.timedelta(seconds=65)  # elapsed past 60s TTL during validation!
+            return res
+
+        with mock.patch.object(mcr, "verify_kit_manifest", side_effect=slow_verify_kit):
+            with self.assertRaisesRegex(ValueError, "expired .* before mutation"):
+                mcr.consume_controller_grant(
+                    control_dir=self.control_dir,
+                    host="vps-hub",
+                    grant_id=grant["grant_id"],
+                    target_sha=sha,
+                    phase="pre-promote",
+                    repo_root=self.repo,
+                    clock=lambda: current_time[0],
+                )
+
+    def test_mandatory_expected_canary_run_dir_in_admit_and_verify(self) -> None:
+        self._produce()
+        # Missing expected_canary_run_dir fails in write_control_state
+        with self.assertRaisesRegex(ValueError, "--expected-canary-run-dir is required"):
+            mcr.write_control_state(
+                control_state_path=self.control_state,
+                pins_file=self.pins_file,
+                admitted_hosts=["vps-hub"],
+                expected_canary_run_dir=None,
+                now=self.t0 + dt.timedelta(minutes=20),
+            )
+        # CLI `admit` without --expected-canary-run-dir exits 2
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            mcr.build_parser().parse_args([
+                "admit",
+                "--control-state", str(self.control_state),
+                "--pins-file", str(self.pins_file),
+                "--admit-host", "vps-hub",
+            ])
+        self.assertEqual(cm.exception.code, 2)
+
+        # Stripping expected_canary_run_dir from control_state.json fails closed in verify
+        raw = json.loads(self.control_state.read_text(encoding="utf-8"))
+        raw["expected_canary_run_dir"] = None
+        mcr._write_json_with_sidecar(self.control_state, raw)
+        with self.assertRaisesRegex(ValueError, "missing mandatory non-empty expected_canary_run_dir"):
+            mcr.verify_downstream_admission(
+                host="vps-hub",
+                receipt_path=self.receipt_file,
+                pins_file=self.pins_file,
+                control_state_path=self.control_state,
+                kit_manifest_path=self.kit_manifest,
+                repo_root=self.repo,
+                now=self.t0 + dt.timedelta(minutes=21),
+            )
 
 
 if __name__ == "__main__":

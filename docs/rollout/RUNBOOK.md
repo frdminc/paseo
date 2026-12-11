@@ -22,8 +22,11 @@ Set these variables per host before running any command in this runbook:
 - `$ROLLOUT_ID` — unique rollout ID for this wave (matches `$PINS_FILE`).
 - `$PINS_FILE` — external read-only JSON pin file (`rollout_id`, `source_sha`, `tree_sha`, `release_tag`, `new_version`, `new_fork_build`, `macos_zip_sha256`, `macos_asar_sha256`, `macos_cdhash`, `macos_team_id`, `kit_manifest_sha256`, `expected_canary_run_dir`, `linux_deploy_remotes`).
 - `$KIT_MANIFEST` — external `kit-manifest.json` (+ mandatory `kit-manifest.json.sha256`) stored **outside the repository** in the rollout control directory (never embedded in `.ade/rollout.toml`, this runbook, or `cutover_steps.py`).
-- `$CONTROL_STATE` — mandatory external `control_state.json` (+ mandatory `control_state.json.sha256`) refreshed by the live controller (max age 15 minutes; includes monotonic `generation`, `grants`, `in_flight`, and `expected_canary_run_dir`).
+- `$CONTROL_STATE` — mandatory external `control_state.json` (+ mandatory `control_state.json.sha256`) refreshed by the live controller (max age 15 minutes; includes monotonic `generation`, `grants`, `in_flight`, `completed_operations`, and mandatory `expected_canary_run_dir`).
 - `$CANARY_RECEIPT` — path to the `mac` canary PASS receipt JSON (+ mandatory `.sha256`) produced by `mac_canary_receipt.py produce`.
+- `$MAC_CANARY_RUN` — exact Stage 1 `mac` canary `$RUN` directory path (required by every `admit`, `controller-readmit`, and `verify` call so cross-run replay is impossible).
+- `$REVOKED_GEN` — exact revoked controller `generation` integer required for explicit `controller-readmit` recovery.
+- `$RECOVERY_REASON` — operator explanation recorded by explicit `controller-readmit`.
 - `$OWNER_PINS` — external JSON mapping every directory plugin ID to `path`, `manifest_version`, and `git_head` (clean repo) and/or deterministic `snapshot_sha256`.
 - `$APPROVAL_FILE` — controller-issued `question-card` approval receipt JSON (+ mandatory `.sha256`) created by `mac_canary_receipt.py issue-approval` from djbclark's live question-card answer, bound to `approval_id`, `question_card_id`, `issued_by`, `host`, `deploy_remote_url`, `deploy_branch`, `target_sha`, and `rollout_id`.
 - `$QUESTION_CARD_ID` — live Paseo question-card ID answered by djbclark.
@@ -62,21 +65,32 @@ python3 -I -B "$KIT"/mac_canary_receipt.py kit-manifest --repo-root "$REPO_ROOT"
 The operator issued an explicit order exception (`djbclark 2026-12-11`, relayed via Fork 13 rollout lead `1f93f113-dc52-4907-bd99-fac98d3a9622`). To prevent a dead-controller race when `bigmac` stops its daemon and lead, execution follows three strict stages:
 
 1. **Stage 1 — Serial Canary (`mac`, `srv_Tx7RCZhoP1fs`):** Cut over `mac` alone while the orchestrating lead on `bigmac` stays live. Complete initial readiness, `mac-identity-compare`, `verify-plugin-inventory`, `mac-smoke` (`record-smoke`), and Step 9b (`mac-updater-online-quit`, `mac-updater-inert`, post-quit relaunch readiness, and `record-online-quit`) in monotonic order, then run `mac_canary_receipt.py produce` to emit `$CANARY_RECEIPT` + `$CANARY_RECEIPT.sha256`.
-2. **Stage 2A — Exclusive Operator Mac (`bigmac`, `srv_3QHQeiJniWBD`):** Admit `bigmac` via `mac_canary_receipt.py admit --admit-host bigmac --approve-offline-handoff bigmac` only after Stage 1 passes and zero NixOS hosts are in flight. Run `bigmac` alone through its physical Terminal / `tmux` session outside Paseo. **Zero NixOS (`vps-hub` or `dann`) promotions, upgrades, or rollbacks may overlap `bigmac`'s offline/stop/restart window**, because stopping `bigmac` stops the orchestrating lead and the `question-card` approval channel.
+2. **Stage 2A — Exclusive Operator Mac (`bigmac`, `srv_3QHQeiJniWBD`):** Admit `bigmac` via `mac_canary_receipt.py admit --admit-host bigmac --approve-offline-handoff bigmac --expected-canary-run-dir "$MAC_CANARY_RUN"` only after Stage 1 passes and zero NixOS hosts are in flight (`admit` fails closed if any host remains in `in_flight`). Run `bigmac` alone through its physical Terminal / `tmux` session outside Paseo. **Zero NixOS (`vps-hub` or `dann`) promotions, upgrades, or rollbacks may overlap `bigmac`'s offline/stop/restart window**, because stopping `bigmac` stops the orchestrating lead and the `question-card` approval channel.
 3. **Stage 2B — Parallel NixOS (`vps-hub`, `srv_N-kMZYxz7uv1`; `dann`, `srv_DIviLykMZPIM`):** Run `vps-hub` and `dann` in parallel **with each other** only after `mac_canary_receipt.py verify` exits `0` **and** while `bigmac`'s controlling lead is live (default: after Stage 2A verifies `bigmac` back online; if the operator explicitly elects Stage 2B before Stage 2A, both NixOS hosts must finish and verify before `bigmac` enters its offline/stop window).
 
 ### Authoritative Controller Grants, Immediate Cross-Host Revocation, and Recovery Isolation
 
 - **Mandatory external kit manifest on every mutating entry point:** `cutover_steps.py` enforces `verify_kit_manifest` on EVERY mutating `--apply` (and `launch --record-baseline`) on `mac`, `bigmac`, `rollback`, and `launch-old`, independently of `control_state.json`.
-- **Serialized authoritative live controller gate for parallel NixOS siblings:** Local copies of `control_state.json` are never sufficient alone for parallel NixOS promotion or activation. Quiet checks, executing host identity verification, `nixos-upgrade.service` unit inspection, and readiness baseline capture all complete **before** acquiring and consuming the authoritative grant. As the **very last** pre-mutation call immediately before `git push` (`pre-promote`) and immediately before `systemctl start nixos-upgrade.service` (`pre-activate`), `linux_promote.py` synchronously invokes `$CONTROLLER_CMD controller-grant` and `$CONTROLLER_CMD controller-consume` (serialized under `<controller_dir>/.control.lock` with monotonic `generation`, single-use expiry check, and `IN_FLIGHT` transition) against the single authoritative control directory on the live `bigmac` controller. If the controller is unreachable, stale, expired, or revoked (even if a sibling already held an unexpired grant at an earlier generation), `linux_promote.py` fails closed immediately before mutating.
-- **Refreshing admission before a downstream stage (on the authoritative controller):**
+- **Serialized authoritative live controller gate, terminal reconciliation, and post-lock clock:** Local copies of `control_state.json` are never sufficient alone for parallel NixOS promotion or activation. Quiet checks, executing host identity verification, stock NixOS `nixos-upgrade.service` store-script inspection, scheduled timer/job exclusion, and readiness baseline capture all complete **before** acquiring and consuming the authoritative grant. As the **very last** pre-mutation call immediately before `git push` (`pre-promote`) and immediately before `systemctl start nixos-upgrade.service` (`pre-activate`), `linux_promote.py` synchronously invokes `$CONTROLLER_CMD controller-grant` and `$CONTROLLER_CMD controller-consume` (serialized under `<controller_dir>/.control.lock` with monotonic `generation`, post-lock/post-validation clock sampling before expiry checks, and `in_flight` transition). After each phase completes, `linux_promote.py` calls `controller-complete` to record the observed revision and clear `in_flight` (or atomically clear `in_flight` and revoke on failure).
+- **Initial admission and safe refresh (on the authoritative controller):** Ordinary `admit` **requires** `--expected-canary-run-dir "$MAC_CANARY_RUN"`, preserves active `in_flight` entries and unexpired unconsumed `grants` across refresh, refuses `bigmac` offline handoff while any host is `in_flight`, and **fails closed on `REVOKED` state** (never silently clearing a revocation):
   ```sh
   python3 -I -B "$KIT"/mac_canary_receipt.py admit \
     --control-state "$CONTROL_STATE" \
     --pins-file "$PINS_FILE" \
+    --expected-canary-run-dir "$MAC_CANARY_RUN" \
     --admit-host "$HOST_NAME"
   ```
-  For Stage 2A (`bigmac`), pass `--approve-offline-handoff bigmac` only after confirming zero NixOS hosts are in flight.
+  For Stage 2A (`bigmac`), pass `--approve-offline-handoff bigmac` only after confirming `in_flight` is empty.
+- **Explicit operator recovery from `REVOKED` (`controller-readmit`):** After all `in_flight` operations are reconciled via `controller-complete` and the cause is resolved, only explicit `controller-readmit` referencing the exact revoked generation can re-admit the rollout:
+  ```sh
+  python3 -I -B "$KIT"/mac_canary_receipt.py controller-readmit \
+    --control-state "$CONTROL_STATE" \
+    --pins-file "$PINS_FILE" \
+    --from-revoked-generation "$REVOKED_GEN" \
+    --recovery-reason "$RECOVERY_REASON" \
+    --expected-canary-run-dir "$MAC_CANARY_RUN" \
+    --admit-host "$HOST_NAME"
+  ```
 - **Immediate cross-host revocation on failure or rollback:** On any failure or rollback, `linux_promote.py` (and manual recovery steps) synchronously call `controller-revoke` on the single authoritative controller directory in addition to revoking any host-local copy:
   ```sh
   python3 -I -B "$KIT"/mac_canary_receipt.py controller-revoke \
@@ -142,7 +156,8 @@ Run these steps for each host before touching installed files or services:
      --control-state "$CONTROL_STATE" \
      --kit-manifest "$KIT_MANIFEST" \
      --max-age-hours 24 \
-     --expect-rollout-id "$ROLLOUT_ID"
+     --expect-rollout-id "$ROLLOUT_ID" \
+     --expected-run-dir "$MAC_CANARY_RUN"
    ```
 2. **Notify first.** Notify the `djbclark-ade` lead and the standing load watcher (`~/src/djbclark-ade/bin/load-watch watcher show --json`) of the host and window so the restart is not treated as an incident. Send:
    ```sh
@@ -411,24 +426,31 @@ Eligible in parallel with each other **only after** `mac_canary_receipt.py verif
    ```
    Verify `$SERVICE_HOME` matches the live supervisor's `PASEO_HOME`.
 
-### 6.2 Promotion and Activation (`nix-promote`)
+### 6.2 Scheduled Timer Exclusion, Promotion, and Activation (`nix-timer-quiesce` and `nix-promote`)
 
-Requires a controller-issued `question-card` approval receipt (`$APPROVAL_FILE` + mandatory `$APPROVAL_FILE.sha256`) created on the live `bigmac` controller after djbclark answers the live question card:
+Both `vps-hub` (`github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub`) and `dann` (`github:djbclark/site-dann/deploy-dann?dir=nixos#dann`) enable persistent `system.autoUpgrade` (`nixos-upgrade.timer`) pointing at their mutable deploy branches. Exclude the scheduled path **before** promoting the deploy branch so neither a timer firing nor a queued upgrade can consume the promotion ahead of the manual pre-activate grant:
 
-```sh
-python3 -I -B "$KIT"/mac_canary_receipt.py issue-approval \
-  --out "$APPROVAL_FILE" \
-  --question-card-id "$QUESTION_CARD_ID" \
-  --issued-by "$ISSUED_BY" \
-  --host "$HOST_NAME" \
-  --deploy-remote-url "$DEPLOY_REMOTE_URL" \
-  --deploy-branch "$DEPLOY_BRANCH" \
-  --target-sha "$TARGET_SHA" \
-  --rollout-id "$ROLLOUT_ID"
-```
-
-1. Record the current `deploy-vps-hub` (`site-djbclark`) or `deploy-dann` (`site-dann`) SHA as `rollback_copy`.
-2. Run the dry-run preflight check first (no `--apply`; verifies external `$KIT_MANIFEST`, controller-issued `$APPROVAL_FILE` + `.sha256` bound to `$DEPLOY_REMOTE_URL`/`$DEPLOY_BRANCH`/`$TARGET_SHA`, `git remote get-url --push`, executing hostname + `paseo.pid` + live daemon `server_id`, `systemctl cat nixos-upgrade.service` target repo & branch, fresh `fork10_quiet_gate.py --check`, and authoritative `controller-grant` reachability):
+1. Quiesce and runtime-mask `nixos-upgrade.timer` (`nix-timer-quiesce`, `operator-message` approval), and verify `nixos-upgrade.service` is inactive with zero queued upgrade jobs:
+   ```sh
+   sudo systemctl stop nixos-upgrade.timer && sudo systemctl mask --runtime nixos-upgrade.timer
+   systemctl show -p ActiveState -p SubState -p UnitFileState -p LoadState nixos-upgrade.timer
+   systemctl show -p ActiveState -p SubState -p LoadState nixos-upgrade.service
+   systemctl list-jobs --no-legend
+   ```
+2. Issue the controller-signed `question-card` approval receipt (`$APPROVAL_FILE` + mandatory `$APPROVAL_FILE.sha256`) on the live `bigmac` controller after djbclark answers the live question card:
+   ```sh
+   python3 -I -B "$KIT"/mac_canary_receipt.py issue-approval \
+     --out "$APPROVAL_FILE" \
+     --question-card-id "$QUESTION_CARD_ID" \
+     --issued-by "$ISSUED_BY" \
+     --host "$HOST_NAME" \
+     --deploy-remote-url "$DEPLOY_REMOTE_URL" \
+     --deploy-branch "$DEPLOY_BRANCH" \
+     --target-sha "$TARGET_SHA" \
+     --rollout-id "$ROLLOUT_ID"
+   ```
+3. Record the current `deploy-vps-hub` (`site-djbclark`) or `deploy-dann` (`site-dann`) SHA as `rollback_copy`.
+4. Run the dry-run preflight check first (no `--apply`; verifies external `$KIT_MANIFEST`, controller-issued `$APPROVAL_FILE` + `.sha256` bound to `$DEPLOY_REMOTE_URL`/`$DEPLOY_BRANCH`/`$TARGET_SHA`, `git remote get-url --push`, executing hostname + `paseo.pid` + live daemon `server_id`, stock NixOS `systemctl cat nixos-upgrade.service` effective `ExecStart` referenced store-script `--flake` target [repo, branch, and `#host`], scheduled timer/job exclusion, fresh `fork10_quiet_gate.py --check`, and authoritative `controller-grant` reachability):
    ```sh
    python3 -I -B "$KIT"/linux_promote.py \
      --host "$HOST_NAME" \
@@ -447,7 +469,7 @@ python3 -I -B "$KIT"/mac_canary_receipt.py issue-approval \
      --controller-cmd "$CONTROLLER_CMD" \
      --controller-dir "$CONTROLLER_DIR"
    ```
-3. Run the bound promotion and activation (`--apply`): completes all pre-push checks (`remote get-url --push`, host identity, quiet check), executes serialized `controller-consume` (`pre-promote`) as the very last call before pushing `$TARGET_SHA:refs/heads/$DEPLOY_BRANCH`, verifies remote `git ls-remote` head equals `$TARGET_SHA`, completes all pre-activation checks (host identity, `systemctl cat nixos-upgrade.service`, `fork10_quiet_gate.py --check`, and `fork10_wait_ready.py --capture`) **before** executing serialized `controller-consume` (`pre-activate`) as the very last call before `nixos-upgrade.service`, waits via `fork10_wait_ready.py --before`, and verifies `nixos-version --configuration-revision` matches `$TARGET_SHA`. On any host/mutation failure, `linux_promote.py` synchronously invokes `controller-revoke` on the authoritative controller AND revokes local `$CONTROL_STATE`:
+5. Run the bound promotion and activation (`--apply`): completes all pre-push checks (`remote get-url --push`, host identity, stock NixOS unit store-script `--flake` check, timer/job exclusion, quiet check), executes serialized `controller-consume` (`pre-promote`, post-lock/post-validation clock) as the very last call before pushing `$TARGET_SHA:refs/heads/$DEPLOY_BRANCH`, verifies remote `git ls-remote` head equals `$TARGET_SHA`, reconciles via `controller-complete` (`pre-promote:succeeded`), completes all pre-activation checks (host identity, unit store-script `--flake`, timer/job exclusion, `fork10_quiet_gate.py --check`, and `fork10_wait_ready.py --capture`) **before** executing serialized `controller-consume` (`pre-activate`) as the very last call before `nixos-upgrade.service`, waits via `fork10_wait_ready.py --before`, verifies `nixos-version --configuration-revision` matches `$TARGET_SHA`, and reconciles via `controller-complete` (`pre-activate:succeeded`). On any host/mutation failure, `linux_promote.py` reconciles `in_flight` + revokes the authoritative controller and local `$CONTROL_STATE` while leaving `nixos-upgrade.timer` runtime-masked:
    ```sh
    python3 -I -B "$KIT"/linux_promote.py \
      --host "$HOST_NAME" \
@@ -468,7 +490,7 @@ python3 -I -B "$KIT"/mac_canary_receipt.py issue-approval \
      --apply
    ```
 
-### 6.3 Readiness Wait and Verification (`linux-verify`)
+### 6.3 Readiness Wait, Verification (`linux-verify`), and Timer Restore (`nix-timer-restore`)
 
 1. If verifying readiness separately after `nixos-upgrade.service` reports `Result=success`, run the two-phase readiness wait as the `paseo.service` user (5 s poll, warn > 120 s, timeout 300 s; `DAEMON_NOT_READY` inside the bound is not a failure):
    ```sh
@@ -477,10 +499,14 @@ python3 -I -B "$KIT"/mac_canary_receipt.py issue-approval \
 2. Verify `nixos-version --configuration-revision` matches the promoted SHA.
 3. Verify the daemon version and fork marker match the `v0.21.1` fork build.
 4. Verify every pre-upgrade agent ID from `$RUN/pre-stop-agents.pre-quit.json` is still listed (subset check) and live smoke passes.
+5. **Only after `linux-verify` passes**, restore `nixos-upgrade.timer` (`nix-timer-restore`, `operator-message` approval). **Never** unmask while a host is failed or the rollout is `REVOKED`:
+   ```sh
+   sudo systemctl unmask --runtime nixos-upgrade.timer && sudo systemctl start nixos-upgrade.timer
+   ```
 
 ### 6.4 NixOS Rollback (`nix-rollback`)
 
-Separately runnable even when `$CONTROL_STATE` is `REVOKED`. Requires an `operator-message` approval (`question-card` ID recorded in `$RUN` in the live `bigmac` lead session).
+Separately runnable even when `$CONTROL_STATE` is `REVOKED`. Keep `nixos-upgrade.timer` runtime-masked throughout rollback until the previous deploy branch and generation are verified healthy. Requires an `operator-message` approval (`question-card` ID recorded in `$RUN` in the live `bigmac` lead session).
 
 1. Ensure the authoritative controller is `REVOKED` so no unstarted sibling can obtain a forward grant while the live `bigmac` lead supervises any already-in-flight sibling:
    ```sh
@@ -500,7 +526,7 @@ Separately runnable even when `$CONTROL_STATE` is `REVOKED`. Requires an `operat
    ```sh
    /run/current-system/sw/bin/python3 -I -B "$KIT"/fork10_wait_ready.py --paseo-home "$SERVICE_HOME" --before "$RUN/readiness-rollback-before.json" > "$RUN/readiness-rollback-after.json" 2> "$RUN/readiness-rollback-lifecycle.log"
    ```
-6. Repeat `linux-verify` against the previous version. On a failed rollback wait, hold the host, preserve all logs, and report to the lead before any further restart.
+6. Repeat `linux-verify` against the previous version. On a failed rollback wait, hold the host (leaving `nixos-upgrade.timer` masked), preserve all logs, and report to the lead before any further restart. Only after rollback `linux-verify` passes, restore `nixos-upgrade.timer` (`sudo systemctl unmask --runtime nixos-upgrade.timer && sudo systemctl start nixos-upgrade.timer`).
 
 ## 7. Plugin Currency Gate (`paseo-plugin-updates` and `verify-plugin-inventory`)
 
