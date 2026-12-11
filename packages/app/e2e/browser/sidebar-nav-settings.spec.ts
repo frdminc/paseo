@@ -304,6 +304,7 @@ test.describe("Sidebar footer rows in Appearance settings", () => {
       await secondPage.setViewportSize({ width: 1280, height: 900 });
       await installUsageReportsFixture(secondPage, { lists: [() => claudeAndCodexReports()] });
       await gotoAppShell(secondPage);
+      await approveSidebarPluginsInUi(secondPage);
       await expectFooterOrder(secondPage, ["usage", syncKey]);
 
       await openSidebarNavSettings(page);
