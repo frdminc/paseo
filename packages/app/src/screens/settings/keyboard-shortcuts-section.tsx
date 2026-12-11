@@ -8,8 +8,7 @@ import Undo2 from "lucide-react-native/icons/undo-2";
 import X from "lucide-react-native/icons/x";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import type { Theme } from "@/styles/theme";
-import { settingsStyles } from "@/styles/settings";
-import { SettingsSection } from "@/components/settings/headings/settings-section";
+import { SettingsCard, SettingsRow, SettingsSection } from "@/components/settings";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -318,7 +317,10 @@ function ShortcutRow({
   onReset: () => void;
 }) {
   const { t } = useTranslation();
-  const rowStyle = useMemo(() => [styles.row, isCapturing && styles.rowCapturing], [isCapturing]);
+  const noticeHint = useMemo(
+    () => (notice !== null ? <ShortcutNoticeText rowId={row.id} notice={notice} /> : undefined),
+    [notice, row.id],
+  );
 
   const displayChord = row.chord;
   const showDone = isCapturing && capturedCombos.length > 0;
@@ -334,9 +336,8 @@ function ShortcutRow({
   const bindLabel = displayChord === null ? "bind" : "rebind";
 
   return (
-    <View style={rowStyle} testID={`shortcut-row-${row.id}`}>
-      <View style={styles.rowMain}>
-        <Text style={styles.rowLabel}>{row.label}</Text>
+    <View style={isCapturing ? styles.rowCapturing : undefined}>
+      <SettingsRow label={row.label} hint={noticeHint} testID={`shortcut-row-${row.id}`}>
         <View style={styles.rowActions}>
           <View style={styles.rowKeys}>
             <ShortcutRowKeys
@@ -377,8 +378,7 @@ function ShortcutRow({
             </View>
           )}
         </View>
-      </View>
-      {notice !== null && <ShortcutNoticeText rowId={row.id} notice={notice} />}
+      </SettingsRow>
     </View>
   );
 }
@@ -544,8 +544,8 @@ export function KeyboardShortcutsSection({ searchQuery = "" }: { searchQuery?: s
             title={section.title}
             trailing={sectionIndex === 0 ? resetAllButton : undefined}
           >
-            <View style={settingsStyles.card}>
-              {section.rows.map(function (row, index) {
+            <SettingsCard>
+              {section.rows.map(function (row) {
                 const bindingId = row.binding.id;
                 // `in`, not a truthiness check: an unassigned shortcut stores
                 // null, and Reset has to stay available to undo it.
@@ -556,33 +556,31 @@ export function KeyboardShortcutsSection({ searchQuery = "" }: { searchQuery?: s
                     : captureNoticeFor(captureCheck, row.binding.actionId, labelForAction);
 
                 return (
-                  <View key={row.id}>
-                    <ShortcutRowContainer
-                      row={row}
-                      menuName={menuNames.get(row.id) ?? row.label}
-                      hasOverride={hasOverride}
-                      isCapturing={capturingBindingId === bindingId}
-                      capturedCombos={
-                        capturingBindingId === bindingId ? capturedCombos : EMPTY_CAPTURED_COMBOS
-                      }
-                      heldModifiers={capturingBindingId === bindingId ? heldModifiers : null}
-                      notice={
-                        capturingBindingId === bindingId
-                          ? captureNotice
-                          : (collisionNotices.get(bindingId) ?? null)
-                      }
-                      canSave={capturingBindingId !== bindingId || captureCheck?.canFire === true}
-                      onStartCapture={startCapture}
-                      onSaveCapture={saveCapture}
-                      onCancelCapture={cancelCapture}
-                      onClearOverride={handleClearOverride}
-                      onRemoveOverride={handleRemoveOverride}
-                    />
-                    {index < section.rows.length - 1 && <View style={styles.separator} />}
-                  </View>
+                  <ShortcutRowContainer
+                    key={row.id}
+                    row={row}
+                    menuName={menuNames.get(row.id) ?? row.label}
+                    hasOverride={hasOverride}
+                    isCapturing={capturingBindingId === bindingId}
+                    capturedCombos={
+                      capturingBindingId === bindingId ? capturedCombos : EMPTY_CAPTURED_COMBOS
+                    }
+                    heldModifiers={capturingBindingId === bindingId ? heldModifiers : null}
+                    notice={
+                      capturingBindingId === bindingId
+                        ? captureNotice
+                        : (collisionNotices.get(bindingId) ?? null)
+                    }
+                    canSave={capturingBindingId !== bindingId || captureCheck?.canFire === true}
+                    onStartCapture={startCapture}
+                    onSaveCapture={saveCapture}
+                    onCancelCapture={cancelCapture}
+                    onClearOverride={handleClearOverride}
+                    onRemoveOverride={handleRemoveOverride}
+                  />
                 );
               })}
-            </View>
+            </SettingsCard>
           </SettingsSection>
         );
       })}
@@ -591,22 +589,8 @@ export function KeyboardShortcutsSection({ searchQuery = "" }: { searchQuery?: s
 }
 
 const styles = StyleSheet.create((theme) => ({
-  row: {
-    paddingHorizontal: theme.spacing[3],
-    paddingVertical: theme.spacing[3],
-  },
-  rowMain: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-  },
   rowCapturing: {
     backgroundColor: theme.colors.surface2,
-  },
-  rowLabel: {
-    fontSize: theme.fontSize.base,
-    color: theme.colors.foreground,
-    flexShrink: 1,
   },
   rowActions: {
     flexDirection: "row",
@@ -650,9 +634,5 @@ const styles = StyleSheet.create((theme) => ({
     marginTop: theme.spacing[1],
     fontSize: theme.fontSize.sm,
     color: theme.colors.statusWarning,
-  },
-  separator: {
-    height: 1,
-    backgroundColor: theme.colors.border,
   },
 }));

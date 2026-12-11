@@ -369,6 +369,9 @@
               },
               "enabled": {
                 "type": "boolean"
+              },
+              "required": {
+                "type": "boolean"
               }
             },
             "required": ["source", "path"],

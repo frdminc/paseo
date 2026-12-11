@@ -14,7 +14,9 @@ import type {
 } from "./messages.js";
 import {
   deriveAgentStateBucket,
-  isAgentRunning,
+  getAgentWaitingOn,
+  isAgentBusy,
+  isAgentTurnRunning,
   getWorkspaceStateBucketPriority,
   type WorkspaceStateBucket,
 } from "@getpaseo/protocol/agent-state-bucket";
@@ -565,6 +567,15 @@ export class WorkspaceDirectory {
     for (const [workspaceId, descriptor] of descriptorsByWorkspaceId) {
       descriptor.status = aggregation.statusHolders.get(workspaceId)?.status ?? "done";
       descriptor.statusEnteredAt = enteredAtByWorkspaceId.get(workspaceId) ?? null;
+      const contributingAgents = aggregation.contributingAgentsByWorkspaceId.get(workspaceId) ?? [];
+      descriptor.waitingOn = contributingAgents.reduce(
+        (total, agent) => total + getAgentWaitingOn(agent),
+        0,
+      );
+      descriptor.heartbeatCount = contributingAgents.reduce(
+        (total, agent) => total + (agent.backgroundWork?.heartbeatCount ?? 0),
+        0,
+      );
     }
 
     return descriptorsByWorkspaceId;
@@ -696,7 +707,7 @@ export class WorkspaceDirectory {
   // keeping the highest-priority bucket. A record's owner IS its `workspaceId`;
   // status never fans out to same-cwd siblings. A subagent in another workspace
   // is a root for that workspace. Same-workspace descendants contribute only
-  // running activity to the nearest ancestor in that workspace.
+  // running (a turn) or waiting (background work) to the nearest ancestor in that workspace.
   private applyAgentBucketContributions(params: {
     activeAgents: AgentSnapshotPayload[];
     descriptorsByWorkspaceId: Map<string, { status: WorkspaceStateBucket }>;
@@ -710,7 +721,7 @@ export class WorkspaceDirectory {
         continue;
       }
       const isWorkspaceRoot = workspaceAgent.id === agent.id;
-      if (!isWorkspaceRoot && !isAgentRunning(agent)) {
+      if (!isWorkspaceRoot && !isAgentBusy(agent)) {
         continue;
       }
       const bucket = isWorkspaceRoot
@@ -720,8 +731,9 @@ export class WorkspaceDirectory {
             requiresAttention: agent.requiresAttention,
             attentionReason: agent.attentionReason ?? null,
             backgroundWork: agent.backgroundWork,
+            waitingOn: agent.waitingOn,
           })
-        : "running";
+        : descendantBucket(agent);
 
       const workspaceId = workspaceAgent.workspaceId;
       if (!workspaceId) {
@@ -870,6 +882,7 @@ export class WorkspaceDirectory {
           requiresAttention: agent.requiresAttention,
           attentionReason: agent.attentionReason ?? null,
           backgroundWork: agent.backgroundWork,
+          waitingOn: agent.waitingOn,
         });
         return derived === winningBucket;
       })
@@ -1417,6 +1430,10 @@ function groupAgentsByWorkspaceId(
     byWorkspaceId.set(workspaceId, entries);
   }
   return byWorkspaceId;
+}
+
+function descendantBucket(agent: AgentSnapshotPayload): "running" | "waiting" {
+  return isAgentTurnRunning(agent) ? "running" : "waiting";
 }
 
 export function resolveWorkspaceDescriptorName(input: {

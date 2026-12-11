@@ -1250,7 +1250,7 @@ test("sidebar header and footer order sync preserves per-device visibility and u
     {
       scope: { kind: "sidebar", section: "header" },
       revision: 2,
-      order: ["new-workspace", "schedules", "plugin:pr-radar:inbox", "history", "search"],
+      order: ["new-workspace", "schedules", "plugin:pr-radar:inbox", "plugin:notes:main", "search"],
     },
     {
       scope: { kind: "sidebar", section: "footer" },
@@ -1263,7 +1263,7 @@ test("sidebar header and footer order sync preserves per-device visibility and u
     updates: {
       sidebarNavItems: [
         { key: "new-workspace", visible: true },
-        { key: "history", visible: false },
+        { key: "plugin:notes:main", visible: false },
         { key: "search", visible: true },
         { key: "schedules", visible: true },
       ],
@@ -1288,7 +1288,7 @@ test("sidebar header and footer order sync preserves per-device visibility and u
       { key: "new-workspace", visible: true },
       { key: "schedules", visible: true },
       { key: "plugin:pr-radar:inbox", visible: true },
-      { key: "history", visible: false },
+      { key: "plugin:notes:main", visible: false },
       { key: "search", visible: true },
     ]);
   await expect
@@ -1298,14 +1298,20 @@ test("sidebar header and footer order sync preserves per-device visibility and u
       { key: "usage", visible: false },
     ]);
 
-  // Moving Search above History publishes to the daemon without needing directoryReady.
+  // Moving Search above plugin:notes:main publishes to the daemon without needing directoryReady.
   performOrderGesture(
     {
       kind: "sidebar",
       section: "header",
       moved: "search",
-      before: ["new-workspace", "schedules", "plugin:pr-radar:inbox", "history", "search"],
-      after: ["new-workspace", "schedules", "plugin:pr-radar:inbox", "search", "history"],
+      before: [
+        "new-workspace",
+        "schedules",
+        "plugin:pr-radar:inbox",
+        "plugin:notes:main",
+        "search",
+      ],
+      after: ["new-workspace", "schedules", "plugin:pr-radar:inbox", "search", "plugin:notes:main"],
     },
     () => {
       void saveAppSettings({
@@ -1316,7 +1322,7 @@ test("sidebar header and footer order sync preserves per-device visibility and u
             { key: "schedules", visible: true },
             { key: "plugin:pr-radar:inbox", visible: true },
             { key: "search", visible: true },
-            { key: "history", visible: false },
+            { key: "plugin:notes:main", visible: false },
           ],
         },
       });
@@ -1328,7 +1334,13 @@ test("sidebar header and footer order sync preserves per-device visibility and u
       {
         scope: { kind: "sidebar", section: "header" },
         expectedRevision: 2,
-        order: ["new-workspace", "schedules", "plugin:pr-radar:inbox", "search", "history"],
+        order: [
+          "new-workspace",
+          "schedules",
+          "plugin:pr-radar:inbox",
+          "search",
+          "plugin:notes:main",
+        ],
       },
     ]);
   expect(client.targetCalls).toBe(0);
@@ -1344,14 +1356,14 @@ test("multi-host sidebar sync uses initial serverId tie-break then latest live u
     {
       scope: { kind: "sidebar", section: "header" },
       revision: 40,
-      order: ["new-workspace", "history", "search", "schedules"],
+      order: ["new-workspace", "search", "schedules"],
     },
   ];
   clientB.records = [
     {
       scope: { kind: "sidebar", section: "header" },
       revision: 3,
-      order: ["new-workspace", "schedules", "search", "history"],
+      order: ["new-workspace", "schedules", "search"],
     },
   ];
   useSessionStore.getState().initializeSession(host, null);
@@ -1374,7 +1386,7 @@ test("multi-host sidebar sync uses initial serverId tie-break then latest live u
   // Initial snapshot ties on local receive sequence (0), so serverId order ("order-host" < "other-order-host") wins cleanly.
   await expect
     .poll(async () => (await loadAppSettingsFromStorage()).sidebarNavItems.map((i) => i.key))
-    .toEqual(["new-workspace", "history", "search", "schedules"]);
+    .toEqual(["new-workspace", "search", "schedules"]);
 
   // A live update arriving on the lower-revision host (rev 4 vs 40) wins without ping-pong.
   clientB.receive({
@@ -1384,13 +1396,13 @@ test("multi-host sidebar sync uses initial serverId tie-break then latest live u
       record: {
         scope: { kind: "sidebar", section: "header" },
         revision: 4,
-        order: ["new-workspace", "schedules", "search", "history"],
+        order: ["new-workspace", "schedules", "search"],
       },
     },
   });
   await expect
     .poll(async () => (await loadAppSettingsFromStorage()).sidebarNavItems.map((i) => i.key))
-    .toEqual(["new-workspace", "schedules", "search", "history"]);
+    .toEqual(["new-workspace", "schedules", "search"]);
   expect(clientA.calls).toEqual([]);
   expect(clientB.calls).toEqual([]);
 });
@@ -1418,8 +1430,8 @@ test("hosts without sharedOrderingSidebar report unsupportedSidebar on sidebar m
         kind: "sidebar",
         section: "header",
         moved: "schedules",
-        before: ["new-workspace", "history", "search", "schedules"],
-        after: ["new-workspace", "history", "schedules", "search"],
+        before: ["new-workspace", "search", "schedules"],
+        after: ["new-workspace", "schedules", "search"],
       },
       () => {},
     );
@@ -1454,7 +1466,7 @@ test("turning off syncWorkspaceOrder clears target inventories while leaving sid
     {
       scope: { kind: "sidebar", section: "header" },
       revision: 1,
-      order: ["new-workspace", "schedules", "history", "search"],
+      order: ["new-workspace", "schedules", "search"],
     },
   ];
   await sharedOrdering.connect({
@@ -1500,8 +1512,8 @@ test("turning off syncWorkspaceOrder clears target inventories while leaving sid
       kind: "sidebar",
       section: "header",
       moved: "search",
-      before: ["new-workspace", "schedules", "history", "search"],
-      after: ["new-workspace", "schedules", "search", "history"],
+      before: ["new-workspace", "schedules", "search"],
+      after: ["new-workspace", "search", "schedules"],
     },
     () => {},
   );
@@ -1511,7 +1523,7 @@ test("turning off syncWorkspaceOrder clears target inventories while leaving sid
       {
         scope: { kind: "sidebar", section: "header" },
         expectedRevision: 1,
-        order: ["new-workspace", "schedules", "search", "history"],
+        order: ["new-workspace", "search", "schedules"],
       },
     ]);
 
@@ -1574,8 +1586,8 @@ test("L4: a sidebar move across multiple unready hosts emits at most one failed 
         kind: "sidebar",
         section: "header",
         moved: "search",
-        before: ["new-workspace", "history", "search", "schedules"],
-        after: ["new-workspace", "search", "history", "schedules"],
+        before: ["new-workspace", "search", "schedules"],
+        after: ["search", "new-workspace", "schedules"],
       },
       () => {},
     );
@@ -1598,7 +1610,7 @@ test("turning off syncSidebarNavOrder keeps sidebar moves local while workspace 
     {
       scope: { kind: "sidebar", section: "header" },
       revision: 1,
-      order: ["new-workspace", "schedules", "history", "search"],
+      order: ["new-workspace", "schedules", "search"],
     },
   ];
   await saveAppSettings({
@@ -1625,8 +1637,8 @@ test("turning off syncSidebarNavOrder keeps sidebar moves local while workspace 
       kind: "sidebar",
       section: "header",
       moved: "search",
-      before: ["new-workspace", "history", "search", "schedules"],
-      after: ["search", "new-workspace", "history", "schedules"],
+      before: ["new-workspace", "search", "schedules"],
+      after: ["search", "new-workspace", "schedules"],
     },
     () => {
       void saveAppSettings({
@@ -1635,7 +1647,6 @@ test("turning off syncSidebarNavOrder keeps sidebar moves local while workspace 
           sidebarNavItems: [
             { key: "search", visible: true },
             { key: "new-workspace", visible: true },
-            { key: "history", visible: true },
             { key: "schedules", visible: true },
           ],
         },
@@ -1660,7 +1671,7 @@ test("turning off syncSidebarNavOrder keeps sidebar moves local while workspace 
   });
   await expect
     .poll(async () => (await loadAppSettingsFromStorage()).sidebarNavItems.map((i) => i.key))
-    .toEqual(["new-workspace", "schedules", "history", "search"]);
+    .toEqual(["new-workspace", "schedules", "search"]);
 });
 
 async function movePinnedWhileFirstConnectionIsStuck(

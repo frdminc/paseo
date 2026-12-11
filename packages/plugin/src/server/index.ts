@@ -29,6 +29,7 @@ export type {
   PluginHookAgent,
   PluginAgentPromptBlock,
   PluginAgentPromptRequest,
+  PluginSessionOpenCapabilities,
   PluginSessionOpenRequest,
   PluginTurnOutcome,
   PluginLifecycleEvents,

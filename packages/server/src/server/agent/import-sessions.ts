@@ -34,8 +34,10 @@ export type ImportSessionAgentManager = AgentLoaderManager &
     | "archiveSnapshot"
     | "closeAgent"
     | "getTimeline"
+    | "hasStoredHistory"
     | "importProviderSession"
     | "notifyAgentState"
+    | "reconcileProviderHistory"
     | "unarchiveSnapshot"
   > &
   Partial<Pick<AgentManager, "hasInFlightRun" | "unarchiveForImport" | "rollbackImportedArchive">>;
@@ -241,6 +243,7 @@ async function importProviderSessionNow(
     ) {
       labelPatch[PARENT_AGENT_ID_LABEL] = requestedParentAgentId;
     }
+    const historyPresent = await input.agentManager.hasStoredHistory(archivedRecord.id);
     const updates = {
       workspaceId,
       labels: Object.keys(labelPatch).length > 0 ? labelPatch : undefined,
@@ -259,8 +262,11 @@ async function importProviderSessionNow(
         logger: input.logger,
         importToken: transition.importToken,
       });
+      if (historyPresent) {
+        await input.agentManager.reconcileProviderHistory(archivedRecord.id);
+      }
       return {
-        snapshot: loadedSnapshot,
+        snapshot: input.agentManager.getAgent(archivedRecord.id) ?? loadedSnapshot,
         timelineSize: (await input.agentManager.getTimeline(loadedSnapshot.id)).length,
       };
     } catch (error) {

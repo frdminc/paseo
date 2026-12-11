@@ -1,4 +1,3 @@
-import type { PaneTabOrderInput } from "@/workspace-tabs/model";
 import { useCallback, useMemo, type ReactNode } from "react";
 import { View } from "react-native";
 import { useWorkspaceTabDrag } from "@/components/workspace-tab-drag-context";
@@ -15,7 +14,11 @@ import {
 import type { WorkspacePaneContentModel } from "@/screens/workspace/workspace-pane-content";
 import type { WorkspaceTabDescriptor } from "@/screens/workspace/workspace-tabs-types";
 import type { SplitPane } from "@/stores/workspace-layout-store";
-import type { WorkspaceTab } from "@/workspace-tabs/model";
+import type { PaneTabOrderInput, WorkspaceTab } from "@/workspace-tabs/model";
+import { controlSizingForLayout, ICON_BUTTON_SIZES } from "@/components/ui/control-geometry";
+import { useIsCompactFormFactor } from "@/constants/layout";
+import { useTrailingRegionLayout } from "@/shell-layout/provider";
+import { SPACING } from "@/styles/theme";
 import { WindowChromeRegion, WindowChromeSafeArea } from "@/utils/desktop-window";
 
 interface ExplorerSidebarDockProps extends Pick<
@@ -78,6 +81,12 @@ export function ExplorerSidebarDock({
   headerAction,
 }: ExplorerSidebarDockProps) {
   const { activeDragTabId, tabDropPreview, externalDndContext } = useWorkspaceTabDrag();
+  const isCompact = useIsCompactFormFactor();
+  const trailing = useTrailingRegionLayout();
+  const headerActionWidth = headerAction
+    ? ICON_BUTTON_SIZES.large[controlSizingForLayout(isCompact)] + SPACING[1]
+    : 0;
+  const explorerTabRailWidth = Math.max(0, trailing.tabRailWidth - headerActionWidth);
   const paneState = useMemo(() => deriveWorkspacePaneState({ pane, tabs: uiTabs }), [pane, uiTabs]);
   const tabs = useMemo(() => paneState.tabs.map((tab) => tab.descriptor), [paneState.tabs]);
   const activeTabId = paneState.activeTabId;
@@ -155,6 +164,7 @@ export function ExplorerSidebarDock({
                   onCloseTab={onCloseTab}
                   onCreateNewTab={onCreateNewTab}
                   onReorderTabs={handleReorderTabs}
+                  availableWidth={explorerTabRailWidth}
                 />
               </View>
               {headerAction ? <View style={styles.headerAction}>{headerAction}</View> : null}

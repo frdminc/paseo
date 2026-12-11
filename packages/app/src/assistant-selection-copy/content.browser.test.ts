@@ -982,7 +982,6 @@ it("copies a workspace image path instead of its temporary display URL", () => {
     "![chart](assets/chart.png)",
   );
 });
-
 describe("quote copy", () => {
   let root: Root | undefined;
   let host: HTMLDivElement | undefined;

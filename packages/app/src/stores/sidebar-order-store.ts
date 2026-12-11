@@ -14,6 +14,7 @@ export interface SetPinnedWorkspaceOrderInput {
   keys: string[];
   gesture?: SidebarOrderGestureOptions;
 }
+
 interface SidebarOrderStoreState {
   projectOrder: string[];
   pinnedWorkspaceOrder: string[];

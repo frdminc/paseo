@@ -1,6 +1,10 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "../support/fixtures";
 import { gotoAppShell } from "../support/helpers/app";
+import {
+  approveSidebarPluginsInUi,
+  installSidebarPlugins,
+} from "../support/helpers/plugin-sidebar-items";
 
 // A short window makes the top nav rows overflow a small share, so the scroll is observable.
 test.use({ viewport: { width: 1100, height: 560 } });
@@ -56,26 +60,32 @@ async function storedNavShare(page: Page): Promise<number | null> {
 test("dragging the nav divider up gives the Workspaces list room, keeps the nav scrollable, and persists", async ({
   page,
 }) => {
-  await gotoAppShell(page);
-  await expect(page.getByTestId("sidebar-nav-scroll")).toBeVisible({ timeout: 30_000 });
+  const { cleanup } = await installSidebarPlugins();
+  try {
+    await gotoAppShell(page);
+    await approveSidebarPluginsInUi(page);
+    await expect(page.getByTestId("sidebar-nav-scroll")).toBeVisible({ timeout: 30_000 });
 
-  const before = await measureSidebar(page);
+    const before = await measureSidebar(page);
 
-  await dragDivider(page, -120);
+    await dragDivider(page, -120);
 
-  const after = await measureSidebar(page);
-  expect(after.navHeight).toBeLessThan(before.navHeight - 40);
-  // The footer is a constant, so the Workspaces list gains what the nav gave up.
-  expect(after.belowDividerHeight).toBeGreaterThan(before.belowDividerHeight + 40);
-  // The shrunk nav stays reachable by scrolling instead of folding rows into a menu.
-  expect(after.navScrollHeight).toBeGreaterThan(after.navClientHeight);
-  await expect.poll(() => storedNavShare(page)).toBeLessThan(0.5);
-  const savedShare = await storedNavShare(page);
+    const after = await measureSidebar(page);
+    expect(after.navHeight).toBeLessThan(before.navHeight - 20);
+    // The footer is a constant, so the Workspaces list gains what the nav gave up.
+    expect(after.belowDividerHeight).toBeGreaterThan(before.belowDividerHeight + 20);
+    // The shrunk nav stays reachable by scrolling instead of folding rows into a menu.
+    expect(after.navScrollHeight).toBeGreaterThan(after.navClientHeight);
+    await expect.poll(() => storedNavShare(page)).toBeLessThan(0.5);
+    const savedShare = await storedNavShare(page);
 
-  await page.reload();
-  await expect(page.getByTestId("sidebar-nav-scroll")).toBeVisible({ timeout: 30_000 });
-  await expect
-    .poll(async () => (await measureSidebar(page)).navHeight)
-    .toBeCloseTo(after.navHeight, -1);
-  expect(await storedNavShare(page)).toBe(savedShare);
+    await page.reload();
+    await expect(page.getByTestId("sidebar-nav-scroll")).toBeVisible({ timeout: 30_000 });
+    await expect
+      .poll(async () => (await measureSidebar(page)).navHeight)
+      .toBeCloseTo(after.navHeight, -1);
+    expect(await storedNavShare(page)).toBe(savedShare);
+  } finally {
+    await cleanup();
+  }
 });

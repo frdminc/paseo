@@ -1,4 +1,3 @@
-import type { WorkspacePaneTabOrderInput, WorkspaceTabOrderInput } from "@/workspace-tabs/model";
 import { performOrderGesture } from "@/ordering/intents";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useEffect, useLayoutEffect, useState } from "react";
@@ -7,7 +6,12 @@ import { persist, type StateStorage } from "zustand/middleware";
 import type { z } from "zod";
 import { WorkspaceLayoutPersistedStateSchema } from "./workspace-layout-storage";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
-import type { WorkspaceTab, WorkspaceTabTarget } from "@/workspace-tabs/model";
+import type {
+  WorkspacePaneTabOrderInput,
+  WorkspaceTab,
+  WorkspaceTabOrderInput,
+  WorkspaceTabTarget,
+} from "@/workspace-tabs/model";
 import {
   allocateWorkspaceTabId,
   createWorkspaceTabInstanceId,
@@ -76,6 +80,10 @@ import { panelResourceKey, type CompactSheetPolicy } from "@/panels/panel-manife
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
 import { panelTargetSupportsHostForWorkspaceKey } from "@/plugins/workspace-panels/locations";
 import {
+  resolveInitialWorkspaceLayoutMode,
+  type WorkspaceLayoutMode,
+} from "@/shell-layout/layout-mode";
+import {
   syncPaneTabFocusHistory,
   type PaneTabFocusHistory,
 } from "@/stores/workspace-tab-focus-policy";
@@ -126,11 +134,7 @@ export interface OpenWorkspaceTabInput {
   state?: JsonValue;
 }
 
-/**
- * How the app shell lays out a workspace: compact (one tab at a time, plus sheets), a single
- * wide pane (touch tablets, which cannot render splits), or split panes.
- */
-export type WorkspaceLayoutMode = "compact" | "single-pane" | "split-panes";
+export type { WorkspaceLayoutMode };
 
 /** A tab shown in a sheet over the compact workspace instead of in a pane. */
 export interface SheetTab {
@@ -1185,7 +1189,7 @@ export function createWorkspaceLayoutStore(
           });
           return get().openTab(pending);
         },
-        layoutMode: "split-panes",
+        layoutMode: resolveInitialWorkspaceLayoutMode(),
         sheetsByWorkspace: {},
         focusRequest: null,
         layoutByWorkspace: {},
