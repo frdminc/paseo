@@ -11,7 +11,7 @@ Set these variables per host before running any command in this runbook:
 
 - `$KIT` — absolute path to `<repo>/scripts/rollout` on the reviewed rollout revision.
 - `$REPO_ROOT` — absolute path to the checked-out rollout revision (`$KIT/../..`).
-- `CS` — clean-environment executor wrapper `"$KIT"/cs.sh --host "$HOST_NAME"` (`env -i` with minimal `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `LC_ALL=C.UTF-8`, inherited `PASEO_HOST` and `PASEO_AGENT_ID` stripped, allowlisted `PASEO_ROLLOUT_*` control paths forwarded, `/usr/bin/python3 -I -B "$KIT/cutover_steps.py"`).
+- `CS` — clean-environment executor wrapper `"$KIT"/cs.sh --host "$HOST_NAME"` (`env -i` with minimal `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `LC_ALL=C.UTF-8`, inherited `PASEO_HOST` and `PASEO_AGENT_ID` stripped, allowlisted `PASEO_ROLLOUT_*` control paths forwarded, `/usr/bin/python3 -I -B "$KIT/cutover_steps.py"`). Every mutating `--apply` action on `mac`, `bigmac`, `rollback`, and `launch-old` independently verifies `$PASEO_ROLLOUT_KIT_MANIFEST` (+ mandatory `.sha256`).
 - `$HOST_NAME` — target host name (`mac`, `bigmac`, `vps-hub`, or `dann`).
 - `$RUN` — fresh mode-`0700` sibling directory directly under the host's run base.
 - `$ONLINE_RUN` — Step 9b's separate mode-`0700` sibling directory directly under the run base.
@@ -25,12 +25,19 @@ Set these variables per host before running any command in this runbook:
 - `$CONTROL_STATE` — mandatory external `control_state.json` (+ mandatory `control_state.json.sha256`) refreshed by the live controller (max age 15 minutes).
 - `$CANARY_RECEIPT` — path to the `mac` canary PASS receipt JSON (+ mandatory `.sha256`) produced by `mac_canary_receipt.py produce`.
 - `$OWNER_PINS` — external JSON mapping every directory plugin ID to `path`, `manifest_version`, and `git_head` (clean repo) and/or deterministic `snapshot_sha256`.
-- `$APPROVAL_FILE` — operator `question-card` approval JSON bound to `host`, `target_sha`, and `rollout_id`.
-- `$TARGET_SHA` — 40-character lowercase hex commit SHA promoted onto a NixOS host deploy branch.
-- `$REASON` — concise failure reason passed to `mac_canary_receipt.py revoke`.
+- `$APPROVAL_FILE` — controller-issued `question-card` approval receipt JSON (+ mandatory `.sha256`) created by `mac_canary_receipt.py issue-approval` from djbclark's live question-card answer, bound to `approval_id`, `question_card_id`, `issued_by`, `host`, `deploy_branch`, `target_sha`, and `rollout_id`.
+- `$QUESTION_CARD_ID` — live Paseo question-card ID answered by djbclark.
+- `$ISSUED_BY` — controlling lead ID issuing `$APPROVAL_FILE`.
+- `$DEPLOY_REPO` — local checkout of the host's deploy repo (`site-djbclark` for `vps-hub`, `site-dann` for `dann`).
+- `$DEPLOY_BRANCH` — exact host deploy branch (`deploy-vps-hub` for `vps-hub`, `deploy-dann` for `dann`).
+- `$DEPLOY_REMOTE` — git remote name in `$DEPLOY_REPO` (default `origin`).
+- `$TARGET_SHA` — 40-character lowercase hex commit SHA promoted onto `$DEPLOY_BRANCH`.
+- `$CONTROLLER_CMD` — synchronous command prefix reaching the live `bigmac` controller's `mac_canary_receipt.py` (for example `ssh bigmac python3 -I -B /path/to/scripts/rollout/mac_canary_receipt.py`).
+- `$CONTROLLER_DIR` — single authoritative control directory path on the live `bigmac` controller.
+- `$REASON` — concise failure reason passed to `revoke` / `controller-revoke`.
 - `$PASEO_CLI` — verified host `paseo` CLI binary bound to the running daemon (`/Applications/Paseo.app/Contents/Resources/bin/paseo` on macOS; `/run/current-system/sw/bin/paseo` on NixOS).
 
-Export the allowlisted control environment variables and define `CS` in the physical Mac console:
+Export the allowlisted control environment variables (`PASEO_ROLLOUT_KIT_MANIFEST` is required on BOTH Macs for every mutating `--apply`, including `mac` canary and recovery/rollback) and define `CS` in the physical Mac console:
 
 ```sh
 export PASEO_ROLLOUT_CONTROL_STATE="$CONTROL_STATE"
@@ -46,36 +53,36 @@ Generate the external kit manifest once outside the repo after review sign-off:
 python3 -I -B "$KIT"/mac_canary_receipt.py kit-manifest --repo-root "$REPO_ROOT" --out "$KIT_MANIFEST"
 ```
 
-## 1. Rollout Order, Canary Gate, and Controller Overlap Rules
+## 1. Rollout Order, Canary Gate, and Authoritative Controller Rules
 
 The operator issued an explicit order exception (`djbclark 2026-12-11`, relayed via Fork 13 rollout lead `1f93f113-dc52-4907-bd99-fac98d3a9622`). To prevent a dead-controller race when `bigmac` stops its daemon and lead, execution follows three strict stages:
 
-1. **Stage 1 — Serial Canary (`mac`, `srv_Tx7RCZhoP1fs`):** Cut over `mac` alone while the orchestrating lead on `bigmac` stays live. Complete readiness, `mac-smoke`, `mac-identity-compare`, Step 9b (`mac-updater-online-quit`, `mac-updater-inert`, and post-quit readiness), and `verify-plugin-inventory`, then run `mac_canary_receipt.py produce` to emit `$CANARY_RECEIPT` + `$CANARY_RECEIPT.sha256`.
+1. **Stage 1 — Serial Canary (`mac`, `srv_Tx7RCZhoP1fs`):** Cut over `mac` alone while the orchestrating lead on `bigmac` stays live. Complete initial readiness, `mac-identity-compare`, `verify-plugin-inventory`, `mac-smoke` (`record-smoke`), and Step 9b (`mac-updater-online-quit`, `mac-updater-inert`, post-quit relaunch readiness, and `record-online-quit`) in monotonic order, then run `mac_canary_receipt.py produce` to emit `$CANARY_RECEIPT` + `$CANARY_RECEIPT.sha256`.
 2. **Stage 2A — Exclusive Operator Mac (`bigmac`, `srv_3QHQeiJniWBD`):** Admit `bigmac` via `mac_canary_receipt.py admit --admit-host bigmac --approve-offline-handoff bigmac` only after Stage 1 passes and zero NixOS hosts are in flight. Run `bigmac` alone through its physical Terminal / `tmux` session outside Paseo. **Zero NixOS (`vps-hub` or `dann`) promotions, upgrades, or rollbacks may overlap `bigmac`'s offline/stop/restart window**, because stopping `bigmac` stops the orchestrating lead and the `question-card` approval channel.
 3. **Stage 2B — Parallel NixOS (`vps-hub`, `srv_N-kMZYxz7uv1`; `dann`, `srv_DIviLykMZPIM`):** Run `vps-hub` and `dann` in parallel **with each other** only after `mac_canary_receipt.py verify` exits `0` **and** while `bigmac`'s controlling lead is live (default: after Stage 2A verifies `bigmac` back online; if the operator explicitly elects Stage 2B before Stage 2A, both NixOS hosts must finish and verify before `bigmac` enters its offline/stop window).
 
-### Controller Admission, Revocation, and Recovery Isolation
+### Authoritative Controller Grants, Immediate Cross-Host Revocation, and Recovery Isolation
 
-- **Mandatory fresh controller state:** Forward admission never relies on an absent local hold file. Every downstream forward entry point (`cutover_steps.py` on `bigmac` forward `--apply`, `mac-offline.sh`, and `linux_promote.py`) requires a fresh external `$CONTROL_STATE` + mandatory `$CONTROL_STATE.sha256` (max age 15 minutes, `status == "ADMITTED"`, `revoked == false`, host listed in `admitted_hosts`, and `bigmac` listed in `offline_handoff_approved_hosts` before offline handoff), plus verified `$KIT_MANIFEST` + `.sha256` and `$CANARY_RECEIPT` + `.sha256`. A missing, unreadable, stale, or mismatched controller state holds forward work immediately.
-- **Refreshing admission before a downstream stage:**
+- **Mandatory external kit manifest on every mutating entry point:** `cutover_steps.py` enforces `verify_kit_manifest` on EVERY mutating `--apply` (and `launch --record-baseline`) on `mac`, `bigmac`, `rollback`, and `launch-old`, independently of `control_state.json`.
+- **Authoritative live controller gate for parallel NixOS siblings:** Local copies of `control_state.json` are never sufficient alone for parallel NixOS promotion or activation. At **both** `pre-promote` and `pre-activate` boundaries, `linux_promote.py` synchronously invokes `$CONTROLLER_CMD controller-grant --control-dir "$CONTROLLER_DIR"` against the single authoritative control directory on the live `bigmac` controller. If the controller is unreachable or revoked, `linux_promote.py` fails closed immediately.
+- **Refreshing admission before a downstream stage (on the authoritative controller):**
   ```sh
   python3 -I -B "$KIT"/mac_canary_receipt.py admit \
     --control-state "$CONTROL_STATE" \
     --pins-file "$PINS_FILE" \
     --admit-host "$HOST_NAME"
   ```
-  For Stage 2A (`bigmac`), pass `--approve-offline-handoff bigmac` only after confirming zero NixOS hosts are in flight. Sync `$PINS_FILE`, `$KIT_MANIFEST` + `.sha256`, `$CANARY_RECEIPT` + `.sha256`, and fresh `$CONTROL_STATE` + `.sha256` to each NixOS host before preflight and again immediately before promotion.
-- **Revocation on failure or rollback:** On any failure or rollback on any host, immediately rewrite `$CONTROL_STATE` to `REVOKED` (updating `$CONTROL_STATE.sha256` atomically) and sync it to active hosts:
+  For Stage 2A (`bigmac`), pass `--approve-offline-handoff bigmac` only after confirming zero NixOS hosts are in flight.
+- **Immediate cross-host revocation on failure or rollback:** On any failure or rollback, `linux_promote.py` (and manual recovery steps) synchronously call `controller-revoke` on the single authoritative controller directory in addition to revoking any host-local copy:
   ```sh
-  python3 -I -B "$KIT"/mac_canary_receipt.py revoke \
-    --control-state "$CONTROL_STATE" \
+  python3 -I -B "$KIT"/mac_canary_receipt.py controller-revoke \
+    --control-dir "$CONTROLLER_DIR" \
     --host "$HOST_NAME" \
     --reason "$REASON" \
     --rollout-id "$ROLLOUT_ID"
   ```
-  Every forward entry point fails closed immediately on `REVOKED`.
-- **Recovery stays runnable after revocation:** `mac-rollback`, `mac-launch-old`, and `nix-rollback` are NOT gated on forward `ADMITTED` state, so separately authorized recovery remains runnable after `$CONTROL_STATE` is `REVOKED`.
-- **In-flight sibling supervision:** During Stage 2B, because `bigmac`'s controlling lead stays live, if one NixOS host fails while its sibling is already inside `nixos-upgrade.service`, `linux_promote.py` rewrites `$CONTROL_STATE` to `REVOKED` (blocking any unstarted mutation) while the live lead supervises the already-in-flight sibling to clean verification or controlled `nix-rollback`.
+  Any sibling holding an unexpired local `ADMITTED` copy is immediately blocked at its next `controller-grant` boundary.
+- **Recovery stays runnable after revocation:** `mac-rollback`, `mac-launch-old`, and `nix-rollback` do NOT require forward `ADMITTED` state, so separately authorized recovery remains runnable after revocation while still verifying the external `$KIT_MANIFEST`.
 
 `ade-rollout-check` emits the flat ordered list `["mac", "bigmac", "vps-hub", "dann"]` (with one expected `[order]` warning because `bigmac` precedes `vps-hub`). Every host runs its own independent quiet, drain, backup, readiness, verify, plugin-currency, and rollback gates.
 
@@ -169,10 +176,10 @@ Run these steps for each host before touching installed files or services:
 
 ### Step 1. Console Confirmation, Rollback Copy, and Quiet Gate
 
-1. Confirm a physical Terminal with an attached `tmux` session outside Paseo's process tree (created while online; quote `'=<session>:0.0'` in zsh so `=` stays literal) and an independent device/channel for offline reporting. On `bigmac`, verify zero NixOS hosts are in flight and refresh `$CONTROL_STATE` with `--approve-offline-handoff bigmac`. Record the confirmation in `$RUN`.
+1. Confirm a physical Terminal with an attached `tmux` session outside Paseo's process tree (created while online; quote `'=<session>:0.0'` in zsh so `=` stays literal) and an independent device/channel for offline reporting. Confirm `PASEO_ROLLOUT_KIT_MANIFEST` is exported on BOTH Macs. On `bigmac`, verify zero NixOS hosts are in flight and refresh `$CONTROL_STATE` with `--approve-offline-handoff bigmac`. Record the confirmation in `$RUN`.
 2. Pause scheduled backups (such as Carbon Copy Cloner) during the window so transient mounts do not trip `lsof`.
 3. Create (with `ditto` while the daemon runs) or verify the bundle-only rollback copy (`~/.local/state/paseo-rollback/20261205-vendor-0.19.1/Paseo.app` on `mac`; `~/.local/state/paseo-rollback/20261206-vendor-0.19.2/Paseo.app` on `bigmac`): deep/strict `codesign`, signer, CDHash, ASAR SHA-256, and byte identity to `/Applications/Paseo.app`.
-4. Capture macOS baselines:
+4. Capture macOS baselines (`identity-before.json` starts the monotonic activation chain):
    ```sh
    python3 -I -B "$KIT"/mac_identity.py --worktree "$TESTED_SOURCE" > "$RUN/identity-before.json"
    python3 -I -B "$KIT"/mac_profile_baseline.py > "$RUN/profile-baseline.json"
@@ -212,7 +219,7 @@ A vendor GUI is already running before step 4. Vendor Paseo's `before-quit` hand
 
 ### Step 4. Stop the Daemon (`mac-stop`)
 
-Check form first, then `--apply` attached to the physical Terminal (never piped; fresh `sudo-ask --no-window -k` Allow dialog; expect a possible local `/usr/bin/sudo -k` OS password prompt in Terminal and never copy password input into logs). On `bigmac`, `cutover_steps.py` enforces fresh `$CONTROL_STATE` + offline handoff + `mac` canary receipt before applying:
+Check form first, then `--apply` attached to the physical Terminal (never piped; fresh `sudo-ask --no-window -k` Allow dialog; expect a possible local `/usr/bin/sudo -k` OS password prompt in Terminal and never copy password input into logs). `cutover_steps.py` enforces external `$KIT_MANIFEST` on BOTH `mac` and `bigmac`, and additionally enforces fresh `$CONTROL_STATE` + offline handoff + `mac` canary receipt on `bigmac`:
 
 ```sh
 "$KIT"/cs.sh --host "$HOST_NAME" stop --run-dir "$RUN"
@@ -250,23 +257,16 @@ Leave the app closed after the swap and reconnect only at the reviewed reconnect
 "$KIT"/cs.sh --host "$HOST_NAME" launch --run-dir "$RUN" --apply
 ```
 
-### Step 9. Readiness Wait and Verification (`mac-smoke` and `mac-identity-compare`)
+### Step 9. Readiness Wait, Identity, Plugin Inventory, and Smoke (Unbroken Activation Chain)
 
-1. Wait for two-phase readiness against the pre-stop capture (5 s poll, warn > 120 s, timeout 300 s; emits `ok: true`, observed `server_id`, `before_supervisor`, `after_supervisor`, and `restarts: 0`):
+Run these steps in exact order on the newly launched supervisor (zero hand-assembled JSON):
+
+1. Wait for two-phase readiness against the pre-stop capture (5 s poll, warn > 120 s, timeout 300 s; emits `ok: true`, `observed_at`, `server_id`, `paseo_home`, `before_supervisor`, `after_supervisor`, and `restarts: 0`):
    ```sh
    python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$RUN/readiness-before.json" > "$RUN/readiness-after.json"
    CS readiness --run-dir "$RUN" --target new
    ```
-2. Capture post-launch agent listing (including archived and background):
-   ```sh
-   paseo ls -a -g --background --json --home "$DATA_ROOT" > "$RUN/after-agents.json"
-   ```
-3. Run `mac-smoke` (read-only; >= 30 s, every pre-upgrade ID present as a subset check, About shows the fork, no Update available callout, built-in plugins intact, SQLite `quick_check`, no App Translocation paths):
-   ```sh
-   "$KIT"/cs.sh --host "$HOST_NAME" smoke --run-dir "$RUN" --target new --window-seen --agents-before "$BEFORE" --agents-after "$RUN/after-agents.json"
-   ```
-   After exit `0`, record `$RUN/smoke-receipt.json` containing `ok: true`, `host`, observed `server_id`, `run_dir` (`"$RUN"`), `version`, `fork_build`, `cdhash`, and `asar_sha256`.
-4. Run `mac-identity-compare` (read-only; emits `ok`, `match`, `server_id`, and `differences`):
+2. Run `mac-identity-compare` (read-only; emits `ok`, `match`, `observed_at`, `server_id`, `paseo_home`, `supervisor_pid`, and `differences`):
 
    ```sh
    python3 -I -B "$KIT"/mac_identity.py --worktree "$TESTED_SOURCE" --compare "$RUN/identity-before.json" > "$RUN/identity-compare.json"
@@ -276,6 +276,13 @@ Leave the app closed after the swap and reconnect only at the reviewed reconnect
    - Exit `1`: identity changed (`on_fail = rollback`).
    - Exit `2`: could not verify (indeterminate — hold and ask the lead without rolling back).
 
+3. Run Section 7 (`paseo-plugin-updates` + `verify_plugins.py`) on the same live supervisor to emit `$RUN/plugin-inventory-after.json` (with observed `server_id`, `supervisor_pid`, `observed_at`, and strict SemVer 2.0.0 `vitals >= 1.3.1` on `mac`).
+4. Capture post-launch agent listing (including archived and background), run `mac-smoke` (>= 30 s, subset check on pre-upgrade agent IDs, About shows fork, no Update available callout, built-in plugins intact, SQLite `quick_check`, no App Translocation paths), and assemble `$RUN/smoke-receipt.json` via `mac_canary_receipt.py record-smoke`:
+   ```sh
+   paseo ls -a -g --background --json --home "$DATA_ROOT" > "$RUN/after-agents.json"
+   "$KIT"/cs.sh --host "$HOST_NAME" smoke --run-dir "$RUN" --target new --window-seen --agents-before "$BEFORE" --agents-after "$RUN/after-agents.json" > "$RUN/smoke.log"
+   python3 -I -B "$KIT"/mac_canary_receipt.py record-smoke --host "$HOST_NAME" --run-dir "$RUN" --paseo-home "$DATA_ROOT" --readiness-after "$RUN/readiness-after.json" --smoke-log "$RUN/smoke.log" --pins-file "$PINS_FILE" --out "$RUN/smoke-receipt.json"
+   ```
 5. Confirm effective relay state with the operator.
 
 #### Step 9b. Online Updater Inertness (`mac-updater-online-quit` and `mac-updater-inert`)
@@ -293,18 +300,28 @@ Run only after every `verify` check passes. Never pass `--recovery` for step 9b.
    CS quiet-gate --run-dir "$ONLINE_RUN"
    CS quiet-check --run-dir "$ONLINE_RUN"
    ```
-3. Capture the live fork supervisor **before** quitting:
+3. Capture the live fork supervisor **before** quitting (must match Step 9's `readiness-after.json` `after_supervisor`):
    ```sh
    python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --capture > "$ONLINE_RUN/readiness-before.json"
    ```
-4. With its own fresh Allow dialog, quit the fork GUI once while online (quitting the GUI can stop its managed daemon, and on `bigmac` the lead; keep zero NixOS hosts overlapping).
+4. With its own fresh Allow dialog, quit the fork GUI once while online (stopping its managed daemon; on `bigmac` keep zero NixOS hosts overlapping).
 5. Run read-only `mac-updater-inert`: confirm bundle `CDHash` and `app.asar` SHA-256 are unchanged, updater cache is untouched, no `quitAndInstall` event occurred, and ShipIt is inactive.
-6. Relaunch the fork GUI as approved and complete post-quit readiness **before** writing `$ONLINE_RUN/online-quit-receipt.json`:
+6. Relaunch the fork GUI as approved and prove a new relaunched supervisor via `mac_wait_ready.py`:
    ```sh
    python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$ONLINE_RUN/readiness-before.json" > "$ONLINE_RUN/readiness-after.json"
    ```
-   (If Quit did not stop the supervisor, record an explicit `supervisor_unchanged: true` JSON with verified unchanged `before_supervisor`, `after_supervisor`, `server_id`, `restarts: 0`, `ok: true` at `$ONLINE_RUN/readiness-after.json`.)
-7. Only after both Step 9b.5 (`mac-updater-inert`) and Step 9b.6 (post-quit readiness) pass, write `$ONLINE_RUN/online-quit-receipt.json` recording `ok: true`, `updater_inert: true`, `online_run_dir` (`"$ONLINE_RUN"`), `server_id`, `cdhash`, `asar_sha256`, `post_quit_readiness_path`, and `post_quit_readiness_sha256`, then reconnect agents.
+7. Only after both Step 9b.5 (`mac-updater-inert`) and Step 9b.6 (post-quit relaunch readiness) pass, assemble `$ONLINE_RUN/online-quit-receipt.json` via `mac_canary_receipt.py record-online-quit` (zero hand-assembled JSON), then reconnect agents:
+   ```sh
+   python3 -I -B "$KIT"/mac_canary_receipt.py record-online-quit \
+     --run-dir "$RUN" \
+     --online-run-dir "$ONLINE_RUN" \
+     --paseo-home "$DATA_ROOT" \
+     --pre-quit-capture "$ONLINE_RUN/readiness-before.json" \
+     --post-quit-readiness "$ONLINE_RUN/readiness-after.json" \
+     --pins-file "$PINS_FILE" \
+     --updater-inert-verified \
+     --out "$ONLINE_RUN/online-quit-receipt.json"
+   ```
 
 ### Abort before the swap
 
@@ -313,9 +330,9 @@ Run only after every `verify` check passes. Never pass `--recovery` for step 9b.
 
 ### Step 12. macOS Rollback (`mac-rollback`)
 
-Rollback stays runnable even after `$CONTROL_STATE` is `REVOKED`.
+Rollback stays runnable even after `$CONTROL_STATE` is `REVOKED`, while `cutover_steps.py` still enforces external `$KIT_MANIFEST` verification independently.
 
-1. Immediately revoke downstream forward admission:
+1. Immediately revoke downstream forward admission on the authoritative controller:
    ```sh
    python3 -I -B "$KIT"/mac_canary_receipt.py revoke \
      --control-state "$CONTROL_STATE" \
@@ -329,7 +346,7 @@ Rollback stays runnable even after `$CONTROL_STATE` is `REVOKED`.
    CS readiness-capture --run-dir "$RUN" --target old
    ```
 3. Record rollback quiet evidence in `$RUN/rollback-quiescence` with `--recovery`.
-4. Quit the fork offline (`--target new`), then run check form first and `--apply` with its own fresh Allow dialog:
+4. Quit the fork offline (`--target new`), then run check form first and `--apply` with its own fresh Allow dialog (with `PASEO_ROLLOUT_KIT_MANIFEST` exported):
    ```sh
    "$KIT"/cs.sh --host "$HOST_NAME" rollback --run-dir "$RUN"
    "$KIT"/cs.sh --host "$HOST_NAME" rollback --run-dir "$RUN" --apply
@@ -337,7 +354,7 @@ Rollback stays runnable even after `$CONTROL_STATE` is `REVOKED`.
 
 ### Step 13. Offline Launch and Guarded Quit of Restored Vendor Bundle (`mac-launch-old`)
 
-1. Launch the restored vendor bundle offline (re-arms the log cursor on the restored `daemon.log` while preserving the pre-rollback supervisor identity check; runnable even when `$CONTROL_STATE` is `REVOKED`), check form first then `--apply`:
+1. Launch the restored vendor bundle offline (re-arms the log cursor on the restored `daemon.log` while preserving the pre-rollback supervisor identity check; verifies `$KIT_MANIFEST` independently and stays runnable when `$CONTROL_STATE` is `REVOKED`), check form first then `--apply`:
    ```sh
    CS launch-old --run-dir "$RUN"
    CS launch-old --run-dir "$RUN" --apply
@@ -374,36 +391,57 @@ Eligible in parallel with each other **only after** `mac_canary_receipt.py verif
 
 ### 6.2 Promotion and Activation (`nix-promote`)
 
-Requires an `operator-message` approval JSON (`$APPROVAL_FILE`: `channel == "question-card"`, `approved_by == "djbclark"`, matching `host`, `target_sha`, `rollout_id`, and `approved_at` <= 30 min) recorded from the live `bigmac` lead's session.
+Requires a controller-issued `question-card` approval receipt (`$APPROVAL_FILE` + mandatory `$APPROVAL_FILE.sha256`) created on the live `bigmac` controller after djbclark answers the live question card:
+
+```sh
+python3 -I -B "$KIT"/mac_canary_receipt.py issue-approval \
+  --out "$APPROVAL_FILE" \
+  --question-card-id "$QUESTION_CARD_ID" \
+  --issued-by "$ISSUED_BY" \
+  --host "$HOST_NAME" \
+  --deploy-branch "$DEPLOY_BRANCH" \
+  --target-sha "$TARGET_SHA" \
+  --rollout-id "$ROLLOUT_ID"
+```
 
 1. Record the current `deploy-vps-hub` (`site-djbclark`) or `deploy-dann` (`site-dann`) SHA as `rollback_copy`.
-2. Run the dry-run preflight check first (no `--apply`):
+2. Run the dry-run preflight check first (no `--apply`; verifies external `$KIT_MANIFEST`, controller-issued `$APPROVAL_FILE` + `.sha256`, host deploy contract, `$TARGET_SHA` commit presence, synchronous authoritative `controller-grant` `pre-promote`, and fresh `fork10_quiet_gate.py --check`):
    ```sh
    python3 -I -B "$KIT"/linux_promote.py \
      --host "$HOST_NAME" \
      --run-dir "$RUN" \
      --paseo-home "$SERVICE_HOME" \
      --paseo-cli /run/current-system/sw/bin/paseo \
-     --target-sha "$TARGET_SHA" \
-     --approval-file "$APPROVAL_FILE" \
-     --receipt "$CANARY_RECEIPT" \
-     --pins-file "$PINS_FILE" \
-     --control-state "$CONTROL_STATE" \
-     --kit-manifest "$KIT_MANIFEST"
-   ```
-3. Run the bound promotion and activation (`--apply`): enforces external `$KIT_MANIFEST`, fresh `$CONTROL_STATE` + `.sha256`, `mac` canary receipt, `$APPROVAL_FILE`, fresh `fork10_quiet_gate.py --check`, pre-activation `fork10_wait_ready.py --capture`, deploy promotion + `nixos-upgrade.service`, and post-activation `fork10_wait_ready.py --before`. On any failure, `linux_promote.py` rewrites `$CONTROL_STATE` to `REVOKED` automatically:
-   ```sh
-   python3 -I -B "$KIT"/linux_promote.py \
-     --host "$HOST_NAME" \
-     --run-dir "$RUN" \
-     --paseo-home "$SERVICE_HOME" \
-     --paseo-cli /run/current-system/sw/bin/paseo \
+     --deploy-repo "$DEPLOY_REPO" \
+     --deploy-branch "$DEPLOY_BRANCH" \
+     --deploy-remote "$DEPLOY_REMOTE" \
      --target-sha "$TARGET_SHA" \
      --approval-file "$APPROVAL_FILE" \
      --receipt "$CANARY_RECEIPT" \
      --pins-file "$PINS_FILE" \
      --control-state "$CONTROL_STATE" \
      --kit-manifest "$KIT_MANIFEST" \
+     --controller-cmd "$CONTROLLER_CMD" \
+     --controller-dir "$CONTROLLER_DIR"
+   ```
+3. Run the bound promotion and activation (`--apply`): deterministically pushes `$TARGET_SHA:refs/heads/$DEPLOY_BRANCH`, verifies remote `git ls-remote` head equals `$TARGET_SHA`, requests a fresh synchronous authoritative `controller-grant` (`pre-activate`), re-checks `fork10_quiet_gate.py --check`, captures `fork10_wait_ready.py --capture`, runs `nixos-upgrade.service`, and waits via `fork10_wait_ready.py --before`. On any failure, `linux_promote.py` synchronously invokes `controller-revoke` on the authoritative controller AND revokes local `$CONTROL_STATE`:
+   ```sh
+   python3 -I -B "$KIT"/linux_promote.py \
+     --host "$HOST_NAME" \
+     --run-dir "$RUN" \
+     --paseo-home "$SERVICE_HOME" \
+     --paseo-cli /run/current-system/sw/bin/paseo \
+     --deploy-repo "$DEPLOY_REPO" \
+     --deploy-branch "$DEPLOY_BRANCH" \
+     --deploy-remote "$DEPLOY_REMOTE" \
+     --target-sha "$TARGET_SHA" \
+     --approval-file "$APPROVAL_FILE" \
+     --receipt "$CANARY_RECEIPT" \
+     --pins-file "$PINS_FILE" \
+     --control-state "$CONTROL_STATE" \
+     --kit-manifest "$KIT_MANIFEST" \
+     --controller-cmd "$CONTROLLER_CMD" \
+     --controller-dir "$CONTROLLER_DIR" \
      --apply
    ```
 
@@ -421,10 +459,10 @@ Requires an `operator-message` approval JSON (`$APPROVAL_FILE`: `channel == "que
 
 Separately runnable even when `$CONTROL_STATE` is `REVOKED`. Requires an `operator-message` approval (`question-card` ID recorded in `$RUN` in the live `bigmac` lead session).
 
-1. Ensure `$CONTROL_STATE` is `REVOKED` on the controller and synced to block unstarted sibling mutations while the live `bigmac` lead supervises any already-in-flight sibling:
+1. Ensure the authoritative controller is `REVOKED` so no unstarted sibling can obtain a forward grant while the live `bigmac` lead supervises any already-in-flight sibling:
    ```sh
-   python3 -I -B "$KIT"/mac_canary_receipt.py revoke \
-     --control-state "$CONTROL_STATE" \
+   python3 -I -B "$KIT"/mac_canary_receipt.py controller-revoke \
+     --control-dir "$CONTROLLER_DIR" \
      --host "$HOST_NAME" \
      --reason "$REASON" \
      --rollout-id "$ROLLOUT_ID"
@@ -456,22 +494,24 @@ Run after daemon readiness on every active host (plugin updates do not imply a d
      --owner-pins "$OWNER_PINS" \
      --out "$RUN/plugin-inventory-after.json"
    ```
-   `verify_plugins.py` scrubs `PASEO_HOST`/`PASEO_AGENT_ID`, binds `PASEO_HOME`, verifies the live daemon's observed `serverId` (`daemon status --json` cross-checked against `paseo.pid`), verifies every directory plugin against `$OWNER_PINS` (`manifest_version` + clean `git_head` or deterministic `snapshot_sha256`), reads authoritative manifest/npm semantic versions (never treating a Git commit SHA in `revision` as semver), and fails closed (exit `1`, hold) on any error across enabled **or** disabled plugins, stale/unverifiable plugins, or unmet host requirements (on `mac`, authoritative `vitals >= 1.3.1` with `outcome == "current"` is enforced automatically).
+   `verify_plugins.py` scrubs `PASEO_HOST`/`PASEO_AGENT_ID`, binds `PASEO_HOME`, verifies the live daemon's observed `serverId` and supervisor PID (`daemon status --json` cross-checked against `paseo.pid`), verifies every directory plugin against `$OWNER_PINS` (`manifest_version` + clean `git_head` or deterministic `snapshot_sha256`), reads authoritative manifest/npm semantic versions (never treating a Git commit SHA in `revision` as semver), compares versions using strict SemVer 2.0.0 precedence (`1.3.1-rc.1 < 1.3.1`), and fails closed (exit `1`, hold) on any error across enabled **or** disabled plugins, stale/unverifiable plugins, or unmet host requirements (on `mac`, authoritative `vitals >= 1.3.1` with `outcome == "current"` is enforced automatically).
 
 ## 8. Canary Receipt Production, Completion, and Handoff
 
-1. **On `mac` (Stage 1 completion):** after `mac-smoke`, `mac-identity-compare`, Step 9b (`mac-updater-online-quit`, `mac-updater-inert`, and post-quit readiness `$ONLINE_RUN/readiness-after.json`), and `verify-plugin-inventory` all pass, emit the atomic `0600` canary PASS receipt and mandatory `.sha256`:
+1. **On `mac` (Stage 1 completion):** after the unbroken activation chain (`identity-before.json` -> `readiness-after.json` -> `identity-compare.json` -> `plugin-inventory-after.json` -> `smoke-receipt.json` -> Step 9b `readiness-before.json` -> `readiness-after.json` -> `online-quit-receipt.json`) completes, emit the atomic `0600` canary PASS receipt and mandatory `.sha256`:
    ```sh
    python3 -I -B "$KIT"/mac_canary_receipt.py produce \
      --rollout-id "$ROLLOUT_ID" \
      --run-dir "$RUN" \
      --pins-file "$PINS_FILE" \
+     --before-identity "$RUN/identity-before.json" \
      --readiness-after "$RUN/readiness-after.json" \
-     --smoke-receipt "$RUN/smoke-receipt.json" \
-     --identity-compare "$RUN/identity-compare.json" \
-     --online-quit-receipt "$ONLINE_RUN/online-quit-receipt.json" \
-     --post-quit-readiness "$ONLINE_RUN/readiness-after.json" \
+     --after-identity "$RUN/identity-compare.json" \
      --plugin-inventory "$RUN/plugin-inventory-after.json" \
+     --smoke-receipt "$RUN/smoke-receipt.json" \
+     --pre-quit-capture "$ONLINE_RUN/readiness-before.json" \
+     --post-quit-readiness "$ONLINE_RUN/readiness-after.json" \
+     --online-quit-receipt "$ONLINE_RUN/online-quit-receipt.json" \
      --out "$CANARY_RECEIPT"
    ```
 2. Record all fingerprints, identity comparisons, agent listings, version checks, updater-callout checks, and plugin receipts in `$RUN` (`record-result`).

@@ -80,14 +80,17 @@ def capture(cli, worktree):
     again = get_status(cli)
     if any(again.get(field) != local.get(field) for field in ("pid", "home", "serverId", "daemonVersion")):
         raise ValueError("the selected supervisor changed during the capture")
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {
-        "captured_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "observed_at": now_utc,
+        "captured_at_utc": now_utc,
         "hostname": socket.gethostname(),
         "server_id": server_id,
         "daemon_version": local["daemonVersion"],
         "fork_build": local.get("forkBuild"),
         "paseo_home": str(home),
         "supervisor_pid": local["pid"],
+        "supervisor": {"pid": local["pid"]},
         "relay": relay,
         "server_id_sha256": digest(stored_id),
         "relay_keypair_sha256": digest(keypair),
@@ -115,8 +118,11 @@ def main():
                 "ok": matched,
                 "match": matched,
                 "status": "same" if matched else "mismatch",
+                "observed_at": identity["observed_at"],
                 "server_id": identity["server_id"],
                 "paseo_home": identity["paseo_home"],
+                "supervisor_pid": identity["supervisor_pid"],
+                "supervisor": identity["supervisor"],
                 "daemon_version": identity["daemon_version"],
                 "fork_build": identity.get("fork_build"),
                 "differences": changes,

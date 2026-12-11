@@ -12,12 +12,12 @@ RUNBOOK = HERE.parents[1] / 'docs' / 'rollout' / 'RUNBOOK.md'
 QUIET_HELPER = HERE / 'fork10_quiet_gate.py'
 QUIET_HELPER_SHA256 = '793654e88acf9c5ba9cd7553e39471f77e47524a340395c01c86ff0508c3ca38'
 READY_HELPER = HERE / 'mac_wait_ready.py'
-READY_HELPER_SHA256 = '2ebf3acd998a098f3262751242fb29ac72a299308773ce742ad9034c372a79ef'
+READY_HELPER_SHA256 = 'a1311799a10d4ee75a27ef8de87b1efdd4a729adf123e327bf351c59a6dddc57'
 
 OFFLINE_HELPER = HERE / 'mac_offline.py'
 OFFLINE_HELPER_SHA256 = '527222630269876fd38eab1b277391216287d2c659332a159423fdb9184c2d49'
 
-RUNBOOK_SHA256 = '0277c18b83add3abd3328d74d8d4428a6ea0521b37e2e08e4bcb1fc733a33f5e'  # refresh after artifact pin changes
+RUNBOOK_SHA256 = '11470b004725722df5238794d26bf522c9caf6d59ef0ee89b5f13acb65dd1e61'  # refresh after artifact pin changes
 ZIP_REAL = pathlib.Path(
     '/Users/djbclark/.local/state/paseo-staging/20261211-fork13-0.21.1/Paseo-main-arm64-signed.zip'
 )
@@ -87,6 +87,7 @@ ROLLOUT_CONTROL_ENV = frozenset({
     'PASEO_ROLLOUT_KIT_MANIFEST',
 })
 FORWARD_APPLY_CMDS = frozenset({'stop', 'snapshot', 'stage', 'swap', 'launch'})
+ALL_MUTATING_CMDS = frozenset({'stop', 'snapshot', 'stage', 'swap', 'launch', 'rollback', 'launch-old'})
 LIVE_FILE_RE = re.compile(r'(\.db|-wal|-shm|-journal)$|\.sqlite|^paseo\.pid$|^daemon\.log$')
 # M-1: rotated daemon logs (rotating-file-stream renames daemon.log to <yyyymmdd-hhmm-nn>-daemon.log and prunes the
 # oldest); electron-log renames main.log to main.old.log. Neither counts as a missing profile entry in check 1c.
@@ -2745,9 +2746,39 @@ def require_pinned_host(ctx, a):
         raise Refused('the local Paseo profile does not match the host server-ID pin')
 
 
+def require_kit_manifest_for_apply(ctx, a):
+    """Enforce whole-kit external manifest (+ mandatory .sha256) before EVERY mutating
+    action on mac, bigmac, and recovery/rollback — independent of forward admission."""
+    is_mutating = (
+        (a.cmd in ALL_MUTATING_CMDS and getattr(a, 'apply', False))
+        or (a.cmd == 'launch' and getattr(a, 'record_baseline', False))
+    )
+    if not is_mutating:
+        return
+    env = ctx.environ
+    kit_env = (env.get('PASEO_ROLLOUT_KIT_MANIFEST') or '').strip()
+    if ctx.test and not getattr(ctx, 'enforce_kit_manifest', False) and not getattr(ctx, 'enforce_admission', False) and not kit_env:
+        return
+    if not kit_env:
+        raise Refused(
+            f'{a.host} mutating {a.cmd} requires PASEO_ROLLOUT_KIT_MANIFEST (external kit-manifest.json + .sha256)'
+        )
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import mac_canary_receipt as mcr
+    repo_root = getattr(ctx, 'admission_repo_root', None) or HERE.parents[1]
+    try:
+        mcr.verify_kit_manifest(
+            repo_root=repo_root,
+            manifest_path=pathlib.Path(kit_env),
+        )
+    except ValueError as exc:
+        raise Refused(f'external kit manifest check failed before {a.cmd}: {exc}') from None
+
+
 def require_downstream_forward_admission(ctx, a):
     """Enforce external kit manifest + fresh controller state + mac canary PASS receipt
-    before any forward apply mutation on bigmac. Never gates rollback or launch-old."""
+    before any forward apply mutation on bigmac. Never gates mac canary, rollback, or launch-old."""
     if a.host != 'bigmac' or a.cmd not in FORWARD_APPLY_CMDS or not getattr(a, 'apply', False):
         return
     env = ctx.environ
@@ -2801,6 +2832,7 @@ def main(argv=None, _ctx=None):
             require_pinned_host(ctx, a)
             if a.cmd == 'smoke':
                 a.seconds = max(30, a.seconds)
+        require_kit_manifest_for_apply(ctx, a)
         require_downstream_forward_admission(ctx, a)
         fn = {'quiet-gate': cmd_quiet_gate, 'quiet-check': cmd_quiet_check, 'stop-check': cmd_stop_check, 'stop': cmd_stop, 'snapshot': cmd_snapshot, 'stage': cmd_stage,
               'readiness-capture': cmd_readiness_capture, 'readiness': cmd_readiness,

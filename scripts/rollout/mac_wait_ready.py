@@ -175,8 +175,11 @@ def capture(home, allow_stopped=False):
         rows = lifecycle_records(home, historical, permitted_tail=True)
         spawns = sum(pid == old.pid and msg == "Spawning worker" for pid, msg, _ in rows)
         restarts = spawns - 1 if spawns else None
+    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {
         "paseo_home": str(home), "captured": time.time(),
+        "observed_at": now_utc,
+        "server_id": lock.get("serverId").strip() if isinstance(lock.get("serverId"), str) and lock.get("serverId").strip() else None,
         "supervisor": old._asdict() if old else None, "observed_worker_restarts": restarts,
         "worker": workers[0]._asdict() if workers else None,
         "launch": time.time(), "cursor": log_position(home),
@@ -248,8 +251,10 @@ def wait_ready(home, before, probe=processes, mono=time.monotonic, sleep=time.sl
             elapsed = ready_at[0] - supervisor.started
             if not 0 <= elapsed <= TIMEOUT_SECONDS:
                 raise ReadinessError("the worker's recorded publication was outside its 300 s activation window")
+            now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             return {
                 "ok": True,
+                "observed_at": now_utc,
                 "server_id": lock["serverId"].strip(),
                 "listen": lock["listen"].strip(),
                 "paseo_home": str(home),
@@ -265,7 +270,7 @@ def wait_ready(home, before, probe=processes, mono=time.monotonic, sleep=time.sl
                 "worker_pid": worker.pid, "worker_start_epoch": worker.started,
                 "restarts": 0,
                 "worker_restarts": 0, "observed_after_start_seconds": round(elapsed, 1),
-                "observed_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                "observed_utc": now_utc,
             }
         remaining = deadline - mono()
         if remaining > 0:

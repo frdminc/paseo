@@ -113,6 +113,7 @@ class ReadinessTests(unittest.TestCase):
         result = self.wait()
         self.assertEqual(self.elapsed, 10)
         self.assertTrue(result["ok"])
+        self.assertTrue(result["observed_at"].endswith("Z"))
         self.assertEqual(result["server_id"], "srv_test")
         self.assertEqual(result["before_supervisor"], {"pid": self.old.pid, "start_time": self.old.started})
         self.assertEqual(

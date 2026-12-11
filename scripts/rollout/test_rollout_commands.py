@@ -61,7 +61,14 @@ def _dummy_vars() -> dict[str, str]:
         "CANARY_RECEIPT": "/tmp/dummy-canary-pass.json",
         "OWNER_PINS": "/tmp/dummy-owner-pins.json",
         "APPROVAL_FILE": "/tmp/dummy-approval.json",
+        "DEPLOY_REPO": "/tmp/dummy-deploy-repo",
+        "DEPLOY_BRANCH": "deploy-vps-hub",
+        "DEPLOY_REMOTE": "origin",
         "TARGET_SHA": "d" * 40,
+        "CONTROLLER_CMD": "python3 -I -B /tmp/mac_canary_receipt.py",
+        "CONTROLLER_DIR": "/tmp/dummy-controller-dir",
+        "QUESTION_CARD_ID": "qc-dummy-01",
+        "ISSUED_BY": "bigmac-lead",
         "REASON": "dummy-failure-reason",
         "PASEO_CLI": "/tmp/dummy-paseo-cli",
         "ADE": "/tmp/dummy-ade",
@@ -178,7 +185,7 @@ def _parse_with_real_script(script_path: Path, script_argv: list[str]) -> argpar
 
 
 def _host_for_command(label: str, raw_cmd: str) -> str:
-    if "cs.sh" in raw_cmd or raw_cmd.startswith("CS ") or "mac-offline.sh" in raw_cmd:
+    if "cs.sh" in raw_cmd or raw_cmd.startswith("CS ") or "mac-offline.sh" in raw_cmd or "record-smoke" in raw_cmd:
         return "mac"
     if "linux_promote.py" in raw_cmd or "fork10_wait_ready.py" in raw_cmd:
         return "vps-hub"

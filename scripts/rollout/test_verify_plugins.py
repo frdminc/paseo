@@ -201,6 +201,25 @@ raise SystemExit(2)
         self.assertNotEqual(rc, 0)
         self.assertIn("below minimum", err)
 
+        # SemVer prerelease 1.3.1-rc.1 < 1.3.1 -> fail; 1.3.2 -> pass
+        (self.vitals_dir / "paseo-plugin.json").write_text(
+            json.dumps({"id": "vitals", "version": "1.3.1-rc.1"}), encoding="utf-8"
+        )
+        rc, _, err = self._run_cli([
+            "--paseo-cli", str(shim), "--paseo-home", str(self.home), "--host", "mac", "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("below minimum", err)
+
+        (self.vitals_dir / "paseo-plugin.json").write_text(
+            json.dumps({"id": "vitals", "version": "1.3.2"}), encoding="utf-8"
+        )
+        rc, out, err = self._run_cli([
+            "--paseo-cli", str(shim), "--paseo-home", str(self.home), "--host", "mac", "--out", str(self.out),
+        ])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["supervisor_pid"], 4242)
+
         # Missing version (only commit SHA in revision) -> fail (never treat commit SHA as semver)
         (self.vitals_dir / "paseo-plugin.json").write_text(json.dumps({"id": "vitals"}), encoding="utf-8")
         rc, _, err = self._run_cli([

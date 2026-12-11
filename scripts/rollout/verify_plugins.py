@@ -33,7 +33,9 @@ import tempfile
 from typing import Any
 
 SCHEMA = 1
-SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+SEMVER_RE = re.compile(
+    r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$"
+)
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 VALID_OUTCOMES = {"current", "installed-newer", "local"}
@@ -52,7 +54,9 @@ def _utc_now_str() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _parse_semver(value: Any) -> tuple[int, int, int] | None:
+def _parse_semver(value: Any) -> tuple[int, int, int, tuple[tuple[int, int | str], ...] | None] | None:
+    """Parse SemVer 2.0.0 string. Returns (major, minor, patch, prerelease_or_None).
+    Prerelease is None for stable releases, or tuple of (0, int) / (1, str) identifiers."""
     if not isinstance(value, str):
         return None
     raw = value.strip()
@@ -61,10 +65,43 @@ def _parse_semver(value: Any) -> tuple[int, int, int] | None:
     m = SEMVER_RE.match(raw)
     if not m:
         return None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    pre_str = m.group(4)
+    if pre_str is None:
+        pre: tuple[tuple[int, int | str], ...] | None = None
+    else:
+        parts: list[tuple[int, int | str]] = []
+        for ident in pre_str.split("."):
+            if ident.isdigit():
+                parts.append((0, int(ident)))
+            else:
+                parts.append((1, ident))
+        pre = tuple(parts)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), pre)
 
 
-def _parse_requirement(spec: str) -> tuple[str, str, tuple[int, int, int]]:
+def _semver_gte(
+    actual: tuple[int, int, int, tuple[tuple[int, int | str], ...] | None],
+    minimum: tuple[int, int, int, tuple[tuple[int, int | str], ...] | None],
+) -> bool:
+    """SemVer 2.0.0 precedence comparison: actual >= minimum (1.3.1-rc.1 < 1.3.1)."""
+    if actual[:3] != minimum[:3]:
+        return actual[:3] > minimum[:3]
+    a_pre, m_pre = actual[3], minimum[3]
+    if a_pre is None and m_pre is None:
+        return True
+    if a_pre is None:
+        return True  # stable > prerelease
+    if m_pre is None:
+        return False  # prerelease < stable
+    for a_id, m_id in zip(a_pre, m_pre):
+        if a_id != m_id:
+            return a_id > m_id
+    return len(a_pre) >= len(m_pre)
+
+
+def _parse_requirement(
+    spec: str,
+) -> tuple[str, str, tuple[int, int, int, tuple[tuple[int, int | str], ...] | None]]:
     if "=" not in spec:
         raise ValueError(f"--require-plugin must be NAME=MIN_VERSION, got {spec!r}")
     name, ver = spec.split("=", 1)
@@ -306,7 +343,7 @@ def _verify_directory_owner_pin(pid: str, plugin_dir: Path, owner_pins: dict[str
     return result
 
 
-def _observe_daemon_server_id(cli: Path, paseo_home: Path, env: dict[str, str], timeout: int) -> str:
+def _observe_daemon_identity(cli: Path, paseo_home: Path, env: dict[str, str], timeout: int) -> tuple[str, int | None]:
     status = _run_cli_json(cli, ["daemon", "status", "--json"], env, timeout)
     if not isinstance(status, dict):
         raise ValueError("daemon status --json did not return a JSON object")
@@ -319,6 +356,7 @@ def _observe_daemon_server_id(cli: Path, paseo_home: Path, env: dict[str, str], 
     if not isinstance(server_id, str) or not server_id.strip():
         raise ValueError("daemon status --json missing serverId")
     server_id = server_id.strip()
+    pid = status.get("pid") if type(status.get("pid")) is int and status.get("pid") > 1 else None
 
     pid_file = paseo_home / "paseo.pid"
     if pid_file.is_file() and not pid_file.is_symlink():
@@ -331,7 +369,13 @@ def _observe_daemon_server_id(cli: Path, paseo_home: Path, env: dict[str, str], 
                 raise ValueError(
                     f"daemon status serverId {server_id!r} disagrees with paseo.pid {lock['serverId']!r}"
                 )
-    return server_id
+        if isinstance(lock, dict) and type(lock.get("pid")) is int and lock["pid"] > 1:
+            if pid is not None and lock["pid"] != pid:
+                raise ValueError(
+                    f"daemon status pid {pid} disagrees with paseo.pid {lock['pid']}"
+                )
+            pid = lock["pid"]
+    return server_id, pid
 
 
 def _load_owner_pins(path: Path | None) -> dict[str, Any] | None:
@@ -369,7 +413,7 @@ def verify_plugins(
 
     owner_pins = _load_owner_pins(owner_pins_path)
 
-    reqs: dict[str, tuple[str, tuple[int, int, int]]] = {}
+    reqs: dict[str, tuple[str, tuple[int, int, int, tuple[tuple[int, int | str], ...] | None]]] = {}
     for spec in require_plugins or []:
         name, raw_ver, parsed = _parse_requirement(spec)
         reqs[name] = (raw_ver, parsed)
@@ -381,7 +425,7 @@ def verify_plugins(
                 reqs[name] = (raw_ver, parsed)
 
     env = _scrubbed_env(paseo_home)
-    observed_server_id = _observe_daemon_server_id(paseo_cli, paseo_home, env, timeout)
+    observed_server_id, observed_pid = _observe_daemon_identity(paseo_cli, paseo_home, env, timeout)
     target_server_id = expected_server_id or FLEET_SERVER_IDS.get(host)
     if target_server_id is not None and observed_server_id != target_server_id:
         raise ValueError(
@@ -482,7 +526,7 @@ def verify_plugins(
                 f"required plugin {req_name!r} has no authoritative semantic version (got {auth_ver!r}; "
                 f"git commit SHAs in revision are not accepted as semver; need >= {req_raw})"
             )
-        elif ver_tuple < req_tuple:
+        elif not _semver_gte(ver_tuple, req_tuple):
             failures.append(
                 f"required plugin {req_name!r} authoritative version {auth_ver!r} is below minimum {req_raw!r}"
             )
@@ -490,15 +534,19 @@ def verify_plugins(
     if failures:
         raise ValueError("; ".join(failures))
 
+    now_utc = _utc_now_str()
     receipt = {
         "schema": SCHEMA,
         "ok": True,
         "status": "PASS",
+        "observed_at": now_utc,
         "host": host,
         "server_id": observed_server_id,
+        "supervisor_pid": observed_pid,
+        "supervisor": {"pid": observed_pid} if observed_pid is not None else None,
         "paseo_cli": str(paseo_cli),
         "paseo_home": str(paseo_home),
-        "checked_at": _utc_now_str(),
+        "checked_at": now_utc,
         "required_plugins": {k: v[0] for k, v in sorted(reqs.items())},
         "plugin_count": len(ls_items),
         "plugins": summary,

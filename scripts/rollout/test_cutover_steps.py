@@ -3183,38 +3183,55 @@ class T(unittest.TestCase):
         )
         ev = f.tmp / 'ev'; ev.mkdir()
         mrun = str(f.tmp / 'mrun'); morun = str(f.tmp / 'morun')
+        mhome = '/Users/djbclark/.paseo'
+        (ev / 'bi.json').write_text(json.dumps({
+            'observed_at': '2026-12-11T14:00:00Z', 'server_id': 'srv_Tx7RCZhoP1fs',
+            'paseo_home': mhome, 'supervisor_pid': 101,
+        }))
         (ev / 'r.json').write_text(json.dumps({
-            'ok': True, 'server_id': 'srv_Tx7RCZhoP1fs', 'restarts': 0,
+            'ok': True, 'observed_at': '2026-12-11T14:02:00Z', 'server_id': 'srv_Tx7RCZhoP1fs',
+            'paseo_home': mhome, 'restarts': 0,
             'before_supervisor': {'pid': 101, 'start_time': 1700000000},
             'after_supervisor': {'pid': 202, 'start_time': 1700000100, 'worker_pid': 203},
         }))
-        (ev / 's.json').write_text(json.dumps({
-            'ok': True, 'host': 'mac', 'server_id': 'srv_Tx7RCZhoP1fs', 'run_dir': mrun,
-            'version': '0.21.1', 'fork_build': 'djbclark fork 13',
-            'cdhash': pins['macos_cdhash'], 'asar_sha256': pins['macos_asar_sha256'],
+        (ev / 'ai.json').write_text(json.dumps({
+            'ok': True, 'match': True, 'observed_at': '2026-12-11T14:03:00Z',
+            'server_id': 'srv_Tx7RCZhoP1fs', 'paseo_home': mhome, 'supervisor_pid': 202, 'differences': [],
         }))
-        (ev / 'i.json').write_text(json.dumps({'ok': True, 'match': True, 'server_id': 'srv_Tx7RCZhoP1fs', 'differences': []}))
+        (ev / 'p.json').write_text(json.dumps({
+            'ok': True, 'status': 'PASS', 'observed_at': '2026-12-11T14:04:00Z', 'host': 'mac',
+            'server_id': 'srv_Tx7RCZhoP1fs', 'paseo_home': mhome, 'supervisor_pid': 202,
+            'plugins': [{'id': 'vitals', 'outcome': 'current', 'version': '1.3.1'}],
+        }))
+        (ev / 'smoke.log').write_text('SMOKE PASS\n')
+        mcr.record_smoke_receipt(
+            host='mac', run_dir=mrun, paseo_home=mhome, readiness_after=ev / 'r.json',
+            smoke_log=ev / 'smoke.log', pins_file=pins_file, out_path=ev / 's.json',
+            now=datetime.datetime(2026, 12, 11, 14, 5, 0, tzinfo=datetime.timezone.utc),
+        )
+        (ev / 'pq.json').write_text(json.dumps({
+            'observed_at': '2026-12-11T14:06:00Z', 'server_id': 'srv_Tx7RCZhoP1fs',
+            'paseo_home': mhome, 'supervisor': {'pid': 202, 'started': 1700000100},
+        }))
         (ev / 'pqr.json').write_text(json.dumps({
-            'ok': True, 'server_id': 'srv_Tx7RCZhoP1fs', 'restarts': 0,
+            'ok': True, 'observed_at': '2026-12-11T14:08:00Z', 'server_id': 'srv_Tx7RCZhoP1fs',
+            'paseo_home': mhome, 'restarts': 0,
             'before_supervisor': {'pid': 202, 'start_time': 1700000100},
             'after_supervisor': {'pid': 303, 'start_time': 1700000500, 'worker_pid': 304},
         }))
-        pqr_sha = hashlib.sha256((ev / 'pqr.json').read_bytes()).hexdigest()
-        (ev / 'oq.json').write_text(json.dumps({
-            'ok': True, 'updater_inert': True, 'online_run_dir': morun, 'server_id': 'srv_Tx7RCZhoP1fs',
-            'cdhash': pins['macos_cdhash'], 'asar_sha256': pins['macos_asar_sha256'],
-            'post_quit_readiness_sha256': pqr_sha,
-        }))
-        (ev / 'p.json').write_text(json.dumps({
-            'ok': True, 'status': 'PASS', 'host': 'mac', 'server_id': 'srv_Tx7RCZhoP1fs',
-            'plugins': [{'id': 'vitals', 'outcome': 'current', 'version': '1.3.1'}],
-        }))
+        mcr.record_online_quit_receipt(
+            run_dir=mrun, online_run_dir=morun, paseo_home=mhome,
+            pre_quit_capture=ev / 'pq.json', post_quit_readiness=ev / 'pqr.json',
+            pins_file=pins_file, updater_inert_verified=True, out_path=ev / 'oq.json',
+            now=datetime.datetime(2026, 12, 11, 14, 9, 0, tzinfo=datetime.timezone.utc),
+        )
         rec_file = ctrl / 'mac-canary-pass.json'
         mcr.produce_receipt(
             rollout_id=rid, run_dir=mrun, pins_file=pins_file,
-            readiness_after=ev / 'r.json', smoke_receipt=ev / 's.json',
-            identity_compare=ev / 'i.json', online_quit_receipt=ev / 'oq.json',
-            post_quit_readiness=ev / 'pqr.json', plugin_inventory=ev / 'p.json',
+            before_identity=ev / 'bi.json', readiness_after=ev / 'r.json',
+            after_identity=ev / 'ai.json', plugin_inventory=ev / 'p.json',
+            smoke_receipt=ev / 's.json', pre_quit_capture=ev / 'pq.json',
+            post_quit_readiness=ev / 'pqr.json', online_quit_receipt=ev / 'oq.json',
             out_path=rec_file, now=now,
         )
         ctrl_env = {
@@ -3227,15 +3244,33 @@ class T(unittest.TestCase):
         def attach(when):
             def hook(ctx):
                 ctx.enforce_admission = True
+                ctx.enforce_kit_manifest = True
                 ctx.admission_repo_root = repo
                 ctx.admission_now = when
                 ctx.environ.update(ctrl_env)
             return hook
 
+        # 0. mac direct --apply requires valid external kit manifest (fails missing or tampered!)
+        rc_mac_miss, out_mac_miss = run(
+            f, '--host', 'mac', 'snapshot', '--run-dir', str(self.run_dir), '--apply', operator=True,
+            hook=lambda c: setattr(c, 'enforce_kit_manifest', True),
+        )
+        self.assertEqual(rc_mac_miss, 2, out_mac_miss)
+        self.assertIn('PASEO_ROLLOUT_KIT_MANIFEST', out_mac_miss)
+
+        (repo / 'scripts/rollout/x.py').write_text('x = 999\n')
+        rc_mac_tamp, out_mac_tamp = run(
+            f, '--host', 'mac', 'snapshot', '--run-dir', str(self.run_dir), '--apply', operator=True,
+            hook=attach(now),
+        )
+        self.assertEqual(rc_mac_tamp, 2, out_mac_tamp)
+        self.assertIn('external kit manifest check failed', out_mac_tamp)
+        (repo / 'scripts/rollout/x.py').write_text('x = 1\n')
+
         # 1. Missing env vars when enforced -> exit 2 Refused
         rc_miss, out_miss = self.apply('snapshot', hook=lambda c: setattr(c, 'enforce_admission', True))
         self.assertEqual(rc_miss, 2, out_miss)
-        self.assertIn('requires rollout control env vars', out_miss)
+        self.assertIn('PASEO_ROLLOUT_KIT_MANIFEST', out_miss)
 
         # 2. Stale control state (>15m) -> exit 2 Refused
         rc_stale, out_stale = self.apply('snapshot', hook=attach(now + datetime.timedelta(minutes=20)))
@@ -3246,14 +3281,20 @@ class T(unittest.TestCase):
         for step in ('snapshot', 'stage', 'swap'):
             self.ok(self.apply(step, hook=attach(now)), step)
 
-        # 4. Revoke control state -> forward launch --apply is Refused (exit 2),
-        #    while rollback --apply and launch-old --apply remain runnable!
+        # 4. Revoke control state -> forward launch --apply is Refused (exit 2);
+        #    tampered kit blocks rollback even when revoked; valid kit lets rollback + launch-old succeed!
         mcr.revoke_admission(control_state_path=cs_file, host='vps-hub', reason='sibling failed', rollout_id=rid, now=now)
         rc_rev, out_rev = self.apply('launch', hook=attach(now))
         self.assertEqual(rc_rev, 2, out_rev)
         self.assertIn('revoked by vps-hub', out_rev)
 
         f.set_net(offline=True)
+        (repo / 'scripts/rollout/x.py').write_text('x = 777\n')
+        rc_rb_tamp, out_rb_tamp = self.apply('rollback', hook=attach(now))
+        self.assertEqual(rc_rb_tamp, 2, out_rb_tamp)
+        self.assertIn('external kit manifest check failed', out_rb_tamp)
+        (repo / 'scripts/rollout/x.py').write_text('x = 1\n')
+
         self.ok(self.apply('rollback', hook=attach(now)))
         self.ok(self.apply('launch-old', hook=attach(now)))
 

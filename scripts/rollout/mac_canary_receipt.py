@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Produce, verify, and revoke the mac (srv_Tx7RCZhoP1fs) canary PASS receipt,
-external kit manifest, and mandatory controller admission state.
+external kit manifest, authoritative controller grants, and trusted approval/evidence receipts.
 
 Design invariants:
 - External kit manifest (`kit-manifest.json` + mandatory `.sha256`) lives outside
   the repository so no hashed input ever embeds its own digest.
-- Downstream admission requires BOTH a fresh external controller state file
-  (`control_state.json` + mandatory `.sha256`) AND the verified mac canary receipt
-  (`mac-canary-pass.json` + mandatory `.sha256`). An absent or stale controller
-  file fails closed.
-- Revocation rewrites `control_state.json` (`status: "REVOKED"`, `revoked: true`)
-  and its `.sha256` atomically, blocking all forward downstream mutations while
-  leaving separately authorized rollback commands runnable.
+- Canary `produce` enforces a single unbroken activation chain across real helper
+  outputs (monotonic `observed_at`, continuous supervisor PID/start_time/worker_pid
+  lineage from initial launch through Step 9b pre-quit, real post-quit relaunch PID
+  change, and identical `server_id`/`paseo_home`/run-dir lineage).
+- Online NixOS siblings synchronize with the single authoritative controller via
+  `controller-grant` / `controller-revoke` at every forward boundary so a failure
+  on one sibling blocks the other immediately regardless of local file copies.
+- Revocation blocks forward admissions while leaving separately authorized rollback
+  runnable (with whole-kit manifest verification still enforced independently).
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import sys
 import tempfile
@@ -33,6 +36,7 @@ CANARY_SERVER_ID = "srv_Tx7RCZhoP1fs"
 DOWNSTREAM_HOSTS = ("bigmac", "vps-hub", "dann")
 MAX_FUTURE_SKEW_SECONDS = 300
 DEFAULT_CONTROL_MAX_AGE_MINUTES = 15.0
+MAX_RUN_SPAN_HOURS = 12.0
 
 PIN_KEYS = (
     "rollout_id",
@@ -51,15 +55,19 @@ SHA256_PIN_KEYS = ("macos_zip_sha256", "macos_asar_sha256", "kit_manifest_sha256
 HEX40_PIN_KEYS = ("source_sha", "tree_sha", "macos_cdhash")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX40_RE = re.compile(r"^[0-9a-f]{40,64}$")
-SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+SEMVER_RE = re.compile(
+    r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$"
+)
 
 EVIDENCE_KEYS = (
+    "before_identity",
     "readiness",
-    "smoke",
-    "identity",
-    "online_quit",
-    "post_quit_readiness",
+    "after_identity",
     "plugins",
+    "smoke",
+    "pre_quit_capture",
+    "post_quit_readiness",
+    "online_quit",
 )
 
 
@@ -86,13 +94,41 @@ def _parse_utc(value: Any, field: str) -> dt.datetime:
     return parsed.astimezone(dt.timezone.utc)
 
 
-def _parse_semver(value: Any) -> tuple[int, int, int] | None:
+def _parse_semver(value: Any) -> tuple[int, int, int, tuple[tuple[int, int | str], ...] | None] | None:
     if not isinstance(value, str):
         return None
-    m = SEMVER_RE.match(value.strip())
+    raw = value.strip()
+    if HEX40_RE.match(raw):
+        return None
+    m = SEMVER_RE.match(raw)
     if not m:
         return None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    pre_str = m.group(4)
+    if pre_str is None:
+        pre: tuple[tuple[int, int | str], ...] | None = None
+    else:
+        parts: list[tuple[int, int | str]] = []
+        for ident in pre_str.split("."):
+            parts.append((0, int(ident)) if ident.isdigit() else (1, ident))
+        pre = tuple(parts)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), pre)
+
+
+def _semver_gte(
+    actual: tuple[int, int, int, tuple[tuple[int, int | str], ...] | None],
+    minimum: tuple[int, int, int, tuple[tuple[int, int | str], ...] | None],
+) -> bool:
+    if actual[:3] != minimum[:3]:
+        return actual[:3] > minimum[:3]
+    a_pre, m_pre = actual[3], minimum[3]
+    if a_pre is None:
+        return True
+    if m_pre is None:
+        return False
+    for a_id, m_id in zip(a_pre, m_pre):
+        if a_id != m_id:
+            return a_id > m_id
+    return len(a_pre) >= len(m_pre)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -227,9 +263,7 @@ def verify_kit_manifest(
         raise ValueError(f"kit missing files from manifest: {missing}")
     if extra:
         raise ValueError(f"kit has unpinned extra files: {extra}")
-    mismatched = [
-        rel for rel in sorted(expected_files) if actual_files[rel] != expected_files[rel]
-    ]
+    mismatched = [rel for rel in sorted(expected_files) if actual_files[rel] != expected_files[rel]]
     if mismatched:
         raise ValueError(f"kit file digest mismatch for: {mismatched}")
     return {
@@ -252,71 +286,22 @@ def load_pins(pins_file: Path) -> tuple[dict[str, Any], str]:
     return pins, digest
 
 
-def _check_supervisor_obj(obj: Any, label: str, *, require_worker: bool = False) -> dict[str, Any]:
+def _check_supervisor_obj(obj: Any, label: str, *, require_worker: bool = False) -> dict[str, int]:
     if not isinstance(obj, dict):
         raise ValueError(f"{label} must be an object")
     pid = obj.get("pid")
-    start_time = obj.get("start_time")
+    start_time = obj.get("start_time") if "start_time" in obj else obj.get("started")
     if type(pid) is not int or pid <= 1:
         raise ValueError(f"{label}.pid must be an int > 1")
     if type(start_time) is not int or start_time <= 0:
         raise ValueError(f"{label}.start_time must be an int > 0")
+    out: dict[str, int] = {"pid": pid, "start_time": start_time}
     if require_worker:
         wpid = obj.get("worker_pid")
         if type(wpid) is not int or wpid <= 1:
             raise ValueError(f"{label}.worker_pid must be an int > 1")
-    return obj
-
-
-def _validate_readiness(path: Path, *, allow_unchanged: bool = False) -> tuple[dict[str, Any], str]:
-    data, digest = _read_regular_json(path, "readiness evidence")
-    if data.get("ok") is not True:
-        raise ValueError(f"readiness evidence ok is not True: {data.get('ok')!r}")
-    if data.get("server_id") != CANARY_SERVER_ID:
-        raise ValueError(f"readiness evidence server_id {data.get('server_id')!r} != {CANARY_SERVER_ID!r}")
-    if data.get("restarts") != 0:
-        raise ValueError(f"readiness evidence restarts must be 0, got {data.get('restarts')!r}")
-    before = _check_supervisor_obj(data.get("before_supervisor"), "readiness.before_supervisor")
-    after = _check_supervisor_obj(data.get("after_supervisor"), "readiness.after_supervisor", require_worker=True)
-    if allow_unchanged and data.get("supervisor_unchanged") is True:
-        if after["pid"] != before["pid"] or after["start_time"] != before["start_time"]:
-            raise ValueError("supervisor_unchanged readiness disagrees between before_supervisor and after_supervisor")
-    else:
-        if after["pid"] == before["pid"]:
-            raise ValueError("readiness evidence did not observe a new supervisor PID")
-    return data, digest
-
-
-def _validate_identity(path: Path) -> tuple[dict[str, Any], str]:
-    data, digest = _read_regular_json(path, "identity evidence")
-    if data.get("ok") is not True or data.get("match") is not True:
-        raise ValueError("identity evidence must report ok=True and match=True")
-    if data.get("differences") != []:
-        raise ValueError(f"identity evidence reports differences: {data.get('differences')!r}")
-    if data.get("server_id") != CANARY_SERVER_ID:
-        raise ValueError(f"identity evidence server_id {data.get('server_id')!r} != {CANARY_SERVER_ID!r}")
-    return data, digest
-
-
-def _validate_smoke(path: Path, *, expected_run_dir: str, pins: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    data, digest = _read_regular_json(path, "smoke receipt")
-    if data.get("ok") is not True:
-        raise ValueError("smoke receipt ok must be True")
-    if data.get("host") != CANARY_HOST:
-        raise ValueError(f"smoke receipt host {data.get('host')!r} != {CANARY_HOST!r}")
-    if data.get("server_id") != CANARY_SERVER_ID:
-        raise ValueError(f"smoke receipt server_id {data.get('server_id')!r} != {CANARY_SERVER_ID!r}")
-    if data.get("run_dir") != expected_run_dir:
-        raise ValueError(f"smoke receipt run_dir {data.get('run_dir')!r} != {expected_run_dir!r}")
-    if data.get("version") != pins["new_version"]:
-        raise ValueError(f"smoke receipt version {data.get('version')!r} != {pins['new_version']!r}")
-    if data.get("fork_build") != pins["new_fork_build"]:
-        raise ValueError(f"smoke receipt fork_build {data.get('fork_build')!r} != {pins['new_fork_build']!r}")
-    if data.get("cdhash") != pins["macos_cdhash"]:
-        raise ValueError(f"smoke receipt cdhash {data.get('cdhash')!r} != {pins['macos_cdhash']!r}")
-    if data.get("asar_sha256") != pins["macos_asar_sha256"]:
-        raise ValueError(f"smoke receipt asar_sha256 {data.get('asar_sha256')!r} != {pins['macos_asar_sha256']!r}")
-    return data, digest
+        out["worker_pid"] = wpid
+    return out
 
 
 def _is_nested_under(child: Path, parent: Path) -> bool:
@@ -327,59 +312,119 @@ def _is_nested_under(child: Path, parent: Path) -> bool:
         return False
 
 
-def _validate_online_quit(
-    receipt_path: Path,
-    post_quit_readiness_path: Path,
+def _extract_observed_at(data: dict[str, Any], label: str) -> dt.datetime:
+    raw = data.get("observed_at") or data.get("observed_utc") or data.get("captured_at_utc") or data.get("checked_at")
+    return _parse_utc(raw, f"{label}.observed_at")
+
+
+def record_smoke_receipt(
     *,
-    expected_run_dir: str,
-    pins: dict[str, Any],
-) -> tuple[dict[str, Any], str, str]:
-    pqr_data, pqr_digest = _validate_readiness(post_quit_readiness_path, allow_unchanged=True)
-    data, digest = _read_regular_json(receipt_path, "online-quit receipt")
-    if data.get("ok") is not True:
-        raise ValueError("online-quit receipt ok must be True")
-    if data.get("updater_inert") is not True:
-        raise ValueError("online-quit receipt updater_inert must be True")
-    if data.get("server_id") != CANARY_SERVER_ID:
-        raise ValueError(f"online-quit receipt server_id {data.get('server_id')!r} != {CANARY_SERVER_ID!r}")
-    if data.get("cdhash") != pins["macos_cdhash"]:
-        raise ValueError(f"online-quit receipt cdhash {data.get('cdhash')!r} != {pins['macos_cdhash']!r}")
-    if data.get("asar_sha256") != pins["macos_asar_sha256"]:
-        raise ValueError(f"online-quit receipt asar_sha256 {data.get('asar_sha256')!r} != {pins['macos_asar_sha256']!r}")
-    online_run_dir = data.get("online_run_dir")
-    if not isinstance(online_run_dir, str) or not online_run_dir.strip():
-        raise ValueError("online-quit receipt missing non-empty online_run_dir")
-    if online_run_dir == expected_run_dir or _is_nested_under(Path(online_run_dir), Path(expected_run_dir)):
-        raise ValueError("online-quit online_run_dir must be a distinct sibling, not equal to or nested under run_dir")
-    if data.get("post_quit_readiness_sha256") != pqr_digest:
-        raise ValueError(
-            "online-quit receipt post_quit_readiness_sha256 does not match --post-quit-readiness file"
-        )
-    if pqr_data.get("server_id") != data.get("server_id"):
-        raise ValueError("post-quit readiness server_id disagrees with online-quit receipt")
-    return data, digest, pqr_digest
+    host: str,
+    run_dir: str,
+    paseo_home: str,
+    readiness_after: Path,
+    smoke_log: Path,
+    pins_file: Path,
+    out_path: Path,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    if host != CANARY_HOST:
+        raise ValueError(f"record-smoke host must be {CANARY_HOST!r}, got {host!r}")
+    pins, _ = load_pins(pins_file)
+    r_data, r_sha = _read_regular_json(readiness_after, "readiness-after")
+    if r_data.get("ok") is not True or r_data.get("server_id") != CANARY_SERVER_ID:
+        raise ValueError("readiness-after must report ok=True and server_id=srv_Tx7RCZhoP1fs")
+    if r_data.get("paseo_home") != paseo_home:
+        raise ValueError(f"readiness-after paseo_home {r_data.get('paseo_home')!r} != {paseo_home!r}")
+    sup = _check_supervisor_obj(r_data.get("after_supervisor"), "readiness-after.after_supervisor", require_worker=True)
+
+    log_bytes = _read_regular_bytes(smoke_log, "smoke log")
+    log_text = log_bytes.decode("utf-8", errors="replace")
+    if "SMOKE PASS" not in log_text:
+        raise ValueError("smoke log does not contain 'SMOKE PASS'")
+    if "ROLLBACK TRIGGER" in log_text or "\nFAIL " in log_text or log_text.startswith("FAIL "):
+        raise ValueError("smoke log contains FAIL or ROLLBACK TRIGGER")
+
+    receipt = {
+        "schema": SCHEMA,
+        "ok": True,
+        "observed_at": _format_utc(now or _utc_now()),
+        "host": CANARY_HOST,
+        "server_id": CANARY_SERVER_ID,
+        "paseo_home": paseo_home,
+        "run_dir": run_dir,
+        "supervisor": sup,
+        "readiness_after_sha256": r_sha,
+        "smoke_log_sha256": _sha256_bytes(log_bytes),
+        "version": pins["new_version"],
+        "fork_build": pins["new_fork_build"],
+        "cdhash": pins["macos_cdhash"],
+        "asar_sha256": pins["macos_asar_sha256"],
+    }
+    _atomic_write_0600(out_path, (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return receipt
 
 
-def _validate_plugins(path: Path) -> tuple[dict[str, Any], str]:
-    data, digest = _read_regular_json(path, "plugin inventory receipt")
-    if data.get("ok") is not True or data.get("status") != "PASS":
-        raise ValueError("plugin inventory receipt must report ok=True and status='PASS'")
-    if data.get("host") != CANARY_HOST:
-        raise ValueError(f"plugin inventory host {data.get('host')!r} != {CANARY_HOST!r}")
-    if data.get("server_id") != CANARY_SERVER_ID:
-        raise ValueError(f"plugin inventory server_id {data.get('server_id')!r} != {CANARY_SERVER_ID!r}")
-    plugins = data.get("plugins")
-    if not isinstance(plugins, list) or not plugins:
-        raise ValueError("plugin inventory missing non-empty plugins list")
-    vitals = next((p for p in plugins if isinstance(p, dict) and p.get("id") == "vitals"), None)
-    if vitals is None:
-        raise ValueError("plugin inventory missing required mac plugin 'vitals'")
-    if vitals.get("outcome") != "current":
-        raise ValueError(f"plugin inventory vitals outcome is {vitals.get('outcome')!r}, expected 'current'")
-    ver = _parse_semver(vitals.get("version"))
-    if ver is None or ver < (1, 3, 1):
-        raise ValueError(f"plugin inventory vitals authoritative version {vitals.get('version')!r} < 1.3.1")
-    return data, digest
+def record_online_quit_receipt(
+    *,
+    run_dir: str,
+    online_run_dir: str,
+    paseo_home: str,
+    pre_quit_capture: Path,
+    post_quit_readiness: Path,
+    pins_file: Path,
+    updater_inert_verified: bool,
+    out_path: Path,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    if not updater_inert_verified:
+        raise ValueError("--updater-inert-verified is required to record online-quit receipt")
+    if not online_run_dir.strip() or online_run_dir == run_dir or _is_nested_under(Path(online_run_dir), Path(run_dir)):
+        raise ValueError("online_run_dir must be a distinct sibling directory, never equal to or nested under run_dir")
+
+    pins, _ = load_pins(pins_file)
+    pre_data, pre_sha = _read_regular_json(pre_quit_capture, "pre-quit capture")
+    if pre_data.get("paseo_home") != paseo_home:
+        raise ValueError(f"pre-quit capture paseo_home {pre_data.get('paseo_home')!r} != {paseo_home!r}")
+    if pre_data.get("server_id") != CANARY_SERVER_ID:
+        raise ValueError(f"pre-quit capture server_id {pre_data.get('server_id')!r} != {CANARY_SERVER_ID!r}")
+    pre_sup = _check_supervisor_obj(pre_data.get("supervisor"), "pre-quit capture supervisor")
+
+    pqr_data, pqr_sha = _read_regular_json(post_quit_readiness, "post-quit readiness")
+    if pqr_data.get("ok") is not True or pqr_data.get("restarts") != 0:
+        raise ValueError("post-quit readiness must report ok=True and restarts=0")
+    if pqr_data.get("server_id") != CANARY_SERVER_ID or pqr_data.get("paseo_home") != paseo_home:
+        raise ValueError("post-quit readiness server_id or paseo_home mismatch")
+    pqr_before = _check_supervisor_obj(pqr_data.get("before_supervisor"), "post-quit before_supervisor")
+    pqr_after = _check_supervisor_obj(
+        pqr_data.get("after_supervisor"), "post-quit after_supervisor", require_worker=True
+    )
+    if pqr_before != pre_sup:
+        raise ValueError("post-quit readiness before_supervisor disagrees with pre-quit capture supervisor")
+    if pqr_after["pid"] == pqr_before["pid"] or pqr_after["start_time"] <= pqr_before["start_time"]:
+        raise ValueError("post-quit readiness did not prove a new relaunched supervisor after online quit")
+
+    receipt = {
+        "schema": SCHEMA,
+        "ok": True,
+        "observed_at": _format_utc(now or _utc_now()),
+        "host": CANARY_HOST,
+        "server_id": CANARY_SERVER_ID,
+        "paseo_home": paseo_home,
+        "run_dir": run_dir,
+        "online_run_dir": online_run_dir,
+        "before_supervisor": pqr_before,
+        "after_supervisor": pqr_after,
+        "pre_quit_capture_sha256": pre_sha,
+        "post_quit_readiness_path": str(post_quit_readiness),
+        "post_quit_readiness_sha256": pqr_sha,
+        "cdhash": pins["macos_cdhash"],
+        "asar_sha256": pins["macos_asar_sha256"],
+        "updater_inert": True,
+        "updater_inert_verified": True,
+    }
+    _atomic_write_0600(out_path, (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return receipt
 
 
 def produce_receipt(
@@ -387,12 +432,14 @@ def produce_receipt(
     rollout_id: str,
     run_dir: str,
     pins_file: Path,
+    before_identity: Path,
     readiness_after: Path,
-    smoke_receipt: Path,
-    identity_compare: Path,
-    online_quit_receipt: Path,
-    post_quit_readiness: Path,
+    after_identity: Path,
     plugin_inventory: Path,
+    smoke_receipt: Path,
+    pre_quit_capture: Path,
+    post_quit_readiness: Path,
+    online_quit_receipt: Path,
     out_path: Path,
     host: str = CANARY_HOST,
     server_id: str = CANARY_SERVER_ID,
@@ -411,33 +458,205 @@ def produce_receipt(
     if pins["rollout_id"] != rollout_id:
         raise ValueError(f"rollout_id {rollout_id!r} disagrees with pins file rollout_id {pins['rollout_id']!r}")
 
-    r_data, r_sha = _validate_readiness(readiness_after, allow_unchanged=False)
-    _, s_sha = _validate_smoke(smoke_receipt, expected_run_dir=run_dir, pins=pins)
-    _, i_sha = _validate_identity(identity_compare)
-    oq_data, oq_sha, pqr_sha = _validate_online_quit(
-        online_quit_receipt, post_quit_readiness, expected_run_dir=run_dir, pins=pins
+    # 1. before_identity
+    bi_data, bi_sha = _read_regular_json(before_identity, "before-identity")
+    if bi_data.get("server_id") != CANARY_SERVER_ID:
+        raise ValueError(f"before-identity server_id {bi_data.get('server_id')!r} != {CANARY_SERVER_ID!r}")
+    paseo_home = bi_data.get("paseo_home")
+    if not isinstance(paseo_home, str) or not paseo_home.strip():
+        raise ValueError("before-identity missing non-empty paseo_home")
+    bi_pid = bi_data.get("supervisor_pid")
+    if type(bi_pid) is not int or bi_pid <= 1:
+        raise ValueError("before-identity missing valid supervisor_pid")
+    ts_bi = _extract_observed_at(bi_data, "before-identity")
+
+    # 2. initial readiness_after
+    r_data, r_sha = _read_regular_json(readiness_after, "readiness-after")
+    if r_data.get("ok") is not True or r_data.get("restarts") != 0:
+        raise ValueError("readiness-after must report ok=True and restarts=0")
+    if r_data.get("server_id") != CANARY_SERVER_ID or r_data.get("paseo_home") != paseo_home:
+        raise ValueError("readiness-after server_id or paseo_home disagrees with before-identity")
+    r_before = _check_supervisor_obj(r_data.get("before_supervisor"), "readiness-after.before_supervisor")
+    r_after = _check_supervisor_obj(
+        r_data.get("after_supervisor"), "readiness-after.after_supervisor", require_worker=True
     )
-    _, p_sha = _validate_plugins(plugin_inventory)
+    if r_before["pid"] != bi_pid:
+        raise ValueError(
+            f"broken lineage: readiness-after before_supervisor.pid {r_before['pid']} != before-identity pid {bi_pid}"
+        )
+    if r_after["pid"] == r_before["pid"] or r_after["start_time"] <= r_before["start_time"]:
+        raise ValueError("readiness-after did not observe a new supervisor activation")
+    ts_r = _extract_observed_at(r_data, "readiness-after")
+
+    # 3. after_identity (--compare)
+    ai_data, ai_sha = _read_regular_json(after_identity, "after-identity")
+    if ai_data.get("ok") is not True or ai_data.get("match") is not True or ai_data.get("differences") != []:
+        raise ValueError("after-identity must report ok=True, match=True, differences=[]")
+    if ai_data.get("server_id") != CANARY_SERVER_ID or ai_data.get("paseo_home") != paseo_home:
+        raise ValueError("after-identity server_id or paseo_home mismatch")
+    ai_pid = ai_data.get("supervisor_pid") or (
+        ai_data.get("supervisor", {}).get("pid") if isinstance(ai_data.get("supervisor"), dict) else None
+    )
+    if ai_pid != r_after["pid"]:
+        raise ValueError(
+            f"broken supervisor lineage: after-identity pid {ai_pid!r} != initial activation pid {r_after['pid']}"
+        )
+    ts_ai = _extract_observed_at(ai_data, "after-identity")
+
+    # 4. plugin_inventory
+    p_data, p_sha = _read_regular_json(plugin_inventory, "plugin-inventory")
+    if p_data.get("ok") is not True or p_data.get("status") != "PASS":
+        raise ValueError("plugin-inventory must report ok=True and status='PASS'")
+    if p_data.get("host") != CANARY_HOST or p_data.get("server_id") != CANARY_SERVER_ID:
+        raise ValueError("plugin-inventory host or server_id mismatch")
+    if p_data.get("paseo_home") != paseo_home:
+        raise ValueError(f"plugin-inventory paseo_home {p_data.get('paseo_home')!r} != {paseo_home!r}")
+    p_pid = p_data.get("supervisor_pid") or (
+        p_data.get("supervisor", {}).get("pid") if isinstance(p_data.get("supervisor"), dict) else None
+    )
+    if p_pid != r_after["pid"]:
+        raise ValueError(
+            f"broken supervisor lineage: plugin-inventory pid {p_pid!r} != initial activation pid {r_after['pid']}"
+        )
+    plugins = p_data.get("plugins")
+    if not isinstance(plugins, list) or not plugins:
+        raise ValueError("plugin-inventory missing non-empty plugins list")
+    vitals = next((p for p in plugins if isinstance(p, dict) and p.get("id") == "vitals"), None)
+    if vitals is None or vitals.get("outcome") != "current":
+        raise ValueError("plugin-inventory missing required mac plugin 'vitals' with outcome='current'")
+    v_ver = _parse_semver(vitals.get("version"))
+    min_v = _parse_semver("1.3.1")
+    assert min_v is not None
+    if v_ver is None or not _semver_gte(v_ver, min_v):
+        raise ValueError(f"plugin-inventory vitals version {vitals.get('version')!r} < 1.3.1 (SemVer precedence)")
+    ts_p = _extract_observed_at(p_data, "plugin-inventory")
+
+    # 5. smoke_receipt
+    s_data, s_sha = _read_regular_json(smoke_receipt, "smoke-receipt")
+    if s_data.get("ok") is not True:
+        raise ValueError("smoke-receipt ok must be True")
+    if s_data.get("host") != CANARY_HOST or s_data.get("server_id") != CANARY_SERVER_ID:
+        raise ValueError("smoke-receipt host or server_id mismatch")
+    if s_data.get("paseo_home") != paseo_home or s_data.get("run_dir") != run_dir:
+        raise ValueError("smoke-receipt paseo_home or run_dir mismatch")
+    s_sup = _check_supervisor_obj(s_data.get("supervisor"), "smoke-receipt.supervisor", require_worker=True)
+    if s_sup != r_after:
+        raise ValueError(
+            f"broken supervisor lineage: smoke supervisor {s_sup} != initial activation {r_after}"
+        )
+    if (
+        s_data.get("version") != pins["new_version"]
+        or s_data.get("fork_build") != pins["new_fork_build"]
+        or s_data.get("cdhash") != pins["macos_cdhash"]
+        or s_data.get("asar_sha256") != pins["macos_asar_sha256"]
+    ):
+        raise ValueError("smoke-receipt artifact pins disagree with pins_file")
+    ts_s = _extract_observed_at(s_data, "smoke-receipt")
+
+    # 6. Step 9b pre_quit_capture
+    pq_data, pq_sha = _read_regular_json(pre_quit_capture, "pre-quit-capture")
+    if pq_data.get("paseo_home") != paseo_home or pq_data.get("server_id") != CANARY_SERVER_ID:
+        raise ValueError("pre-quit-capture paseo_home or server_id mismatch")
+    pq_sup = _check_supervisor_obj(pq_data.get("supervisor"), "pre-quit-capture.supervisor")
+    if pq_sup != {"pid": r_after["pid"], "start_time": r_after["start_time"]}:
+        raise ValueError(
+            f"broken supervisor lineage: pre-quit capture {pq_sup} != initial activation "
+            f"{ {'pid': r_after['pid'], 'start_time': r_after['start_time']} }"
+        )
+    ts_pq = _extract_observed_at(pq_data, "pre-quit-capture")
+
+    # 7. Step 9b post_quit_readiness
+    pqr_data, pqr_sha = _read_regular_json(post_quit_readiness, "post-quit-readiness")
+    if pqr_data.get("ok") is not True or pqr_data.get("restarts") != 0:
+        raise ValueError("post-quit-readiness must report ok=True and restarts=0")
+    if pqr_data.get("server_id") != CANARY_SERVER_ID or pqr_data.get("paseo_home") != paseo_home:
+        raise ValueError("post-quit-readiness server_id or paseo_home mismatch")
+    pqr_before = _check_supervisor_obj(pqr_data.get("before_supervisor"), "post-quit-readiness.before_supervisor")
+    pqr_after = _check_supervisor_obj(
+        pqr_data.get("after_supervisor"), "post-quit-readiness.after_supervisor", require_worker=True
+    )
+    if pqr_before != pq_sup:
+        raise ValueError("broken supervisor lineage: post-quit before_supervisor != pre-quit capture")
+    if pqr_after["pid"] == pqr_before["pid"] or pqr_after["start_time"] <= pqr_before["start_time"]:
+        raise ValueError("post-quit-readiness must prove a new relaunched supervisor after online quit")
+    ts_pqr = _extract_observed_at(pqr_data, "post-quit-readiness")
+
+    # 8. Step 9b online_quit_receipt
+    oq_data, oq_sha = _read_regular_json(online_quit_receipt, "online-quit-receipt")
+    if oq_data.get("ok") is not True or oq_data.get("updater_inert_verified") is not True:
+        raise ValueError("online-quit-receipt must report ok=True and updater_inert_verified=True")
+    if oq_data.get("server_id") != CANARY_SERVER_ID or oq_data.get("paseo_home") != paseo_home:
+        raise ValueError("online-quit-receipt server_id or paseo_home mismatch")
+    if oq_data.get("run_dir") != run_dir:
+        raise ValueError(f"online-quit-receipt run_dir {oq_data.get('run_dir')!r} != {run_dir!r}")
+    online_run_dir = oq_data.get("online_run_dir")
+    if (
+        not isinstance(online_run_dir, str)
+        or not online_run_dir.strip()
+        or online_run_dir == run_dir
+        or _is_nested_under(Path(online_run_dir), Path(run_dir))
+    ):
+        raise ValueError("online-quit-receipt online_run_dir must be a distinct sibling of run_dir")
+    oq_before = _check_supervisor_obj(oq_data.get("before_supervisor"), "online-quit.before_supervisor")
+    oq_after = _check_supervisor_obj(
+        oq_data.get("after_supervisor"), "online-quit.after_supervisor", require_worker=True
+    )
+    if oq_before != pqr_before or oq_after != pqr_after:
+        raise ValueError("online-quit-receipt supervisor lineage disagrees with post-quit-readiness")
+    if oq_data.get("pre_quit_capture_sha256") != pq_sha:
+        raise ValueError("online-quit-receipt pre_quit_capture_sha256 mismatch")
+    if oq_data.get("post_quit_readiness_sha256") != pqr_sha:
+        raise ValueError("online-quit-receipt post_quit_readiness_sha256 mismatch")
+    if oq_data.get("cdhash") != pins["macos_cdhash"] or oq_data.get("asar_sha256") != pins["macos_asar_sha256"]:
+        raise ValueError("online-quit-receipt bundle pins disagree with pins_file")
+    ts_oq = _extract_observed_at(oq_data, "online-quit-receipt")
+
+    # Enforce monotonic observed_at chain and bounded run window
+    chain = [
+        ("before_identity", ts_bi),
+        ("readiness", ts_r),
+        ("after_identity", ts_ai),
+        ("plugins", ts_p),
+        ("smoke", ts_s),
+        ("pre_quit_capture", ts_pq),
+        ("post_quit_readiness", ts_pqr),
+        ("online_quit", ts_oq),
+    ]
+    for (prev_name, prev_ts), (cur_name, cur_ts) in zip(chain[:-1], chain[1:]):
+        if cur_ts < prev_ts:
+            raise ValueError(
+                f"out-of-order observed_at timestamps: {cur_name} ({_format_utc(cur_ts)}) "
+                f"precedes {prev_name} ({_format_utc(prev_ts)})"
+            )
+    span_hours = (ts_oq - ts_bi).total_seconds() / 3600.0
+    if span_hours > MAX_RUN_SPAN_HOURS:
+        raise ValueError(
+            f"evidence span {span_hours:.2f}h exceeds bounded run window ({MAX_RUN_SPAN_HOURS:g}h)"
+        )
 
     receipt: dict[str, Any] = {
         "schema": SCHEMA,
         "status": "PASS",
         "rollout_id": rollout_id,
         "run_dir": run_dir,
-        "online_run_dir": oq_data["online_run_dir"],
+        "online_run_dir": online_run_dir,
+        "paseo_home": paseo_home,
         "host": CANARY_HOST,
         "server_id": CANARY_SERVER_ID,
-        "activation_supervisor_pid": r_data["after_supervisor"]["pid"],
+        "initial_activation_supervisor": r_after,
+        "post_quit_supervisor": pqr_after,
         "produced_at": _format_utc(now or _utc_now()),
         "pins_sha256": pins_sha,
         **{key: pins[key] for key in PIN_KEYS},
         "evidence": {
-            "readiness": {"status": "PASS", "sha256": r_sha, "file": readiness_after.name},
-            "smoke": {"status": "PASS", "sha256": s_sha, "file": smoke_receipt.name},
-            "identity": {"status": "PASS", "sha256": i_sha, "file": identity_compare.name},
-            "online_quit": {"status": "PASS", "sha256": oq_sha, "file": online_quit_receipt.name},
-            "post_quit_readiness": {"status": "PASS", "sha256": pqr_sha, "file": post_quit_readiness.name},
-            "plugins": {"status": "PASS", "sha256": p_sha, "file": plugin_inventory.name},
+            "before_identity": {"status": "PASS", "sha256": bi_sha, "observed_at": _format_utc(ts_bi), "file": before_identity.name},
+            "readiness": {"status": "PASS", "sha256": r_sha, "observed_at": _format_utc(ts_r), "file": readiness_after.name},
+            "after_identity": {"status": "PASS", "sha256": ai_sha, "observed_at": _format_utc(ts_ai), "file": after_identity.name},
+            "plugins": {"status": "PASS", "sha256": p_sha, "observed_at": _format_utc(ts_p), "file": plugin_inventory.name},
+            "smoke": {"status": "PASS", "sha256": s_sha, "observed_at": _format_utc(ts_s), "file": smoke_receipt.name},
+            "pre_quit_capture": {"status": "PASS", "sha256": pq_sha, "observed_at": _format_utc(ts_pq), "file": pre_quit_capture.name},
+            "post_quit_readiness": {"status": "PASS", "sha256": pqr_sha, "observed_at": _format_utc(ts_pqr), "file": post_quit_readiness.name},
+            "online_quit": {"status": "PASS", "sha256": oq_sha, "observed_at": _format_utc(ts_oq), "file": online_quit_receipt.name},
         },
     }
     _write_json_with_sidecar(out_path, receipt)
@@ -670,6 +889,96 @@ def revoke_admission(
     return {**state, "control_state_sha256": digest}
 
 
+def issue_approval_receipt(
+    *,
+    out_path: Path,
+    question_card_id: str,
+    issued_by: str,
+    host: str,
+    deploy_branch: str,
+    target_sha: str,
+    rollout_id: str,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    if host not in DOWNSTREAM_HOSTS:
+        raise ValueError(f"approval host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
+    if not re.match(r"^[0-9a-f]{40}$", target_sha):
+        raise ValueError(f"target_sha must be 40-char lowercase hex, got {target_sha!r}")
+    for name, val in (
+        ("question_card_id", question_card_id),
+        ("issued_by", issued_by),
+        ("deploy_branch", deploy_branch),
+        ("rollout_id", rollout_id),
+    ):
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"{name} must be a non-empty string")
+    ts = _format_utc(now or _utc_now())
+    receipt = {
+        "schema": SCHEMA,
+        "approval_id": f"apr_{secrets.token_hex(8)}",
+        "channel": "question-card",
+        "question_card_id": question_card_id.strip(),
+        "issued_by": issued_by.strip(),
+        "approved_by": "djbclark",
+        "approved": True,
+        "host": host,
+        "deploy_branch": deploy_branch.strip(),
+        "target_sha": target_sha,
+        "rollout_id": rollout_id.strip(),
+        "issued_at": ts,
+        "approved_at": ts,
+    }
+    digest = _write_json_with_sidecar(out_path, receipt)
+    return {**receipt, "approval_sha256": digest}
+
+
+def issue_controller_grant(
+    *,
+    control_dir: Path,
+    host: str,
+    target_sha: str,
+    phase: str,
+    repo_root: Path | None = None,
+    ttl_seconds: int = 120,
+    control_max_age_minutes: float = DEFAULT_CONTROL_MAX_AGE_MINUTES,
+    out_path: Path | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    if phase not in ("pre-promote", "pre-activate"):
+        raise ValueError(f"grant phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
+    if not re.match(r"^[0-9a-f]{40}$", target_sha):
+        raise ValueError(f"target_sha must be 40-char lowercase hex, got {target_sha!r}")
+    if ttl_seconds <= 0 or ttl_seconds > 600:
+        raise ValueError("ttl_seconds must be in 1..600")
+    current = (now or _utc_now()).astimezone(dt.timezone.utc)
+    verdict = verify_downstream_admission(
+        host=host,
+        receipt_path=control_dir / "mac-canary-pass.json",
+        pins_file=control_dir / "pins.json",
+        control_state_path=control_dir / "control_state.json",
+        kit_manifest_path=control_dir / "kit-manifest.json",
+        repo_root=repo_root,
+        control_max_age_minutes=control_max_age_minutes,
+        now=current,
+    )
+    grant = {
+        "schema": SCHEMA,
+        "ok": True,
+        "grant_id": f"grt_{secrets.token_hex(8)}",
+        "host": host,
+        "rollout_id": verdict["rollout_id"],
+        "target_sha": target_sha,
+        "phase": phase,
+        "control_state_sha256": verdict["control_state_sha256"],
+        "kit_manifest_sha256": verdict["kit_manifest_sha256"],
+        "issued_at": _format_utc(current),
+        "expires_at": _format_utc(current + dt.timedelta(seconds=ttl_seconds)),
+    }
+    if out_path is not None:
+        _write_json_with_sidecar(out_path, grant)
+    return grant
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -689,16 +998,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_adm.add_argument("--admit-host", action="append", required=True, choices=DOWNSTREAM_HOSTS)
     p_adm.add_argument("--approve-offline-handoff", action="append", default=[], choices=DOWNSTREAM_HOSTS)
 
-    p_prod = sub.add_parser("produce", help="Verify real mac canary sub-gate evidence and write PASS receipt + .sha256.")
+    p_apr = sub.add_parser("issue-approval", help="Issue controller-signed question-card approval receipt + .sha256.")
+    p_apr.add_argument("--out", required=True, type=Path)
+    p_apr.add_argument("--question-card-id", required=True)
+    p_apr.add_argument("--issued-by", required=True)
+    p_apr.add_argument("--host", required=True, choices=DOWNSTREAM_HOSTS)
+    p_apr.add_argument("--deploy-branch", required=True)
+    p_apr.add_argument("--target-sha", required=True)
+    p_apr.add_argument("--rollout-id", required=True)
+
+    p_rs = sub.add_parser("record-smoke", help="Assemble verified mac smoke-receipt.json from smoke.log and readiness.")
+    p_rs.add_argument("--host", default=CANARY_HOST)
+    p_rs.add_argument("--run-dir", required=True)
+    p_rs.add_argument("--paseo-home", required=True)
+    p_rs.add_argument("--readiness-after", required=True, type=Path)
+    p_rs.add_argument("--smoke-log", required=True, type=Path)
+    p_rs.add_argument("--pins-file", required=True, type=Path)
+    p_rs.add_argument("--out", required=True, type=Path)
+
+    p_roq = sub.add_parser("record-online-quit", help="Assemble verified Step 9b online-quit-receipt.json after relaunch.")
+    p_roq.add_argument("--run-dir", required=True)
+    p_roq.add_argument("--online-run-dir", required=True)
+    p_roq.add_argument("--paseo-home", required=True)
+    p_roq.add_argument("--pre-quit-capture", required=True, type=Path)
+    p_roq.add_argument("--post-quit-readiness", required=True, type=Path)
+    p_roq.add_argument("--pins-file", required=True, type=Path)
+    p_roq.add_argument("--updater-inert-verified", action="store_true")
+    p_roq.add_argument("--out", required=True, type=Path)
+
+    p_prod = sub.add_parser("produce", help="Verify full unbroken mac canary chain and write PASS receipt + .sha256.")
     p_prod.add_argument("--rollout-id", required=True)
     p_prod.add_argument("--run-dir", required=True)
     p_prod.add_argument("--pins-file", required=True, type=Path)
+    p_prod.add_argument("--before-identity", required=True, type=Path)
     p_prod.add_argument("--readiness-after", required=True, type=Path)
-    p_prod.add_argument("--smoke-receipt", required=True, type=Path)
-    p_prod.add_argument("--identity-compare", required=True, type=Path)
-    p_prod.add_argument("--online-quit-receipt", required=True, type=Path)
-    p_prod.add_argument("--post-quit-readiness", required=True, type=Path)
+    p_prod.add_argument("--after-identity", required=True, type=Path)
     p_prod.add_argument("--plugin-inventory", required=True, type=Path)
+    p_prod.add_argument("--smoke-receipt", required=True, type=Path)
+    p_prod.add_argument("--pre-quit-capture", required=True, type=Path)
+    p_prod.add_argument("--post-quit-readiness", required=True, type=Path)
+    p_prod.add_argument("--online-quit-receipt", required=True, type=Path)
     p_prod.add_argument("--out", required=True, type=Path)
     p_prod.add_argument("--host", default=CANARY_HOST)
     p_prod.add_argument("--server-id", default=CANARY_SERVER_ID)
@@ -721,6 +1060,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--reason", required=True)
     p_rev.add_argument("--rollout-id", default=None)
 
+    p_cg = sub.add_parser("controller-grant", help="Authoritative controller check issuing a short-lived single-host grant.")
+    p_cg.add_argument("--control-dir", required=True, type=Path)
+    p_cg.add_argument("--host", required=True, choices=DOWNSTREAM_HOSTS)
+    p_cg.add_argument("--target-sha", required=True)
+    p_cg.add_argument("--phase", required=True, choices=("pre-promote", "pre-activate"))
+    p_cg.add_argument("--repo-root", type=Path, default=None)
+    p_cg.add_argument("--ttl-seconds", type=int, default=120)
+    p_cg.add_argument("--control-max-age-minutes", type=float, default=DEFAULT_CONTROL_MAX_AGE_MINUTES)
+    p_cg.add_argument("--out", type=Path, default=None)
+
+    p_cr = sub.add_parser("controller-revoke", help="Synchronously revoke the single authoritative controller directory.")
+    p_cr.add_argument("--control-dir", required=True, type=Path)
+    p_cr.add_argument("--host", required=True)
+    p_cr.add_argument("--reason", required=True)
+    p_cr.add_argument("--rollout-id", default=None)
+
     return parser
 
 
@@ -742,17 +1097,50 @@ def main(argv: list[str] | None = None) -> int:
                 admitted_hosts=args.admit_host,
                 offline_handoff_approved_hosts=args.approve_offline_handoff,
             )
+        elif args.cmd == "issue-approval":
+            result = issue_approval_receipt(
+                out_path=args.out,
+                question_card_id=args.question_card_id,
+                issued_by=args.issued_by,
+                host=args.host,
+                deploy_branch=args.deploy_branch,
+                target_sha=args.target_sha,
+                rollout_id=args.rollout_id,
+            )
+        elif args.cmd == "record-smoke":
+            result = record_smoke_receipt(
+                host=args.host,
+                run_dir=args.run_dir,
+                paseo_home=args.paseo_home,
+                readiness_after=args.readiness_after,
+                smoke_log=args.smoke_log,
+                pins_file=args.pins_file,
+                out_path=args.out,
+            )
+        elif args.cmd == "record-online-quit":
+            result = record_online_quit_receipt(
+                run_dir=args.run_dir,
+                online_run_dir=args.online_run_dir,
+                paseo_home=args.paseo_home,
+                pre_quit_capture=args.pre_quit_capture,
+                post_quit_readiness=args.post_quit_readiness,
+                pins_file=args.pins_file,
+                updater_inert_verified=args.updater_inert_verified,
+                out_path=args.out,
+            )
         elif args.cmd == "produce":
             result = produce_receipt(
                 rollout_id=args.rollout_id,
                 run_dir=args.run_dir,
                 pins_file=args.pins_file,
+                before_identity=args.before_identity,
                 readiness_after=args.readiness_after,
-                smoke_receipt=args.smoke_receipt,
-                identity_compare=args.identity_compare,
-                online_quit_receipt=args.online_quit_receipt,
-                post_quit_readiness=args.post_quit_readiness,
+                after_identity=args.after_identity,
                 plugin_inventory=args.plugin_inventory,
+                smoke_receipt=args.smoke_receipt,
+                pre_quit_capture=args.pre_quit_capture,
+                post_quit_readiness=args.post_quit_readiness,
+                online_quit_receipt=args.online_quit_receipt,
                 out_path=args.out,
                 host=args.host,
                 server_id=args.server_id,
@@ -773,6 +1161,24 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "revoke":
             result = revoke_admission(
                 control_state_path=args.control_state,
+                host=args.host,
+                reason=args.reason,
+                rollout_id=args.rollout_id,
+            )
+        elif args.cmd == "controller-grant":
+            result = issue_controller_grant(
+                control_dir=args.control_dir,
+                host=args.host,
+                target_sha=args.target_sha,
+                phase=args.phase,
+                repo_root=args.repo_root,
+                ttl_seconds=args.ttl_seconds,
+                control_max_age_minutes=args.control_max_age_minutes,
+                out_path=args.out,
+            )
+        elif args.cmd == "controller-revoke":
+            result = revoke_admission(
+                control_state_path=args.control_dir / "control_state.json",
                 host=args.host,
                 reason=args.reason,
                 rollout_id=args.rollout_id,

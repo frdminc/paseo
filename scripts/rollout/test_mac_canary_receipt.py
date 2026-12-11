@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Offline unit tests for mac_canary_receipt.py (kit manifest, control state, produce, verify, revoke)."""
+"""Offline unit tests for mac_canary_receipt.py (unbroken chain, assemblers, controller grants, SemVer)."""
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import io
 import json
 from pathlib import Path
@@ -41,7 +40,9 @@ class MacCanaryReceiptTests(unittest.TestCase):
         km = mcr.build_kit_manifest(repo_root=self.repo, out_path=self.kit_manifest)
         self.kit_sha = km["kit_manifest_sha256"]
 
+        self.t0 = dt.datetime(2026, 12, 11, 14, 0, 0, tzinfo=dt.timezone.utc)
         self.rollout_id = "paseo-v0.21.1-fork13-20261211"
+        self.paseo_home = "/Users/djbclark/.paseo"
         self.run_dir = str(self.tmp / "runs" / "20261211T140000Z")
         self.online_run_dir = str(self.tmp / "runs" / "20261211T141500Z-online-smoke")
         self.pins_file = self.control_dir / "pins.json"
@@ -66,83 +67,105 @@ class MacCanaryReceiptTests(unittest.TestCase):
             pins_file=self.pins_file,
             admitted_hosts=["bigmac", "vps-hub", "dann"],
             offline_handoff_approved_hosts=["bigmac"],
+            now=self.t0 + dt.timedelta(minutes=20),
         )
 
-        self.readiness = self.tmp / "readiness-after.json"
-        self.readiness.write_text(
-            json.dumps({
-                "ok": True,
-                "status": "ready",
-                "server_id": "srv_Tx7RCZhoP1fs",
-                "restarts": 0,
-                "before_supervisor": {"pid": 1001, "start_time": 1700000000},
-                "after_supervisor": {"pid": 2002, "start_time": 1700000100, "worker_pid": 2003},
-            }),
-            encoding="utf-8",
+        # Build a complete, monotonically ordered single-run evidence chain via real helpers
+        self.ev = self.tmp / "ev"
+        self.ev.mkdir()
+        self.before_identity = self.ev / "identity-before.json"
+        self.before_identity.write_text(json.dumps({
+            "observed_at": "2026-12-11T14:00:00Z",
+            "server_id": "srv_Tx7RCZhoP1fs",
+            "paseo_home": self.paseo_home,
+            "supervisor_pid": 1001,
+            "supervisor": {"pid": 1001},
+        }), encoding="utf-8")
+
+        self.readiness = self.ev / "readiness-after.json"
+        self.readiness.write_text(json.dumps({
+            "ok": True,
+            "status": "ready",
+            "observed_at": "2026-12-11T14:03:00Z",
+            "server_id": "srv_Tx7RCZhoP1fs",
+            "paseo_home": self.paseo_home,
+            "restarts": 0,
+            "before_supervisor": {"pid": 1001, "start_time": 1700000000},
+            "after_supervisor": {"pid": 2002, "start_time": 1700000180, "worker_pid": 2003},
+        }), encoding="utf-8")
+
+        self.after_identity = self.ev / "identity-compare.json"
+        self.after_identity.write_text(json.dumps({
+            "ok": True,
+            "match": True,
+            "status": "same",
+            "observed_at": "2026-12-11T14:04:00Z",
+            "server_id": "srv_Tx7RCZhoP1fs",
+            "paseo_home": self.paseo_home,
+            "supervisor_pid": 2002,
+            "supervisor": {"pid": 2002},
+            "differences": [],
+        }), encoding="utf-8")
+
+        self.plugins = self.ev / "plugin-inventory-after.json"
+        self.plugins.write_text(json.dumps({
+            "ok": True,
+            "status": "PASS",
+            "observed_at": "2026-12-11T14:05:00Z",
+            "host": "mac",
+            "server_id": "srv_Tx7RCZhoP1fs",
+            "paseo_home": self.paseo_home,
+            "supervisor_pid": 2002,
+            "supervisor": {"pid": 2002},
+            "required_plugins": {"vitals": "1.3.1"},
+            "plugins": [{"id": "vitals", "outcome": "current", "version": "1.3.1"}],
+        }), encoding="utf-8")
+
+        self.smoke_log = self.ev / "smoke.log"
+        self.smoke_log.write_text("1a ok\nSMOKE PASS. Scheduling stays frozen.\n", encoding="utf-8")
+        self.smoke = self.ev / "smoke-receipt.json"
+        mcr.record_smoke_receipt(
+            host="mac",
+            run_dir=self.run_dir,
+            paseo_home=self.paseo_home,
+            readiness_after=self.readiness,
+            smoke_log=self.smoke_log,
+            pins_file=self.pins_file,
+            out_path=self.smoke,
+            now=self.t0 + dt.timedelta(minutes=6),
         )
-        self.smoke = self.tmp / "smoke-receipt.json"
-        self.smoke.write_text(
-            json.dumps({
-                "ok": True,
-                "host": "mac",
-                "server_id": "srv_Tx7RCZhoP1fs",
-                "run_dir": self.run_dir,
-                "version": "0.21.1",
-                "fork_build": "djbclark fork 13",
-                "cdhash": self.pins["macos_cdhash"],
-                "asar_sha256": self.pins["macos_asar_sha256"],
-            }),
-            encoding="utf-8",
-        )
-        self.identity = self.tmp / "identity-compare.json"
-        self.identity.write_text(
-            json.dumps({
-                "ok": True,
-                "match": True,
-                "status": "same",
-                "server_id": "srv_Tx7RCZhoP1fs",
-                "differences": [],
-            }),
-            encoding="utf-8",
-        )
-        self.post_quit_readiness = self.tmp / "online-readiness-after.json"
-        self.post_quit_readiness.write_text(
-            json.dumps({
-                "ok": True,
-                "status": "ready",
-                "server_id": "srv_Tx7RCZhoP1fs",
-                "restarts": 0,
-                "before_supervisor": {"pid": 2002, "start_time": 1700000100},
-                "after_supervisor": {"pid": 3003, "start_time": 1700000500, "worker_pid": 3004},
-            }),
-            encoding="utf-8",
-        )
-        pqr_sha = hashlib.sha256(self.post_quit_readiness.read_bytes()).hexdigest()
-        self.online_quit = self.tmp / "online-quit-receipt.json"
-        self.online_quit.write_text(
-            json.dumps({
-                "ok": True,
-                "updater_inert": True,
-                "online_run_dir": self.online_run_dir,
-                "server_id": "srv_Tx7RCZhoP1fs",
-                "cdhash": self.pins["macos_cdhash"],
-                "asar_sha256": self.pins["macos_asar_sha256"],
-                "post_quit_readiness_path": str(self.post_quit_readiness),
-                "post_quit_readiness_sha256": pqr_sha,
-            }),
-            encoding="utf-8",
-        )
-        self.plugins = self.tmp / "plugin-inventory-after.json"
-        self.plugins.write_text(
-            json.dumps({
-                "ok": True,
-                "status": "PASS",
-                "host": "mac",
-                "server_id": "srv_Tx7RCZhoP1fs",
-                "required_plugins": {"vitals": "1.3.1"},
-                "plugins": [{"id": "vitals", "outcome": "current", "version": "1.3.1"}],
-            }),
-            encoding="utf-8",
+
+        self.pre_quit_capture = self.ev / "online-readiness-before.json"
+        self.pre_quit_capture.write_text(json.dumps({
+            "paseo_home": self.paseo_home,
+            "observed_at": "2026-12-11T14:08:00Z",
+            "server_id": "srv_Tx7RCZhoP1fs",
+            "supervisor": {"pid": 2002, "ppid": 1, "started": 1700000180, "command": "Paseo Supervisor"},
+        }), encoding="utf-8")
+
+        self.post_quit_readiness = self.ev / "online-readiness-after.json"
+        self.post_quit_readiness.write_text(json.dumps({
+            "ok": True,
+            "status": "ready",
+            "observed_at": "2026-12-11T14:10:00Z",
+            "server_id": "srv_Tx7RCZhoP1fs",
+            "paseo_home": self.paseo_home,
+            "restarts": 0,
+            "before_supervisor": {"pid": 2002, "start_time": 1700000180},
+            "after_supervisor": {"pid": 3003, "start_time": 1700000600, "worker_pid": 3004},
+        }), encoding="utf-8")
+
+        self.online_quit = self.ev / "online-quit-receipt.json"
+        mcr.record_online_quit_receipt(
+            run_dir=self.run_dir,
+            online_run_dir=self.online_run_dir,
+            paseo_home=self.paseo_home,
+            pre_quit_capture=self.pre_quit_capture,
+            post_quit_readiness=self.post_quit_readiness,
+            pins_file=self.pins_file,
+            updater_inert_verified=True,
+            out_path=self.online_quit,
+            now=self.t0 + dt.timedelta(minutes=11),
         )
 
     def tearDown(self) -> None:
@@ -154,222 +177,131 @@ class MacCanaryReceiptTests(unittest.TestCase):
             rc = mcr.main(argv)
         return rc, out.getvalue(), err.getvalue()
 
-    def _produce_valid(self, now: dt.datetime | None = None) -> dict:
+    def _produce(self, now: dt.datetime | None = None) -> dict:
         return mcr.produce_receipt(
             rollout_id=self.rollout_id,
             run_dir=self.run_dir,
             pins_file=self.pins_file,
+            before_identity=self.before_identity,
             readiness_after=self.readiness,
-            smoke_receipt=self.smoke,
-            identity_compare=self.identity,
-            online_quit_receipt=self.online_quit,
-            post_quit_readiness=self.post_quit_readiness,
+            after_identity=self.after_identity,
             plugin_inventory=self.plugins,
+            smoke_receipt=self.smoke,
+            pre_quit_capture=self.pre_quit_capture,
+            post_quit_readiness=self.post_quit_readiness,
+            online_quit_receipt=self.online_quit,
             out_path=self.receipt_file,
-            now=now,
+            now=now or (self.t0 + dt.timedelta(minutes=12)),
         )
 
-    def test_produce_and_verify_valid_fixture_and_kit_manifest(self) -> None:
-        rc, _, err = self._run_cli([
-            "produce",
-            "--rollout-id", self.rollout_id,
-            "--run-dir", self.run_dir,
-            "--pins-file", str(self.pins_file),
-            "--readiness-after", str(self.readiness),
-            "--smoke-receipt", str(self.smoke),
-            "--identity-compare", str(self.identity),
-            "--online-quit-receipt", str(self.online_quit),
-            "--post-quit-readiness", str(self.post_quit_readiness),
-            "--plugin-inventory", str(self.plugins),
-            "--out", str(self.receipt_file),
-        ])
-        self.assertEqual(rc, 0, err)
+    def test_end_to_end_assembler_producer_controller_grant_and_verify(self) -> None:
+        receipt = self._produce()
+        self.assertEqual(receipt["status"], "PASS")
         self.assertEqual(stat.S_IMODE(self.receipt_file.stat().st_mode), 0o600)
-        self.assertTrue(self.receipt_file.with_name(self.receipt_file.name + ".sha256").is_file())
+        self.assertEqual(len(receipt["evidence"]), 8)
 
-        rc_v, out_v, err_v = self._run_cli([
-            "verify",
-            "--host", "bigmac",
-            "--receipt", str(self.receipt_file),
-            "--pins-file", str(self.pins_file),
-            "--control-state", str(self.control_state),
-            "--kit-manifest", str(self.kit_manifest),
-            "--repo-root", str(self.repo),
-            "--require-offline-handoff",
-            "--expect-rollout-id", self.rollout_id,
-        ])
-        self.assertEqual(rc_v, 0, err_v)
-        verdict = json.loads(out_v)
-        self.assertTrue(verdict["ok"])
-        self.assertEqual(verdict["host"], "bigmac")
-        self.assertEqual(verdict["kit_manifest_sha256"], self.kit_sha)
-
-    def test_kit_manifest_detects_tampered_file_and_missing_sidecar(self) -> None:
-        self._produce_valid()
-        # Tamper a kit file on disk
-        (self.repo / "scripts" / "rollout" / "helper.py").write_text("print('tampered')\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "kit file digest mismatch"):
-            mcr.verify_downstream_admission(
-                host="vps-hub",
-                receipt_path=self.receipt_file,
-                pins_file=self.pins_file,
-                control_state_path=self.control_state,
-                kit_manifest_path=self.kit_manifest,
-                repo_root=self.repo,
-            )
-        (self.repo / "scripts" / "rollout" / "helper.py").write_text("print('ok')\n", encoding="utf-8")
-
-        # Missing kit-manifest .sha256 sidecar must fail closed
-        self.kit_manifest.with_name(self.kit_manifest.name + ".sha256").unlink()
-        with self.assertRaisesRegex(ValueError, "kit manifest sha256 sidecar does not exist"):
-            mcr.verify_downstream_admission(
-                host="vps-hub",
-                receipt_path=self.receipt_file,
-                pins_file=self.pins_file,
-                control_state_path=self.control_state,
-                kit_manifest_path=self.kit_manifest,
-                repo_root=self.repo,
-            )
-
-    def test_produce_rejects_generic_or_mismatched_subgate_evidence(self) -> None:
-        # Generic ok/status without real observed fields must fail
-        self.readiness.write_text(json.dumps({"ok": True, "status": "ready"}), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "server_id"):
-            self._produce_valid()
-
-        # Unchanged supervisor PID on initial activation must fail
-        self.readiness.write_text(
-            json.dumps({
-                "ok": True,
-                "server_id": "srv_Tx7RCZhoP1fs",
-                "restarts": 0,
-                "before_supervisor": {"pid": 1001, "start_time": 1700000000},
-                "after_supervisor": {"pid": 1001, "start_time": 1700000100, "worker_pid": 2003},
-            }),
-            encoding="utf-8",
+        # Authoritative controller grant succeeds for admitted host
+        grant = mcr.issue_controller_grant(
+            control_dir=self.control_dir,
+            host="vps-hub",
+            target_sha=_hex("d", 40),
+            phase="pre-promote",
+            repo_root=self.repo,
+            now=self.t0 + dt.timedelta(minutes=21),
         )
-        with self.assertRaisesRegex(ValueError, "new supervisor PID"):
-            self._produce_valid()
+        self.assertTrue(grant["ok"])
+        self.assertEqual(grant["host"], "vps-hub")
+        self.assertEqual(grant["phase"], "pre-promote")
 
-        # Restore readiness; break smoke run_dir binding
-        self.readiness.write_text(
-            json.dumps({
-                "ok": True,
-                "server_id": "srv_Tx7RCZhoP1fs",
-                "restarts": 0,
-                "before_supervisor": {"pid": 1001, "start_time": 1700000000},
-                "after_supervisor": {"pid": 2002, "start_time": 1700000100, "worker_pid": 2003},
-            }),
-            encoding="utf-8",
-        )
-        bad_smoke = json.loads(self.smoke.read_text(encoding="utf-8"))
-        bad_smoke["run_dir"] = "/tmp/other-run"
-        self.smoke.write_text(json.dumps(bad_smoke), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "run_dir"):
-            self._produce_valid()
-
-        # Restore smoke; break online-quit nested dir and post-quit readiness digest
-        bad_smoke["run_dir"] = self.run_dir
-        self.smoke.write_text(json.dumps(bad_smoke), encoding="utf-8")
-        bad_oq = json.loads(self.online_quit.read_text(encoding="utf-8"))
-        bad_oq["online_run_dir"] = self.run_dir + "/nested"
-        self.online_quit.write_text(json.dumps(bad_oq), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "distinct sibling"):
-            self._produce_valid()
-
-        bad_oq["online_run_dir"] = self.online_run_dir
-        bad_oq["post_quit_readiness_sha256"] = _hex("0", 64)
-        self.online_quit.write_text(json.dumps(bad_oq), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "post_quit_readiness_sha256"):
-            self._produce_valid()
-
-    def test_mandatory_sidecars_and_fresh_controller_state(self) -> None:
-        now = dt.datetime(2026, 12, 11, 14, 30, 0, tzinfo=dt.timezone.utc)
-        self._produce_valid(now=now)
-        mcr.write_control_state(
-            control_state_path=self.control_state,
-            pins_file=self.pins_file,
-            admitted_hosts=["bigmac", "vps-hub"],
-            offline_handoff_approved_hosts=["bigmac"],
-            now=now,
-        )
-
-        # Missing receipt .sha256 sidecar must fail closed (never optional!)
-        receipt_sidecar = self.receipt_file.with_name(self.receipt_file.name + ".sha256")
-        saved_sidecar = receipt_sidecar.read_bytes()
-        receipt_sidecar.unlink()
-        with self.assertRaisesRegex(ValueError, "canary receipt sha256 sidecar does not exist"):
-            mcr.verify_downstream_admission(
-                host="vps-hub",
-                receipt_path=self.receipt_file,
-                pins_file=self.pins_file,
-                control_state_path=self.control_state,
-                kit_manifest_path=self.kit_manifest,
-                repo_root=self.repo,
-                now=now,
-            )
-        receipt_sidecar.write_bytes(saved_sidecar)
-
-        # Missing controller state fails closed (never treated as clear!)
-        ctrl_sidecar = self.control_state.with_name(self.control_state.name + ".sha256")
-        saved_ctrl = self.control_state.read_bytes()
-        saved_ctrl_sha = ctrl_sidecar.read_bytes()
-        self.control_state.unlink()
-        with self.assertRaisesRegex(ValueError, "controller state does not exist"):
-            mcr.verify_downstream_admission(
-                host="vps-hub",
-                receipt_path=self.receipt_file,
-                pins_file=self.pins_file,
-                control_state_path=self.control_state,
-                kit_manifest_path=self.kit_manifest,
-                repo_root=self.repo,
-                now=now,
-            )
-        self.control_state.write_bytes(saved_ctrl)
-        ctrl_sidecar.write_bytes(saved_ctrl_sha)
-
-        # Stale controller state (>15m) fails closed
-        with self.assertRaisesRegex(ValueError, "controller state is stale"):
-            mcr.verify_downstream_admission(
-                host="vps-hub",
-                receipt_path=self.receipt_file,
-                pins_file=self.pins_file,
-                control_state_path=self.control_state,
-                kit_manifest_path=self.kit_manifest,
-                repo_root=self.repo,
-                now=now + dt.timedelta(minutes=20),
-            )
-
-        # Host not in admitted_hosts fails closed
-        with self.assertRaisesRegex(ValueError, "not in controller admitted_hosts"):
-            mcr.verify_downstream_admission(
-                host="dann",
-                receipt_path=self.receipt_file,
-                pins_file=self.pins_file,
-                control_state_path=self.control_state,
-                kit_manifest_path=self.kit_manifest,
-                repo_root=self.repo,
-                now=now,
-            )
-
-        # Revoke rewrites control_state.json + sidecar and blocks all downstream hosts
+        # Authoritative controller-revoke immediately blocks subsequent grants
         mcr.revoke_admission(
             control_state_path=self.control_state,
             host="vps-hub",
-            reason="post-upgrade verify failed",
+            reason="post-upgrade check failed",
             rollout_id=self.rollout_id,
-            now=now,
+            now=self.t0 + dt.timedelta(minutes=22),
         )
-        with self.assertRaisesRegex(ValueError, "revoked by vps-hub.*post-upgrade verify failed"):
-            mcr.verify_downstream_admission(
-                host="bigmac",
-                receipt_path=self.receipt_file,
-                pins_file=self.pins_file,
-                control_state_path=self.control_state,
-                kit_manifest_path=self.kit_manifest,
+        with self.assertRaisesRegex(ValueError, "revoked by vps-hub"):
+            mcr.issue_controller_grant(
+                control_dir=self.control_dir,
+                host="dann",
+                target_sha=_hex("d", 40),
+                phase="pre-activate",
                 repo_root=self.repo,
-                require_offline_handoff=True,
-                now=now,
+                now=self.t0 + dt.timedelta(minutes=22),
+            )
+
+    def test_rejects_broken_supervisor_lineage_and_mixed_run_artifacts(self) -> None:
+        # 1. Pre-quit capture from a DIFFERENT supervisor PID breaks lineage
+        bad_pq = json.loads(self.pre_quit_capture.read_text(encoding="utf-8"))
+        bad_pq["supervisor"]["pid"] = 9999
+        self.pre_quit_capture.write_text(json.dumps(bad_pq), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "broken supervisor lineage: pre-quit capture"):
+            self._produce()
+
+        # Restore pre-quit capture; test after-identity from a stale run PID
+        bad_pq["supervisor"]["pid"] = 2002
+        self.pre_quit_capture.write_text(json.dumps(bad_pq), encoding="utf-8")
+        bad_ai = json.loads(self.after_identity.read_text(encoding="utf-8"))
+        bad_ai["supervisor_pid"] = 1001
+        self.after_identity.write_text(json.dumps(bad_ai), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "broken supervisor lineage: after-identity"):
+            self._produce()
+
+        # Restore after-identity; test plugin inventory from a different PID
+        bad_ai["supervisor_pid"] = 2002
+        self.after_identity.write_text(json.dumps(bad_ai), encoding="utf-8")
+        bad_p = json.loads(self.plugins.read_text(encoding="utf-8"))
+        bad_p["supervisor_pid"] = 7777
+        self.plugins.write_text(json.dumps(bad_p), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "broken supervisor lineage: plugin-inventory"):
+            self._produce()
+
+    def test_rejects_out_of_order_timestamps_and_prerelease_vitals(self) -> None:
+        # Out-of-order observed_at (plugins timestamp older than after_identity)
+        bad_p = json.loads(self.plugins.read_text(encoding="utf-8"))
+        bad_p["observed_at"] = "2026-12-11T14:03:30Z"
+        self.plugins.write_text(json.dumps(bad_p), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "out-of-order observed_at"):
+            self._produce()
+
+        # SemVer prerelease 1.3.1-rc.1 < 1.3.1 must fail closed in produce
+        bad_p["observed_at"] = "2026-12-11T14:05:00Z"
+        bad_p["plugins"][0]["version"] = "1.3.1-rc.1"
+        self.plugins.write_text(json.dumps(bad_p), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "1.3.1-rc.1"):
+            self._produce()
+
+    def test_record_smoke_and_record_online_quit_reject_invalid_inputs(self) -> None:
+        bad_log = self.ev / "bad-smoke.log"
+        bad_log.write_text("FAIL 1c agent ids\nROLLBACK TRIGGER\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "SMOKE PASS"):
+            mcr.record_smoke_receipt(
+                host="mac",
+                run_dir=self.run_dir,
+                paseo_home=self.paseo_home,
+                readiness_after=self.readiness,
+                smoke_log=bad_log,
+                pins_file=self.pins_file,
+                out_path=self.ev / "bad-smoke.json",
+            )
+
+        # Unchanged post-quit supervisor must fail (no hand-crafted unchanged shortcut)
+        same_pqr = json.loads(self.post_quit_readiness.read_text(encoding="utf-8"))
+        same_pqr["after_supervisor"]["pid"] = 2002
+        same_pqr["after_supervisor"]["start_time"] = 1700000180
+        same_pqr_path = self.ev / "same-pqr.json"
+        same_pqr_path.write_text(json.dumps(same_pqr), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "new relaunched supervisor"):
+            mcr.record_online_quit_receipt(
+                run_dir=self.run_dir,
+                online_run_dir=self.online_run_dir,
+                paseo_home=self.paseo_home,
+                pre_quit_capture=self.pre_quit_capture,
+                post_quit_readiness=same_pqr_path,
+                pins_file=self.pins_file,
+                updater_inert_verified=True,
+                out_path=self.ev / "bad-oq.json",
             )
 
 
