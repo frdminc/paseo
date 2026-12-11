@@ -706,7 +706,9 @@ export function createPluginWorker(options: {
     } catch (error) {
       console.error("Plugin cleanup failed", error);
     }
-    await Promise.all([...providerConnections.keys()].map(closeProviderConnection));
+    await Promise.all(
+      [...providerConnections.keys()].map((connectionId) => closeProviderConnection(connectionId)),
+    );
     await releaseSubscriptions;
     await releaseApi;
     await daemonClient?.close().catch(() => undefined);
