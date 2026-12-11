@@ -57,7 +57,18 @@ class LinuxPromoteTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.deploy_repo), "config", "user.email", "t@example.com"], check=True)
         subprocess.run(["git", "-C", str(self.deploy_repo), "config", "user.name", "Test"], check=True)
         subprocess.run(["git", "-C", str(self.deploy_repo), "remote", "add", "origin", str(self.bare_vps)], check=True)
-        (self.deploy_repo / "flake.nix").write_text("{}\n", encoding="utf-8")
+        (self.deploy_repo / "flake.nix").write_text("{ version = 0; }\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.deploy_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.deploy_repo), "commit", "-q", "-m", "prior deployed v0.19.3"], check=True)
+        self.prev_sha = subprocess.run(
+            ["git", "-C", str(self.deploy_repo), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        subprocess.run(
+            ["git", "-C", str(self.deploy_repo), "push", "-q", "origin", f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+            check=True,
+        )
+        (self.deploy_repo / "flake.nix").write_text("{ version = 1; }\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.deploy_repo), "add", "."], check=True)
         subprocess.run(["git", "-C", str(self.deploy_repo), "commit", "-q", "-m", "v0.21.1 pin"], check=True)
         self.target_sha = subprocess.run(
@@ -69,6 +80,10 @@ class LinuxPromoteTests(unittest.TestCase):
         shutil.copytree(self.deploy_repo, self.dann_deploy_repo)
         subprocess.run(
             ["git", "-C", str(self.dann_deploy_repo), "remote", "set-url", "origin", str(self.bare_dann)],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(self.dann_deploy_repo), "push", "-q", "origin", f"{self.prev_sha}:refs/heads/deploy-dann"],
             check=True,
         )
 
@@ -592,10 +607,13 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertEqual(res["promoted_sha"], self.target_sha)
         self.assertEqual(res["activated_revision"], self.target_sha)
         self.assertEqual(res["server_id"], "srv_N-kMZYxz7uv1")
-        # Confirm pre-promote deploy SHA record was written before push
+        # Confirm pre-promote deploy SHA record + .sha256 sidecar captured S0 before push
         pre_sha_file = Path(res["pre_promote_deploy_sha_file"])
         self.assertTrue(pre_sha_file.is_file())
+        pre_sha_sidecar = pre_sha_file.with_name(pre_sha_file.name + ".sha256")
+        self.assertTrue(pre_sha_sidecar.is_file())
         pre_sha_data = json.loads(pre_sha_file.read_text(encoding="utf-8"))
+        self.assertEqual(pre_sha_data["previous_deploy_sha"], self.prev_sha)
         self.assertEqual(pre_sha_data["deploy_branch"], "deploy-vps-hub")
         self.assertEqual(pre_sha_data["target_sha"], self.target_sha)
 
@@ -606,14 +624,16 @@ class LinuxPromoteTests(unittest.TestCase):
         ).stdout.strip()
         self.assertEqual(remote_head, self.target_sha)
 
-        # Confirm exact gate order: timer exclusion + quiet BEFORE pre-promote consume IMMEDIATELY before push
+        # Confirm exact gate order: timer exclusion + quiet BEFORE pre-promote consume -> immutable SHA capture -> push
         idx_timer = calls.index("check nixos-upgrade.timer excluded")
         idx_quiet1 = calls.index("fork10_quiet_gate --check")
         idx_consume_prom = calls.index("authoritative controller-consume (pre-promote)")
+        idx_rec_sha = calls.index("record pre-promote deploy branch SHA")
         idx_push = calls.index("deploy branch promotion push")
         self.assertLess(idx_timer, idx_consume_prom)
         self.assertLess(idx_quiet1, idx_consume_prom)
-        self.assertEqual(idx_consume_prom + 1, idx_push)
+        self.assertLess(idx_consume_prom, idx_rec_sha)
+        self.assertEqual(idx_rec_sha + 1, idx_push)
 
         # Confirm pre-upgrade quiet + capture BEFORE pre-activate consume IMMEDIATELY before upgrade
         idx_quiet2 = calls.index("fork10_quiet_gate --check (pre-upgrade)")
@@ -923,6 +943,230 @@ class LinuxPromoteTests(unittest.TestCase):
                 hostname_fn=lambda: "vps-hub",
                 now=self.now,
             )
+
+    def test_overlapping_denied_apply_and_readmitted_retry_preserve_initial_rollback_sha(self) -> None:
+        """Regression A: Attempt A captures S0 and pushes S1; while A's pre-promote slot is
+        unresolved, overlapping Attempt B runs against the same host and $RUN -> controller
+        refuses B with zero pushes and $RUN/pre-promote-deploy-sha.json stays S0 (unchanged
+        .sha256). When A subsequently fails configuration-revision verification and revokes,
+        and even after explicit controller-readmit + retry in the same $RUN, the receipt STILL
+        preserves previous_deploy_sha == S0 (never overwritten with S1)."""
+        receipt_path = self.vps_run / "pre-promote-deploy-sha.json"
+        sidecar_path = self.vps_run / "pre-promote-deploy-sha.json.sha256"
+        base_runner = self._hybrid_runner(host="vps-hub", activated_rev=_hex("9", 40))
+        overlap_ran = [False]
+        b_calls: list[str] = []
+
+        def runner_with_overlap(argv, *, label, capture=True, timeout=360, env=None):
+            res = base_runner(argv, label=label, capture=capture, timeout=timeout, env=env)
+            if label == "deploy branch promotion push" and not overlap_ran[0]:
+                overlap_ran[0] = True
+                # Snapshot receipt & sidecar right after A pushed S1 (while A is STILL in_flight!)
+                before_sidecar = sidecar_path.read_text(encoding="utf-8")
+                with self.assertRaisesRegex(lp.ControllerRefusedError, "already has an unresolved in_flight"):
+                    lp.run_linux_promote(
+                        host="vps-hub",
+                        run_dir=self.vps_run,
+                        paseo_home=self.vps_home,
+                        paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                        deploy_repo=self.deploy_repo,
+                        deploy_branch="deploy-vps-hub",
+                        deploy_remote="origin",
+                        target_sha=self.target_sha,
+                        approval_file=self.vps_approval,
+                        receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                        pins_file=self.vps_ctrl / "pins.json",
+                        control_state_path=self.vps_ctrl / "control_state.json",
+                        kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                        controller_cmd=self.controller_cmd,
+                        controller_dir=str(self.auth_ctrl),
+                        repo_root=self.repo,
+                        apply=True,
+                        runner=self._hybrid_runner(host="vps-hub", calls=b_calls),
+                        hostname_fn=lambda: "vps-hub",
+                        dropin_reader=lambda _p: self.valid_dropin_body,
+                        local_clock=self.safe_local_clock,
+                        now=self.now,
+                    )
+                self.assertNotIn("deploy branch promotion push", b_calls)
+                self.assertEqual(sidecar_path.read_text(encoding="utf-8"), before_sidecar)
+                self.assertEqual(
+                    json.loads(receipt_path.read_text(encoding="utf-8"))["previous_deploy_sha"],
+                    self.prev_sha,
+                )
+            return res
+
+        # Attempt A fails post-activation configuration-revision check -> revokes rollout
+        with self.assertRaisesRegex(RuntimeError, "configuration-revision .* does not match approved target_sha"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=runner_with_overlap,
+                hostname_fn=lambda: "vps-hub",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
+                now=self.now,
+            )
+        self.assertTrue(overlap_ran[0])
+        self.assertEqual(
+            json.loads(receipt_path.read_text(encoding="utf-8"))["previous_deploy_sha"],
+            self.prev_sha,
+        )
+
+        # Explicit operator controller-readmit + retry in SAME $RUN still preserves S0 (never S1!)
+        rev_state = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        mcr.readmit_control_state(
+            control_state_path=self.auth_ctrl / "control_state.json",
+            pins_file=self.auth_ctrl / "pins.json",
+            from_revoked_generation=rev_state["generation"],
+            recovery_reason="retrying activation after fix",
+            admitted_hosts=["vps-hub"],
+            expected_canary_run_dir=self.pins["expected_canary_run_dir"],
+            now=self.now,
+        )
+        shutil.copy2(self.auth_ctrl / "control_state.json", self.vps_ctrl / "control_state.json")
+        shutil.copy2(self.auth_ctrl / "control_state.json.sha256", self.vps_ctrl / "control_state.json.sha256")
+        retried = lp.run_linux_promote(
+            host="vps-hub",
+            run_dir=self.vps_run,
+            paseo_home=self.vps_home,
+            paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+            deploy_repo=self.deploy_repo,
+            deploy_branch="deploy-vps-hub",
+            deploy_remote="origin",
+            target_sha=self.target_sha,
+            approval_file=self.vps_approval,
+            receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+            pins_file=self.vps_ctrl / "pins.json",
+            control_state_path=self.vps_ctrl / "control_state.json",
+            kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+            controller_cmd=self.controller_cmd,
+            controller_dir=str(self.auth_ctrl),
+            repo_root=self.repo,
+            apply=True,
+            runner=self._hybrid_runner(host="vps-hub"),
+            hostname_fn=lambda: "vps-hub",
+            dropin_reader=lambda _p: self.valid_dropin_body,
+            local_clock=self.safe_local_clock,
+            now=self.now,
+        )
+        self.assertTrue(retried["ok"])
+        self.assertEqual(
+            json.loads(receipt_path.read_text(encoding="utf-8"))["previous_deploy_sha"],
+            self.prev_sha,
+        )
+
+    def test_distinct_fetch_and_push_urls_and_missing_remote_branch_rejection(self) -> None:
+        """Regression B: Configure `origin` with fetch URL pointing to a DIFFERENT empty bare
+        repo while `remote.origin.pushurl` points to the approved bare repo at S0. Verify
+        capture, push, and post-push readback ALL use the exact verified push URL (leaving
+        the fetch-only repo untouched). Also verify missing deploy branch fails closed with
+        zero push and no null rollback receipt."""
+        fetch_other = self.tmp / "fetch-other.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(fetch_other)], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.deploy_repo), "remote", "set-url", "origin", str(fetch_other)],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(self.deploy_repo), "remote", "set-url", "--push", "origin", str(self.bare_vps)],
+            check=True,
+        )
+
+        res = lp.run_linux_promote(
+            host="vps-hub",
+            run_dir=self.vps_run,
+            paseo_home=self.vps_home,
+            paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+            deploy_repo=self.deploy_repo,
+            deploy_branch="deploy-vps-hub",
+            deploy_remote="origin",
+            target_sha=self.target_sha,
+            approval_file=self.vps_approval,
+            receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+            pins_file=self.vps_ctrl / "pins.json",
+            control_state_path=self.vps_ctrl / "control_state.json",
+            kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+            controller_cmd=self.controller_cmd,
+            controller_dir=str(self.auth_ctrl),
+            repo_root=self.repo,
+            apply=True,
+            runner=self._hybrid_runner(host="vps-hub"),
+            hostname_fn=lambda: "vps-hub",
+            dropin_reader=lambda _p: self.valid_dropin_body,
+            local_clock=self.safe_local_clock,
+            now=self.now,
+        )
+        self.assertTrue(res["ok"])
+        rec = json.loads(Path(res["pre_promote_deploy_sha_file"]).read_text(encoding="utf-8"))
+        self.assertEqual(rec["previous_deploy_sha"], self.prev_sha)
+        self.assertEqual(rec["deploy_remote_url"], str(self.bare_vps))
+        # Approved push URL now has S1; unrelated fetch URL stays completely empty
+        self.assertEqual(
+            subprocess.run(
+                ["git", "--git-dir", str(self.bare_vps), "rev-parse", "refs/heads/deploy-vps-hub"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip(),
+            self.target_sha,
+        )
+        self.assertEqual(
+            subprocess.run(
+                ["git", "--git-dir", str(fetch_other), "for-each-ref"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip(),
+            "",
+        )
+
+        # Missing existing deploy branch on approved push URL -> fails closed, zero push, NO receipt
+        empty_run = self.tmp / "vps-hub-empty-remote-run"
+        empty_run.mkdir(mode=0o700)
+        subprocess.run(
+            ["git", "--git-dir", str(self.bare_vps), "update-ref", "-d", "refs/heads/deploy-vps-hub"],
+            check=True,
+        )
+        calls: list[str] = []
+        with self.assertRaisesRegex(ValueError, "no existing 40-char hex 'refs/heads/deploy-vps-hub' head"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=empty_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=self._hybrid_runner(host="vps-hub", calls=calls),
+                hostname_fn=lambda: "vps-hub",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
+                now=self.now,
+            )
+        self.assertNotIn("deploy branch promotion push", calls)
+        self.assertFalse((empty_run / "pre-promote-deploy-sha.json").exists())
 
 
 if __name__ == "__main__":

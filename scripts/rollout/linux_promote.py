@@ -33,7 +33,10 @@ excluded scheduled-upgrade timer boundary, and the single authoritative controll
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -808,57 +811,143 @@ def _revoke_authoritative_controller(
     runner(argv, label="authoritative controller-revoke")
 
 
+@contextlib.contextmanager
+def _run_dir_lock(run_dir: Path):
+    lock_path = run_dir / ".pre-promote-deploy-sha.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _write_exclusive_0600_with_sidecar(out_path: Path, payload: dict[str, Any]) -> str:
+    data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        try:
+            out_path.unlink()
+        except OSError:
+            pass
+        raise
+    sidecar = out_path.with_name(out_path.name + ".sha256")
+    mcr._atomic_write_0600(sidecar, f"{digest}  {out_path.name}\n".encode("utf-8"))
+    return digest
+
+
 def _record_pre_promote_deploy_sha(
     *,
     host: str,
+    rollout_id: str,
     run_dir: Path,
     deploy_repo: Path,
     deploy_remote: str,
-    deploy_remote_url: str,
+    push_url: str,
     deploy_branch: str,
     target_sha: str,
     runner,
     now: dt.datetime | None = None,
 ) -> Path:
-    proc = runner(
-        ["git", "-C", str(deploy_repo), "ls-remote", "--heads", deploy_remote, deploy_branch],
-        label="record pre-promote deploy branch SHA",
-    )
-    target_ref = f"refs/heads/{deploy_branch}"
-    prev_sha: str | None = None
-    for line in (proc.stdout or "").splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[1] == target_ref:
-            prev_sha = parts[0].strip()
-            break
+    """Capture or validate the immutable pre-promote rollback SHA receipt against the verified push URL.
+
+    Serialized under `$RUN/.pre-promote-deploy-sha.lock`:
+    - First capture: queries exact `push_url`, requires an existing 40-char lowercase hex
+      `previous_deploy_sha` != `target_sha`, and writes `$RUN/pre-promote-deploy-sha.json`
+      create-exclusively (`O_CREAT | O_EXCL`, mode 0600) plus mandatory `.sha256` sidecar.
+    - Subsequent retry/readmission in the same `$RUN`: NEVER overwrites; verifies `.sha256`
+      and all binding fields (`host`, `rollout_id`, `deploy_branch`, normalized `push_url`,
+      and `previous_deploy_sha` != `target_sha`).
+    """
     out_path = run_dir / "pre-promote-deploy-sha.json"
-    record = {
-        "schema": 1,
-        "host": host,
-        "deploy_remote": deploy_remote,
-        "deploy_remote_url": deploy_remote_url,
-        "deploy_branch": deploy_branch,
-        "previous_deploy_sha": prev_sha,
-        "target_sha": target_sha,
-        "recorded_at": mcr._format_utc(now or mcr._utc_now()),
-    }
-    mcr._atomic_write_0600(out_path, (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8"))
-    return out_path
+    with _run_dir_lock(run_dir):
+        if out_path.exists() or out_path.is_symlink():
+            existing, digest = mcr._read_regular_json(out_path, "pre-promote deploy SHA receipt")
+            mcr._verify_mandatory_sidecar(out_path, digest, "pre-promote deploy SHA receipt")
+            if existing.get("schema") != 1:
+                raise ValueError(f"unsupported pre-promote receipt schema: {existing.get('schema')!r}")
+            if existing.get("host") != host:
+                raise ValueError(f"pre-promote receipt host {existing.get('host')!r} != {host!r}")
+            if existing.get("rollout_id") != rollout_id:
+                raise ValueError(
+                    f"pre-promote receipt rollout_id {existing.get('rollout_id')!r} != {rollout_id!r}"
+                )
+            if existing.get("deploy_branch") != deploy_branch:
+                raise ValueError(
+                    f"pre-promote receipt deploy_branch {existing.get('deploy_branch')!r} != {deploy_branch!r}"
+                )
+            rec_url = existing.get("deploy_remote_url")
+            if not isinstance(rec_url, str) or _normalize_git_url(rec_url) != _normalize_git_url(push_url):
+                raise ValueError(
+                    f"pre-promote receipt deploy_remote_url {rec_url!r} != verified push URL {push_url!r}"
+                )
+            prev = existing.get("previous_deploy_sha")
+            if not isinstance(prev, str) or not SHA40_RE.match(prev):
+                raise ValueError(f"pre-promote receipt has invalid previous_deploy_sha: {prev!r}")
+            if prev == target_sha:
+                raise ValueError(
+                    f"pre-promote receipt previous_deploy_sha {prev!r} equals target_sha {target_sha!r}"
+                )
+            return out_path
+
+        target_ref = f"refs/heads/{deploy_branch}"
+        proc = runner(
+            ["git", "-C", str(deploy_repo), "ls-remote", "--heads", push_url, target_ref],
+            label="record pre-promote deploy branch SHA",
+        )
+        prev_sha: str | None = None
+        for line in (proc.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1] == target_ref:
+                prev_sha = parts[0].strip()
+                break
+        if not prev_sha or not SHA40_RE.match(prev_sha):
+            raise ValueError(
+                f"verified push URL {push_url!r} has no existing 40-char hex {target_ref!r} head "
+                f"(observed {prev_sha!r}); refusing to push without a rollback baseline SHA"
+            )
+        if prev_sha == target_sha:
+            raise ValueError(
+                f"verified push URL {push_url!r} {target_ref!r} is already at target_sha {target_sha!r}; "
+                "refusing to record target_sha as its own rollback baseline"
+            )
+        record = {
+            "schema": 1,
+            "host": host,
+            "rollout_id": rollout_id,
+            "deploy_remote": deploy_remote,
+            "deploy_remote_url": push_url,
+            "deploy_branch": deploy_branch,
+            "previous_deploy_sha": prev_sha,
+            "target_sha": target_sha,
+            "recorded_at": mcr._format_utc(now or mcr._utc_now()),
+        }
+        _write_exclusive_0600_with_sidecar(out_path, record)
+        return out_path
 
 
 def _verify_remote_deploy_sha(
     *,
     deploy_repo: Path,
-    deploy_remote: str,
+    push_url: str,
     deploy_branch: str,
     expected_sha: str,
     runner,
 ) -> str:
+    target_ref = f"refs/heads/{deploy_branch}"
     proc = runner(
-        ["git", "-C", str(deploy_repo), "ls-remote", "--heads", deploy_remote, deploy_branch],
+        ["git", "-C", str(deploy_repo), "ls-remote", "--heads", push_url, target_ref],
         label="verify promoted deploy branch SHA",
     )
-    target_ref = f"refs/heads/{deploy_branch}"
     observed: str | None = None
     for line in (proc.stdout or "").splitlines():
         parts = line.split()
@@ -867,7 +956,7 @@ def _verify_remote_deploy_sha(
             break
     if observed != expected_sha:
         raise RuntimeError(
-            f"remote {deploy_remote}/{deploy_branch} head {observed!r} != approved target_sha {expected_sha!r}"
+            f"verified push URL {push_url!r} {target_ref!r} head {observed!r} != approved target_sha {expected_sha!r}"
         )
     return observed
 
@@ -1032,20 +1121,10 @@ def run_linux_promote(
 
     before_path = run_dir / "readiness-before.json"
     after_path = run_dir / "readiness-after.json"
-    pre_promote_sha_path = _record_pre_promote_deploy_sha(
-        host=host,
-        run_dir=run_dir,
-        deploy_repo=deploy_repo,
-        deploy_remote=deploy_remote,
-        deploy_remote_url=expected_remote_url,
-        deploy_branch=deploy_branch,
-        target_sha=target_sha,
-        runner=runner,
-        now=now,
-    )
+    pre_promote_sha_path: Path | None = None
     active_in_flight: tuple[str, str] | None = None
     try:
-        # Step A: VERY LAST pre-push call -> serialized controller-consume (pre-promote)
+        # Step A: Serialized controller-consume (pre-promote) BEFORE any receipt write or push!
         pre_promote_consumed = _acquire_and_consume_grant(
             controller_cmd=controller_cmd,
             controller_dir=controller_dir,
@@ -1059,16 +1138,29 @@ def run_linux_promote(
             now=now,
         )
         active_in_flight = ("pre-promote", pre_promote_consumed["grant_id"])
+        # Record (create-exclusive) or validate immutable rollback SHA against the exact verified push URL
+        pre_promote_sha_path = _record_pre_promote_deploy_sha(
+            host=host,
+            rollout_id=admission["rollout_id"],
+            run_dir=run_dir,
+            deploy_repo=deploy_repo,
+            deploy_remote=deploy_remote,
+            push_url=observed_remote_url,
+            deploy_branch=deploy_branch,
+            target_sha=target_sha,
+            runner=runner,
+            now=now,
+        )
         runner(
             [
-                "git", "-C", str(deploy_repo), "push", deploy_remote,
+                "git", "-C", str(deploy_repo), "push", observed_remote_url,
                 f"{target_sha}:refs/heads/{deploy_branch}",
             ],
             label="deploy branch promotion push",
         )
         verified_sha = _verify_remote_deploy_sha(
             deploy_repo=deploy_repo,
-            deploy_remote=deploy_remote,
+            push_url=observed_remote_url,
             deploy_branch=deploy_branch,
             expected_sha=target_sha,
             runner=runner,
