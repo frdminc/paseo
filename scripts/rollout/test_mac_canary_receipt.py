@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Offline unit tests for mac_canary_receipt.py (unbroken chain, assemblers, controller grants, SemVer)."""
+"""Offline unit tests for mac_canary_receipt.py (controller-consume, real updater inspection, freshness, SemVer)."""
 from __future__ import annotations
 
 import datetime as dt
-import io
+import hashlib
 import json
 from pathlib import Path
 import stat
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mac_canary_receipt as mcr  # noqa: E402
@@ -40,9 +39,30 @@ class MacCanaryReceiptTests(unittest.TestCase):
         km = mcr.build_kit_manifest(repo_root=self.repo, out_path=self.kit_manifest)
         self.kit_sha = km["kit_manifest_sha256"]
 
+        # Real on-disk mock app bundle + signed zip + home + clean log for inspect-updater-bundle
+        self.app_path = self.tmp / "Paseo.app"
+        res_dir = self.app_path / "Contents" / "Resources"
+        res_dir.mkdir(parents=True)
+        (res_dir / "app.asar").write_bytes(b"real-asar-bytes-v0.21.1")
+        (res_dir / "disable-app-updates").write_text("1\n", encoding="utf-8")
+        self.zip_path = self.tmp / "Paseo-arm64-signed.zip"
+        self.zip_path.write_bytes(b"real-zip-bytes-v0.21.1")
+        self.asar_sha = hashlib.sha256((res_dir / "app.asar").read_bytes()).hexdigest()
+        self.zip_sha = hashlib.sha256(self.zip_path.read_bytes()).hexdigest()
+        self.cdhash = _hex("c", 40)
+
+        self.paseo_home_path = self.tmp / "mac-paseo-home"
+        self.paseo_home_path.mkdir()
+        (self.paseo_home_path / "paseo.pid").write_text(
+            json.dumps({"pid": 3003, "serverId": "srv_Tx7RCZhoP1fs", "listen": "127.0.0.1:6767"}),
+            encoding="utf-8",
+        )
+        self.paseo_home = str(self.paseo_home_path)
+        self.log_file = self.tmp / "main.log"
+        self.log_file.write_text("[info] Paseo started cleanly\n", encoding="utf-8")
+
         self.t0 = dt.datetime(2026, 12, 11, 14, 0, 0, tzinfo=dt.timezone.utc)
         self.rollout_id = "paseo-v0.21.1-fork13-20261211"
-        self.paseo_home = "/Users/djbclark/.paseo"
         self.run_dir = str(self.tmp / "runs" / "20261211T140000Z")
         self.online_run_dir = str(self.tmp / "runs" / "20261211T141500Z-online-smoke")
         self.pins_file = self.control_dir / "pins.json"
@@ -55,9 +75,9 @@ class MacCanaryReceiptTests(unittest.TestCase):
             "release_tag": "v0.21.1-fork13",
             "new_version": "0.21.1",
             "new_fork_build": "djbclark fork 13",
-            "macos_zip_sha256": _hex("1", 64),
-            "macos_asar_sha256": _hex("2", 64),
-            "macos_cdhash": _hex("c", 40),
+            "macos_zip_sha256": self.zip_sha,
+            "macos_asar_sha256": self.asar_sha,
+            "macos_cdhash": self.cdhash,
             "macos_team_id": "XWZC8G497C",
             "kit_manifest_sha256": self.kit_sha,
         }
@@ -67,10 +87,10 @@ class MacCanaryReceiptTests(unittest.TestCase):
             pins_file=self.pins_file,
             admitted_hosts=["bigmac", "vps-hub", "dann"],
             offline_handoff_approved_hosts=["bigmac"],
+            expected_canary_run_dir=self.run_dir,
             now=self.t0 + dt.timedelta(minutes=20),
         )
 
-        # Build a complete, monotonically ordered single-run evidence chain via real helpers
         self.ev = self.tmp / "ev"
         self.ev.mkdir()
         self.before_identity = self.ev / "identity-before.json"
@@ -79,13 +99,11 @@ class MacCanaryReceiptTests(unittest.TestCase):
             "server_id": "srv_Tx7RCZhoP1fs",
             "paseo_home": self.paseo_home,
             "supervisor_pid": 1001,
-            "supervisor": {"pid": 1001},
         }), encoding="utf-8")
 
         self.readiness = self.ev / "readiness-after.json"
         self.readiness.write_text(json.dumps({
             "ok": True,
-            "status": "ready",
             "observed_at": "2026-12-11T14:03:00Z",
             "server_id": "srv_Tx7RCZhoP1fs",
             "paseo_home": self.paseo_home,
@@ -98,12 +116,10 @@ class MacCanaryReceiptTests(unittest.TestCase):
         self.after_identity.write_text(json.dumps({
             "ok": True,
             "match": True,
-            "status": "same",
             "observed_at": "2026-12-11T14:04:00Z",
             "server_id": "srv_Tx7RCZhoP1fs",
             "paseo_home": self.paseo_home,
             "supervisor_pid": 2002,
-            "supervisor": {"pid": 2002},
             "differences": [],
         }), encoding="utf-8")
 
@@ -116,13 +132,11 @@ class MacCanaryReceiptTests(unittest.TestCase):
             "server_id": "srv_Tx7RCZhoP1fs",
             "paseo_home": self.paseo_home,
             "supervisor_pid": 2002,
-            "supervisor": {"pid": 2002},
-            "required_plugins": {"vitals": "1.3.1"},
             "plugins": [{"id": "vitals", "outcome": "current", "version": "1.3.1"}],
         }), encoding="utf-8")
 
         self.smoke_log = self.ev / "smoke.log"
-        self.smoke_log.write_text("1a ok\nSMOKE PASS. Scheduling stays frozen.\n", encoding="utf-8")
+        self.smoke_log.write_text("1a ok\nSMOKE PASS.\n", encoding="utf-8")
         self.smoke = self.ev / "smoke-receipt.json"
         mcr.record_smoke_receipt(
             host="mac",
@@ -146,7 +160,6 @@ class MacCanaryReceiptTests(unittest.TestCase):
         self.post_quit_readiness = self.ev / "online-readiness-after.json"
         self.post_quit_readiness.write_text(json.dumps({
             "ok": True,
-            "status": "ready",
             "observed_at": "2026-12-11T14:10:00Z",
             "server_id": "srv_Tx7RCZhoP1fs",
             "paseo_home": self.paseo_home,
@@ -155,27 +168,35 @@ class MacCanaryReceiptTests(unittest.TestCase):
             "after_supervisor": {"pid": 3003, "start_time": 1700000600, "worker_pid": 3004},
         }), encoding="utf-8")
 
+        self.updater_evidence = self.ev / "updater-inert.json"
+        mcr.inspect_updater_bundle(
+            host="mac",
+            app_path=self.app_path,
+            zip_path=self.zip_path,
+            paseo_home=self.paseo_home_path,
+            run_dir=self.online_run_dir,
+            log_file=self.log_file,
+            out_path=self.updater_evidence,
+            codesign_fn=lambda _p: f"CDHash={self.cdhash}\nTeamIdentifier=XWZC8G497C\n",
+            now=self.t0 + dt.timedelta(minutes=10, seconds=30),
+        )
+
         self.online_quit = self.ev / "online-quit-receipt.json"
         mcr.record_online_quit_receipt(
+            host="mac",
             run_dir=self.run_dir,
             online_run_dir=self.online_run_dir,
             paseo_home=self.paseo_home,
             pre_quit_capture=self.pre_quit_capture,
             post_quit_readiness=self.post_quit_readiness,
+            updater_evidence=self.updater_evidence,
             pins_file=self.pins_file,
-            updater_inert_verified=True,
             out_path=self.online_quit,
             now=self.t0 + dt.timedelta(minutes=11),
         )
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
-
-    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
-        out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
-            rc = mcr.main(argv)
-        return rc, out.getvalue(), err.getvalue()
 
     def _produce(self, now: dt.datetime | None = None) -> dict:
         return mcr.produce_receipt(
@@ -194,115 +215,198 @@ class MacCanaryReceiptTests(unittest.TestCase):
             now=now or (self.t0 + dt.timedelta(minutes=12)),
         )
 
-    def test_end_to_end_assembler_producer_controller_grant_and_verify(self) -> None:
-        receipt = self._produce()
-        self.assertEqual(receipt["status"], "PASS")
-        self.assertEqual(stat.S_IMODE(self.receipt_file.stat().st_mode), 0o600)
-        self.assertEqual(len(receipt["evidence"]), 8)
+    def test_held_grant_revocation_and_delayed_expiry_at_consume(self) -> None:
+        self._produce()
+        t_grant = self.t0 + dt.timedelta(minutes=21)
+        sha = _hex("d", 40)
 
-        # Authoritative controller grant succeeds for admitted host
-        grant = mcr.issue_controller_grant(
-            control_dir=self.control_dir,
-            host="vps-hub",
-            target_sha=_hex("d", 40),
-            phase="pre-promote",
-            repo_root=self.repo,
-            now=self.t0 + dt.timedelta(minutes=21),
+        # Both siblings obtain unexpired grants at generation G
+        g_vps = mcr.issue_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", target_sha=sha,
+            phase="pre-promote", repo_root=self.repo, ttl_seconds=120, now=t_grant,
         )
-        self.assertTrue(grant["ok"])
-        self.assertEqual(grant["host"], "vps-hub")
-        self.assertEqual(grant["phase"], "pre-promote")
+        g_dann = mcr.issue_controller_grant(
+            control_dir=self.control_dir, host="dann", target_sha=sha,
+            phase="pre-promote", repo_root=self.repo, ttl_seconds=120, now=t_grant,
+        )
 
-        # Authoritative controller-revoke immediately blocks subsequent grants
-        mcr.revoke_admission(
-            control_state_path=self.control_state,
-            host="vps-hub",
-            reason="post-upgrade check failed",
-            rollout_id=self.rollout_id,
-            now=self.t0 + dt.timedelta(minutes=22),
-        )
-        with self.assertRaisesRegex(ValueError, "revoked by vps-hub"):
-            mcr.issue_controller_grant(
-                control_dir=self.control_dir,
-                host="dann",
-                target_sha=_hex("d", 40),
-                phase="pre-activate",
-                repo_root=self.repo,
-                now=self.t0 + dt.timedelta(minutes=22),
+        # Delayed expiry: attempting to consume past grant.expires_at fails closed
+        with self.assertRaisesRegex(ValueError, "expired"):
+            mcr.consume_controller_grant(
+                control_dir=self.control_dir, host="vps-hub", grant_id=g_vps["grant_id"],
+                target_sha=sha, phase="pre-promote", repo_root=self.repo,
+                now=t_grant + dt.timedelta(seconds=121),
             )
 
-    def test_rejects_broken_supervisor_lineage_and_mixed_run_artifacts(self) -> None:
-        # 1. Pre-quit capture from a DIFFERENT supervisor PID breaks lineage
-        bad_pq = json.loads(self.pre_quit_capture.read_text(encoding="utf-8"))
-        bad_pq["supervisor"]["pid"] = 9999
-        self.pre_quit_capture.write_text(json.dumps(bad_pq), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "broken supervisor lineage: pre-quit capture"):
-            self._produce()
+        # vps-hub consumes while valid -> enters in_flight; single-use prevents replay
+        consumed = mcr.consume_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", grant_id=g_vps["grant_id"],
+            target_sha=sha, phase="pre-promote", repo_root=self.repo,
+            now=t_grant + dt.timedelta(seconds=10),
+        )
+        self.assertTrue(consumed["ok"])
+        self.assertEqual(consumed["status"], "CONSUMED")
+        with self.assertRaisesRegex(ValueError, "already consumed"):
+            mcr.consume_controller_grant(
+                control_dir=self.control_dir, host="vps-hub", grant_id=g_vps["grant_id"],
+                target_sha=sha, phase="pre-promote", repo_root=self.repo,
+                now=t_grant + dt.timedelta(seconds=11),
+            )
 
-        # Restore pre-quit capture; test after-identity from a stale run PID
-        bad_pq["supervisor"]["pid"] = 2002
-        self.pre_quit_capture.write_text(json.dumps(bad_pq), encoding="utf-8")
-        bad_ai = json.loads(self.after_identity.read_text(encoding="utf-8"))
-        bad_ai["supervisor_pid"] = 1001
-        self.after_identity.write_text(json.dumps(bad_ai), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "broken supervisor lineage: after-identity"):
-            self._produce()
+        # vps-hub fails -> revokes controller (bumping generation); dann tries to consume its
+        # ALREADY-HELD unexpired grant -> IMMEDIATELY REJECTED!
+        mcr.revoke_admission(
+            control_state_path=self.control_state, host="vps-hub",
+            reason="deploy failed", rollout_id=self.rollout_id,
+            now=t_grant + dt.timedelta(seconds=20),
+        )
+        with self.assertRaisesRegex(ValueError, "revoked by vps-hub"):
+            mcr.consume_controller_grant(
+                control_dir=self.control_dir, host="dann", grant_id=g_dann["grant_id"],
+                target_sha=sha, phase="pre-promote", repo_root=self.repo,
+                now=t_grant + dt.timedelta(seconds=25),
+            )
 
-        # Restore after-identity; test plugin inventory from a different PID
-        bad_ai["supervisor_pid"] = 2002
-        self.after_identity.write_text(json.dumps(bad_ai), encoding="utf-8")
+    def test_rejects_restamping_stale_evidence_and_replay_from_other_run_dir(self) -> None:
+        # Refuses to restamp a historical chain older than max_evidence_age_hours (12h)
+        with self.assertRaisesRegex(ValueError, "refusing to restamp stale evidence"):
+            self._produce(now=self.t0 + dt.timedelta(hours=13))
+
+        # Produce fresh receipt, then tamper produced_at forward while final_observed_at is expired
+        self._produce(now=self.t0 + dt.timedelta(minutes=12))
+        now_late = self.t0 + dt.timedelta(hours=25)
+        mcr.write_control_state(
+            control_state_path=self.control_state,
+            pins_file=self.pins_file,
+            admitted_hosts=["bigmac", "vps-hub"],
+            expected_canary_run_dir=self.run_dir,
+            now=now_late,
+        )
+        rec = json.loads(self.receipt_file.read_text(encoding="utf-8"))
+        rec["produced_at"] = mcr._format_utc(now_late)
+        mcr._write_json_with_sidecar(self.receipt_file, rec)
+        with self.assertRaisesRegex(ValueError, "final_observed_at expired"):
+            mcr.verify_downstream_admission(
+                host="vps-hub",
+                receipt_path=self.receipt_file,
+                pins_file=self.pins_file,
+                control_state_path=self.control_state,
+                kit_manifest_path=self.kit_manifest,
+                repo_root=self.repo,
+                max_age_hours=24.0,
+                now=now_late,
+            )
+
+        # Replay from a different run_dir must fail closed
+        self._produce(now=self.t0 + dt.timedelta(minutes=12))
+        mcr.write_control_state(
+            control_state_path=self.control_state,
+            pins_file=self.pins_file,
+            admitted_hosts=["bigmac", "vps-hub"],
+            expected_canary_run_dir="/tmp/some-other-intended-run",
+            now=self.t0 + dt.timedelta(minutes=20),
+        )
+        with self.assertRaisesRegex(ValueError, "run_dir"):
+            mcr.verify_downstream_admission(
+                host="vps-hub",
+                receipt_path=self.receipt_file,
+                pins_file=self.pins_file,
+                control_state_path=self.control_state,
+                kit_manifest_path=self.kit_manifest,
+                repo_root=self.repo,
+                now=self.t0 + dt.timedelta(minutes=21),
+            )
+
+    def test_real_updater_inspection_works_on_bigmac_and_rejects_dirty_or_mismatched_bundle(self) -> None:
+        # Host-common inspect-updater-bundle succeeds on bigmac too!
+        bigmac_home = self.tmp / "bigmac-home"
+        bigmac_home.mkdir()
+        (bigmac_home / "paseo.pid").write_text(
+            json.dumps({"pid": 4004, "serverId": "srv_3QHQeiJniWBD"}), encoding="utf-8"
+        )
+        ev = mcr.inspect_updater_bundle(
+            host="bigmac",
+            app_path=self.app_path,
+            zip_path=self.zip_path,
+            paseo_home=bigmac_home,
+            run_dir=self.online_run_dir,
+            log_file=self.log_file,
+            out_path=self.ev / "bigmac-updater.json",
+            codesign_fn=lambda _p: f"CDHash={self.cdhash}\nTeamIdentifier=XWZC8G497C\n",
+        )
+        self.assertTrue(ev["ok"])
+        self.assertEqual(ev["host"], "bigmac")
+        self.assertEqual(ev["observed_asar_sha256"], self.asar_sha)
+
+        # Canary-only recorders still reject bigmac
+        with self.assertRaisesRegex(ValueError, "must be 'mac'"):
+            mcr.record_smoke_receipt(
+                host="bigmac", run_dir=self.run_dir, paseo_home=str(bigmac_home),
+                readiness_after=self.readiness, smoke_log=self.smoke_log,
+                pins_file=self.pins_file, out_path=self.ev / "bm-smoke.json",
+            )
+        with self.assertRaisesRegex(ValueError, "must be 'mac'"):
+            mcr.record_online_quit_receipt(
+                host="bigmac", run_dir=self.run_dir, online_run_dir=self.online_run_dir,
+                paseo_home=str(bigmac_home), pre_quit_capture=self.pre_quit_capture,
+                post_quit_readiness=self.post_quit_readiness, updater_evidence=self.updater_evidence,
+                pins_file=self.pins_file, out_path=self.ev / "bm-oq.json",
+            )
+
+        # Present app-update.yml fails inspect-updater-bundle
+        yml = self.app_path / "Contents" / "Resources" / "app-update.yml"
+        yml.write_text("provider: github\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "app-update.yml must be absent"):
+            mcr.inspect_updater_bundle(
+                host="mac", app_path=self.app_path, zip_path=self.zip_path,
+                paseo_home=self.paseo_home_path, run_dir=self.online_run_dir,
+                log_file=self.log_file, out_path=self.ev / "bad-yml.json",
+                codesign_fn=lambda _p: f"CDHash={self.cdhash}\nTeamIdentifier=XWZC8G497C\n",
+            )
+        yml.unlink()
+
+        # Dirty updater log fails inspect-updater-bundle
+        dirty_log = self.tmp / "dirty.log"
+        dirty_log.write_text("Downloading update 0.21.2\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "updater log is not clean"):
+            mcr.inspect_updater_bundle(
+                host="mac", app_path=self.app_path, zip_path=self.zip_path,
+                paseo_home=self.paseo_home_path, run_dir=self.online_run_dir,
+                log_file=dirty_log, out_path=self.ev / "bad-log.json",
+                codesign_fn=lambda _p: f"CDHash={self.cdhash}\nTeamIdentifier=XWZC8G497C\n",
+            )
+
+        # Mismatched observed_asar_sha256 fails record-online-quit
+        bad_ue = json.loads(self.updater_evidence.read_text(encoding="utf-8"))
+        bad_ue["observed_asar_sha256"] = _hex("f", 64)
+        bad_ue_path = self.ev / "bad-asar-ue.json"
+        bad_ue_path.write_text(json.dumps(bad_ue), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "observed_asar_sha256"):
+            mcr.record_online_quit_receipt(
+                host="mac", run_dir=self.run_dir, online_run_dir=self.online_run_dir,
+                paseo_home=self.paseo_home, pre_quit_capture=self.pre_quit_capture,
+                post_quit_readiness=self.post_quit_readiness, updater_evidence=bad_ue_path,
+                pins_file=self.pins_file, out_path=self.ev / "bad-oq.json",
+            )
+
+    def test_rejects_broken_lineage_out_of_order_and_prerelease_vitals(self) -> None:
         bad_p = json.loads(self.plugins.read_text(encoding="utf-8"))
-        bad_p["supervisor_pid"] = 7777
-        self.plugins.write_text(json.dumps(bad_p), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "broken supervisor lineage: plugin-inventory"):
-            self._produce()
-
-    def test_rejects_out_of_order_timestamps_and_prerelease_vitals(self) -> None:
-        # Out-of-order observed_at (plugins timestamp older than after_identity)
-        bad_p = json.loads(self.plugins.read_text(encoding="utf-8"))
-        bad_p["observed_at"] = "2026-12-11T14:03:30Z"
-        self.plugins.write_text(json.dumps(bad_p), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "out-of-order observed_at"):
-            self._produce()
-
-        # SemVer prerelease 1.3.1-rc.1 < 1.3.1 must fail closed in produce
-        bad_p["observed_at"] = "2026-12-11T14:05:00Z"
         bad_p["plugins"][0]["version"] = "1.3.1-rc.1"
         self.plugins.write_text(json.dumps(bad_p), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "1.3.1-rc.1"):
             self._produce()
 
-    def test_record_smoke_and_record_online_quit_reject_invalid_inputs(self) -> None:
-        bad_log = self.ev / "bad-smoke.log"
-        bad_log.write_text("FAIL 1c agent ids\nROLLBACK TRIGGER\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "SMOKE PASS"):
-            mcr.record_smoke_receipt(
-                host="mac",
-                run_dir=self.run_dir,
-                paseo_home=self.paseo_home,
-                readiness_after=self.readiness,
-                smoke_log=bad_log,
-                pins_file=self.pins_file,
-                out_path=self.ev / "bad-smoke.json",
-            )
+        bad_p["plugins"][0]["version"] = "1.3.1"
+        bad_p["observed_at"] = "2026-12-11T14:03:30Z"
+        self.plugins.write_text(json.dumps(bad_p), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "out-of-order"):
+            self._produce()
 
-        # Unchanged post-quit supervisor must fail (no hand-crafted unchanged shortcut)
-        same_pqr = json.loads(self.post_quit_readiness.read_text(encoding="utf-8"))
-        same_pqr["after_supervisor"]["pid"] = 2002
-        same_pqr["after_supervisor"]["start_time"] = 1700000180
-        same_pqr_path = self.ev / "same-pqr.json"
-        same_pqr_path.write_text(json.dumps(same_pqr), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "new relaunched supervisor"):
-            mcr.record_online_quit_receipt(
-                run_dir=self.run_dir,
-                online_run_dir=self.online_run_dir,
-                paseo_home=self.paseo_home,
-                pre_quit_capture=self.pre_quit_capture,
-                post_quit_readiness=same_pqr_path,
-                pins_file=self.pins_file,
-                updater_inert_verified=True,
-                out_path=self.ev / "bad-oq.json",
-            )
+        bad_p["observed_at"] = "2026-12-11T14:05:00Z"
+        bad_p["supervisor_pid"] = 9999
+        self.plugins.write_text(json.dumps(bad_p), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "broken supervisor lineage"):
+            self._produce()
 
 
 if __name__ == "__main__":

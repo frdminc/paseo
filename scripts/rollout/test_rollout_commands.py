@@ -62,11 +62,15 @@ def _dummy_vars() -> dict[str, str]:
         "OWNER_PINS": "/tmp/dummy-owner-pins.json",
         "APPROVAL_FILE": "/tmp/dummy-approval.json",
         "DEPLOY_REPO": "/tmp/dummy-deploy-repo",
+        "DEPLOY_REMOTE_URL": "ssh://git@forgejo.mit.edu/djbclark/site-djbclark.git",
         "DEPLOY_BRANCH": "deploy-vps-hub",
         "DEPLOY_REMOTE": "origin",
         "TARGET_SHA": "d" * 40,
         "CONTROLLER_CMD": "python3 -I -B /tmp/mac_canary_receipt.py",
         "CONTROLLER_DIR": "/tmp/dummy-controller-dir",
+        "APP_PATH": "/Applications/Paseo.app",
+        "ZIP_PATH": "/tmp/Paseo-0.21.1-arm64.zip",
+        "MAIN_LOG": "/tmp/main.log",
         "QUESTION_CARD_ID": "qc-dummy-01",
         "ISSUED_BY": "bigmac-lead",
         "REASON": "dummy-failure-reason",
@@ -184,12 +188,19 @@ def _parse_with_real_script(script_path: Path, script_argv: list[str]) -> argpar
     raise AssertionError(f"{script_path.name} main() did not invoke ArgumentParser.parse_args")
 
 
-def _host_for_command(label: str, raw_cmd: str) -> str:
-    if "cs.sh" in raw_cmd or raw_cmd.startswith("CS ") or "mac-offline.sh" in raw_cmd or "record-smoke" in raw_cmd:
-        return "mac"
+def _hosts_for_command(label: str, raw_cmd: str) -> tuple[str, ...]:
+    if any(tok in raw_cmd for tok in ("record-smoke", "record-online-quit", " produce ")):
+        return ("mac",)
+    if (
+        "cs.sh" in raw_cmd
+        or raw_cmd.startswith("CS ")
+        or "mac-offline.sh" in raw_cmd
+        or "inspect-updater-bundle" in raw_cmd
+    ):
+        return ("mac", "bigmac")
     if "linux_promote.py" in raw_cmd or "fork10_wait_ready.py" in raw_cmd:
-        return "vps-hub"
-    return "vps-hub"
+        return ("vps-hub",)
+    return ("vps-hub",)
 
 
 class RolloutCommandsParserTests(unittest.TestCase):
@@ -254,38 +265,66 @@ class RolloutCommandsParserTests(unittest.TestCase):
         kit_prefix = str(KIT_DIR) + "/"
         exercised = 0
         for label, raw_cmd in items:
-            mapping = _dummy_vars()
-            mapping["HOST_NAME"] = _host_for_command(label, raw_cmd)
-            cmd_norm = raw_cmd
-            if cmd_norm.startswith("CS "):
-                cmd_norm = f'"{KIT_DIR}/cs.sh" --host "$HOST_NAME" ' + cmd_norm[3:]
-            expanded = _expand_vars(cmd_norm, mapping)
-            lexer = shlex.shlex(expanded, posix=True, punctuation_chars=True)
-            lexer.whitespace_split = True
-            tokens = list(lexer)
-            for idx, sub_tokens in enumerate(_split_and_chains(tokens)):
-                cleaned = _strip_redirections(sub_tokens)
-                script_idx = next((i for i, tok in enumerate(cleaned) if tok.startswith(kit_prefix)), None)
-                if script_idx is None:
-                    continue
-                script_path = Path(cleaned[script_idx])
-                script_argv = cleaned[script_idx + 1:]
-                with self.subTest(label=f"{label}[{idx}]", script=script_path.name, argv=script_argv):
-                    self.assertTrue(script_path.is_file(), f"Referenced kit script missing: {script_path}")
-                    out, err = io.StringIO(), io.StringIO()
-                    with redirect_stdout(out), redirect_stderr(err):
-                        ns = _parse_with_real_script(script_path, script_argv)
-                    self.assertIsInstance(ns, argparse.Namespace)
-                    exercised += 1
+            hosts = _hosts_for_command(label, raw_cmd)
+            for host_name in hosts:
+                mapping = _dummy_vars()
+                mapping["HOST_NAME"] = host_name
+                cmd_norm = raw_cmd
+                if cmd_norm.startswith("CS "):
+                    cmd_norm = f'"{KIT_DIR}/cs.sh" --host "$HOST_NAME" ' + cmd_norm[3:]
+                expanded = _expand_vars(cmd_norm, mapping)
+                lexer = shlex.shlex(expanded, posix=True, punctuation_chars=True)
+                lexer.whitespace_split = True
+                tokens = list(lexer)
+                for idx, sub_tokens in enumerate(_split_and_chains(tokens)):
+                    cleaned = _strip_redirections(sub_tokens)
+                    script_idx = next((i for i, tok in enumerate(cleaned) if tok.startswith(kit_prefix)), None)
+                    if script_idx is None:
+                        continue
+                    script_path = Path(cleaned[script_idx])
+                    script_argv = cleaned[script_idx + 1:]
+                    with self.subTest(
+                        label=f"{label}[{idx}]", host=host_name, script=script_path.name, argv=script_argv
+                    ):
+                        self.assertTrue(script_path.is_file(), f"Referenced kit script missing: {script_path}")
+                        out, err = io.StringIO(), io.StringIO()
+                        with redirect_stdout(out), redirect_stderr(err):
+                            ns = _parse_with_real_script(script_path, script_argv)
+                        self.assertIsInstance(ns, argparse.Namespace)
+                        exercised += 1
         return exercised
+
+    def test_macos_common_vs_mac_canary_only_split_and_verify_phase_order(self) -> None:
+        checks = self.hook.get("checks", [])
+        by_id = {c["id"]: c for c in checks}
+        # verify-plugin-inventory MUST be in verify phase BEFORE mac-smoke
+        self.assertEqual(by_id["verify-plugin-inventory"]["phase"], "verify")
+        self.assertEqual(by_id["mac-smoke"]["phase"], "verify")
+        ids = [c["id"] for c in checks]
+        self.assertLess(ids.index("verify-plugin-inventory"), ids.index("mac-smoke"))
+
+        # Shared platforms=["macos"] checks MUST NOT invoke mac-canary-only subcommands
+        for check in checks:
+            if "macos" in (check.get("platforms") or []):
+                run = check.get("run") or ""
+                for mac_only in ("record-smoke", "record-online-quit", " produce "):
+                    self.assertNotIn(
+                        mac_only,
+                        run,
+                        f"Shared macOS check {check['id']!r} must not invoke mac-only {mac_only!r}",
+                    )
+
+        # mac-canary-only checks MUST be explicitly scoped to hosts=["mac"]
+        for cid in ("mac-canary-record-smoke", "mac-canary-record-online-quit", "mac-canary-produce"):
+            self.assertEqual(by_id[cid].get("hosts"), ["mac"], f"{cid} must be scoped to hosts=['mac']")
 
     def test_every_rollout_toml_kit_command_parses_with_real_parser(self) -> None:
         count = self._exercise_commands(self.toml_commands)
-        self.assertGreaterEqual(count, 26, "Expected to exercise >=26 kit commands from .ade/rollout.toml")
+        self.assertGreaterEqual(count, 35, "Expected to exercise >=35 kit commands from .ade/rollout.toml")
 
     def test_every_runbook_fenced_kit_command_parses_with_real_parser(self) -> None:
         count = self._exercise_commands(self.runbook_commands)
-        self.assertGreaterEqual(count, 35, "Expected to exercise >=35 kit/CS commands from docs/rollout/RUNBOOK.md")
+        self.assertGreaterEqual(count, 50, "Expected to exercise >=50 kit/CS commands from docs/rollout/RUNBOOK.md")
 
 
 if __name__ == "__main__":

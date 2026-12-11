@@ -1,50 +1,110 @@
 #!/usr/bin/env python3
 """Executable Linux NixOS forward promotion & activation entry point.
 
-Binds EVERY step of a NixOS host rollout to the approved target SHA and the
-single authoritative controller:
+Binds EVERY step of a NixOS host rollout to the approved target SHA, the
+approved deploy destination, the executing host's live daemon identity, and
+the single authoritative controller:
 1. External kit manifest (`kit-manifest.json` + mandatory `.sha256`),
 2. Local controller state (`control_state.json` + `.sha256`) and mac canary PASS receipt,
 3. Controller-issued `question-card` approval receipt (+ mandatory `.sha256` sidecar)
-   bound to host, deploy_branch, target_sha, and rollout_id,
-4. Host-specific deploy contract (`vps-hub` -> `deploy-vps-hub`, `dann` -> `deploy-dann`)
-   with deterministic `git push <target_sha>:refs/heads/<deploy_branch>` AND verified
-   `git ls-remote` head equality BEFORE triggering `nixos-upgrade.service`,
-5. Synchronous authoritative controller `controller-grant` at BOTH `pre-promote` and
-   `pre-activate` boundaries (closing the sibling local-copy race), and
+   bound to host, deploy_remote_url, deploy_branch, target_sha, and rollout_id,
+4. Host-specific deploy contract (`vps-hub` -> `deploy-vps-hub` / `srv_N-kMZYxz7uv1`,
+   `dann` -> `deploy-dann` / `srv_DIviLykMZPIM`) verifying:
+   - `git remote get-url --push` matches `pins.json` & approval `deploy_remote_url`,
+   - executing hostname + `paseo.pid` + live `paseo daemon status --json` match `expected_server_id`,
+   - `systemctl cat nixos-upgrade.service` consumes the approved deploy repo and branch,
+   - deterministic `git push <target_sha>:refs/heads/<deploy_branch>` + `git ls-remote` head equality,
+   - post-activation `nixos-version --configuration-revision` matches `target_sha`,
+5. Gate ordering: quiet checks, host identity checks, unit inspection, and readiness
+   baseline capture run BEFORE the final serialized authoritative `controller-consume`
+   (`IN_FLIGHT` transition) immediately preceding `git push` and immediately preceding
+   `systemctl start nixos-upgrade.service`, and
 6. Synchronous `controller-revoke` on the authoritative controller + local revocation
-   on any failure (leaving `nix-rollback` separately runnable).
+   on any host/mutation failure (leaving `nix-rollback` separately runnable).
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import json
+import os
 from pathlib import Path
 import re
 import shlex
+import socket
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Callable
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import mac_canary_receipt as mcr  # noqa: E402
 
 HOST_DEPLOY_CONTRACTS = {
-    "vps-hub": {"deploy_branch": "deploy-vps-hub", "repo_label": "site-djbclark"},
-    "dann": {"deploy_branch": "deploy-dann", "repo_label": "site-dann"},
+    "vps-hub": {
+        "deploy_branch": "deploy-vps-hub",
+        "repo_label": "site-djbclark",
+        "expected_server_id": "srv_N-kMZYxz7uv1",
+    },
+    "dann": {
+        "deploy_branch": "deploy-dann",
+        "repo_label": "site-dann",
+        "expected_server_id": "srv_DIviLykMZPIM",
+    },
 }
 NIX_HOSTS = tuple(HOST_DEPLOY_CONTRACTS.keys())
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+REV_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 DEFAULT_APPROVAL_MAX_AGE_MINUTES = 30.0
 MAX_FUTURE_SKEW_SECONDS = 300
+
+
+class ControllerRefusedError(RuntimeError):
+    """Raised when the authoritative controller refuses a grant or consume before mutation."""
+
+
+def _normalize_git_url(url: str) -> str:
+    s = url.strip()
+    while s.endswith("/"):
+        s = s[:-1]
+    if s.endswith(".git"):
+        s = s[:-4]
+    return s
+
+
+def _canonical_repo_identity(url: str) -> str:
+    """Return scheme-independent repo locator (host/owner/repo or normalized local path)."""
+    norm = _normalize_git_url(url)
+    if norm.startswith("git+"):
+        norm = norm[4:]
+    if "://" in norm:
+        rest = norm.split("://", 1)[1]
+        host_part = rest.split("/", 1)[0]
+        if "@" in host_part:
+            rest = rest.split("@", 1)[1]
+        return rest.split("?", 1)[0].split("#", 1)[0]
+    scp_m = re.match(r"^(?:[^@]+@)?([^:/]+):(.+)$", norm)
+    if scp_m:
+        return f"{scp_m.group(1)}/{scp_m.group(2).lstrip('/')}"
+    return norm
+
+
+def _expected_remote_url_from_pins(pins_file: Path, host: str) -> str:
+    pins, _ = mcr._read_regular_json(pins_file, "pins_file")
+    remotes = pins.get("linux_deploy_remotes")
+    if not isinstance(remotes, dict):
+        raise ValueError("pins_file missing linux_deploy_remotes map")
+    url = remotes.get(host)
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"pins_file missing linux_deploy_remotes[{host!r}]")
+    return url.strip()
 
 
 def verify_operator_approval(
     *,
     approval_file: Path,
     host: str,
+    deploy_remote_url: str,
     deploy_branch: str,
     target_sha: str,
     rollout_id: str,
@@ -69,6 +129,13 @@ def verify_operator_approval(
         raise ValueError(f"approval must be by operator 'djbclark', got {data.get('approved_by')!r}")
     if data.get("host") != host:
         raise ValueError(f"approval host {data.get('host')!r} != target host {host!r}")
+    approved_remote = data.get("deploy_remote_url")
+    if not isinstance(approved_remote, str) or not approved_remote.strip():
+        raise ValueError("approval receipt missing non-empty deploy_remote_url")
+    if _normalize_git_url(approved_remote) != _normalize_git_url(deploy_remote_url):
+        raise ValueError(
+            f"approval deploy_remote_url {approved_remote!r} != pinned {deploy_remote_url!r}"
+        )
     if data.get("deploy_branch") != deploy_branch:
         raise ValueError(f"approval deploy_branch {data.get('deploy_branch')!r} != {deploy_branch!r}")
     if data.get("target_sha") != target_sha:
@@ -88,17 +155,145 @@ def verify_operator_approval(
         "approval_id": data["approval_id"].strip(),
         "question_card_id": data["question_card_id"].strip(),
         "issued_by": data["issued_by"].strip(),
+        "deploy_remote_url": approved_remote.strip(),
         "approval_sha256": digest,
         "issued_at": data.get("issued_at") or data.get("approved_at"),
     }
 
 
-def _run_cmd(argv: list[str], *, label: str, capture: bool = True, timeout: int = 360) -> subprocess.CompletedProcess:
-    proc = subprocess.run(argv, capture_output=capture, text=True, timeout=timeout, check=False)
+def _run_cmd(
+    argv: list[str],
+    *,
+    label: str,
+    capture: bool = True,
+    timeout: int = 360,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    proc = subprocess.run(argv, capture_output=capture, text=True, timeout=timeout, check=False, env=env)
     if proc.returncode != 0:
         detail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[:400]
         raise RuntimeError(f"{label} exited {proc.returncode}: {detail}")
     return proc
+
+
+def _verify_deploy_remote_url(
+    *,
+    deploy_repo: Path,
+    deploy_remote: str,
+    expected_remote_url: str,
+    runner,
+) -> str:
+    proc = runner(
+        ["git", "-C", str(deploy_repo), "remote", "get-url", "--push", deploy_remote],
+        label="verify deploy remote push URL",
+    )
+    observed = (proc.stdout or "").strip()
+    if not observed:
+        raise ValueError(f"git remote get-url --push {deploy_remote!r} returned empty URL")
+    if _normalize_git_url(observed) != _normalize_git_url(expected_remote_url):
+        raise ValueError(
+            f"deploy remote {deploy_remote!r} push URL {observed!r} != approved {expected_remote_url!r}"
+        )
+    return observed
+
+
+def _verify_local_host_identity(
+    *,
+    host: str,
+    paseo_cli: Path,
+    paseo_home: Path,
+    runner,
+    hostname_fn: Callable[[], str] = socket.gethostname,
+) -> str:
+    expected_server_id = HOST_DEPLOY_CONTRACTS[host]["expected_server_id"]
+    observed_hostname = (hostname_fn() or "").strip().split(".", 1)[0]
+    if observed_hostname != host:
+        raise ValueError(
+            f"executing hostname {observed_hostname!r} != target host {host!r}"
+        )
+
+    pid_data, _ = mcr._read_regular_json(paseo_home / "paseo.pid", "local paseo.pid")
+    pid_server_id = pid_data.get("serverId") or pid_data.get("server_id")
+    if pid_server_id != expected_server_id:
+        raise ValueError(
+            f"local paseo.pid serverId {pid_server_id!r} != expected {expected_server_id!r} for {host!r}"
+        )
+
+    clean_env = dict(os.environ)
+    clean_env.pop("PASEO_HOST", None)
+    clean_env.pop("PASEO_AGENT_ID", None)
+    clean_env["PASEO_HOME"] = str(paseo_home)
+    proc = runner(
+        [str(paseo_cli), "daemon", "status", "--json"],
+        label="verify local daemon server_id",
+        env=clean_env,
+    )
+    try:
+        status_data = json.loads(proc.stdout or "")
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"paseo daemon status --json returned invalid JSON: {exc}") from exc
+    if not isinstance(status_data, dict):
+        raise ValueError("paseo daemon status --json must return a JSON object")
+    daemon_obj = status_data.get("daemon") if isinstance(status_data.get("daemon"), dict) else {}
+    observed_sid = (
+        status_data.get("serverId")
+        or status_data.get("server_id")
+        or daemon_obj.get("serverId")
+        or daemon_obj.get("server_id")
+    )
+    if observed_sid != expected_server_id or observed_sid != pid_server_id:
+        raise ValueError(
+            f"live daemon server_id {observed_sid!r} != expected {expected_server_id!r} for {host!r}"
+        )
+    return observed_sid
+
+
+def _verify_upgrade_unit_target(
+    *,
+    host: str,
+    deploy_remote_url: str,
+    deploy_branch: str,
+    upgrade_unit_inspect_cmd: str,
+    runner,
+) -> None:
+    proc = runner(shlex.split(upgrade_unit_inspect_cmd), label="inspect nixos-upgrade unit")
+    unit_text = (proc.stdout or "").strip()
+    if not unit_text:
+        raise ValueError("nixos-upgrade unit inspection returned empty output")
+    canonical_repo = _canonical_repo_identity(deploy_remote_url)
+    if canonical_repo not in unit_text:
+        raise ValueError(
+            f"nixos-upgrade unit does not reference approved deploy repo {canonical_repo!r}"
+        )
+    branch_pat = re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(deploy_branch)}(?![A-Za-z0-9_.-])")
+    if not branch_pat.search(unit_text):
+        raise ValueError(
+            f"nixos-upgrade unit does not reference approved deploy branch {deploy_branch!r}"
+        )
+    for other_host, contract in HOST_DEPLOY_CONTRACTS.items():
+        if other_host == host:
+            continue
+        other_branch = contract["deploy_branch"]
+        other_pat = re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(other_branch)}(?![A-Za-z0-9_.-])")
+        if other_pat.search(unit_text):
+            raise ValueError(
+                f"nixos-upgrade unit references foreign deploy branch {other_branch!r} for host {host!r}"
+            )
+
+
+def _verify_activated_revision(
+    *,
+    target_sha: str,
+    verify_revision_cmd: str,
+    runner,
+) -> str:
+    proc = runner(shlex.split(verify_revision_cmd), label="verify activated configuration-revision")
+    rev = (proc.stdout or "").strip()
+    if not REV_HEX_RE.fullmatch(rev) or not target_sha.startswith(rev.lower()):
+        raise RuntimeError(
+            f"activated NixOS configuration-revision {rev!r} does not match approved target_sha {target_sha!r}"
+        )
+    return rev.lower()
 
 
 def _request_authoritative_grant(
@@ -123,22 +318,111 @@ def _request_authoritative_grant(
     ]
     if repo_root is not None:
         argv.extend(["--repo-root", str(repo_root)])
-    proc = runner(argv, label=f"authoritative controller-grant ({phase})")
+    try:
+        proc = runner(argv, label=f"authoritative controller-grant ({phase})")
+    except Exception as exc:
+        raise ControllerRefusedError(str(exc)) from exc
     try:
         grant = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        raise ValueError(f"authoritative controller-grant returned invalid JSON: {exc}") from exc
+        raise ControllerRefusedError(f"authoritative controller-grant returned invalid JSON: {exc}") from exc
     if not isinstance(grant, dict) or grant.get("ok") is not True:
-        raise ValueError(f"authoritative controller refused grant ({phase}): {grant!r}")
+        raise ControllerRefusedError(f"authoritative controller refused grant ({phase}): {grant!r}")
     if grant.get("host") != host or grant.get("target_sha") != target_sha or grant.get("phase") != phase:
-        raise ValueError(f"authoritative grant binding mismatch: {grant!r}")
+        raise ControllerRefusedError(f"authoritative grant binding mismatch: {grant!r}")
     if grant.get("rollout_id") != rollout_id:
-        raise ValueError(f"authoritative grant rollout_id {grant.get('rollout_id')!r} != {rollout_id!r}")
+        raise ControllerRefusedError(f"authoritative grant rollout_id {grant.get('rollout_id')!r} != {rollout_id!r}")
     expires = mcr._parse_utc(grant.get("expires_at"), "grant.expires_at")
     current = (now or mcr._utc_now()).astimezone(dt.timezone.utc)
     if current > expires:
-        raise ValueError(f"authoritative grant already expired at {grant.get('expires_at')}")
+        raise ControllerRefusedError(f"authoritative grant already expired at {grant.get('expires_at')}")
     return grant
+
+
+def _consume_authoritative_grant(
+    *,
+    controller_cmd: str,
+    controller_dir: str,
+    host: str,
+    grant_id: str,
+    target_sha: str,
+    rollout_id: str,
+    phase: str,
+    repo_root: Path | None,
+    runner,
+) -> dict[str, Any]:
+    argv = [
+        *shlex.split(controller_cmd),
+        "controller-consume",
+        "--control-dir", controller_dir,
+        "--host", host,
+        "--grant-id", grant_id,
+        "--target-sha", target_sha,
+        "--phase", phase,
+    ]
+    if repo_root is not None:
+        argv.extend(["--repo-root", str(repo_root)])
+    try:
+        proc = runner(argv, label=f"authoritative controller-consume ({phase})")
+    except Exception as exc:
+        raise ControllerRefusedError(str(exc)) from exc
+    try:
+        consumed = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise ControllerRefusedError(f"authoritative controller-consume returned invalid JSON: {exc}") from exc
+    if not isinstance(consumed, dict) or consumed.get("ok") is not True or consumed.get("status") != "CONSUMED":
+        raise ControllerRefusedError(f"authoritative controller refused consume ({phase}): {consumed!r}")
+    if (
+        consumed.get("host") != host
+        or consumed.get("grant_id") != grant_id
+        or consumed.get("target_sha") != target_sha
+        or consumed.get("phase") != phase
+        or consumed.get("rollout_id") != rollout_id
+    ):
+        raise ControllerRefusedError(f"authoritative consume binding mismatch: {consumed!r}")
+    return consumed
+
+
+def _acquire_and_consume_grant(
+    *,
+    controller_cmd: str,
+    controller_dir: str,
+    host: str,
+    target_sha: str,
+    rollout_id: str,
+    phase: str,
+    repo_root: Path | None,
+    runner,
+    pre_held_grants: dict[str, str] | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Immediately before mutation, acquire (if not pre-held) and atomically consume the grant."""
+    if pre_held_grants and phase in pre_held_grants:
+        grant_id = pre_held_grants[phase]
+    else:
+        grant = _request_authoritative_grant(
+            controller_cmd=controller_cmd,
+            controller_dir=controller_dir,
+            host=host,
+            target_sha=target_sha,
+            rollout_id=rollout_id,
+            phase=phase,
+            repo_root=repo_root,
+            runner=runner,
+            now=now,
+        )
+        grant_id = grant["grant_id"]
+    return _consume_authoritative_grant(
+        controller_cmd=controller_cmd,
+        controller_dir=controller_dir,
+        host=host,
+        grant_id=grant_id,
+        target_sha=target_sha,
+        rollout_id=rollout_id,
+        phase=phase,
+        repo_root=repo_root,
+        runner=runner,
+    )
 
 
 def _revoke_authoritative_controller(
@@ -206,11 +490,15 @@ def run_linux_promote(
     controller_dir: str,
     repo_root: Path | None = None,
     upgrade_cmd: str = "systemctl start nixos-upgrade.service",
+    upgrade_unit_inspect_cmd: str = "systemctl cat nixos-upgrade.service",
+    verify_revision_cmd: str = "nixos-version --configuration-revision",
     apply: bool = False,
     control_max_age_minutes: float = mcr.DEFAULT_CONTROL_MAX_AGE_MINUTES,
     approval_max_age_minutes: float = DEFAULT_APPROVAL_MAX_AGE_MINUTES,
     python_bin: str = sys.executable,
     runner=_run_cmd,
+    hostname_fn: Callable[[], str] = socket.gethostname,
+    pre_held_grants: dict[str, str] | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     if host not in HOST_DEPLOY_CONTRACTS:
@@ -238,11 +526,13 @@ def run_linux_promote(
         control_max_age_minutes=control_max_age_minutes,
         now=now,
     )
+    expected_remote_url = _expected_remote_url_from_pins(pins_file, host)
 
     # Gate 2: Controller-issued question-card approval receipt (+ mandatory .sha256 sidecar)
     approval = verify_operator_approval(
         approval_file=approval_file,
         host=host,
+        deploy_remote_url=expected_remote_url,
         deploy_branch=deploy_branch,
         target_sha=target_sha,
         rollout_id=admission["rollout_id"],
@@ -250,7 +540,7 @@ def run_linux_promote(
         now=now,
     )
 
-    # Gate 3: Verify exact target_sha commit exists in deploy_repo
+    # Gate 3: Verify exact target_sha commit AND push remote URL in deploy_repo
     rev_proc = runner(
         ["git", "-C", str(deploy_repo), "rev-parse", "--verify", f"{target_sha}^{{commit}}"],
         label="verify target_sha in deploy_repo",
@@ -258,21 +548,32 @@ def run_linux_promote(
     resolved_sha = (rev_proc.stdout or "").strip()
     if resolved_sha != target_sha:
         raise ValueError(f"deploy_repo commit {resolved_sha!r} != approved target_sha {target_sha!r}")
-
-    # Gate 4: Synchronous authoritative controller grant (pre-promote)
-    pre_promote_grant = _request_authoritative_grant(
-        controller_cmd=controller_cmd,
-        controller_dir=controller_dir,
-        host=host,
-        target_sha=target_sha,
-        rollout_id=admission["rollout_id"],
-        phase="pre-promote",
-        repo_root=repo_root,
+    observed_remote_url = _verify_deploy_remote_url(
+        deploy_repo=deploy_repo,
+        deploy_remote=deploy_remote,
+        expected_remote_url=expected_remote_url,
         runner=runner,
-        now=now,
     )
 
-    # Gate 5: Fresh quiet-gate check
+    # Gate 4: Verify executing host identity (hostname + paseo.pid + live daemon server_id)
+    observed_server_id = _verify_local_host_identity(
+        host=host,
+        paseo_cli=paseo_cli,
+        paseo_home=paseo_home,
+        runner=runner,
+        hostname_fn=hostname_fn,
+    )
+
+    # Gate 5: Verify nixos-upgrade unit consumes approved repo & deploy_branch
+    _verify_upgrade_unit_target(
+        host=host,
+        deploy_remote_url=expected_remote_url,
+        deploy_branch=deploy_branch,
+        upgrade_unit_inspect_cmd=upgrade_unit_inspect_cmd,
+        runner=runner,
+    )
+
+    # Gate 6: Fresh quiet-gate check BEFORE acquiring/consuming any grant
     quiet_argv = [
         python_bin, "-I", "-B", str(HERE / "fork10_quiet_gate.py"),
         "--run-dir", str(run_dir),
@@ -283,22 +584,47 @@ def run_linux_promote(
     runner(quiet_argv, label="fork10_quiet_gate --check")
 
     if not apply:
+        check_grant = _request_authoritative_grant(
+            controller_cmd=controller_cmd,
+            controller_dir=controller_dir,
+            host=host,
+            target_sha=target_sha,
+            rollout_id=admission["rollout_id"],
+            phase="pre-promote",
+            repo_root=repo_root,
+            runner=runner,
+            now=now,
+        )
         return {
             "ok": True,
             "mode": "check",
             "host": host,
+            "server_id": observed_server_id,
+            "deploy_remote_url": observed_remote_url,
             "deploy_branch": deploy_branch,
             "target_sha": target_sha,
             "rollout_id": admission["rollout_id"],
             "approval_id": approval["approval_id"],
             "question_card_id": approval["question_card_id"],
-            "pre_promote_grant_id": pre_promote_grant["grant_id"],
+            "pre_promote_grant_id": check_grant["grant_id"],
         }
 
     before_path = run_dir / "readiness-before.json"
     after_path = run_dir / "readiness-after.json"
     try:
-        # Step A: Deterministic host-bound deploy branch promotion
+        # Step A: VERY LAST pre-push call -> serialized controller-consume (pre-promote)
+        pre_promote_consumed = _acquire_and_consume_grant(
+            controller_cmd=controller_cmd,
+            controller_dir=controller_dir,
+            host=host,
+            target_sha=target_sha,
+            rollout_id=admission["rollout_id"],
+            phase="pre-promote",
+            repo_root=repo_root,
+            runner=runner,
+            pre_held_grants=pre_held_grants,
+            now=now,
+        )
         runner(
             [
                 "git", "-C", str(deploy_repo), "push", deploy_remote,
@@ -306,7 +632,6 @@ def run_linux_promote(
             ],
             label="deploy branch promotion push",
         )
-        # Step B: Verify remote deploy branch head equals exact approved target_sha BEFORE upgrade
         verified_sha = _verify_remote_deploy_sha(
             deploy_repo=deploy_repo,
             deploy_remote=deploy_remote,
@@ -315,21 +640,22 @@ def run_linux_promote(
             runner=runner,
         )
 
-        # Step C: Synchronous authoritative controller grant (pre-activate) + fresh quiet check
-        pre_activate_grant = _request_authoritative_grant(
-            controller_cmd=controller_cmd,
-            controller_dir=controller_dir,
+        # Step B: Pre-activation checks ALL complete BEFORE acquiring/consuming pre-activate grant
+        _verify_local_host_identity(
             host=host,
-            target_sha=target_sha,
-            rollout_id=admission["rollout_id"],
-            phase="pre-activate",
-            repo_root=repo_root,
+            paseo_cli=paseo_cli,
+            paseo_home=paseo_home,
             runner=runner,
-            now=now,
+            hostname_fn=hostname_fn,
+        )
+        _verify_upgrade_unit_target(
+            host=host,
+            deploy_remote_url=expected_remote_url,
+            deploy_branch=deploy_branch,
+            upgrade_unit_inspect_cmd=upgrade_unit_inspect_cmd,
+            runner=runner,
         )
         runner(quiet_argv, label="fork10_quiet_gate --check (pre-upgrade)")
-
-        # Step D: Pre-activation readiness capture -> upgrade unit -> post-activation readiness wait
         cap_proc = runner(
             [
                 python_bin, "-I", "-B", str(HERE / "fork10_wait_ready.py"),
@@ -340,8 +666,22 @@ def run_linux_promote(
         )
         mcr._atomic_write_0600(before_path, (cap_proc.stdout or "").encode("utf-8"))
 
+        # Step C: VERY LAST pre-activation call -> serialized controller-consume (pre-activate)
+        pre_activate_consumed = _acquire_and_consume_grant(
+            controller_cmd=controller_cmd,
+            controller_dir=controller_dir,
+            host=host,
+            target_sha=target_sha,
+            rollout_id=admission["rollout_id"],
+            phase="pre-activate",
+            repo_root=repo_root,
+            runner=runner,
+            pre_held_grants=pre_held_grants,
+            now=now,
+        )
         runner(shlex.split(upgrade_cmd), label="nixos-upgrade activation")
 
+        # Step D: Readiness wait + post-activation configuration-revision verification
         wait_proc = runner(
             [
                 python_bin, "-I", "-B", str(HERE / "fork10_wait_ready.py"),
@@ -351,9 +691,24 @@ def run_linux_promote(
             label="fork10_wait_ready --before",
         )
         mcr._atomic_write_0600(after_path, (wait_proc.stdout or "").encode("utf-8"))
+        activated_rev = _verify_activated_revision(
+            target_sha=target_sha,
+            verify_revision_cmd=verify_revision_cmd,
+            runner=runner,
+        )
+    except ControllerRefusedError as exc:
+        # Authoritative controller refused pre-mutation (already revoked, stale, or expired).
+        # Sync local copy to REVOKED without overwriting a sibling's authoritative revocation record.
+        mcr.revoke_admission(
+            control_state_path=control_state_path,
+            host=host,
+            reason=f"controller refused {host}: {exc}",
+            rollout_id=admission["rollout_id"],
+            now=now,
+        )
+        raise
     except Exception as exc:
         reason = f"linux_promote failed on {host}: {exc}"
-        # Always revoke local copy AND synchronously propagate to authoritative controller
         mcr.revoke_admission(
             control_state_path=control_state_path,
             host=host,
@@ -375,13 +730,16 @@ def run_linux_promote(
         "ok": True,
         "mode": "apply",
         "host": host,
+        "server_id": observed_server_id,
+        "deploy_remote_url": observed_remote_url,
         "deploy_branch": deploy_branch,
         "promoted_sha": verified_sha,
+        "activated_revision": activated_rev,
         "rollout_id": admission["rollout_id"],
         "approval_id": approval["approval_id"],
         "question_card_id": approval["question_card_id"],
-        "pre_promote_grant_id": pre_promote_grant["grant_id"],
-        "pre_activate_grant_id": pre_activate_grant["grant_id"],
+        "pre_promote_grant_id": pre_promote_consumed["grant_id"],
+        "pre_activate_grant_id": pre_activate_consumed["grant_id"],
         "readiness_before": str(before_path),
         "readiness_after": str(after_path),
     }
@@ -406,6 +764,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--controller-dir", required=True)
     parser.add_argument("--repo-root", type=Path, default=None)
     parser.add_argument("--upgrade-cmd", default="systemctl start nixos-upgrade.service")
+    parser.add_argument("--upgrade-unit-inspect-cmd", default="systemctl cat nixos-upgrade.service")
+    parser.add_argument("--verify-revision-cmd", default="nixos-version --configuration-revision")
     parser.add_argument("--control-max-age-minutes", type=float, default=mcr.DEFAULT_CONTROL_MAX_AGE_MINUTES)
     parser.add_argument("--approval-max-age-minutes", type=float, default=DEFAULT_APPROVAL_MAX_AGE_MINUTES)
     parser.add_argument("--apply", action="store_true")
@@ -433,6 +793,8 @@ def main(argv: list[str] | None = None) -> int:
             controller_dir=args.controller_dir,
             repo_root=args.repo_root,
             upgrade_cmd=args.upgrade_cmd,
+            upgrade_unit_inspect_cmd=args.upgrade_unit_inspect_cmd,
+            verify_revision_cmd=args.verify_revision_cmd,
             apply=args.apply,
             control_max_age_minutes=args.control_max_age_minutes,
             approval_max_age_minutes=args.approval_max_age_minutes,

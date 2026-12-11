@@ -3168,22 +3168,35 @@ class T(unittest.TestCase):
         kit_sha = mcr.build_kit_manifest(repo_root=repo, out_path=km)['kit_manifest_sha256']
         now = datetime.datetime(2026, 12, 11, 14, 30, 0, tzinfo=datetime.timezone.utc)
         rid = 'paseo-v0.21.1-fork13-test'
+        ev = f.tmp / 'ev'; ev.mkdir()
+        mrun = str(f.tmp / 'mrun'); morun = str(f.tmp / 'morun')
+        mhome_dir = f.tmp / 'mac-home'; mhome_dir.mkdir()
+        (mhome_dir / 'paseo.pid').write_text(json.dumps({'pid': 303, 'serverId': 'srv_Tx7RCZhoP1fs'}))
+        mhome = str(mhome_dir)
+        app_dir = f.tmp / 'FakePaseo.app'
+        res_dir = app_dir / 'Contents' / 'Resources'
+        res_dir.mkdir(parents=True)
+        asar_file = res_dir / 'app.asar'; asar_file.write_bytes(b'fake-asar-bytes')
+        (res_dir / 'disable-app-updates').write_text('disabled\n')
+        zip_file = f.tmp / 'FakePaseo.zip'; zip_file.write_bytes(b'fake-zip-bytes')
+        log_file = f.tmp / 'main.log'; log_file.write_text('info: Paseo started\n')
+        cdhash = 'c' * 40
         pins_file = ctrl / 'pins.json'
         pins = {
             'rollout_id': rid, 'source_sha': 'a' * 40, 'tree_sha': 'b' * 40,
             'release_tag': 'v0.21.1-fork13', 'new_version': '0.21.1', 'new_fork_build': 'djbclark fork 13',
-            'macos_zip_sha256': '1' * 64, 'macos_asar_sha256': '2' * 64,
-            'macos_cdhash': 'c' * 40, 'macos_team_id': 'XWZC8G497C', 'kit_manifest_sha256': kit_sha,
+            'macos_zip_sha256': hashlib.sha256(zip_file.read_bytes()).hexdigest(),
+            'macos_asar_sha256': hashlib.sha256(asar_file.read_bytes()).hexdigest(),
+            'macos_cdhash': cdhash, 'macos_team_id': 'XWZC8G497C', 'kit_manifest_sha256': kit_sha,
+            'expected_canary_run_dir': mrun,
         }
         pins_file.write_text(json.dumps(pins))
         cs_file = ctrl / 'control_state.json'
         mcr.write_control_state(
             control_state_path=cs_file, pins_file=pins_file,
-            admitted_hosts=['bigmac'], offline_handoff_approved_hosts=['bigmac'], now=now,
+            admitted_hosts=['bigmac'], offline_handoff_approved_hosts=['bigmac'],
+            expected_canary_run_dir=mrun, now=now,
         )
-        ev = f.tmp / 'ev'; ev.mkdir()
-        mrun = str(f.tmp / 'mrun'); morun = str(f.tmp / 'morun')
-        mhome = '/Users/djbclark/.paseo'
         (ev / 'bi.json').write_text(json.dumps({
             'observed_at': '2026-12-11T14:00:00Z', 'server_id': 'srv_Tx7RCZhoP1fs',
             'paseo_home': mhome, 'supervisor_pid': 101,
@@ -3219,10 +3232,16 @@ class T(unittest.TestCase):
             'before_supervisor': {'pid': 202, 'start_time': 1700000100},
             'after_supervisor': {'pid': 303, 'start_time': 1700000500, 'worker_pid': 304},
         }))
+        mcr.inspect_updater_bundle(
+            host='mac', app_path=app_dir, zip_path=zip_file, paseo_home=mhome_dir,
+            run_dir=morun, log_file=log_file, out_path=ev / 'ue.json',
+            codesign_fn=lambda _p: f'CDHash={cdhash}\nTeamIdentifier=XWZC8G497C\n',
+            now=datetime.datetime(2026, 12, 11, 14, 8, 30, tzinfo=datetime.timezone.utc),
+        )
         mcr.record_online_quit_receipt(
-            run_dir=mrun, online_run_dir=morun, paseo_home=mhome,
+            host='mac', run_dir=mrun, online_run_dir=morun, paseo_home=mhome,
             pre_quit_capture=ev / 'pq.json', post_quit_readiness=ev / 'pqr.json',
-            pins_file=pins_file, updater_inert_verified=True, out_path=ev / 'oq.json',
+            updater_evidence=ev / 'ue.json', pins_file=pins_file, out_path=ev / 'oq.json',
             now=datetime.datetime(2026, 12, 11, 14, 9, 0, tzinfo=datetime.timezone.utc),
         )
         rec_file = ctrl / 'mac-canary-pass.json'
