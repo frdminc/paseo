@@ -2,12 +2,17 @@ import type { Command } from "commander";
 import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
 import { shortenHomePath } from "../../utils/paths.js";
-import { connectToDaemon } from "../../utils/client.js";
-import type { CommandOptions, ListResult, OutputSchema, CommandError } from "../../output/index.js";
+import {
+  addAgentServerOption,
+  connectToAgentHost,
+  registeredAgentServer,
+  type RegisteredAgentOptions,
+} from "../../utils/registered-agent-host.js";
+import type { ListResult, OutputSchema, CommandError } from "../../output/index.js";
 import { resolveDisplayModel } from "./display-model.js";
 
 export function addInspectOptions(cmd: Command): Command {
-  return cmd
+  return addAgentServerOption(cmd)
     .description("Show detailed information about an agent")
     .argument("<id>", "Agent ID (or prefix)");
 }
@@ -15,6 +20,10 @@ export function addInspectOptions(cmd: Command): Command {
 /** Agent inspect data for display (matches CLI spec format) */
 interface AgentInspect {
   Id: string;
+  ServerId?: string;
+  ServerName?: string;
+  WorkspaceId?: string | null;
+  Labels?: Record<string, string>;
   Name: string;
   Provider: string;
   Model: string;
@@ -153,6 +162,10 @@ function toInspectRows(agent: AgentInspect): InspectRow[] {
     { key: "UpdatedAt", value: agent.UpdatedAt },
   ];
 
+  if (agent.ServerId) {
+    rows.splice(2, 0, { key: "Host", value: `${agent.ServerName ?? "?"} (${agent.ServerId})` });
+  }
+
   if (agent.LastUsage) {
     rows.push({
       key: "LastUsage",
@@ -190,9 +203,7 @@ function toInspectRows(agent: AgentInspect): InspectRow[] {
 
 export type AgentInspectResult = ListResult<InspectRow>;
 
-export interface AgentInspectOptions extends CommandOptions {
-  host?: string;
-}
+export type AgentInspectOptions = RegisteredAgentOptions;
 
 export async function runInspectCommand(
   agentIdArg: string,
@@ -209,11 +220,15 @@ export async function runInspectCommand(
     throw error;
   }
 
-  const client = await connectToDaemon({ target: options.daemonTarget });
+  const serverId = registeredAgentServer(options, agentIdArg);
+  const { client, close } = await connectToAgentHost(options.daemonTarget, serverId);
 
   try {
     const fetchResult = await client.fetchAgent({ agentId: agentIdArg });
-    if (!fetchResult) {
+    if (
+      !fetchResult ||
+      (serverId && fetchResult.agent.id.toLowerCase() !== agentIdArg.toLowerCase())
+    ) {
       const error: CommandError = {
         code: "AGENT_NOT_FOUND",
         message: `Agent not found: ${agentIdArg}`,
@@ -222,9 +237,14 @@ export async function runInspectCommand(
       throw error;
     }
 
-    await client.close();
-
     const inspectData = toInspectData(fetchResult.agent);
+    if (serverId) {
+      inspectData.ServerId = serverId;
+      inspectData.ServerName = client.getLastServerInfoMessage()?.hostname ?? "?";
+      inspectData.WorkspaceId = fetchResult.agent.workspaceId ?? null;
+      inspectData.Labels = fetchResult.agent.labels;
+    }
+    await close();
 
     return {
       type: "list",
@@ -232,7 +252,7 @@ export async function runInspectCommand(
       schema: createInspectSchema(inspectData),
     };
   } catch (err) {
-    await client.close().catch(() => {});
+    await close().catch(() => {});
 
     // Re-throw CommandError as-is
     if (err && typeof err === "object" && "code" in err) {

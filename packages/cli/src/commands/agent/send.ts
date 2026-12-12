@@ -1,14 +1,14 @@
 import { type Command, Option } from "commander";
 import type { AgentActiveTurnBehavior } from "@getpaseo/protocol/messages";
 import { collectMultiple } from "../../utils/command-options.js";
-import { connectToDaemon } from "../../utils/client.js";
+import {
+  addAgentServerOption,
+  connectToAgentHost,
+  registeredAgentServer,
+  type RegisteredAgentOptions,
+} from "../../utils/registered-agent-host.js";
 import type { AgentMessageReceipt } from "@getpaseo/client/internal/daemon-client";
-import type {
-  CommandOptions,
-  SingleResult,
-  OutputSchema,
-  CommandError,
-} from "../../output/index.js";
+import type { SingleResult, OutputSchema, CommandError } from "../../output/index.js";
 import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 
@@ -31,7 +31,7 @@ export const agentSendSchema: OutputSchema<AgentSendResult> = {
   ],
 };
 
-export interface AgentSendOptions extends CommandOptions {
+export interface AgentSendOptions extends RegisteredAgentOptions {
   behavior?: AgentActiveTurnBehavior;
   wait?: boolean;
   image?: string[];
@@ -40,7 +40,7 @@ export interface AgentSendOptions extends CommandOptions {
 }
 
 export function addSendOptions(cmd: Command): Command {
-  return cmd
+  return addAgentServerOption(cmd)
     .description("Send a message/task to an existing agent")
     .argument("<id>", "Agent ID (or prefix)")
     .argument("[prompt]", "The message to send")
@@ -152,7 +152,7 @@ async function resolvePromptInput(options: {
 }
 
 type SendWaitState = Awaited<
-  ReturnType<Awaited<ReturnType<typeof connectToDaemon>>["waitForFinish"]>
+  ReturnType<Awaited<ReturnType<typeof connectToAgentHost>>["client"]["waitForFinish"]>
 >;
 
 function buildSendResult(agentIdArg: string, state: SendWaitState): AgentSendResult {
@@ -205,13 +205,24 @@ export async function runSendCommand(
     throw error;
   }
 
+  const serverId = registeredAgentServer(options, agentIdArg);
+  if (serverId && options.behavior !== undefined && options.behavior !== "queue") {
+    throw {
+      code: "INVALID_AGENT_BEHAVIOR",
+      message: "--server supports queued messages only.",
+    } satisfies CommandError;
+  }
+
   const promptInput = await resolvePromptInput({
     promptArgument: prompt,
     promptOption: options.prompt,
     promptFile: options.promptFile,
   });
 
-  const client = await connectToDaemon({ target: options.daemonTarget });
+  const { client, originServerId, close } = await connectToAgentHost(
+    options.daemonTarget,
+    serverId,
+  );
 
   try {
     // Read image files if provided
@@ -219,34 +230,59 @@ export async function runSendCommand(
       options.image && options.image.length > 0 ? await readImageFiles(options.image) : undefined;
 
     const sourceAgentId = process.env.PASEO_AGENT_ID?.trim() || undefined;
-    // Send the message
-    const receipt = await client.sendAgentMessage(agentIdArg, promptInput, {
+    let destinationAgentId = agentIdArg;
+    if (serverId) {
+      const snapshot = await client.fetchAgent({ agentId: agentIdArg });
+      if (!snapshot || snapshot.agent.id.toLowerCase() !== agentIdArg.toLowerCase()) {
+        throw {
+          code: "AGENT_NOT_FOUND",
+          message: `Agent not found: ${agentIdArg}`,
+        } satisfies CommandError;
+      }
+      destinationAgentId = snapshot.agent.id;
+      if (snapshot.agent.archivedAt) {
+        throw {
+          code: "AGENT_ARCHIVED",
+          message: "The registered server's agent is archived.",
+        } satisfies CommandError;
+      }
+      if (sourceAgentId && !originServerId) {
+        throw {
+          code: "HOST_IDENTITY_UNKNOWN",
+          message: "Could not qualify the sender with its server identity.",
+        } satisfies CommandError;
+      }
+    }
+    // The native queue also rejects an archive that races the inspection above.
+    const receipt = await client.sendAgentMessage(destinationAgentId, promptInput, {
       images,
       sourceAgentId,
-      activeTurnBehavior: options.behavior,
+      ...(serverId && sourceAgentId ? { sourceAgentServerId: originServerId } : {}),
+      ...(serverId && !sourceAgentId ? { unarchive: false as const } : {}),
+      activeTurnBehavior: serverId ? "queue" : options.behavior,
     });
 
     // If --no-wait, return immediately
     if (options.wait === false) {
-      await client.close();
+      await close();
 
       return {
         type: "single",
-        data: buildNoWaitResult(agentIdArg, receipt),
+        data: buildNoWaitResult(destinationAgentId, receipt),
         schema: agentSendSchema,
       };
     }
 
-    const state = await client.waitForFinish(agentIdArg, 600000); // 10 minute timeout
-    await client.close();
+    const state = await client.waitForFinish(destinationAgentId, 600000); // 10 minute timeout
+    await close();
 
     return {
       type: "single",
-      data: buildSendResult(agentIdArg, state),
+      data: buildSendResult(destinationAgentId, state),
       schema: agentSendSchema,
     };
   } catch (err) {
-    await client.close().catch(() => {});
+    await close().catch(() => {});
 
     // Re-throw CommandError as-is
     if (err && typeof err === "object" && "code" in err) {

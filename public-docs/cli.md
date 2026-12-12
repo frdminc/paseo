@@ -315,6 +315,18 @@ Send follow-up tasks to a running or idle agent:
 
 Use the recipient's agent ID from `paseo ls`, or [copy it from the agent's tab](/docs/orchestration-workflows#send-a-prompt-to-another-agent).
 
+For a host registered with the local daemon, use its server ID from `paseo host ls` and
+the full agent ID. `--server` opens the daemon's authenticated route.
+
+```bash
+paseo inspect --server srv_example <agent-id> --json
+paseo send --server srv_example --no-wait <agent-id> "Follow-up prompt"
+```
+
+Registered sends are queued and keep archived recipients archived. Both commands also
+accept the `paseo agent` spelling. Use the local daemon selection for `--server` and omit
+`--host`, `--home`, and `PASEO_HOST`.
+
 ```bash
 paseo send <id> "now run the tests"
 paseo send <id> --image screenshot.png "what's wrong here?"
