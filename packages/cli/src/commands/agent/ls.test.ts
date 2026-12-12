@@ -1,38 +1,41 @@
 import { describe, expect, it } from "vitest";
+import type { HostSummary } from "@getpaseo/protocol/hosts";
 import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
 import { render } from "../../output/render.js";
-import { buildAgentLsFetchOptions, listAgents } from "./ls.js";
+import { buildAgentLsFetchOptions, listAgents, listFleetAgents } from "./ls.js";
 
 const daemonTarget = { kind: "endpoint" as const, host: "example.test:12345" };
 
 function createPagingClient() {
-  const daemonAgents: AgentSnapshotPayload[] = [3, 2, 1].map((n) => ({
-    id: `${n}${n}${n}${n}${n}${n}${n}${n}-0000-4000-8000-000000000000`,
-    provider: "codex",
-    title: `agent ${n}`,
-    status: "closed",
-    archivedAt: null,
-    cwd: "/tmp/project",
-    createdAt: `2026-10-0${n}T00:00:00.000Z`,
-    updatedAt: `2026-10-0${n}T02:00:00.000Z`,
-    labels: n === 3 ? { bot: "worker", issue: "42" } : {},
-    workspaceId: n === 3 ? "workspace-3" : undefined,
-    model: null,
-    lastUserMessageAt: n === 3 ? "2026-10-03T01:00:00.000Z" : null,
-    backgroundWork: n === 3 ? { count: 2, runningCount: 1 } : undefined,
-    currentModeId: null,
-    availableModes: [],
-    pendingPermissions: [],
-    persistence: null,
-    capabilities: {
-      supportsStreaming: true,
-      supportsSessionPersistence: true,
-      supportsDynamicModes: false,
-      supportsMcpServers: true,
-      supportsReasoningStream: true,
-      supportsToolInvocations: true,
-    },
-  }));
+  const daemonAgents = [3, 2, 1].map(
+    (n): AgentSnapshotPayload => ({
+      id: `${n}${n}${n}${n}${n}${n}${n}${n}-0000-4000-8000-000000000000`,
+      provider: "codex",
+      title: `agent ${n}`,
+      status: "closed",
+      archivedAt: null,
+      cwd: "/tmp/project",
+      createdAt: `2026-10-0${n}T00:00:00.000Z`,
+      updatedAt: `2026-10-0${n}T02:00:00.000Z`,
+      labels: n === 3 ? { bot: "worker", issue: "42" } : {},
+      workspaceId: n === 3 ? "workspace-3" : undefined,
+      model: null,
+      lastUserMessageAt: n === 3 ? "2026-10-03T01:00:00.000Z" : null,
+      backgroundWork: n === 3 ? { count: 2, runningCount: 1 } : undefined,
+      currentModeId: null,
+      availableModes: [],
+      pendingPermissions: [],
+      persistence: null,
+      capabilities: {
+        supportsStreaming: true,
+        supportsSessionPersistence: true,
+        supportsDynamicModes: false,
+        supportsMcpServers: true,
+        supportsReasoningStream: true,
+        supportsToolInvocations: true,
+      },
+    }),
+  );
 
   // The fake daemon pages two agents at a time, newest first by the requested key
   // (updated_at by default), and agent 1 is updated right after the first page is served.
@@ -193,5 +196,144 @@ describe("runLsCommand", () => {
 
     const ordinary = await listAgents({ daemonTarget, global: true }, connect);
     expect(render(ordinary, { noColor: true })).not.toContain("BACKGROUND");
+  });
+});
+
+function registration(id: string, changes: Partial<HostSummary> = {}): HostSummary {
+  return {
+    registrationId: id,
+    serverId: `srv_${id}`,
+    label: id,
+    source: { id: "user", key: id },
+    metadata: {},
+    enabled: true,
+    status: "online",
+    targetDescription: "hidden",
+    lastOnlineAt: null,
+    nextRetryAt: null,
+    error: null,
+    ...changes,
+  };
+}
+
+describe("listFleetAgents", () => {
+  it("paginates the managing daemon and each registered server once, qualifying duplicate agent IDs", async () => {
+    const calls: string[] = [];
+    const local = createPagingClient();
+    const origin = { serverId: "srv_mac", label: "mac" };
+    const result = await listFleetAgents(
+      { daemonTarget, fleet: true, label: ["bot=worker"] },
+      async () => ({
+        async listHosts() {
+          return {
+            self: origin,
+            hosts: [
+              registration("duplicate", { serverId: "srv_vps", status: "error" }),
+              registration("vps"),
+              registration("local-copy", { serverId: origin.serverId }),
+            ],
+          };
+        },
+        fetchAgents(options) {
+          expect(options?.scope).toBeUndefined();
+          expect(options?.filter?.labels).toEqual({ bot: "worker" });
+          return local.fetchAgents(options);
+        },
+        async connectHost(serverId) {
+          calls.push(`opened:${serverId}`);
+          const remote = createPagingClient();
+          return {
+            fetchAgents(options) {
+              expect(options?.scope).toBeUndefined();
+              expect(options?.filter?.labels).toEqual({ bot: "worker" });
+              return remote.fetchAgents(options);
+            },
+            async close() {
+              calls.push(`closed:${serverId}`);
+            },
+          };
+        },
+        async close() {
+          calls.push("closed:local");
+        },
+      }),
+    );
+    expect(calls).toEqual(["opened:srv_vps", "closed:srv_vps", "closed:local"]);
+    expect(result.data.complete).toBe(true);
+    expect(result.data.hosts).toMatchObject([
+      { serverId: "srv_mac", hostName: "mac", status: "listed" },
+      { serverId: "srv_vps", hostName: "vps", status: "listed" },
+    ]);
+    expect(result.data.agents).toMatchObject([
+      { serverId: "srv_mac", hostName: "mac", name: "agent 3" },
+      { serverId: "srv_vps", hostName: "vps", name: "agent 3" },
+    ]);
+    expect(result.data.agents[0]?.id).toBe(result.data.agents[1]?.id);
+    expect(JSON.parse(render(result, { format: "json" }))).toEqual(
+      JSON.parse(JSON.stringify(result.data)),
+    );
+  });
+
+  it("reports offline and failing routes without losing reachable agents", async () => {
+    const failed = createPagingClient();
+    let closed = false;
+    const result = await listFleetAgents({ daemonTarget, fleet: true }, async () => ({
+      ...createPagingClient(),
+      async listHosts() {
+        return {
+          self: { serverId: "srv_mac", label: "mac" },
+          hosts: [
+            registration("offline", { status: "offline" }),
+            registration("disabled", { enabled: false, status: "disabled" }),
+            registration("unknown", { serverId: null, status: "connecting" }),
+            registration("refused"),
+            registration("broken"),
+            registration("online"),
+          ],
+        };
+      },
+      async connectHost(serverId) {
+        if (serverId === "srv_refused") throw new Error("local daemon refused remote route");
+        if (serverId === "srv_online") return createPagingClient();
+        expect(serverId).toBe("srv_broken");
+        return {
+          fetchAgents(options) {
+            if (options?.page?.cursor) throw new Error("route dropped mid-read");
+            return failed.fetchAgents(options);
+          },
+          async close() {
+            closed = true;
+          },
+        };
+      },
+    }));
+    expect(closed).toBe(true);
+    expect(result.data.complete).toBe(false);
+    expect(result.data.hosts).toMatchObject([
+      { serverId: "srv_mac", status: "listed" },
+      { serverId: "srv_offline", status: "unavailable", reason: "offline" },
+      { serverId: "srv_disabled", status: "disabled" },
+      { serverId: null, status: "unavailable", reason: "server identity unknown" },
+      { serverId: "srv_refused", status: "unavailable" },
+      { serverId: "srv_broken", status: "unavailable" },
+      { serverId: "srv_online", status: "listed" },
+    ]);
+    expect(result.data.agents.map(({ serverId }) => serverId)).toEqual([
+      "srv_mac",
+      "srv_mac",
+      "srv_mac",
+      "srv_online",
+      "srv_online",
+      "srv_online",
+    ]);
+    expect(render(result, { noColor: true })).toContain("offline (srv_offline): offline");
+  });
+
+  it("rejects quiet output without opening a connection", async () => {
+    await expect(
+      listFleetAgents({ daemonTarget, fleet: true, quiet: true }, async () => {
+        throw new Error("invalid output should fail before connect");
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_FLEET_OUTPUT" });
   });
 });

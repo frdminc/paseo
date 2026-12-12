@@ -2,7 +2,7 @@ import { Command } from "commander";
 import { runModeCommand } from "./mode.js";
 import { addArchiveOptions, runArchiveCommand } from "./archive.js";
 import { addDeleteOptions, runDeleteCommand } from "./delete.js";
-import { addLsOptions, runLsCommand } from "./ls.js";
+import { addLsOptions, runLsCommand, type AgentListItem, type FleetAgentListing } from "./ls.js";
 import { addRunOptions, runRunCommand } from "./run.js";
 import { addLogsOptions, runLogsCommand } from "./logs.js";
 import { addStopOptions, runStopCommand } from "./stop.js";
@@ -27,7 +27,9 @@ export function createAgentCommand(): Command {
   const agent = new Command("agent").description("Manage agents (advanced operations)");
 
   // Primary agent commands (same as top-level)
-  addJsonAndDaemonHostOptions(addLsOptions(agent.command("ls"))).action(withOutput(runLsCommand));
+  addJsonAndDaemonHostOptions(addLsOptions(agent.command("ls"))).action(
+    withOutput<AgentListItem | FleetAgentListing, []>(runLsCommand),
+  );
 
   addJsonAndDaemonHostOptions(addRunOptions(agent.command("run"))).action(
     withOutput(runRunCommand),

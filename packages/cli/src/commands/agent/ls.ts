@@ -1,8 +1,15 @@
 import type { Command } from "commander";
+import type { HostDirectory, HostSummary } from "@getpaseo/protocol/hosts";
 import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
 import { connectToDaemon } from "../../utils/client.js";
-import { fetchAllAgents } from "../../utils/agent-directory.js";
-import type { CommandOptions, ListResult, OutputSchema, CommandError } from "../../output/index.js";
+import { fetchAllAgents, type AgentDirectoryClient } from "../../utils/agent-directory.js";
+import type {
+  CommandOptions,
+  ListResult,
+  SingleResult,
+  OutputSchema,
+  CommandError,
+} from "../../output/index.js";
 import { collectMultiple } from "../../utils/command-options.js";
 import { isSameOrDescendantPath, shortenHomePath } from "../../utils/paths.js";
 import { resolveDisplayModel } from "./display-model.js";
@@ -16,6 +23,7 @@ export function addLsOptions(cmd: Command): Command {
     .description("List agents. By default excludes archived agents.")
     .option("-a, --all", "Include archived and background agents")
     .option("-g, --global", "List agents across all directories")
+    .option("--fleet", "List agents across this daemon and its registered hosts")
     .option("--background", "Include background agents and agents in background workspaces")
     .option(
       "--label <key=value>",
@@ -119,6 +127,8 @@ export interface AgentLsOptions extends CommandOptions {
   all?: boolean;
   /** -g: List agents across all directories */
   global?: boolean;
+  /** --fleet: List agents across registered hosts */
+  fleet?: boolean;
   /** --background: Include background workspace agents */
   background?: boolean;
   /** Filter by specific status */
@@ -178,12 +188,183 @@ export function buildAgentLsFetchOptions(
   return fetchOptions;
 }
 
-interface AgentLsClient {
-  fetchAgents(options?: FetchAgentsOptions): Promise<{
-    entries: { agent: AgentSnapshotPayload }[];
-    pageInfo: { nextCursor: string | null };
-  }>;
+interface AgentLsClient extends AgentDirectoryClient {
   close(): Promise<void>;
+}
+
+interface FleetLsClient extends AgentLsClient {
+  listHosts(): Promise<HostDirectory>;
+  connectHost(serverId: string): Promise<AgentLsClient>;
+}
+
+type FleetListItem = AgentListItem & { serverId: string; hostName: string | null };
+
+interface FleetHostResult {
+  serverId: string | null;
+  hostName: string | null;
+  registrationId: string | null;
+  status: "listed" | "disabled" | "unavailable";
+  reason?: string;
+}
+
+export interface FleetAgentListing {
+  complete: boolean;
+  hosts: FleetHostResult[];
+  agents: FleetListItem[];
+}
+
+export type AgentLsCommandResult = AgentLsResult | SingleResult<FleetAgentListing>;
+
+async function fleetLsSchema(inclusive: boolean): Promise<OutputSchema<FleetAgentListing>> {
+  const { renderTable } = await import("../../output/table.js");
+  const schema = inclusive ? agentLsInclusiveSchema : agentLsSchema;
+  const hostText = (host: Pick<FleetHostResult, "hostName" | "serverId">) =>
+    `${host.hostName ?? "?"} (${host.serverId ?? "?"})`;
+  return {
+    idField: () => "",
+    columns: [],
+    renderHuman(result, options) {
+      if (result.type !== "single") return "";
+      const { agents, hosts } = result.data;
+      const table = renderTable<FleetListItem>(
+        {
+          type: "list",
+          data: agents,
+          schema: {
+            idField: "id",
+            columns: [{ header: "HOST", field: hostText }, ...schema.columns],
+          },
+        },
+        options,
+      );
+      const notes = hosts
+        .filter(
+          (host) =>
+            host.status !== "listed" || !agents.some((agent) => agent.serverId === host.serverId),
+        )
+        .map(
+          (host) =>
+            `${hostText(host)}: ${host.status === "listed" ? "no matching agents" : (host.reason ?? host.status)}`,
+        );
+      return [table, ...notes].filter(Boolean).join("\n");
+    },
+  };
+}
+
+async function connectFleet(
+  options: Parameters<typeof connectToDaemon>[0],
+): Promise<FleetLsClient> {
+  const origin = await connectToDaemon(options);
+  try {
+    // Keep the ordinary CLI lean. The full SDK opens a routed scope using the
+    // daemon's saved credentials and verifies the registered server identity.
+    const { createPaseoApi } = await import("@getpaseo/client");
+    const api = createPaseoApi(origin);
+    return {
+      fetchAgents: (request) => origin.fetchAgents(request),
+      listHosts: () => api.hosts.list(),
+      async connectHost(serverId) {
+        const remote = await api.hosts.client(serverId);
+        return {
+          fetchAgents: (request) => remote.agents.list(request),
+          close: () => remote.dispose(),
+        };
+      },
+      async close() {
+        try {
+          await api.dispose();
+        } finally {
+          await origin.close();
+        }
+      },
+    };
+  } catch (error) {
+    await origin.close().catch(() => {});
+    throw error;
+  }
+}
+
+/** One inventory per server. An online registration takes precedence over inactive aliases. */
+function distinctHosts(directory: HostDirectory): HostSummary[] {
+  const registrations = new Map<string, HostSummary>();
+  for (const host of directory.hosts) {
+    if (host.serverId === directory.self.serverId) continue;
+    const key = host.serverId ? `server:${host.serverId}` : `registration:${host.registrationId}`;
+    const existing = registrations.get(key);
+    if (!existing || (host.enabled && (!existing.enabled || host.status === "online"))) {
+      registrations.set(key, host);
+    }
+  }
+  return [...registrations.values()];
+}
+
+function registrationState(host: HostSummary): FleetHostResult {
+  return {
+    serverId: host.serverId,
+    hostName: host.label,
+    registrationId: host.registrationId,
+    status: host.enabled ? "unavailable" : "disabled",
+    ...(host.enabled ? { reason: host.serverId ? host.status : "server identity unknown" } : {}),
+  };
+}
+
+export async function listFleetAgents(
+  options: AgentLsOptions,
+  connect: typeof connectFleet = connectFleet,
+): Promise<SingleResult<FleetAgentListing>> {
+  if (options.quiet) {
+    throw {
+      code: "INVALID_FLEET_OUTPUT",
+      message: "--fleet requires host-qualified output. Omit --quiet.",
+    } satisfies CommandError;
+  }
+  validateThinkingFilter(options);
+  const fetchOptions = buildAgentLsFetchOptions({ ...options, global: true });
+  const client = await connect({ target: options.daemonTarget });
+  const hosts: FleetHostResult[] = [];
+  const agents: FleetListItem[] = [];
+  async function collect(
+    directory: AgentDirectoryClient,
+    serverId: string,
+    hostName: string | null,
+    registrationId: string | null,
+  ) {
+    const rows = filterAndSortAgents(
+      await fetchAllAgents(directory, fetchOptions),
+      options,
+      fetchOptions,
+    );
+    agents.push(
+      ...rows.map((agent) => ({ ...toListItem(agent), cwd: agent.cwd, serverId, hostName })),
+    );
+    hosts.push({ serverId, hostName, registrationId, status: "listed" });
+  }
+  try {
+    const directory = await client.listHosts();
+    await collect(client, directory.self.serverId, directory.self.label, null);
+    for (const host of distinctHosts(directory)) {
+      if (!host.enabled || host.status !== "online" || !host.serverId) {
+        hosts.push(registrationState(host));
+        continue;
+      }
+      let remote: AgentLsClient | undefined;
+      try {
+        remote = await client.connectHost(host.serverId);
+        await collect(remote, host.serverId, host.label, host.registrationId);
+      } catch {
+        hosts.push({ ...registrationState(host), reason: "agent inventory unavailable" });
+      } finally {
+        await remote?.close().catch(() => {});
+      }
+    }
+    return {
+      type: "single",
+      data: { complete: hosts.every((host) => host.status !== "unavailable"), hosts, agents },
+      schema: await fleetLsSchema(!!(options.all || options.background)),
+    };
+  } finally {
+    await client.close().catch(() => {});
+  }
 }
 
 /**
@@ -196,8 +377,44 @@ interface AgentLsClient {
 export async function runLsCommand(
   options: AgentLsOptions,
   _command: Command,
-): Promise<AgentLsResult> {
+): Promise<AgentLsCommandResult> {
+  if (options.fleet) {
+    const result = await listFleetAgents(options);
+    if (!result.data.complete) process.exitCode = 2;
+    return result;
+  }
   return listAgents(options);
+}
+
+function validateThinkingFilter(options: AgentLsOptions): void {
+  if (options.thinking !== undefined && !options.thinking.trim()) {
+    throw {
+      code: "INVALID_THINKING_OPTION",
+      message: "--thinking cannot be empty",
+    } satisfies CommandError;
+  }
+}
+
+function filterAndSortAgents(
+  snapshots: AgentSnapshotPayload[],
+  options: AgentLsOptions,
+  fetchOptions: FetchAgentsOptions,
+): AgentSnapshotPayload[] {
+  const labelFilters = Object.entries(fetchOptions.filter?.labels ?? {});
+  const cwd = options.cwd;
+  const agents = snapshots.filter(
+    (agent) =>
+      (options.all || !agent.archivedAt) &&
+      (!options.status || agent.status === options.status) &&
+      (!cwd || isSameOrDescendantPath(cwd, agent.cwd)) &&
+      labelFilters.every(([key, value]) => agent.labels[key] === value),
+  );
+  const statusOrder: Record<string, number> = { running: 0, idle: 1 };
+  return agents.sort(
+    (a, b) =>
+      (statusOrder[a.status] ?? 999) - (statusOrder[b.status] ?? 999) ||
+      new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+  );
 }
 
 export async function listAgents(
@@ -210,67 +427,17 @@ export async function listAgents(
   const client = await connect({ target: options.daemonTarget });
 
   try {
-    const normalizedThinkingOptionId = options.thinking?.trim();
-    if (options.thinking !== undefined && !normalizedThinkingOptionId) {
-      const error: CommandError = {
-        code: "INVALID_THINKING_OPTION",
-        message: "--thinking cannot be empty",
-      };
-      throw error;
-    }
-
-    let agents = await fetchAllAgents(client, fetchOptions);
-
-    // By default, exclude archived agents. `-a` includes them.
-    if (!options.all) {
-      agents = agents.filter((a) => !a.archivedAt);
-    }
-
-    // If explicit status filter is provided, apply it.
-    if (options.status) {
-      agents = agents.filter((a) => a.status === options.status);
-    }
-
-    // Optional cwd filter.
-    if (options.cwd) {
-      agents = agents.filter((a) => isSameOrDescendantPath(options.cwd!, a.cwd));
-    }
-
-    // Apply label filtering only when explicitly requested.
-    const labelFilters = fetchOptions.filter?.labels;
-    if (labelFilters) {
-      agents = agents.filter((a) => {
-        const agentLabels = a.labels;
-        for (const [key, value] of Object.entries(labelFilters)) {
-          if (agentLabels[key] !== value) {
-            return false;
-          }
-        }
-        return true;
-      });
-    }
-
+    validateThinkingFilter(options);
+    const agents = filterAndSortAgents(
+      await fetchAllAgents(client, fetchOptions),
+      options,
+      fetchOptions,
+    );
     await client.close();
-
-    // Sort agents: running first, then idle, then others; within each group, most recent first
-    const statusOrder = { running: 0, idle: 1 } as Record<string, number>;
-    agents.sort((a, b) => {
-      // Primary sort: by status
-      const aOrder = statusOrder[a.status] ?? 999;
-      const bOrder = statusOrder[b.status] ?? 999;
-      if (aOrder !== bOrder) return aOrder - bOrder;
-
-      // Secondary sort: by creation time (most recent first)
-      const aTime = new Date(a.createdAt).getTime();
-      const bTime = new Date(b.createdAt).getTime();
-      return bTime - aTime;
-    });
-
-    const items = agents.map(toListItem);
 
     return {
       type: "list",
-      data: items,
+      data: agents.map(toListItem),
       schema: options.all || options.background ? agentLsInclusiveSchema : agentLsSchema,
     };
   } catch (err) {

@@ -297,7 +297,18 @@ paseo ls -a                 # Also include archived and background agents, with 
 paseo ls -g                 # Non-archived agents across all workspaces
 paseo ls -a -g --json       # All agents, including archived, as JSON
 paseo ls --background       # Also include background agents and agents in background workspaces
+paseo ls --fleet --json     # Agent inventory and coverage across registered hosts
 ```
+
+`paseo ls --fleet` lists agents on the selected daemon and its registered hosts through the
+daemon's authenticated connections. The `-g` flag alone lists all workspaces on the selected
+daemon. Archival, background, label, and thinking filters apply to each fleet host.
+
+Fleet JSON includes `agents`, `hosts`, and `complete`. Each agent includes a `serverId` and
+`hostName`, so the same agent ID on two hosts can be distinguished. An unavailable enabled host
+sets `complete` to false and the command exits with status 2 after printing the reachable results.
+Disabled hosts are shown as disabled. Fleet listings require host-qualified output, so `--quiet`
+is unavailable.
 
 ## Streaming output
 

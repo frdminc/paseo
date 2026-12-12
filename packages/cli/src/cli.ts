@@ -1,4 +1,5 @@
 import { Command, Option } from "commander";
+import type { AgentListItem, FleetAgentListing } from "./commands/agent/ls.js";
 import { withOutput } from "./output/with-output.js";
 import {
   addDaemonHostOption,
@@ -34,7 +35,7 @@ const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => {
       const { addLsOptions, runLsCommand } = await import("./commands/agent/ls.js");
       return addJsonAndDaemonHostOptions(addLsOptions(new Command("ls"))).action(
-        withOutput(runLsCommand),
+        withOutput<AgentListItem | FleetAgentListing, []>(runLsCommand),
       );
     },
   },
