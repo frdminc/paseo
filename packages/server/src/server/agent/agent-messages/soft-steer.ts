@@ -71,7 +71,7 @@ export function computeSteerEligibleAtMs(input: {
     maxQueueWaitMs: input.maxQueueWaitMs,
   });
   const waitMs = resolvedWaitMs === undefined ? DEFAULT_MAX_QUEUE_WAIT_MS[3] : resolvedWaitMs;
-  if (waitMs === null || waitMs < 0) return null;
+  if (waitMs === null || !Number.isFinite(waitMs) || waitMs < 0) return null;
   const enqueuedMs =
     typeof input.enqueuedAt === "number" ? input.enqueuedAt : Date.parse(input.enqueuedAt);
   if (!Number.isFinite(enqueuedMs)) return null;

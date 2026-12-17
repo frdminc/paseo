@@ -214,6 +214,16 @@ describe("soft-steer policy helpers", () => {
     expect(computeSteerEligibleAt({ enqueuedAt, deliveryClass: 0, hasSource: false })).toBeNull();
     expect(computeSteerEligibleAt({ enqueuedAt, hasSource: false })).toBeNull();
     expect(
+      computeSteerEligibleAt({ enqueuedAt, maxQueueWaitMs: Number.NaN, hasSource: true }),
+    ).toBeNull();
+    expect(
+      computeSteerEligibleAt({
+        enqueuedAt,
+        maxQueueWaitMs: Number.POSITIVE_INFINITY,
+        hasSource: true,
+      }),
+    ).toBeNull();
+    expect(
       computeSteerEligibleAt({
         enqueuedAt,
         deliveryClass: 2,
@@ -775,6 +785,43 @@ describe("4-class cooperative tool-boundary soft-steer scheduler", () => {
         state: "queued",
       }),
     ).not.toHaveProperty("steerEligibleAt");
+
+    // Urgent queued items use the urgent release path, not the cooperative 600s timer.
+    expect(
+      toQueuedAgentMessagePayload({
+        id: "m-urgent",
+        recipientId: "lead",
+        seq: 5,
+        enqueuedAt: "2026-12-10T12:00:00.000Z",
+        text: "Worker finished",
+        attachments: [],
+        source: { kind: "agent-notification", agentId: "w1", event: "finished" },
+        unarchive: false,
+        clearPendingPermissions: false,
+        urgency: "steer",
+        held: false,
+        state: "queued",
+      }),
+    ).not.toHaveProperty("steerEligibleAt");
+
+    // Non-local originTransport without explicit deliveryClass/maxQueueWaitMs reports steerEligibleAt: null.
+    expect(
+      toQueuedAgentMessagePayload({
+        id: "m-cloud-default",
+        recipientId: "lead",
+        seq: 6,
+        enqueuedAt: "2026-12-10T12:00:00.000Z",
+        text: "Cloud notification",
+        attachments: [],
+        source: { kind: "agent-message", agentId: "w1" },
+        originTransport: "cloud",
+        unarchive: false,
+        clearPendingPermissions: false,
+        urgency: null,
+        held: false,
+        state: "queued",
+      }).steerEligibleAt,
+    ).toBeNull();
 
     // Held or sessionMode items report steerEligibleAt: null.
     expect(

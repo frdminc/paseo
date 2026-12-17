@@ -52,23 +52,26 @@ function toQueuedMessageSender(source: PersistedQueuedMessage["source"]): Queued
 export function toQueuedAgentMessagePayload(
   record: PersistedQueuedMessage,
 ): QueuedAgentMessagePayload {
-  const computedSteerEligibleAt = computeSteerEligibleAt({
-    enqueuedAt: record.enqueuedAt,
-    deliveryClass: record.deliveryClass,
-    maxQueueWaitMs: record.maxQueueWaitMs,
-    originTransport: record.originTransport,
-    hasSource: record.source !== null,
-    isChangeRequestUpdate: record.source?.kind === "change-request-update",
-    isHeld: record.held,
-    hasProviderSwitch: Boolean(record.providerSwitch),
-    hasSessionMode: record.sessionMode !== undefined,
-  });
-  const steerEligibleAt =
+  const computedSteerEligibleAt =
+    record.urgency !== null
+      ? null
+      : computeSteerEligibleAt({
+          enqueuedAt: record.enqueuedAt,
+          deliveryClass: record.deliveryClass,
+          maxQueueWaitMs: record.maxQueueWaitMs,
+          originTransport: record.originTransport,
+          hasSource: record.source !== null,
+          isChangeRequestUpdate: record.source?.kind === "change-request-update",
+          isHeld: record.held,
+          hasProviderSwitch: Boolean(record.providerSwitch),
+          hasSessionMode: record.sessionMode !== undefined,
+        });
+  const hasExplicitPolicy =
     record.deliveryClass !== undefined ||
     record.maxQueueWaitMs !== undefined ||
-    computedSteerEligibleAt !== null
-      ? computedSteerEligibleAt
-      : undefined;
+    record.originTransport !== undefined;
+  const steerEligibleAt =
+    hasExplicitPolicy || computedSteerEligibleAt !== null ? computedSteerEligibleAt : undefined;
   return {
     id: record.id,
     seq: record.seq,

@@ -3267,7 +3267,9 @@ test(
     });
     expect(cloudRes.isError, JSON.stringify(cloudRes)).not.toBe(true);
 
-    // 3) Cross-host external-review sender -> host A forces maxQueueWaitMs=null so it stays queued.
+    // 3) Cross-host external-review sender (even when closed/unloaded from live agentManager)
+    //    -> host A resolves labels via agentStorage fallback and forces maxQueueWaitMs=null.
+    await a.daemon.agentManager.closeAgent(extSender.id);
     const extRes = await extMcp.callTool({
       name: "send_agent_prompt",
       arguments: {
@@ -3280,6 +3282,14 @@ test(
       },
     });
     expect(extRes.isError, JSON.stringify(extRes)).not.toBe(true);
+
+    // 4) Direct (unrouted) WS client spoofing sourceAgentServerId -> daemon B fails closed (maxQueueWaitMs=null).
+    await clientB.sendMessage(recipient.id, "SPOOFED_REMOTE_STAY_QUEUED", {
+      sourceAgentId: sender.id,
+      sourceAgentServerId: "srv_spoofed_unpaired",
+      activeTurnBehavior: "queue",
+      deliveryClass: 0,
+    });
 
     // Inspect queue on B before promotion: PAIRED_CLASS3_UPDATE has a real steerEligibleAt timestamp.
     const queueBefore = await targetMcp.callTool({
@@ -3298,24 +3308,37 @@ test(
     expect(cloudItem?.steerEligibleAt).toBeNull();
     const extItem = queuedItems.find((item) => item.text === "EXT_REVIEW_STAY_QUEUED");
     expect(extItem?.steerEligibleAt).toBeNull();
+    const spoofedItem = queuedItems.find((item) => item.text === "SPOOFED_REMOTE_STAY_QUEUED");
+    expect(spoofedItem?.steerEligibleAt).toBeNull();
 
     // Daemon B actually executes soft-steer at ~2.5s while the turn is still running, with 0 interrupts.
     await expect.poll(() => steeredPrompts.length, { timeout: 10000 }).toBe(1);
     expect(steeredPrompts[0]!.prompt).toContain("PAIRED_CLASS3_UPDATE");
     expect(steeredPrompts[0]!.prompt).not.toContain("CLOUD_ORIGIN_STAY_QUEUED");
     expect(steeredPrompts[0]!.prompt).not.toContain("EXT_REVIEW_STAY_QUEUED");
+    expect(steeredPrompts[0]!.prompt).not.toContain("SPOOFED_REMOTE_STAY_QUEUED");
     expect(steeredPrompts[0]!.atMs - sentAtMs).toBeGreaterThanOrEqual(2000);
     expect(interruptCount).toBe(0);
 
-    // Cloud and external-review items remain queued while turn is still running.
-    const queueAfter = await targetMcp.callTool({
-      name: "get_agent_queue",
-      arguments: { agentId: recipient.id },
-    });
-    const remainingTexts = (
-      queueAfter.structuredContent as { items: Array<{ text: string }> }
-    ).items.map((item) => item.text);
-    expect(remainingTexts).toEqual(["CLOUD_ORIGIN_STAY_QUEUED", "EXT_REVIEW_STAY_QUEUED"]);
+    // Cloud, unloaded external-review, and spoofed unrouted items remain queued while turn is still running.
+    await expect
+      .poll(
+        async () => {
+          const queueAfter = await targetMcp.callTool({
+            name: "get_agent_queue",
+            arguments: { agentId: recipient.id },
+          });
+          return (queueAfter.structuredContent as { items: Array<{ text: string }> }).items.map(
+            (item) => item.text,
+          );
+        },
+        { timeout: 5000 },
+      )
+      .toEqual([
+        "CLOUD_ORIGIN_STAY_QUEUED",
+        "EXT_REVIEW_STAY_QUEUED",
+        "SPOOFED_REMOTE_STAY_QUEUED",
+      ]);
 
     releaseTurn();
     await clientB.waitForFinish(recipient.id, 10000);

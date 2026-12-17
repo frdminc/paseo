@@ -1000,16 +1000,21 @@ function createToolCatalog(
             ? original.extend(selector)
             : { ...(original as z.ZodRawShape), ...selector },
       };
-      const applyRemoteSoftSteerPolicy = (
+      const applyRemoteSoftSteerPolicy = async (
         destination: string | undefined,
         rawInput: Record<string, unknown>,
-      ): Record<string, unknown> => {
-        if (
-          name === "send_agent_prompt" &&
-          destination !== options.serverId &&
-          callerAgentId &&
-          isExternalReviewLabels(agentManager.getAgentLabels?.(callerAgentId))
-        ) {
+      ): Promise<Record<string, unknown>> => {
+        if (name !== "send_agent_prompt" || destination === options.serverId || !callerAgentId) {
+          return rawInput;
+        }
+        const liveLabels = agentManager.getAgentLabels?.(callerAgentId);
+        if (liveLabels !== undefined) {
+          return isExternalReviewLabels(liveLabels)
+            ? { ...rawInput, maxQueueWaitMs: null }
+            : rawInput;
+        }
+        const stored = await agentStorage.get(callerAgentId);
+        if (!stored || isExternalReviewLabels(stored.labels)) {
           return { ...rawInput, maxQueueWaitMs: null };
         }
         return rawInput;
@@ -1031,7 +1036,7 @@ function createToolCatalog(
                 },
               }
             : context;
-        const forwardedInput = applyRemoteSoftSteerPolicy(destination, input);
+        const forwardedInput = await applyRemoteSoftSteerPolicy(destination, input);
         try {
           const response = await hostResolver.use(serverId, (host) =>
             host[operation](forwardedInput, operationContext),
