@@ -162,6 +162,31 @@ test("searches every archived workspace by name and agent title, naming the agen
   expect(await listedNames({ query: "nothing like it" })).toEqual([]);
 });
 
+test("matches archived workspaces strictly by archived agent ID prefix or substring", async () => {
+  const billing = await createWorkspace("Billing cleanup");
+  const auditId = await addAgent(billing, "Audit invoices");
+  const totalsId = await addAgent(billing, "Fix totals");
+  await archive(billing.id);
+
+  const byPrefix = await ctx.client.listArchivedWorkspaces({
+    limit: 20,
+    query: auditId.slice(0, 8),
+  });
+  expect(byPrefix.workspaces.map((workspace) => workspace.name)).toEqual(["Billing cleanup"]);
+  expect(byPrefix.workspaces[0].agents.map((agent) => agent.id)).toEqual([totalsId, auditId]);
+
+  const bySubstring = await ctx.client.listArchivedWorkspaces({
+    limit: 20,
+    query: auditId.slice(9, 18),
+  });
+  expect(bySubstring.workspaces.map((workspace) => workspace.name)).toEqual(["Billing cleanup"]);
+  expect(bySubstring.workspaces[0].agents.map((agent) => agent.id)).toEqual([totalsId, auditId]);
+
+  // Short prefix (<4), fuzzy near-miss, and non-hex noise must not match by agent ID.
+  expect(await listedNames({ query: auditId.slice(0, 3) })).toEqual([]);
+  expect(await listedNames({ query: `${auditId.slice(0, 5)}x` })).toEqual([]);
+});
+
 test("leads with the same chat whatever order its agents were archived in", async () => {
   const workspace = await createWorkspace("Billing cleanup");
   const olderId = await addAgent(workspace, "Audit invoices");

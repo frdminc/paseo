@@ -98,18 +98,27 @@ describe("matchesAgentHistoryQuery", () => {
     expect(matchesAgentHistoryQuery("   ", candidate({ title: "anything" }))).toBe(true);
   });
 
-  it("matches archived agents by agent ID prefix, substring, or full UUID in both scopes", () => {
+  it("matches archived agents strictly by agent ID prefix, substring, or full UUID in both scopes", () => {
     const entry = candidate({
       id: "54b15a51-1111-4222-8333-444455556666",
       title: "Unrelated title",
       workspaceName: "Unrelated workspace",
+      projectName: "acme/widgets",
     });
     for (const scope of [{ oneWorkspace: false }, { oneWorkspace: true }]) {
+      expect(matchesAgentHistoryQuery("54b1", entry, scope)).toBe(true);
       expect(matchesAgentHistoryQuery("54b15a51", entry, scope)).toBe(true);
       expect(matchesAgentHistoryQuery("4222-8333", entry, scope)).toBe(true);
       expect(matchesAgentHistoryQuery("54b15a51-1111-4222-8333-444455556666", entry, scope)).toBe(
         true,
       );
+      // Short prefix, short mid-UUID fragment, scattered subsequence, and fuzzy near-misses must not match.
+      expect(matchesAgentHistoryQuery("54b", entry, scope)).toBe(false);
+      expect(matchesAgentHistoryQuery("5a51", entry, scope)).toBe(false);
+      expect(matchesAgentHistoryQuery("541236", entry, scope)).toBe(false);
+      expect(matchesAgentHistoryQuery("42", entry, scope)).toBe(false);
+      expect(matchesAgentHistoryQuery("54b1x", entry, scope)).toBe(false);
+      expect(matchesAgentHistoryQuery("54b15a99", entry, scope)).toBe(false);
       expect(matchesAgentHistoryQuery("9999aaaa", entry, scope)).toBe(false);
     }
   });
