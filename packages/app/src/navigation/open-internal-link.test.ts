@@ -46,6 +46,36 @@ describe("openInternalLink", () => {
     expect(deps.navigateRoute).toHaveBeenCalledWith("/settings/general");
   });
 
+  it("delegates workspace-tab deep links with their tab target", () => {
+    const deps = createDeps();
+    openInternalLink(
+      { kind: "terminal", serverId: "srv-1", workspaceId: "ws-42", terminalId: "trm-9" },
+      deps,
+    );
+    expect(deps.openWorkspace).toHaveBeenCalledWith({
+      serverId: "srv-1",
+      workspaceId: "ws-42",
+      target: { kind: "terminal", terminalId: "trm-9" },
+    });
+
+    openInternalLink(
+      {
+        kind: "file",
+        serverId: "srv-1",
+        workspaceId: "ws-42",
+        path: "src/app.ts",
+        lineStart: 12,
+        lineEnd: 20,
+      },
+      deps,
+    );
+    expect(deps.openWorkspace).toHaveBeenLastCalledWith({
+      serverId: "srv-1",
+      workspaceId: "ws-42",
+      target: { kind: "file", path: "src/app.ts", lineStart: 12, lineEnd: 20 },
+    });
+  });
+
   it("keeps the tab of an archived agent open after the layout reconciles", () => {
     const layoutStore = createWorkspaceLayoutStore(undefined, {
       getItem: async () => null,

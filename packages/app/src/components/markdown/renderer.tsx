@@ -10,9 +10,11 @@ import {
 import { useStableEvent } from "@/hooks/use-stable-event";
 import { matchCommandLink, useAgentCommandHints, type CommandHints } from "@/agent-commands";
 import { useForgeShorthand } from "@/git/forge-shorthand";
+import { parsePaseoDeepLink, type PaseoDeepLink } from "@getpaseo/protocol/deep-link";
 import { classifyLink } from "@getpaseo/protocol/link-classification";
 import { pluginOverviewUrl } from "@getpaseo/protocol/plugin-overview";
 import { openExternalUrl } from "@/utils/open-external-url";
+import { openPaseoDeepLink } from "@/utils/paseo-deep-link";
 import { useOptionalToast } from "@/contexts/toast-context";
 import { AttachmentLightbox, type ImageLightboxSource } from "@/components/attachment-lightbox";
 import type { Theme } from "@/styles/theme";
@@ -115,6 +117,8 @@ export interface MarkdownRendererProps extends MarkdownImageContext {
   forgeShorthand?: boolean;
   /** Whether single newlines inside a paragraph break the line (`"break"`, default) or join into one line (`"join"`). */
   softBreaks?: MarkdownSoftBreaks;
+  /** Allow `paseo://` deep links on trusted in-app surfaces. Defaults to `false`. */
+  allowPaseoLinks?: boolean;
   /** Stable occurrence identity for workspace image acquisitions across virtualization remounts. */
   occurrenceKey?: string;
 }
@@ -183,6 +187,7 @@ const CommandMarkdownPart = memo(function CommandMarkdownPart(props: MarkdownPar
 
 type ReadMarkdownLink =
   | { kind: "web"; url: string }
+  | { kind: "paseo"; link: PaseoDeepLink; url: string }
   | { kind: "command"; command: string }
   | { kind: "source"; source: AssistantFileLinkSource }
   | { kind: "inert" };
@@ -223,6 +228,7 @@ const MarkdownPart = memo(function MarkdownPart({
   preStabilized = false,
   agentCommands: _agentCommands,
   destinations = "host",
+  allowPaseoLinks = false,
   forgeShorthand = true,
   softBreaks = "break",
   commandHints = null,
@@ -231,6 +237,7 @@ const MarkdownPart = memo(function MarkdownPart({
   ...imageContext
 }: MarkdownPartProps & { commandHints?: CommandHints | null }) {
   const httpsOnly = destinations === "https";
+  const canOpenPaseoLinks = !httpsOnly && allowPaseoLinks;
   const environment = useAssistantFileLinkEnvironment();
   const actions = useAssistantFileLinkActions();
   const workspaceForgeShorthand = useForgeShorthand();
@@ -247,6 +254,7 @@ const MarkdownPart = memo(function MarkdownPart({
       commandNames: commandHints?.names,
       forgeReferencePattern: activeForgeShorthand?.pattern,
       destinations,
+      allowPaseoLinks: canOpenPaseoLinks,
     },
     imageOccurrence,
   );
@@ -265,11 +273,19 @@ const MarkdownPart = memo(function MarkdownPart({
       const safe = pluginOverviewUrl(url);
       return safe ? { kind: "web", url: safe } : { kind: "inert" };
     }
+    if (canOpenPaseoLinks) {
+      const deepLink = parsePaseoDeepLink(url);
+      if (deepLink) return { kind: "paseo", link: deepLink, url };
+    } else if (/^paseo:/i.test(url.trim())) {
+      return { kind: "inert" };
+    }
     return { kind: "source", source: linkSource(url, sourceType) };
   });
   const pressLink = useStableEvent((event: LinkPressEvent) => {
     const link = readLink(event);
-    if (link.kind === "web") {
+    if (link.kind === "paseo") {
+      openPaseoDeepLink(link.link, { toast });
+    } else if (link.kind === "web") {
       void openExternalUrl(link.url).catch((error) => {
         console.warn("[MarkdownRenderer] Failed to open external URL", error);
         toast?.error(t("workspace.linkActions.openFailed"));
@@ -290,6 +306,7 @@ const MarkdownPart = memo(function MarkdownPart({
       if (classified.kind === "block") return null;
       return { kind: "link", linkKind: classified.kind, url: classified.url, workspace };
     };
+    if (link.kind === "paseo") return describeUrl(link.url);
     if (link.kind === "web") return describeUrl(link.url);
     if (link.kind !== "source") return null;
     const inspection = actions.inspect(link.source);

@@ -15,6 +15,7 @@ import { useFileExplorerActions } from "@/hooks/use-file-explorer-actions";
 import { useWorkspaceFileActions } from "@/workspace/file-actions";
 import { useWindowLayout, resolveWorkspaceActionPlacement } from "@/window-layout";
 import { revealWorkspaceTab } from "@/workspace-tabs/navigation";
+import { buildWorkspaceTabDeepLink } from "@/utils/paseo-deep-link";
 import { ExplorerSidebarDock } from "@/screens/workspace/explorer-sidebar";
 import { ForgeShorthandProvider } from "@/git/forge-shorthand";
 import { ExplorerFrame } from "./explorer-sidebar/frame";
@@ -1266,6 +1267,7 @@ function WorkspaceScreenContent({
     query: terminalsQuery,
     queryKey: terminalsQueryKey,
     standaloneTerminalIds,
+    terminalsHydrated,
   } = useWorkspaceTerminals({
     client,
     isConnected,
@@ -1604,7 +1606,7 @@ function WorkspaceScreenContent({
       buildWorkspaceTabSnapshot({
         agentVisibility: workspaceAgentVisibility,
         agentsHydrated: hasHydratedAgents && !isArchiveUndoRunning,
-        terminalsHydrated: terminalsQuery.isSuccess,
+        terminalsHydrated,
         knownTerminalIds,
         standaloneTerminalIds,
         hasActivePendingTerminalCreate:
@@ -1626,7 +1628,7 @@ function WorkspaceScreenContent({
     reconcileWorkspaceTabs,
     knownTerminalIds,
     standaloneTerminalIds,
-    terminalsQuery.isSuccess,
+    terminalsHydrated,
     uiTabs,
     workspaceAgentVisibility,
   ]);
@@ -1981,6 +1983,36 @@ function WorkspaceScreenContent({
       }
     },
     [toast, t],
+  );
+
+  const canCopyTabLink = useCallback(
+    (tab: WorkspaceTabDescriptor) =>
+      buildWorkspaceTabDeepLink({
+        serverId: normalizedServerId,
+        workspaceId: normalizedWorkspaceId,
+        target: tab.target,
+        workspaceRoot: workspaceDirectory,
+      }) !== null,
+    [normalizedServerId, normalizedWorkspaceId, workspaceDirectory],
+  );
+
+  const handleCopyTabLink = useCallback(
+    async (tab: WorkspaceTabDescriptor) => {
+      const link = buildWorkspaceTabDeepLink({
+        serverId: normalizedServerId,
+        workspaceId: normalizedWorkspaceId,
+        target: tab.target,
+        workspaceRoot: workspaceDirectory,
+      });
+      if (!link) return;
+      try {
+        await Clipboard.setStringAsync(link);
+        toast.copied(t("workspace.tabs.toasts.tabLinkCopiedLabel"));
+      } catch {
+        toast.error(t("workspace.tabs.toasts.copyFailed"));
+      }
+    },
+    [normalizedServerId, normalizedWorkspaceId, workspaceDirectory, toast, t],
   );
 
   const fileActions = useWorkspaceFileActions({
@@ -3075,6 +3107,8 @@ function WorkspaceScreenContent({
           onCopyResumeCommand={handleCopyResumeCommand}
           onCopyAgentId={handleCopyAgentId}
           onCopyTerminalId={handleCopyTerminalId}
+          onCopyTabLink={handleCopyTabLink}
+          canCopyTabLink={canCopyTabLink}
           onReloadAgent={handleReloadAgent}
           onRenameTab={handleRenameTab}
           onCloseTab={handleCloseTabById}
@@ -3094,6 +3128,8 @@ function WorkspaceScreenContent({
       handleCopyResumeCommand,
       handleCopyAgentId,
       handleCopyTerminalId,
+      handleCopyTabLink,
+      canCopyTabLink,
       handleReloadAgent,
       handleRenameTab,
       handleCloseTabById,
@@ -3219,6 +3255,8 @@ function WorkspaceScreenContent({
         onCopyResumeCommand={handleCopyResumeCommand}
         onCopyAgentId={handleCopyAgentId}
         onCopyTerminalId={handleCopyTerminalId}
+        onCopyTabLink={handleCopyTabLink}
+        canCopyTabLink={canCopyTabLink}
         onReloadAgent={handleReloadAgent}
         onRenameTab={handleRenameTab}
         onCloseTabsToLeft={handleCloseTabsToLeftInPane}
@@ -3257,6 +3295,8 @@ function WorkspaceScreenContent({
     handleCopyResumeCommand,
     handleCopyAgentId,
     handleCopyTerminalId,
+    handleCopyTabLink,
+    canCopyTabLink,
     handleReloadAgent,
     handleRenameTab,
     handleCloseTabsToLeftInPane,
@@ -3324,6 +3364,8 @@ function WorkspaceScreenContent({
               onCopyResumeCommand={handleCopyResumeCommand}
               onCopyAgentId={handleCopyAgentId}
               onCopyTerminalId={handleCopyTerminalId}
+              onCopyTabLink={handleCopyTabLink}
+              canCopyTabLink={canCopyTabLink}
               onReloadAgent={handleReloadAgent}
               onRenameTab={handleRenameTab}
               onCloseTabsToLeft={handleCloseTabsToLeft}
@@ -3357,6 +3399,8 @@ function WorkspaceScreenContent({
     handleCopyResumeCommand,
     handleCopyAgentId,
     handleCopyTerminalId,
+    handleCopyTabLink,
+    canCopyTabLink,
     handleReloadAgent,
     handleRenameTab,
     handleCloseTabsToLeft,
@@ -3413,6 +3457,8 @@ function WorkspaceScreenContent({
         onCopyResumeCommand={handleCopyResumeCommand}
         onCopyAgentId={handleCopyAgentId}
         onCopyTerminalId={handleCopyTerminalId}
+        onCopyTabLink={handleCopyTabLink}
+        canCopyTabLink={canCopyTabLink}
         onReloadAgent={handleReloadAgent}
         onRenameTab={handleRenameTab}
         onCloseTabsToLeft={handleCloseTabsToLeftInPane}
@@ -3446,6 +3492,8 @@ function WorkspaceScreenContent({
     handleCopyResumeCommand,
     handleCopyAgentId,
     handleCopyTerminalId,
+    handleCopyTabLink,
+    canCopyTabLink,
     handleReloadAgent,
     handleRenameTab,
     handleCloseTabsToLeftInPane,
