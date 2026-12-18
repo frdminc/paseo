@@ -1,7 +1,6 @@
 import { router, type Href } from "expo-router";
 import type { PaseoInternalLinkTarget } from "@getpaseo/protocol/internal-link";
 import { navigateToWorkspace } from "@/stores/navigation-active-workspace-store";
-import { decodeWorkspaceIdFromPathSegment } from "@/utils/host-routes";
 import { navigateToAgent, type NavigateToAgentInput } from "@/utils/navigate-to-agent";
 import { paseoDeepLinkToWorkspaceTabTarget } from "@/utils/paseo-deep-link";
 import type { WorkspaceTabTarget } from "@/workspace-tabs/model";
@@ -48,15 +47,14 @@ export function openInternalLink(
     return;
   }
 
-  const workspaceId = decodeWorkspaceIdFromPathSegment(target.workspaceId) ?? target.workspaceId;
   if (target.kind === "workspace") {
-    deps.openWorkspace({ serverId: target.serverId, workspaceId });
+    deps.openWorkspace({ serverId: target.serverId, workspaceId: target.workspaceId });
     return;
   }
 
   deps.openWorkspace({
     serverId: target.serverId,
-    workspaceId,
+    workspaceId: target.workspaceId,
     target: paseoDeepLinkToWorkspaceTabTarget(target),
   });
 }

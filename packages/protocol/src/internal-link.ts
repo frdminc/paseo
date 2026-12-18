@@ -35,6 +35,15 @@ export type PaseoStaticRoute =
 
 export type PaseoInternalLinkTarget = PaseoDeepLink | { kind: "route"; route: PaseoStaticRoute };
 
+function hasControlChars(value: string): boolean {
+  for (const ch of value) {
+    const code = ch.codePointAt(0);
+    if (code === undefined) continue;
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function normalizeSegment(value: string): string {
   return value.trim();
 }
@@ -102,6 +111,15 @@ function isPlainInternalUrl(url: URL): boolean {
  * and unknown paths so untrusted or non-navigable `paseo:` links are never routed or bounced out.
  */
 export function parseInternalLink(input: string): PaseoInternalLinkTarget | null {
+  if (
+    typeof input !== "string" ||
+    input.length === 0 ||
+    input !== input.trim() ||
+    hasControlChars(input)
+  ) {
+    return null;
+  }
+
   const deepLink = parsePaseoDeepLink(input);
   if (deepLink) {
     return deepLink;

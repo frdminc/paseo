@@ -19,6 +19,8 @@ import { describe, expect, it } from "vitest";
 import { darkTheme, lightTheme } from "@/styles/theme";
 import { createMarkdownStyles } from "./styles";
 import { isRecognizedLink, prepareMarkdownSource, PENDING_MARKDOWN_IMAGE } from "./source";
+import { resolveMarkdownPaseoUrl } from "./renderer";
+import { resolveWebAnchorHref } from "./renderers.web";
 import { normalizeMarkdownHtml } from "./html";
 
 it("recognizes complete known commands in inline code", () => {
@@ -1503,6 +1505,55 @@ describe("Paseo deep links in Markdown", () => {
     expect(enabled.render()).toBe(
       "Click [terminal](paseo://h/srv_1/workspace/wks_1/terminal/trm_1)",
     );
+  });
+
+  it("strips backslash-escaped and entity-smuggled paseo:// links when allowPaseoLinks is false", () => {
+    const escapedInline = prepareMarkdownSource(
+      "Click [terminal](paseo\\://h/srv_1/workspace/wks_1/terminal/trm_1)",
+    );
+    expect(escapedInline.render()).toBe("Click terminal");
+
+    const escapedRef = prepareMarkdownSource(
+      "Click [terminal][t]\n\n[t]: paseo\\://h/srv_1/workspace/wks_1/terminal/trm_1",
+    );
+    expect(escapedRef.render()).toBe(
+      "Click terminal\n\n[t]: paseo\\://h/srv_1/workspace/wks_1/terminal/trm_1",
+    );
+
+    const tabSmuggled = prepareMarkdownSource("Open [settings](pa&#9;seo://settings)");
+    expect(tabSmuggled.render()).toBe("Open settings");
+
+    const entitySmuggled = prepareMarkdownSource("Open [agent](&#112;aseo://h/srv_1/agent/agt_1)");
+    expect(entitySmuggled.render()).toBe("Open agent");
+  });
+
+  it("blocks control-character-smuggled and disallowed paseo:// URLs in renderer and web anchor resolution", () => {
+    expect(resolveMarkdownPaseoUrl("pa\tseo://settings", false)).toEqual({ kind: "inert" });
+    expect(resolveMarkdownPaseoUrl("pa\tseo://settings", true)).toEqual({ kind: "inert" });
+    expect(resolveMarkdownPaseoUrl("paseo://settings/general", false)).toEqual({ kind: "inert" });
+    expect(resolveMarkdownPaseoUrl("paseo://settings/general", true)).toBeNull();
+    expect(
+      resolveMarkdownPaseoUrl("paseo://h/srv_1/workspace/wks_1/terminal/trm_1", false),
+    ).toEqual({ kind: "inert" });
+    expect(resolveMarkdownPaseoUrl("paseo://h/srv_1/workspace/wks_1/terminal/trm_1", true)).toEqual(
+      {
+        kind: "paseo",
+        link: { kind: "terminal", serverId: "srv_1", workspaceId: "wks_1", terminalId: "trm_1" },
+        url: "paseo://h/srv_1/workspace/wks_1/terminal/trm_1",
+      },
+    );
+
+    // Fail-closed web anchor resolution when canOpenPaseoLinks is false.
+    expect(resolveWebAnchorHref("paseo://h/srv-1/agent/agent-2", false)).toBeUndefined();
+    expect(resolveWebAnchorHref("paseo://settings/general", false)).toBeUndefined();
+    expect(
+      resolveWebAnchorHref("paseo://h/srv-1/workspace/wks-1/terminal/trm-1", false),
+    ).toBeUndefined();
+    expect(resolveWebAnchorHref("pa\tseo://settings", true)).toBeUndefined();
+    expect(resolveWebAnchorHref("paseo://h/srv-1/agent/agent-2", true)).toBe(
+      "/h/srv-1/agent/agent-2",
+    );
+    expect(resolveWebAnchorHref("paseo://settings/general", true)).toBe("/settings/general");
   });
 });
 

@@ -11,6 +11,7 @@ import { useStableEvent } from "@/hooks/use-stable-event";
 import { matchCommandLink, useAgentCommandHints, type CommandHints } from "@/agent-commands";
 import { useForgeShorthand } from "@/git/forge-shorthand";
 import { parsePaseoDeepLink, type PaseoDeepLink } from "@getpaseo/protocol/deep-link";
+import { parseInternalLink } from "@getpaseo/protocol/internal-link";
 import { classifyLink } from "@getpaseo/protocol/link-classification";
 import { pluginOverviewUrl } from "@getpaseo/protocol/plugin-overview";
 import { openExternalUrl } from "@/utils/open-external-url";
@@ -25,7 +26,8 @@ import { MarkdownBlockStack } from "./block-stack";
 import { LinkMenu, useLinkMenuLongPress, type LinkMenuSubject } from "./link-menu";
 import { WEB_RENDERERS } from "./renderers";
 import { createMarkdownStyles } from "./styles";
-import { PENDING_MARKDOWN_IMAGE, type MarkdownDestinations } from "./source";
+import { isPaseoSchemeUrl, PENDING_MARKDOWN_IMAGE, type MarkdownDestinations } from "./source";
+import { MarkdownPaseoLinksContext } from "./paseo-links-context";
 import {
   createStreamingMarkdownSplitter,
   createStreamingMarkdownStabilizer,
@@ -192,6 +194,29 @@ type ReadMarkdownLink =
   | { kind: "source"; source: AssistantFileLinkSource }
   | { kind: "inert" };
 
+/**
+ * Fail-closed classification for `paseo:` scheme URLs pressed inside Markdown.
+ * Returns `{ kind: "inert" }` when `paseo://` links are disallowed or when the URL is
+ * control-character-smuggled / unroutable; `{ kind: "paseo", ... }` for valid tab deep links;
+ * or `null` to let non-`paseo:` URLs and other valid internal routes proceed normally.
+ */
+export function resolveMarkdownPaseoUrl(
+  url: string,
+  canOpenPaseoLinks: boolean,
+): { kind: "paseo"; link: PaseoDeepLink; url: string } | { kind: "inert" } | null {
+  if (!isPaseoSchemeUrl(url)) {
+    return null;
+  }
+  if (!canOpenPaseoLinks) {
+    return { kind: "inert" };
+  }
+  const deepLink = parsePaseoDeepLink(url);
+  if (deepLink) {
+    return { kind: "paseo", link: deepLink, url };
+  }
+  return parseInternalLink(url) ? null : { kind: "inert" };
+}
+
 /** The text view, with the long press its menu needs on native. */
 function MarkdownText(props: ComponentProps<typeof ThemedMarkdown> & { markdown: string }) {
   const longPress = useLinkMenuLongPress(props.markdown);
@@ -273,11 +298,9 @@ const MarkdownPart = memo(function MarkdownPart({
       const safe = pluginOverviewUrl(url);
       return safe ? { kind: "web", url: safe } : { kind: "inert" };
     }
-    if (canOpenPaseoLinks) {
-      const deepLink = parsePaseoDeepLink(url);
-      if (deepLink) return { kind: "paseo", link: deepLink, url };
-    } else if (/^paseo:/i.test(url.trim())) {
-      return { kind: "inert" };
+    const paseoResult = resolveMarkdownPaseoUrl(url, canOpenPaseoLinks);
+    if (paseoResult) {
+      return paseoResult;
     }
     return { kind: "source", source: linkSource(url, sourceType) };
   });
@@ -326,34 +349,36 @@ const MarkdownPart = memo(function MarkdownPart({
   );
   return (
     <MarkdownStreamingContext.Provider value={streaming}>
-      <LinkMenu describeLink={describeLink}>
-        <MarkdownBlockStack imageSources={imageSources}>
-          {segments.map((segment) =>
-            segment.kind === "mermaid" ? (
-              <MermaidFence key={`${segment.kind}:${segment.id}`} code={segment.source} />
-            ) : (
-              <MarkdownText
-                key={`${segment.kind}:${segment.id}`}
-                markdown={segment.source}
-                uniProps={pickMarkdownStyle({ compact, muted, isCompactLayout })}
-                flavor="github"
-                selectable={selectable}
-                md4cFlags={softBreaks === "join" ? JOINED_SOFT_BREAKS_MD4C_FLAGS : MD4C_FLAGS}
-                linkRecognition={linkRecognition}
-                enableTaskListItemToggle={false}
-                enableLinkPreview={false}
-                enableBlockContextMenu={false}
-                // JS reveal owns pacing; native fade animation is a separate experiment.
-                streamingAnimation={false}
-                onLinkPress={pressLink}
-                onImagePress={pressImage}
-                renderers={isWeb ? WEB_RENDERERS : undefined}
-              />
-            ),
-          )}
-        </MarkdownBlockStack>
-      </LinkMenu>
-      {image ? <AttachmentLightbox source={image} onClose={closeImage} /> : null}
+      <MarkdownPaseoLinksContext.Provider value={canOpenPaseoLinks}>
+        <LinkMenu describeLink={describeLink}>
+          <MarkdownBlockStack imageSources={imageSources}>
+            {segments.map((segment) =>
+              segment.kind === "mermaid" ? (
+                <MermaidFence key={`${segment.kind}:${segment.id}`} code={segment.source} />
+              ) : (
+                <MarkdownText
+                  key={`${segment.kind}:${segment.id}`}
+                  markdown={segment.source}
+                  uniProps={pickMarkdownStyle({ compact, muted, isCompactLayout })}
+                  flavor="github"
+                  selectable={selectable}
+                  md4cFlags={softBreaks === "join" ? JOINED_SOFT_BREAKS_MD4C_FLAGS : MD4C_FLAGS}
+                  linkRecognition={linkRecognition}
+                  enableTaskListItemToggle={false}
+                  enableLinkPreview={false}
+                  enableBlockContextMenu={false}
+                  // JS reveal owns pacing; native fade animation is a separate experiment.
+                  streamingAnimation={false}
+                  onLinkPress={pressLink}
+                  onImagePress={pressImage}
+                  renderers={isWeb ? WEB_RENDERERS : undefined}
+                />
+              ),
+            )}
+          </MarkdownBlockStack>
+        </LinkMenu>
+        {image ? <AttachmentLightbox source={image} onClose={closeImage} /> : null}
+      </MarkdownPaseoLinksContext.Provider>
     </MarkdownStreamingContext.Provider>
   );
 });

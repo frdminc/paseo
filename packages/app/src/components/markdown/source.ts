@@ -129,6 +129,45 @@ function httpsTextPattern(forgeReferencePattern?: string): RegExp {
 
 export type MarkdownDestinations = "host" | "https";
 
+function hasAsciiControlChar(value: string): boolean {
+  for (const ch of value) {
+    const code = ch.codePointAt(0);
+    if (code !== undefined && (code < 0x20 || code === 0x7f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripLeadingC0AndSpace(value: string): string {
+  let start = 0;
+  while (start < value.length && value.charCodeAt(start) <= 0x20) {
+    start += 1;
+  }
+  return value.slice(start);
+}
+
+/**
+ * Detects `paseo:` scheme URLs consistently with the WHATWG URL parser, which strips leading
+ * C0 controls/spaces and removes embedded TAB/CR/LF before scheme matching (so `pa\tseo://...`
+ * resolves as `paseo:`). Also fails closed on any control character before the scheme `:`.
+ */
+export function isPaseoSchemeUrl(url: string): boolean {
+  const strippedLeading = stripLeadingC0AndSpace(url);
+  const whatwgNormalized = strippedLeading.replace(/[\t\r\n]/g, "");
+  if (/^paseo:/i.test(whatwgNormalized)) {
+    return true;
+  }
+  const colonIndex = strippedLeading.indexOf(":");
+  if (colonIndex > 0) {
+    const schemePrefix = strippedLeading.slice(0, colonIndex);
+    if (hasAsciiControlChar(schemePrefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function linkMetadata(
   inlineCodePaths: ReadonlySet<string>,
   forgeReferencePattern?: string,
@@ -284,7 +323,7 @@ export function prepareMarkdownSource(
       source,
     ) &&
     !(!httpsOnly && mayLinkIntoWorkspace(source, workspaceRoot)) &&
-    !(!httpsOnly && !allowPaseoLinks && /paseo:/i.test(source)) &&
+    !(!httpsOnly && !allowPaseoLinks && /(?:paseo|&#)/i.test(source)) &&
     !(httpsOnly && /\]|<[a-z]+:/i.test(source))
   ) {
     return { images, ...metadata, render: () => source };
@@ -385,7 +424,7 @@ export function prepareMarkdownSource(
       stripLinkDestination(node, start, end);
       return;
     }
-    if (!allowPaseoLinks && target?.url && /^paseo:/i.test(target.url.trim())) {
+    if (!allowPaseoLinks && target?.url && isPaseoSchemeUrl(target.url)) {
       stripLinkDestination(node, start, end);
     }
   }

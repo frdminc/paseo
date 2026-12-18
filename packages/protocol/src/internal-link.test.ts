@@ -125,6 +125,11 @@ describe("internal Paseo links", () => {
       "paseo://settings:8080",
       "https://h/srv/agent/a1",
       "paseo://h/%E0%A4%A/agent/a1",
+      "pa\tseo://settings",
+      "paseo:\r\n//settings/general",
+      "paseo://settings/general\u0000",
+      " paseo://settings/general",
+      "paseo://settings/general ",
       "not-a-url",
     ];
 
