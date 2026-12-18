@@ -22,10 +22,11 @@ export function matchesAgentHistoryQuery(
 ): boolean {
   const title = agent.title ?? "";
   const fields = scope.oneWorkspace
-    ? [title]
+    ? [title, agent.id]
     : [
         project.workspaceName ?? "",
         title,
+        agent.id,
         project.checkout.currentBranch ?? "",
         project.projectName,
       ];
