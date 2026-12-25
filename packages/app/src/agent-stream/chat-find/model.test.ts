@@ -447,3 +447,93 @@ it("counts one match per message from a host that reports no counts", async () =
     model.close();
   }
 });
+
+it("opens immediately and jumps straight to the requested seq", async () => {
+  const revealed: string[] = [];
+  const model = new ChatFindModel({
+    async search() {
+      return response([
+        { seq: 2, role: "assistant", count: 2 },
+        { seq: 7, role: "assistant", count: 1 },
+        { seq: 11, role: "assistant", count: 1 },
+      ]);
+    },
+    async load() {},
+    async reveal(id) {
+      revealed.push(id);
+      return { count: id === "row-2" ? 2 : 1, occurrence: 0 };
+    },
+    clear() {},
+  });
+  try {
+    model.updateHistory("epoch", [message(2), message(7), message(11)], null);
+    model.openAndJumpToSeq("target", 7);
+    await expect.poll(() => model.getSnapshot().phase).toBe("ready");
+    expect(revealed).toEqual(["row-7"]);
+    expect(model.getSnapshot()).toMatchObject({
+      open: true,
+      query: "target",
+      selectedItemId: "row-7",
+      occurrence: 2,
+      count: 4,
+    });
+  } finally {
+    model.close();
+  }
+});
+
+it("falls back to the next seq when the requested seq is absent and handles null seq", async () => {
+  const model = new ChatFindModel({
+    async search() {
+      return response([
+        { seq: 2, role: "assistant", count: 1 },
+        { seq: 9, role: "assistant", count: 1 },
+      ]);
+    },
+    async load() {},
+    async reveal() {
+      return { count: 1, occurrence: 0 };
+    },
+    clear() {},
+  });
+  try {
+    model.updateHistory("epoch", [message(2), message(9)], null);
+    model.openAndJumpToSeq("target", 5);
+    await expect.poll(() => model.getSnapshot().selectedItemId).toBe("row-9");
+    model.openAndJumpToSeq("target", null);
+    await expect.poll(() => model.getSnapshot().selectedItemId).toBe("row-2");
+  } finally {
+    model.close();
+  }
+});
+
+it("clamps oversized queries and breaks out of non-advancing pagination cursors", async () => {
+  const seenQueries: string[] = [];
+  let pages = 0;
+  const model = new ChatFindModel({
+    async search(query, cursor) {
+      seenQueries.push(query);
+      pages += 1;
+      if (cursor === undefined) {
+        return { ...response([{ seq: 3, role: "assistant", count: 1 }]), nextCursor: 3 };
+      }
+      // Misbehaving daemon returns nextCursor <= cursor (3 <= 3):
+      return { ...response([{ seq: 3, role: "assistant", count: 1 }]), nextCursor: 3 };
+    },
+    async load() {},
+    async reveal() {
+      return { count: 1, occurrence: 0 };
+    },
+    clear() {},
+  });
+  try {
+    model.updateHistory("epoch", [message(3)], null);
+    model.openAndJumpToSeq("x".repeat(800), 3);
+    await expect.poll(() => model.getSnapshot().phase).toBe("ready");
+    expect(seenQueries[0]?.length).toBe(512);
+    expect(pages).toBe(2);
+    expect(model.getSnapshot().selectedItemId).toBe("row-3");
+  } finally {
+    model.close();
+  }
+});

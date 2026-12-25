@@ -1,4 +1,5 @@
 import type { AgentTimelineSearchPayload } from "@getpaseo/client/internal/daemon-client";
+import { clampChatSearchQuery } from "@/stores/cross-tab-find-store";
 import type { StreamItem } from "@/types/stream";
 
 /**
@@ -115,6 +116,8 @@ export class ChatFindModel {
   };
   readonly setQuery = (query: string) => {
     this.cancel();
+    const bounded = clampChatSearchQuery(query);
+    const trimmed = clampChatSearchQuery(bounded.trim());
     this.locations = [];
     this.resultEpoch = null;
     this.searchedRewindSeq = undefined;
@@ -122,18 +125,41 @@ export class ChatFindModel {
     this.current = -1;
     this.inMessage = { occurrence: 0, count: 0 };
     this.publish({
-      query,
-      phase: query.trim() ? "searching" : "idle",
+      query: bounded,
+      phase: trimmed ? "searching" : "idle",
       selectedItemId: null,
       occurrence: 0,
       count: 0,
       failure: null,
     });
-    if (!query.trim()) return;
+    if (!trimmed) return;
     const signal = this.abort.signal;
     this.timer = setTimeout(() => {
       void this.search(signal);
     }, 120);
+  };
+  readonly openAndJumpToSeq = (query: string, targetSeq: number | null) => {
+    this.cancel();
+    const bounded = clampChatSearchQuery(query);
+    const trimmed = clampChatSearchQuery(bounded.trim());
+    this.locations = [];
+    this.resultEpoch = null;
+    this.searchedRewindSeq = undefined;
+    this.resolved.clear();
+    this.current = -1;
+    this.inMessage = { occurrence: 0, count: 0 };
+    this.publish({
+      open: true,
+      query: bounded,
+      phase: trimmed ? "searching" : "idle",
+      selectedItemId: null,
+      occurrence: 0,
+      count: 0,
+      failure: null,
+    });
+    if (!trimmed) return;
+    const signal = this.abort.signal;
+    void this.search(signal, targetSeq ?? undefined);
   };
   readonly retry = () => this.setQuery(this.state.query);
   private fail(error: unknown, signal: AbortSignal) {
@@ -148,12 +174,14 @@ export class ChatFindModel {
       failure: error instanceof ChatFindFailureError ? error.failure : "connection",
     });
   }
-  private async search(signal: AbortSignal) {
+  private async search(signal: AbortSignal, preferredSeq?: number) {
     this.searchedRewindSeq = this.rewindSeq;
+    const wireQuery = clampChatSearchQuery(this.state.query.trim());
+    if (!wireQuery) return;
     try {
       let cursor: number | undefined;
       do {
-        const result = await tagged("connection", this.operations.search(this.state.query, cursor));
+        const result = await tagged("connection", this.operations.search(wireQuery, cursor));
         if (signal.aborted) return;
         const historyChanged = this.epoch !== null && result.epoch !== this.epoch;
         const searchChanged = this.resultEpoch !== null && result.epoch !== this.resultEpoch;
@@ -167,9 +195,23 @@ export class ChatFindModel {
             count: location.count ?? 1,
           })),
         );
-        cursor = result.nextCursor ?? undefined;
+        const advances =
+          result.nextCursor !== null &&
+          result.locations.length > 0 &&
+          (cursor === undefined || result.nextCursor > cursor);
+        cursor = advances && result.nextCursor !== null ? result.nextCursor : undefined;
       } while (cursor !== undefined);
-      await this.navigate(0, 1, signal);
+      let startIndex = 0;
+      if (preferredSeq !== undefined && this.locations.length > 0) {
+        const exactIndex = this.locations.findIndex((loc) => loc.seq === preferredSeq);
+        if (exactIndex >= 0) {
+          startIndex = exactIndex;
+        } else {
+          const nextIndex = this.locations.findIndex((loc) => loc.seq >= preferredSeq);
+          startIndex = nextIndex >= 0 ? nextIndex : 0;
+        }
+      }
+      await this.navigate(startIndex, 1, signal);
     } catch (error) {
       this.fail(error, signal);
     }

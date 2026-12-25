@@ -1745,6 +1745,35 @@ describe("fast workspace switcher shortcuts", () => {
   });
 });
 
+describe("find across tabs", () => {
+  it("binds Cmd+Alt+F on mac and Ctrl+Alt+F elsewhere while keeping Cmd/Ctrl+Shift+F on focus mode", () => {
+    expectShortcutResolution({
+      event: { key: "f", code: "KeyF", metaKey: true, altKey: true },
+      context: { isMac: true, usesDesktopBindings: true, focusScope: "other" },
+      action: "paseo/tabs.find",
+    });
+    expectShortcutResolution({
+      event: { key: "f", code: "KeyF", ctrlKey: true, altKey: true },
+      context: { isMac: false, usesDesktopBindings: false, focusScope: "other" },
+      action: "paseo/tabs.find",
+    });
+    expectNoShortcutResolution({
+      event: { key: "f", code: "KeyF", ctrlKey: true, altKey: true },
+      context: { isMac: false, usesDesktopBindings: false, focusScope: "terminal" },
+    });
+    expectShortcutResolution({
+      event: { key: "f", code: "KeyF", metaKey: true, shiftKey: true },
+      context: { isMac: true, usesDesktopBindings: true, focusScope: "other" },
+      action: "paseo/workspace.focus.toggle",
+    });
+    expectShortcutResolution({
+      event: { key: "f", code: "KeyF", ctrlKey: true, shiftKey: true },
+      context: { isMac: false, usesDesktopBindings: false, focusScope: "other" },
+      action: "paseo/workspace.focus.toggle",
+    });
+  });
+});
+
 describe("shipped bindings collisions", () => {
   it("never share a key press with another shipped binding, so Settings warns only about the user's choices", () => {
     const { keybindings } = createRecordingCoreRegistries({});

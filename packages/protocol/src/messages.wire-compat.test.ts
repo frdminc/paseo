@@ -13,6 +13,9 @@ import {
   WorkspaceSetupSnapshotSchema,
   WorkspaceSetupProgressMessageSchema,
   AgentTimelineEntryPayloadSchema,
+  AgentTimelineSearchRequestMessageSchema,
+  AgentTimelineSearchResponseMessageSchema,
+  MAX_CHAT_SEARCH_QUERY_LENGTH,
   CheckoutStatusResponseSchema,
   BranchSuggestionsRequestSchema,
   WorkspaceBaseBranchSetRequestSchema,
@@ -964,5 +967,61 @@ describe("daemon tools config wire compatibility", () => {
       mcp: { injectIntoAgents: false },
       browserTools: { enabled: true },
     });
+  });
+
+  test("timeline search responses accept locations with and without snippet", () => {
+    const base = {
+      type: "agent.timeline.search.response",
+      payload: {
+        requestId: "req-1",
+        agentId: "agent-1",
+        epoch: "epoch-1",
+        locations: [{ seq: 3, role: "assistant", count: 2 }],
+        nextCursor: null,
+        error: null,
+      },
+    };
+    expect(
+      AgentTimelineSearchResponseMessageSchema.parse(base).payload.locations[0]?.snippet,
+    ).toBeUndefined();
+    const withSnippet = {
+      ...base,
+      payload: {
+        ...base.payload,
+        locations: [{ seq: 3, role: "assistant", count: 2, snippet: "…match preview…" }],
+      },
+    };
+    expect(
+      AgentTimelineSearchResponseMessageSchema.parse(withSnippet).payload.locations[0]?.snippet,
+    ).toBe("…match preview…");
+  });
+
+  test("timeline search requests enforce trimmed non-empty bounded queries", () => {
+    expect(
+      AgentTimelineSearchRequestMessageSchema.parse({
+        type: "agent.timeline.search.request",
+        agentId: "agent-1",
+        requestId: "req-1",
+        query: `  ${"a".repeat(MAX_CHAT_SEARCH_QUERY_LENGTH)}  `,
+      }).query,
+    ).toBe("a".repeat(MAX_CHAT_SEARCH_QUERY_LENGTH));
+
+    expect(
+      AgentTimelineSearchRequestMessageSchema.safeParse({
+        type: "agent.timeline.search.request",
+        agentId: "agent-1",
+        requestId: "req-empty",
+        query: "   ",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      AgentTimelineSearchRequestMessageSchema.safeParse({
+        type: "agent.timeline.search.request",
+        agentId: "agent-1",
+        requestId: "req-too-long",
+        query: "a".repeat(MAX_CHAT_SEARCH_QUERY_LENGTH + 1),
+      }).success,
+    ).toBe(false);
   });
 });

@@ -13,16 +13,19 @@ import Keyboard from "lucide-react-native/icons/keyboard";
 import Palette from "lucide-react-native/icons/palette";
 import PanelLeft from "lucide-react-native/icons/panel-left";
 import Plus from "lucide-react-native/icons/plus";
+import Search from "lucide-react-native/icons/search";
 import Settings from "lucide-react-native/icons/settings";
 import { withUnistyles } from "react-native-unistyles";
 import { useThemeOptions } from "@/appearance/theme-options";
 import { useIsCompactFormFactor } from "@/constants/layout";
+import { isWeb } from "@/constants/platform";
 import { useToast } from "@/contexts/toast-context";
 import { getDesktopHost } from "@/desktop/host";
 import { useOpenAddProject } from "@/hooks/use-open-add-project";
 import { useImportSession } from "@/hooks/use-import-session";
 import { useHardwareKeyboardPresent } from "@/keyboard";
 import { displayKeysFor, getDisplayPlatform, useKeybindings } from "@/keyboard";
+import { useCrossTabFindStore } from "@/stores/cross-tab-find-store";
 import { useKeyboardShortcutsStore } from "@/stores/keyboard-shortcuts-store";
 import { usePanelStore } from "@/stores/panel-store";
 import { useSidebarViewStore } from "@/stores/sidebar-view-store";
@@ -64,6 +67,9 @@ const ThemedPanelLeft = withUnistyles(PanelLeft, (theme) => ({
   color: theme.colors.foregroundMuted,
 }));
 const ThemedArrowLeftRight = withUnistyles(ArrowLeftRight, (theme) => ({
+  color: theme.colors.foregroundMuted,
+}));
+const ThemedSearch = withUnistyles(Search, (theme) => ({
   color: theme.colors.foregroundMuted,
 }));
 const BrowserHostCopyIcon = getCommandCenterIcon(Copy);
@@ -111,6 +117,10 @@ function PanelLeftIcon({ size }: CommandCenterIconProps) {
 
 function SwitchWorkspaceIcon({ size }: CommandCenterIconProps) {
   return <ThemedArrowLeftRight size={size} strokeWidth={2.2} />;
+}
+
+function FindAcrossTabsIcon({ size }: CommandCenterIconProps) {
+  return <ThemedSearch size={size} strokeWidth={2.2} />;
 }
 
 export function CommandCenterRootActions() {
@@ -198,6 +208,31 @@ export function CommandCenterRootActions() {
           shortcutKeys: shortcutKeys("paseo/workspace.switcher.next"),
         },
       },
+      ...(isWeb
+        ? [
+            {
+              id: "find-across-tabs",
+              group: "actions" as const,
+              groupRank: 0,
+              rank: 1.8,
+              keywords: ["find", "search", "tabs", "chats", "transcript", "history", "cross-tab"],
+              visibility: "always" as const,
+              run: () => {
+                clearCommandCenterFocusRestoreElement();
+                useCrossTabFindStore.getState().openFind({
+                  scope: activeWorkspaceSelection ? "workspace" : "all",
+                });
+              },
+              presentation: {
+                kind: "action" as const,
+                title: t("crossTabFind.title"),
+                sectionTitle: t("shell.commandCenter.actions"),
+                icon: FindAcrossTabsIcon,
+                shortcutKeys: shortcutKeys("paseo/tabs.find"),
+              },
+            },
+          ]
+        : []),
       {
         id: "import-session",
         group: "actions",

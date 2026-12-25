@@ -21,6 +21,7 @@ import ArrowUp from "lucide-react-native/icons/arrow-up";
 import ChevronDown from "lucide-react-native/icons/chevron-down";
 import ChevronRight from "lucide-react-native/icons/chevron-right";
 import X from "lucide-react-native/icons/x";
+import { MAX_CHAT_SEARCH_QUERY_LENGTH } from "@getpaseo/protocol/messages";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -88,10 +89,21 @@ const FindField = forwardRef<
     onChangeText(value: string): void;
     onKeyPress(event: NativeSyntheticEvent<TextInputKeyPressEventData>): void;
     autoFocus?: boolean;
+    maxLength?: number;
     returnKeyType?: TextInputProps["returnKeyType"];
   }
 >(function FindField(
-  { label, initialValue, height, trailing, onChangeText, onKeyPress, autoFocus, returnKeyType },
+  {
+    label,
+    initialValue,
+    height,
+    trailing,
+    onChangeText,
+    onKeyPress,
+    autoFocus,
+    maxLength,
+    returnKeyType,
+  },
   ref,
 ) {
   const [focused, setFocused] = useState(false);
@@ -118,6 +130,7 @@ const FindField = forwardRef<
         ref={ref}
         autoFocus={autoFocus}
         initialValue={initialValue}
+        maxLength={maxLength}
         onChangeText={onChangeText}
         onKeyPress={onKeyPress}
         onFocus={onFocus}
@@ -257,6 +270,7 @@ export const PaneFind = forwardRef<PaneFindHandle, PaneFindProps>(function PaneF
             label={t("paneFind.placeholder")}
             initialValue={query}
             height={rowHeight}
+            maxLength={MAX_CHAT_SEARCH_QUERY_LENGTH}
             returnKeyType="search"
             trailing={matchCount}
             onChangeText={onQueryChange}

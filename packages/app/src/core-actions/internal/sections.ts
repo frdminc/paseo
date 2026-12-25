@@ -1,3 +1,4 @@
+import { isWeb } from "@/constants/platform";
 import { whenMatchesPlatform, type DisplayPlatform, type EffectiveKeybinding } from "@/keyboard";
 import type { ShortcutKey } from "@/utils/format-shortcut";
 import { chordStringToShortcutKeys } from "@/keyboard/shortcut-string";
@@ -92,6 +93,9 @@ const SHORTCUT_SECTIONS: readonly ShortcutSectionDefinition[] = [
       },
       { actionId: "paseo/workspace.tab.previous", labelKey: "settings.shortcuts.help.previousTab" },
       { actionId: "paseo/workspace.tab.next", labelKey: "settings.shortcuts.help.nextTab" },
+      ...(isWeb
+        ? [{ actionId: "paseo/tabs.find", labelKey: "settings.shortcuts.help.findAcrossTabs" }]
+        : []),
       {
         actionId: "paseo/workspace.pane.split.right",
         labelKey: "settings.shortcuts.help.splitPaneRight",

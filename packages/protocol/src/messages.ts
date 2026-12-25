@@ -2442,11 +2442,14 @@ export const FetchAgentTimelineRequestMessageSchema = z.object({
   mergeWindow: z.boolean().optional(),
 });
 
+export const MAX_CHAT_SEARCH_QUERY_LENGTH = 512;
+export const MAX_CHAT_SEARCH_QUERY_TOKENS = 64;
+
 export const AgentTimelineSearchRequestMessageSchema = z.object({
   type: z.literal("agent.timeline.search.request"),
   agentId: z.string(),
   requestId: z.string(),
-  query: z.string(),
+  query: z.string().trim().min(1).max(MAX_CHAT_SEARCH_QUERY_LENGTH),
   cursor: z.number().int().nonnegative().optional(),
 });
 
@@ -5924,6 +5927,9 @@ export const AgentTimelineSearchResponseMessageSchema = z.object({
         // Estimated occurrences in the message; the client verifies against rendered text.
         // COMPAT(timelineSearchCount): added in v0.9.0, remove optional after 2027-09-22.
         count: z.number().int().positive().optional(),
+        // Plain-text excerpt around the first match in the message for cross-tab result previews.
+        // COMPAT(timelineSearchSnippet): optional for hosts that do not emit snippets.
+        snippet: z.string().optional(),
       }),
     ),
     nextCursor: z.number().int().nonnegative().nullable(),

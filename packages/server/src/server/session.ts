@@ -9771,14 +9771,45 @@ export class Session {
     msg: Extract<SessionInboundMessage, { type: "agent.timeline.search.request" }>,
     source?: object,
   ): Promise<void> {
+    const signal = this.delivery.requestSignal;
     try {
+      if (signal.aborted) return;
+      const storedRecord = await this.agentStorage.get(msg.agentId);
+      const isArchivedWorkspace = storedRecord?.workspaceId
+        ? Boolean((await this.workspaceRegistry.get(storedRecord.workspaceId))?.archivedAt)
+        : false;
+      if (storedRecord?.archivedAt || isArchivedWorkspace) {
+        if (signal.aborted) return;
+        this.emitForSource(
+          {
+            type: "agent.timeline.search.response",
+            payload: {
+              requestId: msg.requestId,
+              agentId: msg.agentId,
+              epoch: "",
+              locations: [],
+              nextCursor: null,
+              error: null,
+            },
+          },
+          source,
+        );
+        return;
+      }
       await this.loadAgentHistoryPayload(msg.agentId);
+      if (signal.aborted) return;
       const rows = await this.agentManager.getTimelineRows(msg.agentId);
       const before = await this.agentManager.fetchTimeline(msg.agentId, {
         direction: "tail",
         limit: 1,
       });
-      const result = await searchTimeline({ rows, query: msg.query, cursor: msg.cursor });
+      const result = await searchTimeline({
+        rows,
+        query: msg.query,
+        cursor: msg.cursor,
+        signal,
+      });
+      if (signal.aborted) return;
       const after = await this.agentManager.fetchTimeline(msg.agentId, {
         direction: "tail",
         limit: 1,
@@ -9801,6 +9832,7 @@ export class Session {
         source,
       );
     } catch (error) {
+      if (signal.aborted) return;
       this.emitForSource(
         {
           type: "agent.timeline.search.response",

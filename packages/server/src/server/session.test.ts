@@ -8622,4 +8622,89 @@ describe("session agent_update and agent_stream ordering", () => {
       rmSync(receiptDir, { recursive: true, force: true });
     }
   });
+
+  test("agent.timeline.search.request returns empty without loading history for archived agents or archived workspaces", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const getTimelineRows = vi.fn();
+    const resumeAgentFromPersistence = vi.fn();
+    const session = createSessionForTest({
+      messages,
+      agentManager: {
+        getAgent: vi.fn(() => null),
+        getTimelineRows,
+        resumeAgentFromPersistence,
+      },
+      agentStorage: {
+        get: vi.fn(async (id: string) => {
+          if (id === "agent-archived") {
+            return {
+              id,
+              archivedAt: "2026-12-01T00:00:00.000Z",
+              workspaceId: "ws-live",
+            } as never;
+          }
+          if (id === "agent-in-archived-ws") {
+            return {
+              id,
+              archivedAt: null,
+              workspaceId: "ws-archived",
+            } as never;
+          }
+          return null;
+        }),
+      },
+      workspaceRegistry: {
+        get: vi.fn(async (wsId: string) =>
+          wsId === "ws-archived"
+            ? ({ id: wsId, archivedAt: "2026-12-02T00:00:00.000Z" } as never)
+            : ({ id: wsId, archivedAt: null } as never),
+        ),
+      },
+    });
+
+    try {
+      await session.handleMessage({
+        type: "agent.timeline.search.request",
+        requestId: "req-arch-1",
+        agentId: "agent-archived",
+        query: "secret",
+      });
+      await session.handleMessage({
+        type: "agent.timeline.search.request",
+        requestId: "req-arch-2",
+        agentId: "agent-in-archived-ws",
+        query: "secret",
+      });
+
+      const responses = messages.filter((m) => m.type === "agent.timeline.search.response");
+      expect(responses).toEqual([
+        {
+          type: "agent.timeline.search.response",
+          payload: {
+            requestId: "req-arch-1",
+            agentId: "agent-archived",
+            epoch: "",
+            locations: [],
+            nextCursor: null,
+            error: null,
+          },
+        },
+        {
+          type: "agent.timeline.search.response",
+          payload: {
+            requestId: "req-arch-2",
+            agentId: "agent-in-archived-ws",
+            epoch: "",
+            locations: [],
+            nextCursor: null,
+            error: null,
+          },
+        },
+      ]);
+      expect(getTimelineRows).not.toHaveBeenCalled();
+      expect(resumeAgentFromPersistence).not.toHaveBeenCalled();
+    } finally {
+      await session.cleanup();
+    }
+  });
 });

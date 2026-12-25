@@ -20,7 +20,7 @@ it("returns source locations for formatted assistant text and literal user text"
     query: "hello world",
   });
   expect(result).toEqual({
-    locations: [{ seq: 2, role: "assistant", count: 2 }],
+    locations: [{ seq: 2, role: "assistant", count: 2, snippet: "İ😀hello world and hello world" }],
     nextCursor: null,
   });
 });
@@ -37,8 +37,8 @@ it("finds code and literal punctuation without searching tools, reasoning, or ta
     query: "a.b",
   });
   expect(result.locations).toEqual([
-    { seq: 1, role: "assistant", count: 1 },
-    { seq: 5, role: "user", count: 1 },
+    { seq: 1, role: "assistant", count: 1, snippet: "const value = 'a.b';" },
+    { seq: 5, role: "user", count: 1, snippet: "a.b" },
   ]);
 });
 
@@ -52,8 +52,8 @@ it("bounds results and resumes without losing locations", async () => {
   const second = await searchTimeline({ rows: source, query: "target", cursor: first.nextCursor! });
   expect(second).toEqual({
     locations: [
-      { seq: 201, role: "user", count: 1 },
-      { seq: 202, role: "user", count: 1 },
+      { seq: 201, role: "user", count: 1, snippet: "target" },
+      { seq: 202, role: "user", count: 1, snippet: "target" },
     ],
     nextCursor: null,
   });
@@ -62,10 +62,10 @@ it("bounds results and resumes without losing locations", async () => {
 it("finds ordinary Markdown entities and line breaks without requiring identical parsers", async () => {
   const source = rows([{ type: "assistant_message", text: "hello &amp; **world**\nnext line" }]);
   expect((await searchTimeline({ rows: source, query: "hello & world" })).locations).toEqual([
-    { seq: 1, role: "assistant", count: 1 },
+    { seq: 1, role: "assistant", count: 1, snippet: "hello & world next line" },
   ]);
   expect((await searchTimeline({ rows: source, query: "world next" })).locations).toEqual([
-    { seq: 1, role: "assistant", count: 1 },
+    { seq: 1, role: "assistant", count: 1, snippet: "hello & world next line" },
   ]);
 });
 
@@ -75,14 +75,88 @@ it("counts occurrences per rendered block rather than across block boundaries", 
     { type: "user_message", text: "TARGET target" },
   ]);
   expect((await searchTimeline({ rows: source, query: "target" })).locations).toEqual([
-    { seq: 1, role: "assistant", count: 4 },
-    { seq: 2, role: "user", count: 2 },
+    { seq: 1, role: "assistant", count: 4, snippet: "target one" },
+    { seq: 2, role: "user", count: 2, snippet: "TARGET target" },
   ]);
   expect((await searchTimeline({ rows: source, query: "end target" })).locations).toEqual([
-    { seq: 1, role: "assistant", count: 1 },
+    { seq: 1, role: "assistant", count: 1, snippet: "end target" },
   ]);
   expect((await searchTimeline({ rows: source, query: "two target" })).locations).toEqual([]);
   // Rendered text never runs from the end of one block into the start of the next, so
   // neither does a match, however contiguous the Markdown source looks.
   expect((await searchTimeline({ rows: source, query: "one target" })).locations).toEqual([]);
+});
+
+it("clips long snippets around the match with ellipses and preserves surrogate pairs", async () => {
+  const prefix = `${"a".repeat(90)}😀`;
+  const suffix = `😀${"b".repeat(120)}`;
+  const result = await searchTimeline({
+    rows: rows([{ type: "user_message", text: `${prefix} needle   phrase ${suffix}` }]),
+    query: "needle phrase",
+  });
+  expect(result.locations).toHaveLength(1);
+  const snippet = result.locations[0]!.snippet!;
+  expect(snippet.startsWith("…")).toBe(true);
+  expect(snippet.endsWith("…")).toBe(true);
+  expect(snippet).toContain("needle phrase");
+  expect(snippet.length).toBeLessThanOrEqual(162);
+  expect(snippet).not.toMatch(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/,
+  );
+});
+
+it("returns plain-text snippets stripped of Markdown syntax from the first matching block", async () => {
+  const result = await searchTimeline({
+    rows: rows([
+      {
+        type: "assistant_message",
+        text: "Intro paragraph without match.\n\nSee **[the guide](https://example.com)** for `exact_token` details.",
+      },
+    ]),
+    query: "exact_token",
+  });
+  expect(result.locations).toEqual([
+    {
+      seq: 1,
+      role: "assistant",
+      count: 1,
+      snippet: "See the guide for exact_token details.",
+    },
+  ]);
+});
+
+it("clamps oversized multi-thousand-token queries without throwing RegExp stack overflow", async () => {
+  const hugeQuery = Array.from({ length: 5000 }, () => "a").join(" ");
+  const result = await searchTimeline({
+    rows: rows([{ type: "user_message", text: Array.from({ length: 80 }, () => "a").join(" ") }]),
+    query: hugeQuery,
+  });
+  expect(result.locations).toHaveLength(1);
+});
+
+it("preserves full matched tokens longer than 110 chars inside snippets so client highlighting succeeds", async () => {
+  const longToken = `packages/server/src/very/deep/nested/module/${"x".repeat(95)}.ts`;
+  expect(longToken.length).toBeGreaterThan(130);
+  const result = await searchTimeline({
+    rows: rows([
+      {
+        type: "assistant_message",
+        text: `${"prefix ".repeat(15)}inspect \`${longToken}\` ${"suffix ".repeat(15)}`,
+      },
+    ]),
+    query: longToken,
+  });
+  expect(result.locations).toHaveLength(1);
+  expect(result.locations[0]?.snippet).toContain(longToken);
+});
+
+it("returns empty immediately when signal is already aborted", async () => {
+  const abort = new AbortController();
+  abort.abort();
+  const result = await searchTimeline({
+    rows: rows([{ type: "user_message", text: "needle" }]),
+    query: "needle",
+    signal: abort.signal,
+  });
+  expect(result).toEqual({ locations: [], nextCursor: null });
 });

@@ -1,0 +1,191 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { NavigationContainerRefWithCurrent } from "expo-router/react-navigation";
+import { registerWorkspaceRouteNavigationRef } from "@/navigation/workspace-route-navigation";
+import { useCrossTabFindStore } from "@/stores/cross-tab-find-store";
+import * as workspaceNavigationStore from "@/stores/navigation-active-workspace-store";
+import { useSessionStore, type Agent, type WorkspaceDescriptor } from "@/stores/session-store";
+import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import { openSelectedMatch } from "./navigation";
+import type { CrossTabSearchTarget } from "./targets";
+
+function makeNavigationRef(currentRoute?: {
+  name: string;
+  params?: { serverId?: string; workspaceId?: string };
+}) {
+  const navigation = {
+    isReady: () => true,
+    getRootState: () => ({}),
+    getCurrentRoute: () => currentRoute,
+    dispatch: vi.fn(),
+    addListener: () => () => {},
+  };
+  return {
+    ...navigation,
+    current: navigation,
+  } as unknown as NavigationContainerRefWithCurrent<ReactNavigation.RootParamList>;
+}
+
+function makeAgent(id: string, overrides: Partial<Agent> = {}): Agent {
+  return {
+    id,
+    serverId: "srv-1",
+    title: id,
+    parentAgentId: null,
+    createdAt: new Date(0),
+    ...overrides,
+  } as unknown as Agent;
+}
+
+describe("openSelectedMatch", () => {
+  let unregisterNav: (() => void) | null = null;
+
+  beforeEach(() => {
+    useCrossTabFindStore.setState({
+      open: false,
+      scope: "workspace",
+      query: "error needle",
+      pendingJump: null,
+    });
+    useWorkspaceLayoutStore.setState({
+      layoutMode: "split-panes",
+      layoutByWorkspace: {},
+      sheetsByWorkspace: {},
+    });
+    useSessionStore.getState().initializeSession("srv-1", null);
+  });
+
+  afterEach(() => {
+    unregisterNav?.();
+    unregisterNav = null;
+    useSessionStore.getState().clearSession("srv-1");
+    vi.restoreAllMocks();
+  });
+
+  it("uncovers a covered compact SheetTab so it becomes the top interactive sheet", () => {
+    const workspaceKey = "srv-1:ws-a";
+    unregisterNav = registerWorkspaceRouteNavigationRef(
+      makeNavigationRef({
+        name: "workspace/[workspaceId]/index",
+        params: { serverId: "srv-1", workspaceId: "ws-a" },
+      }),
+    );
+
+    const rootAgent = makeAgent("root-a", { workspaceId: "ws-a" });
+    const subAgent1 = makeAgent("sub-1", { workspaceId: "ws-a", parentAgentId: "root-a" });
+    const subAgent2 = makeAgent("sub-2", { workspaceId: "ws-a", parentAgentId: "root-a" });
+    useSessionStore.setState((prev) => ({
+      ...prev,
+      sessions: {
+        ...prev.sessions,
+        "srv-1": {
+          ...prev.sessions["srv-1"]!,
+          workspaces: new Map([["ws-a", { id: "ws-a", name: "Alpha" } as WorkspaceDescriptor]]),
+          agents: new Map([
+            ["root-a", rootAgent],
+            ["sub-1", subAgent1],
+            ["sub-2", subAgent2],
+          ]),
+        },
+      },
+    }));
+
+    const layoutStore = useWorkspaceLayoutStore.getState();
+    layoutStore.setLayoutMode("compact");
+    layoutStore.openTab({
+      workspaceKey,
+      target: { kind: "agent", agentId: "root-a" },
+      intent: "reveal",
+    });
+    const sheet1TabId = layoutStore.openTab({
+      workspaceKey,
+      target: { kind: "agent", agentId: "sub-1" },
+      intent: "reveal",
+    })!;
+    layoutStore.openTab({
+      workspaceKey,
+      target: { kind: "agent", agentId: "sub-2" },
+      intent: "reveal",
+    });
+
+    expect(useWorkspaceLayoutStore.getState().sheetsByWorkspace[workspaceKey]).toHaveLength(2);
+    expect(
+      useWorkspaceLayoutStore.getState().sheetsByWorkspace[workspaceKey]?.at(-1)?.tab.target,
+    ).toEqual({ kind: "agent", agentId: "sub-2" });
+
+    const target: CrossTabSearchTarget = {
+      key: "srv-1:sub-1",
+      serverId: "srv-1",
+      serverLabel: "Mac",
+      workspaceId: "ws-a",
+      workspaceKey,
+      workspaceName: "Alpha",
+      tabId: sheet1TabId,
+      agentId: "sub-1",
+      agentTitle: "Subagent 1",
+      isCurrentWorkspace: true,
+      isCurrentTab: false,
+    };
+
+    openSelectedMatch(target, { seq: 19, role: "assistant", count: 1, snippet: "error needle" });
+
+    const sheetsAfter = useWorkspaceLayoutStore.getState().sheetsByWorkspace[workspaceKey];
+    expect(sheetsAfter).toHaveLength(1);
+    expect(sheetsAfter?.at(-1)?.tab.tabId).toBe(sheet1TabId);
+    expect(sheetsAfter?.at(-1)?.tab.target).toEqual({ kind: "agent", agentId: "sub-1" });
+    expect(useCrossTabFindStore.getState().pendingJump).toMatchObject({
+      serverId: "srv-1",
+      agentId: "sub-1",
+      query: "error needle",
+      seq: 19,
+    });
+  });
+
+  it("navigates explicitly to target.workspaceId even when agent.workspaceId differs or current route drifted", () => {
+    const navigateSpy = vi
+      .spyOn(workspaceNavigationStore, "navigateToWorkspace")
+      .mockReturnValue("/h/srv-1/workspace/ws-b");
+
+    // Current route is /settings (no focused workspace), even though target.isCurrentWorkspace was true when captured:
+    unregisterNav = registerWorkspaceRouteNavigationRef(makeNavigationRef({ name: "settings" }));
+
+    const crossAgent = makeAgent("agent-cross", { workspaceId: "ws-a" });
+    useSessionStore.setState((prev) => ({
+      ...prev,
+      sessions: {
+        ...prev.sessions,
+        "srv-1": {
+          ...prev.sessions["srv-1"]!,
+          agents: new Map([["agent-cross", crossAgent]]),
+        },
+      },
+    }));
+
+    const tabId = useWorkspaceLayoutStore.getState().openTab({
+      workspaceKey: "srv-1:ws-b",
+      target: { kind: "agent", agentId: "agent-cross" },
+      intent: "reveal",
+    })!;
+
+    const target: CrossTabSearchTarget = {
+      key: "srv-1:agent-cross",
+      serverId: "srv-1",
+      serverLabel: "Mac",
+      workspaceId: "ws-b",
+      workspaceKey: "srv-1:ws-b",
+      workspaceName: "Beta",
+      tabId,
+      agentId: "agent-cross",
+      agentTitle: "Cross Agent",
+      isCurrentWorkspace: true,
+      isCurrentTab: false,
+    };
+
+    openSelectedMatch(target, { seq: 7, role: "user", count: 1, snippet: "error needle" });
+
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    expect(navigateSpy).toHaveBeenCalledWith({
+      serverId: "srv-1",
+      workspaceId: "ws-b",
+    });
+  });
+});

@@ -57,6 +57,7 @@ export interface SearchFieldProps {
   /** After the text and the clear button, such as a loading indicator. */
   trailing?: ReactNode;
   role?: TextInputProps["role"];
+  maxLength?: number;
   "aria-activedescendant"?: string;
   "aria-controls"?: string;
   "aria-expanded"?: boolean;
@@ -84,6 +85,7 @@ export const SearchField = forwardRef<EditingTextInputHandle, SearchFieldProps>(
       onSubmitEditing,
       trailing,
       role,
+      maxLength,
       "aria-activedescendant": ariaActiveDescendant,
       "aria-controls": ariaControls,
       "aria-expanded": ariaExpanded,
@@ -174,6 +176,7 @@ export const SearchField = forwardRef<EditingTextInputHandle, SearchFieldProps>(
         trailing={trailingContent}
         onKeyPress={clearOnEscape ? handleKeyPress : undefined}
         role={role}
+        maxLength={maxLength}
         aria-activedescendant={ariaActiveDescendant}
         aria-controls={ariaControls}
         aria-expanded={ariaExpanded}
