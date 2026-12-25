@@ -1346,6 +1346,13 @@ export const es: TranslationResources = {
       offline: "Este host está desconectado.",
       updateHost: "Actualiza este host para gestionar etiquetas.",
     },
+    customColor: {
+      label: "Color hexadecimal personalizado",
+      placeholder: "#rrggbb",
+      clear: "Usar predefinido",
+      invalid: "Introduce un color hexadecimal de 6 dígitos como #3b82f6.",
+      updateHost: "Actualiza este host para usar colores de etiqueta personalizados.",
+    },
   },
   changelog: {
     title: "Novedades",

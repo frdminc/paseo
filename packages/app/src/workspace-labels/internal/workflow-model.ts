@@ -1,8 +1,10 @@
 import {
+  normalizeWorkspaceLabelCustomColor,
   normalizeWorkspaceLabelName,
   workspaceLabelKey,
   type WorkspaceLabelDefinition,
 } from "@getpaseo/protocol/workspace-labels";
+import { validateWorkspaceLabelCustomColorInput } from "../colors";
 import { buildWorkspaceLabelPickerRows, type WorkspaceLabelPickerRow } from "./picker-model";
 import { i18n } from "@/i18n/i18next";
 
@@ -107,6 +109,7 @@ export interface WorkspaceLabelManagerHost {
   label: string;
   status: "offline" | "online" | "unsupported";
   labels: readonly WorkspaceLabelDefinition[];
+  supportsCustomColors?: boolean;
   error?: string | null;
 }
 
@@ -116,6 +119,8 @@ export interface WorkspaceLabelManagerDraft {
   name: string;
   draftName: string;
   color: WorkspaceLabelDefinition["color"];
+  customColor: string | null;
+  customColorInput: string;
 }
 
 export interface WorkspaceLabelManagerSnapshot {
@@ -124,6 +129,7 @@ export interface WorkspaceLabelManagerSnapshot {
   draft: WorkspaceLabelManagerDraft | null;
   query: string;
   error: string | null;
+  customColorError: "invalid" | null;
   pending: boolean;
   host: WorkspaceLabelManagerHost | null;
   labels: WorkspaceLabelDefinition[];
@@ -149,6 +155,7 @@ export class WorkspaceLabelManagerModel extends ObservableModel {
         name: string;
         newName?: string;
         color?: WorkspaceLabelDefinition["color"];
+        customColor?: string | null;
       }) => Promise<{ label?: WorkspaceLabelDefinition }>;
       inspectDelete: (input: { serverId: string; name: string }) => Promise<{
         affectedWorkspaceCount: number;
@@ -182,7 +189,16 @@ export class WorkspaceLabelManagerModel extends ObservableModel {
   /** Open the edit view on a label, seeded with what that label currently is. */
   edit(label: WorkspaceLabelDefinition): void {
     if (this.operation) return;
-    this.draft = { name: label.name, draftName: label.name, color: label.color };
+    const normalizedCustom = label.customColor
+      ? normalizeWorkspaceLabelCustomColor(label.customColor)
+      : null;
+    this.draft = {
+      name: label.name,
+      draftName: label.name,
+      color: label.color,
+      customColor: normalizedCustom,
+      customColorInput: normalizedCustom ?? "",
+    };
     this.error = null;
     this.commit();
   }
@@ -212,7 +228,35 @@ export class WorkspaceLabelManagerModel extends ObservableModel {
 
   setDraftColor(color: WorkspaceLabelDefinition["color"]): void {
     if (!this.draft) return;
-    this.draft = { ...this.draft, color };
+    this.draft = {
+      ...this.draft,
+      color,
+      customColor: null,
+      customColorInput: "",
+    };
+    this.commit();
+  }
+
+  setDraftCustomColorInput(raw: string): void {
+    if (!this.draft) return;
+    const validation = validateWorkspaceLabelCustomColorInput(raw);
+    this.draft = {
+      ...this.draft,
+      customColorInput: raw,
+      // Keep the previous valid custom color while typing an incomplete/invalid string so the
+      // preview does not flicker; Save stays gated by `customColorError === null`.
+      customColor: validation.error ? this.draft.customColor : validation.customColor,
+    };
+    this.commit();
+  }
+
+  clearDraftCustomColor(): void {
+    if (!this.draft) return;
+    this.draft = {
+      ...this.draft,
+      customColor: null,
+      customColorInput: "",
+    };
     this.commit();
   }
 
@@ -224,22 +268,27 @@ export class WorkspaceLabelManagerModel extends ObservableModel {
   /**
    * Apply the draft as one update, and close the edit view only once it lands.
    *
-   * A failure keeps the draft exactly as typed: the host either took both fields or neither, so
+   * A failure keeps the draft exactly as typed: the host either took all fields or none, so
    * there is nothing to reconcile and nothing to explain beyond the error.
    */
   save(): Promise<void> {
     const draft = this.draft;
     const editing = this.currentSnapshot.editing;
+    const host = this.currentSnapshot.host;
     // Nothing to apply is nothing to send: `dirty` already accounts for an empty or
-    // whitespace-only name, which is not an edit the host could carry out.
+    // whitespace-only name and invalid custom hex values.
     if (!draft || !editing || !this.currentSnapshot.dirty) return Promise.resolve();
     const newName = normalizeWorkspaceLabelName(draft.draftName);
+    const supportsCustomColors = host?.supportsCustomColors === true;
+    const customColorChanged =
+      supportsCustomColors && (draft.customColor ?? undefined) !== editing.customColor;
     return this.run(async () => {
       await this.dependencies.update({
         serverId: this.serverId,
         name: editing.name,
         ...(newName === editing.name ? {} : { newName }),
         ...(draft.color === editing.color ? {} : { color: draft.color }),
+        ...(customColorChanged ? { customColor: draft.customColor } : {}),
       });
       this.draft = null;
     });
@@ -288,6 +337,16 @@ export class WorkspaceLabelManagerModel extends ObservableModel {
         (label) =>
           draft !== null && workspaceLabelKey(label.name) === workspaceLabelKey(draft.name),
       ) ?? null;
+    const supportsCustomColors = host?.supportsCustomColors === true;
+    const customColorValidation =
+      draft && supportsCustomColors
+        ? validateWorkspaceLabelCustomColorInput(draft.customColorInput)
+        : { customColor: null, error: null };
+    const customColorChanged =
+      draft !== null &&
+      editing !== null &&
+      supportsCustomColors &&
+      (draft.customColor ?? undefined) !== editing.customColor;
     // An empty name is not an edit the host could carry out, so it is not dirty either — which
     // is the one place Save's enablement is decided.
     const draftName = draft ? normalizeWorkspaceLabelName(draft.draftName) : "";
@@ -297,6 +356,7 @@ export class WorkspaceLabelManagerModel extends ObservableModel {
       draft,
       query: this.query,
       error: this.error,
+      customColorError: customColorValidation.error,
       pending: this.operation !== null,
       host,
       labels: [...labels],
@@ -305,7 +365,8 @@ export class WorkspaceLabelManagerModel extends ObservableModel {
         draft !== null &&
         editing !== null &&
         draftName.length > 0 &&
-        (draftName !== editing.name || draft.color !== editing.color),
+        customColorValidation.error === null &&
+        (draftName !== editing.name || draft.color !== editing.color || customColorChanged),
     };
   }
 }

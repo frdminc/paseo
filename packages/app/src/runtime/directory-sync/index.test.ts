@@ -50,6 +50,7 @@ class FakeDirectoryClient {
   }
 
   supportsWorkspaceLabels = false;
+  supportsWorkspaceLabelCustomColors = false;
   orderingFailure = false;
   sharedOrderingSupported = false;
   permissions: ServerInfoStatusPayload["permissions"] = ["workspace.read", "workspace.manage"];
@@ -249,6 +250,7 @@ class FakeDirectoryClient {
       permissions: this.permissions,
       features: {
         workspaceLabels: this.supportsWorkspaceLabels,
+        workspaceLabelCustomColors: this.supportsWorkspaceLabelCustomColors,
         sharedOrderingTargets: this.orderingFailure || this.sharedOrderingSupported,
       },
     };
@@ -265,11 +267,12 @@ interface DirectoryFixture {
 
 function createDirectory(
   serverId: string,
-  options?: { workspaceLabels?: boolean },
+  options?: { workspaceLabels?: boolean; workspaceLabelCustomColors?: boolean },
 ): DirectoryFixture {
   serverIds.add(serverId);
   const client = new FakeDirectoryClient();
   client.supportsWorkspaceLabels = options?.workspaceLabels === true;
+  client.supportsWorkspaceLabelCustomColors = options?.workspaceLabelCustomColors === true;
   const directory = new DirectorySync(serverId, {
     markAgentLoading: () => undefined,
     markAgentReady: () => undefined,
@@ -1963,8 +1966,14 @@ it("re-syncs every project when a project update lands after the first sync fail
   }
 });
 
-function createWorkspaceLabelDirectory(serverId: string) {
-  const { client, directory } = createDirectory(serverId, { workspaceLabels: true });
+function createWorkspaceLabelDirectory(
+  serverId: string,
+  options?: { workspaceLabelCustomColors?: boolean },
+) {
+  const { client, directory } = createDirectory(serverId, {
+    workspaceLabels: true,
+    workspaceLabelCustomColors: options?.workspaceLabelCustomColors,
+  });
   const store = useSessionStore.getState();
   store.initializeSession(serverId, client as unknown as DaemonClient, 1);
   store.updateSessionServerInfo(serverId, {
@@ -1975,6 +1984,7 @@ function createWorkspaceLabelDirectory(serverId: string) {
       directorySync: true,
       projectList: true,
       workspaceLabels: true,
+      ...(options?.workspaceLabelCustomColors ? { workspaceLabelCustomColors: true } : {}),
       workspaceMultiplicity: true,
     },
   });
@@ -1986,6 +1996,24 @@ async function flushWorkspaceLabels(): Promise<void> {
 }
 
 describe("DirectorySync workspace labels", () => {
+  it("propagates custom label color capability from server_info features", async () => {
+    const oldServerId = "workspace-labels-no-custom-colors";
+    const newServerId = "workspace-labels-with-custom-colors";
+    const oldHost = createWorkspaceLabelDirectory(oldServerId);
+    const newHost = createWorkspaceLabelDirectory(newServerId, {
+      workspaceLabelCustomColors: true,
+    });
+
+    oldHost.directory.setDemand({}, true);
+    newHost.directory.setDemand({}, true);
+    await Promise.all([oldHost.directory.refreshDemand(), newHost.directory.refreshDemand()]);
+
+    expect(useWorkspaceLabels.getState().hosts[oldServerId]?.supportsCustomColors).toBe(false);
+    expect(useWorkspaceLabels.getState().hosts[newServerId]?.supportsCustomColors).toBe(true);
+    oldHost.directory.dispose();
+    newHost.directory.dispose();
+  });
+
   it("loads the catalog when an agent route is open before the sidebar", async () => {
     const serverId = "workspace-labels-route-then-full";
     const { directory } = createWorkspaceLabelDirectory(serverId);

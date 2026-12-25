@@ -1056,4 +1056,123 @@ describe("workspace labels", () => {
     expired.unsubscribe();
     checkpoint.unsubscribe();
   });
+
+  test("normalizes, persists, broadcasts, preserves on rename, and clears custom hex colors", async () => {
+    const changes: unknown[] = [];
+    const subscription = await labels.subscribe({ onChange: (change) => changes.push(change) });
+
+    const created = await labels.setAssignment({
+      workspaceId: "wks_one",
+      label: { name: "Brand", color: "violet", customColor: " #3B82F6 " },
+      assigned: true,
+    });
+    expect(created).toEqual({
+      label: { name: "Brand", color: "violet", customColor: "#3b82f6" },
+      workspaceLabels: ["Brand"],
+    });
+    expect(changes).toMatchObject([
+      { kind: "upsert", label: { name: "Brand", color: "violet", customColor: "#3b82f6" } },
+    ]);
+
+    // Updating only customColor persists and broadcasts without touching workspace assignments.
+    changes.length = 0;
+    const recolored = await labels.update({ name: "brand", customColor: "#10B981" });
+    expect(recolored).toEqual({
+      label: { name: "Brand", color: "violet", customColor: "#10b981" },
+      affectedWorkspaceCount: 0,
+    });
+    expect(changes).toMatchObject([
+      { kind: "upsert", label: { name: "Brand", color: "violet", customColor: "#10b981" } },
+    ]);
+
+    // Repeating the same customColor with different casing/padding is a quiet no-op.
+    changes.length = 0;
+    expect(await labels.update({ name: "Brand", customColor: " #10b981 " })).toEqual({
+      label: { name: "Brand", color: "violet", customColor: "#10b981" },
+      affectedWorkspaceCount: 0,
+    });
+    expect(changes).toEqual([]);
+
+    // Renaming with customColor omitted preserves the existing customColor.
+    expect(await labels.update({ name: "Brand", newName: "Design" })).toEqual({
+      label: { name: "Design", color: "violet", customColor: "#10b981" },
+      affectedWorkspaceCount: 1,
+    });
+
+    // Reloading from disk keeps customColor intact.
+    const reloadedRegistry = new FileBackedWorkspaceRegistry(
+      join(paseoHome, "projects", "workspaces.json"),
+      createTestLogger(),
+    );
+    const reloadedLabels = createWorkspaceLabelService({
+      paseoHome,
+      workspaceRegistry: reloadedRegistry,
+    });
+    const afterReload = await reloadedLabels.list();
+    expect(afterReload.labels).toEqual([
+      { name: "Design", color: "violet", customColor: "#10b981" },
+    ]);
+
+    // Clearing customColor reverts cleanly to the named preset and removes the field on disk.
+    changes.length = 0;
+    const cleared = await reloadedLabels.update({
+      name: "Design",
+      color: "amber",
+      customColor: null,
+    });
+    expect(cleared).toEqual({
+      label: { name: "Design", color: "amber" },
+      affectedWorkspaceCount: 0,
+    });
+    expect("customColor" in cleared.label).toBe(false);
+
+    // Clearing when already on a preset is a quiet no-op.
+    expect(await reloadedLabels.update({ name: "Design", customColor: null })).toEqual({
+      label: { name: "Design", color: "amber" },
+      affectedWorkspaceCount: 0,
+    });
+
+    const reloadedAfterClear = createWorkspaceLabelService({
+      paseoHome,
+      workspaceRegistry: reloadedRegistry,
+    });
+    expect((await reloadedAfterClear.list()).labels).toEqual([{ name: "Design", color: "amber" }]);
+    subscription.unsubscribe();
+  });
+
+  test("rejects malformed custom hex colors and keeps collision updates atomic", async () => {
+    for (const invalid of ["#fff", "#11223344", "112233", "red", ""]) {
+      await expect(
+        labels.setAssignment({
+          workspaceId: "wks_one",
+          label: { name: "Invalid", color: "sky", customColor: invalid },
+          assigned: true,
+        }),
+      ).rejects.toMatchObject({ code: "label_color_invalid" });
+    }
+    expect((await labels.list()).labels).toEqual([]);
+
+    await labels.setAssignment({
+      workspaceId: "wks_one",
+      label: { name: "Alpha", color: "red", customColor: "#ef4444" },
+      assigned: true,
+    });
+    await labels.setAssignment({
+      workspaceId: "wks_one",
+      label: { name: "Beta", color: "sky" },
+      assigned: true,
+    });
+
+    await expect(labels.update({ name: "Alpha", customColor: "#abcd" })).rejects.toMatchObject({
+      code: "label_color_invalid",
+    });
+    await expect(
+      labels.update({ name: "Alpha", newName: "beta", customColor: "#00ff00" }),
+    ).rejects.toMatchObject({ code: "label_name_taken" });
+
+    expect((await labels.list()).labels).toEqual([
+      { name: "Alpha", color: "red", customColor: "#ef4444" },
+      { name: "Beta", color: "sky" },
+    ]);
+  });
 });

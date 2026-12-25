@@ -1307,6 +1307,13 @@ export const ar: TranslationResources = {
       offline: "هذا المضيف غير متصل.",
       updateHost: "حدّث هذا المضيف لإدارة التسميات.",
     },
+    customColor: {
+      label: "لون سداسي عشري مخصص",
+      placeholder: "#rrggbb",
+      clear: "استخدام اللون المحدد مسبقًا",
+      invalid: "أدخل لونًا سداسيًا عشريًا من 6 أرقام مثل #3b82f6.",
+      updateHost: "حدّث هذا المضيف لاستخدام ألوان تسميات مخصصة.",
+    },
   },
   changelog: {
     title: "ما الجديد",

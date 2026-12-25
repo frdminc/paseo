@@ -37,6 +37,7 @@ export interface WorkspaceLabelHostSnapshot {
   serverId: string;
   labels: WorkspaceLabelDefinition[];
   status: "offline" | "online" | "unsupported";
+  supportsCustomColors?: boolean;
   error: string | null;
 }
 
@@ -141,18 +142,24 @@ interface HostConnection {
 class WorkspaceLabelsController {
   private readonly replicas = new Map<string, HostWorkspaceLabelReplica>();
   private readonly connections = new Map<string, HostConnection>();
+  private readonly supportsCustomColors = new Map<string, boolean>();
 
   async connect(input: {
     serverId: string;
     client: DaemonClient;
     supportsWorkspaceLabels: boolean;
+    supportsWorkspaceLabelCustomColors?: boolean;
   }): Promise<void> {
     const existing = this.connections.get(input.serverId);
+    const customColorsSupported =
+      input.supportsWorkspaceLabels && input.supportsWorkspaceLabelCustomColors === true;
     if (existing?.client === input.client && input.supportsWorkspaceLabels) {
+      this.supportsCustomColors.set(input.serverId, customColorsSupported);
       await this.refresh(input.serverId);
       return;
     }
     this.disconnect(input.serverId);
+    this.supportsCustomColors.set(input.serverId, customColorsSupported);
     const replica = this.replicas.get(input.serverId) ?? new HostWorkspaceLabelReplica();
     this.replicas.set(input.serverId, replica);
     if (!input.supportsWorkspaceLabels) {
@@ -215,6 +222,7 @@ class WorkspaceLabelsController {
     name: string;
     newName?: string;
     color?: WorkspaceLabelDefinition["color"];
+    customColor?: string | null;
   }) {
     return this.mutate(input.serverId, (client) => client.updateWorkspaceLabel(input));
   }
@@ -270,6 +278,7 @@ class WorkspaceLabelsController {
       serverId,
       labels: replica.snapshot().labels,
       status,
+      supportsCustomColors: this.supportsCustomColors.get(serverId) === true,
       error,
     });
   }

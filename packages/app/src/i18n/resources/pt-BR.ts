@@ -1336,6 +1336,13 @@ export const ptBR: TranslationResources = {
       offline: "Este host está offline.",
       updateHost: "Atualize este host para gerenciar etiquetas.",
     },
+    customColor: {
+      label: "Cor hexadecimal personalizada",
+      placeholder: "#rrggbb",
+      clear: "Usar predefinição",
+      invalid: "Informe uma cor hexadecimal de 6 dígitos como #3b82f6.",
+      updateHost: "Atualize este host para usar cores personalizadas nas etiquetas.",
+    },
   },
   changelog: {
     title: "Novidades",

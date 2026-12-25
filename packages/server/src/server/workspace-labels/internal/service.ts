@@ -1,4 +1,5 @@
 import {
+  normalizeWorkspaceLabelCustomColor,
   normalizeWorkspaceLabelName,
   workspaceLabelKey,
   type WorkspaceLabelDefinition,
@@ -33,6 +34,7 @@ export class WorkspaceLabelError extends Error {
   constructor(
     public readonly code:
       | "label_name_empty"
+      | "label_color_invalid"
       | "label_not_found"
       | "label_name_taken"
       | "workspace_not_found",
@@ -89,6 +91,10 @@ export class WorkspaceLabelService {
   }): Promise<{ label: WorkspaceLabelDefinition; workspaceLabels: string[] }> {
     return this.exclusive(async () => {
       const name = requireName(input.label.name);
+      const customColor =
+        input.label.customColor === undefined
+          ? undefined
+          : requireCustomColor(input.label.customColor);
       const committed = await this.catalog.commit<AssignmentCommit>((catalog, workspaces) => {
         const workspace = workspaces.get(input.workspaceId);
         if (!workspace || workspace.archivedAt) {
@@ -96,7 +102,11 @@ export class WorkspaceLabelService {
         }
         const key = workspaceLabelKey(name);
         const existing = catalog.find((label) => workspaceLabelKey(label.name) === key);
-        const definition = existing ?? { name, color: input.label.color };
+        const definition: WorkspaceLabelDefinition = existing ?? {
+          name,
+          color: input.label.color,
+          ...(customColor ? { customColor } : {}),
+        };
         const current = workspace.labels ?? [];
         const workspaceLabels = updateAssignmentLabels(
           current,
@@ -128,11 +138,13 @@ export class WorkspaceLabelService {
   }
 
   /**
-   * Edit a label: a new name, a new colour, or both, in one catalog commit.
+   * Edit a label: a new name, a new colour, a custom hex colour, or any combination, in one
+   * catalog commit.
    *
-   * Both fields are optional and an omitted field is left alone. They travel together because
-   * the alternative — a rename that succeeds and a recolour that then fails — leaves the catalog
-   * in a state nobody asked for and no client can describe.
+   * All fields are optional and an omitted field is left alone; `customColor: null` clears back
+   * to the named preset `color`. They travel together because the alternative — a rename that
+   * succeeds and a recolour that then fails — leaves the catalog in a state nobody asked for and
+   * no client can describe.
    *
    * Renaming onto a name the host already has is rejected, not merged. Merging would fold two
    * labels' assignments together with no way back, and the user asked to edit one label. The
@@ -142,10 +154,12 @@ export class WorkspaceLabelService {
     name: string;
     newName?: string;
     color?: WorkspaceLabelDefinition["color"];
+    customColor?: string | null;
   }): Promise<{ label: WorkspaceLabelDefinition; affectedWorkspaceCount: number }> {
     return this.exclusive(async () => {
       const fromKey = workspaceLabelKey(requireName(input.name));
       const newName = input.newName === undefined ? null : requireName(input.newName);
+      const nextCustomColor = resolveOptionalCustomColorInput(input.customColor);
       const committed = await this.catalog.commit<UpdateCommit>((catalog, workspaces) => {
         const existing = catalog.find((label) => workspaceLabelKey(label.name) === fromKey);
         if (!existing) throw new WorkspaceLabelError("label_not_found", "Label not found");
@@ -161,16 +175,20 @@ export class WorkspaceLabelService {
         }
         const nameChanged = newName !== null && newName !== existing.name;
         const colorChanged = input.color !== undefined && input.color !== existing.color;
-        if (!nameChanged && !colorChanged) {
+        const resolvedCustomColor =
+          nextCustomColor === undefined ? existing.customColor : (nextCustomColor ?? undefined);
+        const customColorChanged = resolvedCustomColor !== existing.customColor;
+        if (!nameChanged && !colorChanged && !customColorChanged) {
           return {
             labels: [...catalog],
             workspaceUpdates: [],
             result: { label: existing, affectedWorkspaceCount: 0, changed: false },
           };
         }
-        const label = {
+        const label: WorkspaceLabelDefinition = {
           name: nameChanged && newName !== null ? newName : existing.name,
           color: input.color ?? existing.color,
+          ...(resolvedCustomColor ? { customColor: resolvedCustomColor } : {}),
         };
         // Workspaces store names, so only a rename rewrites assignments; a recolour is catalog-only.
         const workspaceUpdates = nameChanged
@@ -301,4 +319,23 @@ function requireName(raw: string): string {
     throw new WorkspaceLabelError("label_name_empty", "Label name cannot be empty");
   }
   return name;
+}
+
+function requireCustomColor(raw: string): string {
+  const customColor = normalizeWorkspaceLabelCustomColor(raw);
+  if (!customColor) {
+    throw new WorkspaceLabelError(
+      "label_color_invalid",
+      "Custom color must be a 6-digit hex color like #rrggbb",
+    );
+  }
+  return customColor;
+}
+
+function resolveOptionalCustomColorInput(
+  raw: string | null | undefined,
+): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  return requireCustomColor(raw);
 }

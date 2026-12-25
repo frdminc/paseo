@@ -29,6 +29,7 @@ import {
   workspaceLabels,
   type WorkspaceLabelManagerDraft,
 } from "@/workspace-labels";
+import { WorkspaceLabelCustomColorControl } from "./custom-color-control";
 import { WorkspaceLabelDot, WorkspaceLabelSwatchRow } from "./swatch";
 import { useTranslation } from "react-i18next";
 
@@ -69,6 +70,7 @@ export function WorkspaceLabelManagerModal({
       delete: (input) => workspaceLabels.delete(input),
     }),
   );
+  const [customColorResetKey, setCustomColorResetKey] = useState(0);
 
   useEffect(() => {
     // Closing ends the edit, so reopening lands on the list rather than on whatever was half
@@ -83,6 +85,7 @@ export function WorkspaceLabelManagerModal({
         label: host.label || host.serverId,
         status: snapshots[host.serverId]?.status ?? "offline",
         labels: snapshots[host.serverId]?.labels ?? [],
+        supportsCustomColors: snapshots[host.serverId]?.supportsCustomColors === true,
         error: snapshots[host.serverId]?.error,
       })),
     );
@@ -94,13 +97,30 @@ export function WorkspaceLabelManagerModal({
 
   const selectHost = useCallback((serverId: string) => model.selectHost(serverId), [model]);
   const setQuery = useCallback((value: string) => model.setQuery(value), [model]);
-  const edit = useCallback((label: WorkspaceLabelDefinition) => model.edit(label), [model]);
+  const edit = useCallback(
+    (label: WorkspaceLabelDefinition) => {
+      model.edit(label);
+      setCustomColorResetKey((current) => current + 1);
+    },
+    [model],
+  );
   const cancelEdit = useCallback(() => model.cancelEdit(), [model]);
   const setDraftName = useCallback((value: string) => model.setDraftName(value), [model]);
   const setDraftColor = useCallback(
-    (color: WorkspaceLabelColor) => model.setDraftColor(color),
+    (color: WorkspaceLabelColor) => {
+      model.setDraftColor(color);
+      setCustomColorResetKey((current) => current + 1);
+    },
     [model],
   );
+  const setDraftCustomColorInput = useCallback(
+    (value: string) => model.setDraftCustomColorInput(value),
+    [model],
+  );
+  const clearDraftCustomColor = useCallback(() => {
+    model.clearDraftCustomColor();
+    setCustomColorResetKey((current) => current + 1);
+  }, [model]);
   const save = useCallback(() => {
     void model.save();
   }, [model]);
@@ -176,10 +196,15 @@ export function WorkspaceLabelManagerModal({
       {draft && editing ? (
         <WorkspaceLabelEditView
           draft={draft}
+          customColorResetKey={customColorResetKey}
+          customColorError={state.customColorError}
+          supportsCustomColors={state.host?.supportsCustomColors === true}
           disabled={disabled}
           error={state.error}
           onChangeName={setDraftName}
           onChangeColor={setDraftColor}
+          onChangeCustomColorInput={setDraftCustomColorInput}
+          onClearCustomColor={clearDraftCustomColor}
           onSubmit={save}
         />
       ) : (
@@ -266,7 +291,7 @@ function WorkspaceLabelManagerRow({
       onPointerLeave={handlePointerLeave}
       testID={`workspace-label-manager-label-${label.name}`}
     >
-      <WorkspaceLabelDot color={label.color} />
+      <WorkspaceLabelDot color={label.color} customColor={label.customColor} />
       <Text style={styles.rowName} numberOfLines={1}>
         {label.name}
       </Text>
@@ -294,17 +319,27 @@ function WorkspaceLabelManagerRow({
  */
 function WorkspaceLabelEditView({
   draft,
+  customColorResetKey,
+  customColorError,
+  supportsCustomColors,
   disabled,
   error,
   onChangeName,
   onChangeColor,
+  onChangeCustomColorInput,
+  onClearCustomColor,
   onSubmit,
 }: {
   draft: WorkspaceLabelManagerDraft;
+  customColorResetKey: number;
+  customColorError: "invalid" | null;
+  supportsCustomColors: boolean;
   disabled: boolean;
   error: string | null;
   onChangeName: (value: string) => void;
   onChangeColor: (color: WorkspaceLabelColor) => void;
+  onChangeCustomColorInput: (value: string) => void;
+  onClearCustomColor: () => void;
   onSubmit: () => void;
 }): ReactElement {
   const { t } = useTranslation();
@@ -327,10 +362,23 @@ function WorkspaceLabelEditView({
       </Field>
       <Field label={t("workspaceLabels.manage.color")}>
         <WorkspaceLabelSwatchRow
-          value={draft.color}
+          value={draft.customColor ? null : draft.color}
           onChange={onChangeColor}
           disabled={disabled}
           testID="workspace-label-manager-colors"
+        />
+        <WorkspaceLabelCustomColorControl
+          value={draft.customColorInput}
+          resetKey={customColorResetKey}
+          activeCustomColor={draft.customColor}
+          fallbackColor={draft.color}
+          error={customColorError ? t("workspaceLabels.customColor.invalid") : null}
+          disabled={disabled}
+          supported={supportsCustomColors}
+          onChangeText={onChangeCustomColorInput}
+          onClear={onClearCustomColor}
+          onSubmitEditing={onSubmit}
+          testIDPrefix="workspace-label-manager-custom-color"
         />
       </Field>
       {error ? (

@@ -1323,6 +1323,13 @@ export const ja: TranslationResources = {
       offline: "このホストはオフラインです。",
       updateHost: "ラベルを管理するにはホストを更新してください。",
     },
+    customColor: {
+      label: "カスタム16進カラー",
+      placeholder: "#rrggbb",
+      clear: "プリセットを使う",
+      invalid: "#3b82f6 のような6桁の16進カラーを入力してください。",
+      updateHost: "カスタムラベルカラーを使うにはホストを更新してください。",
+    },
   },
   changelog: {
     title: "新着情報",

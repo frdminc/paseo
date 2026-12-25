@@ -553,6 +553,7 @@ function LabelFilterPage({
           name={label.name}
           label={label.name}
           color={label.color}
+          customColor={label.customColor}
           selected={selected.includes(workspaceLabelKey(label.name))}
           onToggle={preferences.toggleLabelFilter}
           testID={`sidebar-label-filter-option-${label.name}`}
@@ -598,6 +599,7 @@ function LabelFilterItem({
   name,
   label,
   color,
+  customColor,
   selected,
   onToggle,
   testID,
@@ -607,14 +609,15 @@ function LabelFilterItem({
   label: string;
   /** `null` is Unlabelled, the one row with no color to stand for. */
   color: WorkspaceLabelColor | null;
+  customColor?: string;
   selected: boolean;
   onToggle: (name: string) => void;
   testID: string;
 }): ReactElement {
   const handleSelect = useCallback(() => onToggle(name), [name, onToggle]);
   const leading = useMemo(
-    () => (color ? <WorkspaceLabelDot color={color} /> : UNLABELLED_MARK),
-    [color],
+    () => (color ? <WorkspaceLabelDot color={color} customColor={customColor} /> : UNLABELLED_MARK),
+    [color, customColor],
   );
 
   return (

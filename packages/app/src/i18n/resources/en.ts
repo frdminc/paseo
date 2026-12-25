@@ -1318,6 +1318,13 @@ export const en = {
       offline: "This host is offline.",
       updateHost: "Update this host to manage labels.",
     },
+    customColor: {
+      label: "Custom hex color",
+      placeholder: "#rrggbb",
+      clear: "Use preset",
+      invalid: "Enter a 6-digit hex color like #3b82f6.",
+      updateHost: "Update this host to use custom label colors.",
+    },
   },
   changelog: {
     title: "What's new",

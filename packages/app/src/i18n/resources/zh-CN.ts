@@ -1298,6 +1298,13 @@ export const zhCN: TranslationResources = {
       offline: "此主机离线。",
       updateHost: "请更新此主机以管理标签。",
     },
+    customColor: {
+      label: "自定义十六进制颜色",
+      placeholder: "#rrggbb",
+      clear: "使用预设",
+      invalid: "请输入 6 位十六进制颜色，例如 #3b82f6。",
+      updateHost: "请更新此主机以使用自定义标签颜色。",
+    },
   },
   changelog: {
     title: "新功能",

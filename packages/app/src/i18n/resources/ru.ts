@@ -1328,6 +1328,13 @@ export const ru: TranslationResources = {
       offline: "Этот хост не в сети.",
       updateHost: "Обновите этот хост для управления метками.",
     },
+    customColor: {
+      label: "Пользовательский HEX-цвет",
+      placeholder: "#rrggbb",
+      clear: "Использовать пресет",
+      invalid: "Введите 6-значный HEX-цвет, например #3b82f6.",
+      updateHost: "Обновите этот хост, чтобы использовать пользовательские цвета меток.",
+    },
   },
   changelog: {
     title: "Что нового",

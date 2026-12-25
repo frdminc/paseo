@@ -1314,6 +1314,13 @@ export const ko: TranslationResources = {
       offline: "이 호스트는 오프라인입니다.",
       updateHost: "레이블을 관리하려면 호스트를 업데이트하세요.",
     },
+    customColor: {
+      label: "사용자 지정 16진수 색상",
+      placeholder: "#rrggbb",
+      clear: "프리셋 사용",
+      invalid: "#3b82f6 같은 6자리 16진수 색상을 입력하세요.",
+      updateHost: "사용자 지정 레이블 색상을 사용하려면 호스트를 업데이트하세요.",
+    },
   },
   changelog: {
     title: "새로운 소식",

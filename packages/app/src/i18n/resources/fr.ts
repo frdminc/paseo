@@ -1340,6 +1340,13 @@ export const fr: TranslationResources = {
       offline: "Cet hôte est hors ligne.",
       updateHost: "Mettez à jour cet hôte pour gérer les étiquettes.",
     },
+    customColor: {
+      label: "Couleur hexadécimale personnalisée",
+      placeholder: "#rrggbb",
+      clear: "Utiliser un préréglage",
+      invalid: "Saisissez une couleur hexadécimale à 6 chiffres comme #3b82f6.",
+      updateHost: "Mettez à jour cet hôte pour utiliser des couleurs d’étiquette personnalisées.",
+    },
   },
   changelog: {
     title: "Nouveautés",

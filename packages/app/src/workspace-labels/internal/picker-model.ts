@@ -20,6 +20,7 @@ export function buildWorkspaceLabelPickerRows(input: {
   return input.labels.map((label) => ({
     name: label.name,
     color: label.color,
+    ...(label.customColor ? { customColor: label.customColor } : {}),
     assigned: assigned.has(workspaceLabelKey(label.name)),
   }));
 }
