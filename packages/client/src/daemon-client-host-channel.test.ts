@@ -275,3 +275,70 @@ test("a dropped host channel during release does not reject commands as a subscr
   await expect(command).resolves.toMatchObject({ requestId: "after-release-restore" });
   expect(client.getConnectionState().status).toBe("connected");
 });
+
+test("a subscribe request timeout rejects and releases without replaying", async () => {
+  vi.useFakeTimers();
+  try {
+    const { client, sockets } = connectClient(() => false);
+    const first = await open(client, sockets);
+
+    const tab = client.observeTerminals({ cwd: "/tmp/timeout" });
+    const rejected = expect(tab.ready).rejects.toMatchObject({
+      name: "DaemonConnectionError",
+      code: "DAEMON_REQUEST_TIMEOUT",
+    });
+    await Promise.resolve();
+    expect(first.sent.some((frame) => messageType(frame) === "subscribe_terminals_request")).toBe(
+      true,
+    );
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    await rejected;
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sockets.length).toBe(2);
+
+    sockets[1]!.triggerOpen();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(
+      sockets[1]!.sent.some((frame) => messageType(frame) === "subscribe_terminals_request"),
+    ).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a repeated dropped host channel during replay before any response stops looping and releases", async () => {
+  let dropSubscribe = true;
+  const { client, sockets, reasons } = connectClient(
+    (type) => dropSubscribe && type === "subscribe_terminals_request",
+  );
+  await open(client, sockets);
+
+  const tab = client.observeTerminals({ cwd: "/tmp/repeat-drop" });
+  await vi.waitFor(() => expect(sockets.length).toBe(2));
+  expect(reasons).toContain("Host channel closed");
+
+  const rejected = expect(tab.ready).rejects.toThrow("Host channel closed");
+  sockets[1]!.triggerOpen();
+  await rejected;
+  await vi.waitFor(() => expect(sockets.length).toBe(3));
+
+  dropSubscribe = false;
+  sockets[2]!.triggerOpen();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(
+    sockets[2]!.sent.map(messageOf).some((message) => message.cwd === "/tmp/repeat-drop"),
+  ).toBe(false);
+
+  const fresh = client.observeTerminals({ cwd: "/tmp/fresh-after-giveup" });
+  await vi.waitFor(() =>
+    expect(
+      sockets[2]!.sent.map(messageOf).some((message) => message.cwd === "/tmp/fresh-after-giveup"),
+    ).toBe(true),
+  );
+  const request = sockets[2]!.sent
+    .map(messageOf)
+    .find((message) => message.cwd === "/tmp/fresh-after-giveup");
+  answerTerminals(sockets[2]!, request ?? {}, "server-fresh-after-giveup");
+  await expect(fresh.ready).resolves.toMatchObject({ subscriptionId: "server-fresh-after-giveup" });
+});

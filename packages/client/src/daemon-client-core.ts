@@ -1742,12 +1742,16 @@ function rejectedUpdate(message: string, code: string | undefined): Error {
 }
 
 /**
- * The multiplexed host channel dropped, or the RPC timed out while the socket
- * still looked connected. That is a transport failure. A host answer
- * (`DaemonRpcError`, diff/sync errors) is not: those must not be replayed.
+ * The multiplexed host channel dropped while the socket still looked connected.
+ * That is a transport failure. `DAEMON_REQUEST_TIMEOUT` has an unknown outcome
+ * and is intentionally excluded so timed-out subscriptions reject and release
+ * rather than replay. A host answer (`DaemonRpcError`, diff/sync errors) is not
+ * a dropped channel either: those must not be replayed.
  */
 function isDroppedHostChannel(error: unknown): boolean {
-  if (error instanceof DaemonConnectionError) return true;
+  if (error instanceof DaemonConnectionError) {
+    return error.code !== "DAEMON_REQUEST_TIMEOUT";
+  }
   if (!(error instanceof Error)) return false;
   const code = (error as { code?: unknown }).code;
   if (code === "host_offline") return true;
@@ -1829,6 +1833,7 @@ export class DaemonClientCore {
   private connectionAttempt: ConnectionAttempt | null = null;
   private pendingGenericTransportErrorTimeout: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
+  private hostChannelRecoveryInFlight = false;
   private traceConnectionAttempt = 0;
   private shouldReconnect = true;
   private connectPromise: Promise<void> | null = null;
@@ -2010,6 +2015,7 @@ export class DaemonClientCore {
     this.disposeTransport(
       1001,
       trigger === "STALE_CONNECT_ON_FOREGROUND" ? "Stale connection attempt" : "Reconnecting",
+      true,
     );
     this.owned.connecting();
     this.lastServerInfoMessage = null;
@@ -8617,15 +8623,21 @@ export class DaemonClientCore {
   /**
    * Reconnect after the host channel drops without labeling the disconnect as a
    * failed subscription. `disconnected()` runs before the caller rethrows, so
-   * the owned registration survives and is restored with the next hello.
+   * the owned registration survives and is restored with the next hello. A
+   * second drop during replay before any post-hello response returns `false`
+   * so the existing `resetSource` path rejects and releases the registration
+   * instead of looping.
    */
   private recoverDroppedHostChannel(error: unknown): boolean {
-    if (!this.isConnected || !isDroppedHostChannel(error)) return false;
+    if (!this.isConnected || this.hostChannelRecoveryInFlight || !isDroppedHostChannel(error)) {
+      return false;
+    }
     const reason =
       error instanceof Error && error.message.trim().length > 0
         ? error.message.trim()
         : "Transport closed";
     this.disposeTransport(1001, reason);
+    this.hostChannelRecoveryInFlight = true;
     this.scheduleReconnect({
       reason,
       failure: error instanceof Error ? error : undefined,
@@ -8635,7 +8647,14 @@ export class DaemonClientCore {
     return true;
   }
 
-  private disposeTransport(code = 1001, reason = "Reconnecting"): void {
+  private disposeTransport(
+    code = 1001,
+    reason = "Reconnecting",
+    preserveHostChannelRecovery = false,
+  ): void {
+    if (!preserveHostChannelRecovery) {
+      this.hostChannelRecoveryInFlight = false;
+    }
     this.frameTransport?.close();
     this.frameTransport = null;
     this.owned.disconnected();
@@ -9269,7 +9288,9 @@ export class DaemonClientCore {
         this.connectionFailure = undefined;
         if (this.connectionState.status === "connecting") {
           this.clearConnectionAttempt();
-          this.reconnectAttempt = 0;
+          if (!this.hostChannelRecoveryInFlight) {
+            this.reconnectAttempt = 0;
+          }
           this.localCredentialFallbackUsed = false;
           this.updateConnectionState({ status: "connected" }, { event: "HELLO_SERVER_INFO" });
           this.startLivenessHeartbeat();
@@ -9284,6 +9305,11 @@ export class DaemonClientCore {
           this.resolveConnect();
         }
       }
+    }
+
+    if (this.hostChannelRecoveryInFlight && consumerMessage.type !== "status") {
+      this.hostChannelRecoveryInFlight = false;
+      this.reconnectAttempt = 0;
     }
 
     if (this.rawMessageListeners.size > 0) {
