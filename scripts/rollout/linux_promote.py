@@ -16,18 +16,19 @@ excluded scheduled-upgrade timer boundary, and the single authoritative controll
    - stock NixOS `systemctl cat nixos-upgrade.service` effective `ExecStart` (handling drop-in
      `ExecStart=` resets and systemd command prefixes) -> referenced store script body `--flake`
      URI matches approved deploy repo, `deploy_branch`, and `#<host>` attribute,
-   - scheduled-activation exclusion (`nixos-upgrade.timer` inactive + masked/masked-runtime,
-     `nixos-upgrade.service` inactive, zero queued `nixos-upgrade.*` jobs) BEFORE push AND
-     BEFORE manual activation,
+   - active timer collision guard per 2026-12-25 ruling #1935 (no timer stop/masking during
+     forward promotion; `nixos-upgrade.service` inactive, zero queued `nixos-upgrade.*` jobs,
+     target UTC margin, and host-TZ reboot-window check) BEFORE push AND BEFORE activation,
    - deterministic `git push <target_sha>:refs/heads/<deploy_branch>` + `git ls-remote` head equality,
    - post-activation `nixos-version --configuration-revision` matches `target_sha`,
 5. Gate ordering: quiet checks, host identity checks, unit store-script inspection,
-   timer/job exclusion, and readiness baseline capture all complete BEFORE the final
+   active timer collision guard, and readiness baseline capture all complete BEFORE the final
    serialized authoritative `controller-consume` (`IN_FLIGHT` transition) immediately
-   preceding `git push` and immediately preceding `systemctl start nixos-upgrade.service`,
+   preceding `git push` (`pre-promote`) and immediately preceding launching the fenced
+   pinned-SHA transient switch (`systemd-run --wait --pipe --unit=paseo-promote-<host>-<grant_id>-<launch_id>.service -- /run/current-system/sw/bin/nixos-rebuild switch --flake ...`) (`pre-activate`),
 6. Terminal reconciliation via `controller-complete` on both `pre-promote` and `pre-activate`
    outcomes (clearing `in_flight` on success, or atomically clearing `in_flight` + revoking
-   the authoritative controller on failure while leaving `nixos-upgrade.timer` masked and
+   the authoritative controller on failure while leaving `nixos-upgrade.timer` active and
    `nix-rollback` separately runnable).
 """
 from __future__ import annotations
@@ -214,6 +215,10 @@ class ExistingConsumeIntentError(ValueError):
 
 class SwitchStillActiveError(RuntimeError):
     """Raised when target-side evidence cannot establish that the forward switch unit and descendants exited."""
+
+
+AMBIGUOUS_SWITCH_FENCE_STATES = frozenset({"submitting", "interrupted", "exited_nonzero", "exited"})
+SWITCH_EXIT_RESOLUTION_DISPOSITIONS = frozenset({"unsubmitted_pre_launch_refusal", "completed_and_unloaded"})
 
 
 def _normalize_git_url(url: str) -> str:
@@ -641,7 +646,11 @@ _TARGET_SWITCH_LAUNCHER_CODE = (
     "    _write_state({**base, 'state': 'submitting', 'updated_at': _utc()})\n"
     "    if hasattr(signal, 'SIGHUP'):\n"
     "        signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
-    "    proc = subprocess.run(cmd, check=False)\n"
+    "    try:\n"
+    "        proc = subprocess.run(cmd, check=False)\n"
+    "    except OSError as exc:\n"
+    "        _write_state({**base, 'state': 'pre_submit_refused', 'reason': 'exec_oserror', 'error': str(exc)[:400], 'updated_at': _utc()})\n"
+    "        sys.exit(127 if exc.errno == errno.ENOENT else 126)\n"
     "    rc = int(proc.returncode)\n"
     "    if rc == 0:\n"
     "        _write_state({**base, 'state': 'exited', 'returncode': 0, 'updated_at': _utc()})\n"
@@ -827,6 +836,12 @@ def _local_probe_or_cancel_switch_fence(
                 if type(rc) is not int or rc >= 0:
                     return {"status": "probe_error", "error": f"switch fence interrupted invalid returncode: {rc!r}"}
                 return {"status": "interrupted", "state": "interrupted", "returncode": rc}
+            if st == "pre_submit_refused":
+                rsn = data.get("reason")
+                err = data.get("error")
+                if not isinstance(rsn, str) or not rsn.strip() or not isinstance(err, str) or not err.strip():
+                    return {"status": "probe_error", "error": f"switch fence pre_submit_refused missing reason/error: {data!r}"}
+                return {"status": "pre_submit_refused", "state": "pre_submit_refused", "reason": rsn.strip(), "error": err.strip()}
             if st == "cancelled":
                 return {"status": "cancelled", "state": "cancelled"}
             if st == "submitting":
@@ -946,6 +961,12 @@ _TARGET_SWITCH_FENCE_PROBE_CODE = (
     "            if type(rc) is not int or rc >= 0:\n"
     "                _emit_bound({'status': 'probe_error', 'error': f'switch fence interrupted invalid returncode: {rc!r}'})\n"
     "            _emit_bound({'status': 'interrupted', 'state': 'interrupted', 'returncode': rc})\n"
+    "        if st == 'pre_submit_refused':\n"
+    "            rsn = data.get('reason')\n"
+    "            err = data.get('error')\n"
+    "            if not isinstance(rsn, str) or not rsn.strip() or not isinstance(err, str) or not err.strip():\n"
+    "                _emit_bound({'status': 'probe_error', 'error': f'switch fence pre_submit_refused missing reason/error: {data!r}'})\n"
+    "            _emit_bound({'status': 'pre_submit_refused', 'state': 'pre_submit_refused', 'reason': rsn.strip(), 'error': err.strip()})\n"
     "        if st == 'cancelled':\n"
     "            _emit_bound({'status': 'cancelled', 'state': 'cancelled'})\n"
     "        if st == 'submitting':\n"
@@ -1183,7 +1204,10 @@ def _verify_promote_switch_exited(
     hostname_fn: Callable[[], str] = socket.gethostname,
     cgroup_probe: Callable[[str], dict[str, Any]] | None = None,
     allow_cancel_fence: bool = True,
+    operator_resolution: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if operator_resolution is not None and not allow_cancel_fence:
+        raise SwitchStillActiveError("operator_resolution cannot be used during forward post-switch verification")
     # Stage 0: validate identifiers and target paths
     try:
         if host not in HOST_DEPLOY_CONTRACTS:
@@ -1220,7 +1244,7 @@ def _verify_promote_switch_exited(
     )
     fence_status = fence_res.get("status")
     fence_rc = fence_res.get("returncode")
-    if fence_status not in ("exited", "exited_nonzero", "interrupted", "cancelled", "submitting"):
+    if fence_status not in ("exited", "exited_nonzero", "interrupted", "cancelled", "pre_submit_refused", "submitting"):
         raise SwitchStillActiveError(
             f"switch launch fence not settled for {switch_unit!r}: {fence_res!r}"
         )
@@ -1228,6 +1252,12 @@ def _verify_promote_switch_exited(
         raise SwitchStillActiveError(
             f"switch launch fence did not confirm clean exit for {switch_unit!r}: {fence_res!r}"
         )
+    if operator_resolution is not None:
+        if fence_status != operator_resolution["observed_fence_state"] or (fence_status == "exited" and fence_rc == 0):
+            raise SwitchStillActiveError(
+                f"live switch fence state {fence_status!r} (returncode={fence_rc!r}) does not match "
+                f"operator resolution observed_fence_state {operator_resolution['observed_fence_state']!r}"
+            )
 
     # Stage 3 (M1): inspect systemd unit (identity-bound on SSH) and parse strictly inside SwitchStillActiveError normalization
     show_argv = [
@@ -1284,10 +1314,10 @@ def _verify_promote_switch_exited(
     triple = (svc_kv["LoadState"], svc_kv["ActiveState"], svc_kv["SubState"])
     cg = svc_kv["ControlGroup"].strip()
     inv_id = svc_kv.get("InvocationID", "").strip()
-    if fence_status == "cancelled":
+    if fence_status in ("cancelled", "pre_submit_refused"):
         if triple != ("not-found", "inactive", "dead") or cg != "":
             raise SwitchStillActiveError(
-                f"cancelled promote switch unit {switch_unit!r} unexpectedly observed in systemd: "
+                f"{fence_status} promote switch unit {switch_unit!r} unexpectedly observed in systemd: "
                 f"triple={triple!r}, ControlGroup={cg!r}"
             )
     elif fence_status == "exited" and fence_rc == 0:
@@ -1302,8 +1332,19 @@ def _verify_promote_switch_exited(
             )
     else:
         # submitting, interrupted, exited_nonzero, or exited with non-zero rc:
-        # require manager-backed settled unit with non-empty InvocationID.
-        if triple not in (("loaded", "inactive", "dead"), ("loaded", "failed", "failed")) or not inv_id:
+        # require manager-backed settled unit with non-empty InvocationID unless
+        # backed by a verified, operator-authorized switch-exit resolution receipt.
+        if operator_resolution is not None:
+            settled_ok = (triple == ("not-found", "inactive", "dead") and cg == "") or (
+                triple in (("loaded", "inactive", "dead"), ("loaded", "failed", "failed"))
+            )
+            if not settled_ok:
+                raise SwitchStillActiveError(
+                    f"promote switch unit {switch_unit!r} is still active or unsettled despite "
+                    f"operator resolution {operator_resolution['resolution_id']!r}: "
+                    f"triple={triple!r}, ControlGroup={cg!r}"
+                )
+        elif triple not in (("loaded", "inactive", "dead"), ("loaded", "failed", "failed")) or not inv_id:
             raise SwitchStillActiveError(
                 f"promote switch unit {switch_unit!r} launch is indeterminate while fence is "
                 f"{fence_status!r} (returncode={fence_rc!r}): triple={triple!r}, InvocationID={inv_id!r}"
@@ -1347,7 +1388,7 @@ def _verify_promote_switch_exited(
             raise SwitchStillActiveError(
                 f"promote switch unit {switch_unit!r} cgroup {target_cg!r} still populated: {probe_res!r}"
             )
-        allowed_statuses = ("absent",) if fence_status == "cancelled" else ("absent", "unpopulated")
+        allowed_statuses = ("absent",) if fence_status in ("cancelled", "pre_submit_refused") else ("absent", "unpopulated")
         if status not in allowed_statuses:
             raise SwitchStillActiveError(
                 f"cgroup probe failed for promote switch unit {switch_unit!r} ({target_cg!r}): {probe_res!r}"
@@ -1394,7 +1435,7 @@ def _verify_promote_switch_exited(
         raise SwitchStillActiveError(
             f"cannot inspect queued systemd jobs for promote switch unit {switch_unit!r}: {exc}"
         ) from exc
-    return {
+    out_res = {
         "switch_unit": switch_unit,
         "fence_state": fence_status,
         "load_state": triple[0],
@@ -1402,6 +1443,9 @@ def _verify_promote_switch_exited(
         "sub_state": triple[2],
         "result": svc_kv.get("Result", ""),
     }
+    if operator_resolution is not None:
+        out_res["resolution_id"] = operator_resolution["resolution_id"]
+    return out_res
 
 
 def _run_with_optional_timeout(runner, argv: list[str], *, label: str, timeout: int):
@@ -3246,6 +3290,161 @@ def _reconcile_authoritative_failure(
     return (auth_errors, {})
 
 
+def issue_switch_exit_resolution_receipt(
+    *,
+    out_path: Path,
+    intent_path: Path,
+    question_card_id: str,
+    issued_by: str,
+    observed_fence_state: str,
+    disposition: str,
+    observed_revision: str,
+    summary: str,
+    journal_checked: bool,
+    process_tree_checked: bool,
+    authorized_by: str = "djbclark",
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Issue an operator-authorized, evidence-bound receipt (+ .sha256) resolving an indeterminate switch fence."""
+    if authorized_by != "djbclark":
+        raise ValueError(f"switch exit resolution must be authorized by 'djbclark', got {authorized_by!r}")
+    if not isinstance(question_card_id, str) or not question_card_id.strip():
+        raise ValueError("question_card_id must be a non-empty string")
+    if not isinstance(issued_by, str) or not issued_by.strip():
+        raise ValueError("issued_by must be a non-empty string")
+    if observed_fence_state not in AMBIGUOUS_SWITCH_FENCE_STATES:
+        raise ValueError(
+            f"observed_fence_state must be one of {sorted(AMBIGUOUS_SWITCH_FENCE_STATES)}, "
+            f"got {observed_fence_state!r}"
+        )
+    if disposition not in SWITCH_EXIT_RESOLUTION_DISPOSITIONS:
+        raise ValueError(
+            f"disposition must be one of {sorted(SWITCH_EXIT_RESOLUTION_DISPOSITIONS)}, got {disposition!r}"
+        )
+    if journal_checked is not True or process_tree_checked is not True:
+        raise ValueError("both journal_checked=True and process_tree_checked=True are required")
+    rev_clean = (observed_revision or "").strip().lower()
+    if not REV_HEX_RE.fullmatch(rev_clean):
+        raise ValueError(f"observed_revision must be 7-40 hex chars, got {observed_revision!r}")
+    summary_clean = (summary or "").strip()
+    if len(summary_clean) < 10:
+        raise ValueError("summary must be at least 10 characters explaining the on-target verification")
+
+    intent = mcr._read_atomic_journal(intent_path, "consume intent receipt")
+    if intent.get("schema") != 1:
+        raise ValueError(f"unsupported consume intent schema: {intent.get('schema')!r}")
+    if intent.get("phase") != "pre-activate":
+        raise ValueError(f"switch exit resolution requires pre-activate intent, got {intent.get('phase')!r}")
+    host = intent.get("host")
+    if host not in NIX_HOSTS:
+        raise ValueError(f"consume intent host must be one of {NIX_HOSTS!r}, got {host!r}")
+    if intent.get("state") not in ("switch_pending", "reconciliation_incomplete"):
+        raise ValueError(
+            f"switch exit resolution requires state 'switch_pending' or 'reconciliation_incomplete', "
+            f"got {intent.get('state')!r}"
+        )
+    rollout_id = intent.get("rollout_id")
+    grant_id = intent.get("grant_id")
+    switch_unit = intent.get("switch_unit")
+    if not isinstance(rollout_id, str) or not rollout_id.strip():
+        raise ValueError(f"consume intent missing non-empty rollout_id: {rollout_id!r}")
+    if not isinstance(grant_id, str) or not CONSUME_INTENT_ID_RE.fullmatch(grant_id.strip()):
+        raise ValueError(f"consume intent has invalid grant_id: {grant_id!r}")
+    if (
+        not isinstance(switch_unit, str)
+        or not SWITCH_UNIT_RE.fullmatch(switch_unit)
+        or not switch_unit.startswith(f"paseo-promote-{host}-")
+    ):
+        raise ValueError(f"consume intent has invalid switch_unit for {host!r}: {switch_unit!r}")
+
+    payload = {
+        "schema": 1,
+        "kind": "switch_exit_resolution",
+        "resolution_id": f"swr_{secrets.token_hex(8)}",
+        "question_card_id": question_card_id.strip(),
+        "authorized_by": "djbclark",
+        "issued_by": issued_by.strip(),
+        "host": host,
+        "expected_server_id": HOST_DEPLOY_CONTRACTS[host]["expected_server_id"],
+        "rollout_id": rollout_id.strip(),
+        "phase": "pre-activate",
+        "grant_id": grant_id.strip(),
+        "switch_unit": switch_unit,
+        "observed_fence_state": observed_fence_state,
+        "disposition": disposition,
+        "evidence": {
+            "journal_checked": True,
+            "process_tree_checked": True,
+            "observed_revision": rev_clean,
+            "summary": summary_clean,
+        },
+        "issued_at": mcr._format_utc(now or mcr._utc_now()),
+    }
+    digest = mcr._write_json_with_sidecar(out_path, payload)
+    return {**payload, "resolution_sha256": digest, "out_path": str(out_path)}
+
+
+def _verify_switch_exit_resolution_receipt(
+    *,
+    resolution_receipt_path: Path,
+    host: str,
+    rollout_id: str,
+    grant_id: str,
+    switch_unit: str,
+    max_age_minutes: float = DEFAULT_APPROVAL_MAX_AGE_MINUTES,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    mcr._validate_positive_finite(max_age_minutes, "resolution_max_age_minutes")
+    data, digest = mcr._read_regular_json(resolution_receipt_path, "switch exit resolution receipt")
+    mcr._verify_mandatory_sidecar(resolution_receipt_path, digest, "switch exit resolution receipt")
+    if data.get("schema") != 1 or data.get("kind") != "switch_exit_resolution":
+        raise ValueError(f"invalid switch exit resolution schema/kind: {data!r}")
+    for key in ("resolution_id", "question_card_id", "issued_by"):
+        val = data.get(key)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"switch exit resolution missing non-empty {key!r}")
+    if data.get("authorized_by") != "djbclark":
+        raise ValueError(f"switch exit resolution authorized_by must be 'djbclark', got {data.get('authorized_by')!r}")
+    expected_sid = HOST_DEPLOY_CONTRACTS[host]["expected_server_id"]
+    for key, exp in (
+        ("host", host),
+        ("expected_server_id", expected_sid),
+        ("rollout_id", rollout_id),
+        ("phase", "pre-activate"),
+        ("grant_id", grant_id),
+        ("switch_unit", switch_unit),
+    ):
+        if data.get(key) != exp:
+            raise ValueError(f"switch exit resolution {key} {data.get(key)!r} != expected {exp!r}")
+    obs_state = data.get("observed_fence_state")
+    if obs_state not in AMBIGUOUS_SWITCH_FENCE_STATES:
+        raise ValueError(f"switch exit resolution observed_fence_state invalid: {obs_state!r}")
+    disp = data.get("disposition")
+    if disp not in SWITCH_EXIT_RESOLUTION_DISPOSITIONS:
+        raise ValueError(f"switch exit resolution disposition invalid: {disp!r}")
+    ev = data.get("evidence")
+    if not isinstance(ev, dict):
+        raise ValueError("switch exit resolution missing evidence object")
+    if ev.get("journal_checked") is not True or ev.get("process_tree_checked") is not True:
+        raise ValueError("switch exit resolution evidence must confirm journal_checked and process_tree_checked")
+    obs_rev = ev.get("observed_revision")
+    if not isinstance(obs_rev, str) or not REV_HEX_RE.fullmatch(obs_rev.strip()):
+        raise ValueError(f"switch exit resolution invalid observed_revision: {obs_rev!r}")
+    summary = ev.get("summary")
+    if not isinstance(summary, str) or len(summary.strip()) < 10:
+        raise ValueError("switch exit resolution evidence.summary must be at least 10 characters")
+    issued_at = mcr._parse_utc(data.get("issued_at"), "switch exit resolution issued_at")
+    current = (now or mcr._utc_now()).astimezone(dt.timezone.utc)
+    age_s = (current - issued_at).total_seconds()
+    if age_s < -MAX_FUTURE_SKEW_SECONDS:
+        raise ValueError(f"switch exit resolution timestamp is in the future: {data.get('issued_at')!r}")
+    if age_s > max_age_minutes * 60.0:
+        raise ValueError(
+            f"switch exit resolution expired: age {age_s / 60.0:.2f}m exceeds {max_age_minutes:g}m"
+        )
+    return {**data, "resolution_sha256": digest}
+
+
 def reconcile_consume_intent_file(
     intent_path: Path,
     *,
@@ -3256,6 +3455,8 @@ def reconcile_consume_intent_file(
     target_ssh: str | None = None,
     cgroup_probe: Callable[[str], dict[str, Any]] | None = None,
     hostname_fn: Callable[[], str] = socket.gethostname,
+    resolution_receipt_path: Path | None = None,
+    resolution_max_age_minutes: float = DEFAULT_APPROVAL_MAX_AGE_MINUTES,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Replay authoritative failure reconciliation from a preserved intent journal.
@@ -3447,10 +3648,25 @@ def reconcile_consume_intent_file(
             base_payload = {
                 k: v for k, v in intent.items() if k not in ("generation", *mcr._JOURNAL_ENVELOPE_KEYS)
             }
+            if resolution_receipt_path is not None and not need_switch_verify:
+                raise ValueError(
+                    "resolution_receipt_path is only valid when reconciling an unresolved pre-activate switch"
+                )
+            verified_resolution: dict[str, Any] | None = None
             if need_switch_verify:
                 assert switch_unit is not None
                 assert switch_target_run_dir is not None
                 assert switch_paseo_home is not None
+                if resolution_receipt_path is not None:
+                    verified_resolution = _verify_switch_exit_resolution_receipt(
+                        resolution_receipt_path=resolution_receipt_path,
+                        host=host,
+                        rollout_id=rollout_id,
+                        grant_id=grant_id,
+                        switch_unit=switch_unit,
+                        max_age_minutes=resolution_max_age_minutes,
+                        now=now,
+                    )
                 try:
                     _verify_promote_switch_exited(
                         switch_unit=switch_unit,
@@ -3464,6 +3680,7 @@ def reconcile_consume_intent_file(
                         hostname_fn=hostname_fn,
                         cgroup_probe=cgroup_probe,
                         allow_cancel_fence=True,
+                        operator_resolution=verified_resolution,
                     )
                 except SwitchStillActiveError as sw_err:
                     try:
@@ -3536,6 +3753,15 @@ def reconcile_consume_intent_file(
                 updated["switch_target_run_dir"] = switch_target_run_dir
             if switch_paseo_home is not None:
                 updated["switch_paseo_home"] = switch_paseo_home
+            if verified_resolution is not None:
+                updated["switch_exit_resolution"] = {
+                    "resolution_id": verified_resolution["resolution_id"],
+                    "question_card_id": verified_resolution["question_card_id"],
+                    "disposition": verified_resolution["disposition"],
+                    "observed_fence_state": verified_resolution["observed_fence_state"],
+                    "observed_revision": verified_resolution["evidence"]["observed_revision"],
+                    "resolution_sha256": verified_resolution["resolution_sha256"],
+                }
             updated.pop("last_fence_error", None)
             if auth_errors:
                 updated["reconciliation_errors"] = list(auth_errors)
@@ -5185,21 +5411,21 @@ def run_linux_promote(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", required=True, choices=NIX_HOSTS)
-    parser.add_argument("--run-dir", required=True, type=Path)
-    parser.add_argument("--paseo-home", required=True, type=Path)
+    parser.add_argument("--host", default=None, choices=NIX_HOSTS)
+    parser.add_argument("--run-dir", default=None, type=Path)
+    parser.add_argument("--paseo-home", default=None, type=Path)
     parser.add_argument("--paseo-cli", type=Path, default=Path("/run/current-system/sw/bin/paseo"))
     parser.add_argument("--deploy-repo", type=Path, default=None)
-    parser.add_argument("--deploy-branch", required=True)
+    parser.add_argument("--deploy-branch", default=None)
     parser.add_argument("--deploy-remote", default="origin")
-    parser.add_argument("--target-sha", required=True)
-    parser.add_argument("--approval-file", required=True, type=Path)
+    parser.add_argument("--target-sha", default=None)
+    parser.add_argument("--approval-file", default=None, type=Path)
     parser.add_argument("--receipt", type=Path, default=None)
-    parser.add_argument("--pins-file", required=True, type=Path)
-    parser.add_argument("--control-state", required=True, type=Path)
-    parser.add_argument("--kit-manifest", required=True, type=Path)
-    parser.add_argument("--controller-cmd", required=True)
-    parser.add_argument("--controller-dir", required=True)
+    parser.add_argument("--pins-file", default=None, type=Path)
+    parser.add_argument("--control-state", default=None, type=Path)
+    parser.add_argument("--kit-manifest", default=None, type=Path)
+    parser.add_argument("--controller-cmd", default=None)
+    parser.add_argument("--controller-dir", default=None)
     parser.add_argument("--repo-root", type=Path, default=None)
     parser.add_argument("--mode", default="full", choices=PROMOTE_MODES)
     parser.add_argument("--target-ssh", default=None)
@@ -5225,12 +5451,99 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--control-max-age-minutes", type=float, default=mcr.DEFAULT_CONTROL_MAX_AGE_MINUTES)
     parser.add_argument("--approval-max-age-minutes", type=float, default=DEFAULT_APPROVAL_MAX_AGE_MINUTES)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--issue-switch-exit-resolution", default=None, type=Path)
+    parser.add_argument("--reconcile-intent-file", default=None, type=Path)
+    parser.add_argument("--question-card-id", default=None)
+    parser.add_argument("--issued-by", default=None)
+    parser.add_argument("--authorized-by", default="djbclark")
+    parser.add_argument("--observed-fence-state", default=None, choices=sorted(AMBIGUOUS_SWITCH_FENCE_STATES))
+    parser.add_argument("--resolution-disposition", default=None, choices=sorted(SWITCH_EXIT_RESOLUTION_DISPOSITIONS))
+    parser.add_argument("--observed-revision", default=None)
+    parser.add_argument("--resolution-summary", default=None)
+    parser.add_argument("--journal-checked", action="store_true")
+    parser.add_argument("--process-tree-checked", action="store_true")
+    parser.add_argument("--reason", default=None)
+    parser.add_argument("--switch-exit-resolution", default=None, type=Path)
+    parser.add_argument("--resolution-max-age-minutes", type=float, default=DEFAULT_APPROVAL_MAX_AGE_MINUTES)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.issue_switch_exit_resolution is not None:
+            if args.switch_exit_resolution is not None:
+                raise ValueError("--switch-exit-resolution cannot be combined with --issue-switch-exit-resolution")
+            missing = [
+                flag for flag, val in (
+                    ("--reconcile-intent-file", args.reconcile_intent_file),
+                    ("--question-card-id", args.question_card_id),
+                    ("--issued-by", args.issued_by),
+                    ("--observed-fence-state", args.observed_fence_state),
+                    ("--resolution-disposition", args.resolution_disposition),
+                    ("--observed-revision", args.observed_revision),
+                    ("--resolution-summary", args.resolution_summary),
+                )
+                if val is None or (isinstance(val, str) and not val.strip())
+            ]
+            if missing:
+                raise ValueError(f"--issue-switch-exit-resolution missing required flag(s): {', '.join(missing)}")
+            result = issue_switch_exit_resolution_receipt(
+                out_path=args.issue_switch_exit_resolution,
+                intent_path=args.reconcile_intent_file,
+                question_card_id=args.question_card_id,
+                issued_by=args.issued_by,
+                observed_fence_state=args.observed_fence_state,
+                disposition=args.resolution_disposition,
+                observed_revision=args.observed_revision,
+                summary=args.resolution_summary,
+                journal_checked=bool(args.journal_checked),
+                process_tree_checked=bool(args.process_tree_checked),
+                authorized_by=args.authorized_by,
+            )
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+
+        if args.reconcile_intent_file is not None:
+            missing = [
+                flag for flag, val in (
+                    ("--controller-cmd", args.controller_cmd),
+                    ("--reason", args.reason),
+                )
+                if val is None or not str(val).strip()
+            ]
+            if missing:
+                raise ValueError(f"--reconcile-intent-file missing required flag(s): {', '.join(missing)}")
+            result = reconcile_consume_intent_file(
+                args.reconcile_intent_file,
+                controller_cmd=args.controller_cmd,
+                reason=args.reason,
+                control_state_path=args.control_state,
+                target_ssh=args.target_ssh,
+                resolution_receipt_path=args.switch_exit_resolution,
+                resolution_max_age_minutes=args.resolution_max_age_minutes,
+            )
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+
+        missing_fwd = [
+            flag for flag, val in (
+                ("--host", args.host),
+                ("--run-dir", args.run_dir),
+                ("--paseo-home", args.paseo_home),
+                ("--deploy-branch", args.deploy_branch),
+                ("--target-sha", args.target_sha),
+                ("--approval-file", args.approval_file),
+                ("--pins-file", args.pins_file),
+                ("--control-state", args.control_state),
+                ("--kit-manifest", args.kit_manifest),
+                ("--controller-cmd", args.controller_cmd),
+                ("--controller-dir", args.controller_dir),
+            )
+            if val is None or (isinstance(val, str) and not val.strip())
+        ]
+        if missing_fwd:
+            raise ValueError(f"forward linux_promote missing required flag(s): {', '.join(missing_fwd)}")
         result = run_linux_promote(
             host=args.host,
             run_dir=args.run_dir,
