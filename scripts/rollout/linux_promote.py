@@ -3170,46 +3170,67 @@ def run_linux_promote(
         )
         active_in_flight = None
     except ControllerRefusedError as exc:
-        mcr.revoke_detached_control_state_snapshot(
-            control_state_path=control_state_path,
-            host=host,
-            reason=f"controller refused {host}: {exc}",
-            rollout_id=admission["rollout_id"],
-            now=now,
-        )
+        try:
+            mcr.revoke_detached_control_state_snapshot(
+                control_state_path=control_state_path,
+                host=host,
+                reason=f"controller refused {host}: {exc}",
+                rollout_id=admission["rollout_id"],
+                now=now,
+            )
+        except Exception as local_err:
+            raise ControllerRefusedError(
+                f"{exc} (local detached snapshot revoke also failed: {local_err})"
+            ) from exc
         raise
     except Exception as exc:
         reason = f"linux_promote failed on {host}: {exc}"
-        mcr.revoke_detached_control_state_snapshot(
-            control_state_path=control_state_path,
-            host=host,
-            reason=reason,
-            rollout_id=admission["rollout_id"],
-            now=now,
-        )
-        if active_in_flight is not None:
-            phase_name, gid = active_in_flight
-            _complete_authoritative_operation(
-                controller_cmd=controller_cmd,
-                controller_dir=controller_dir,
-                host=host,
-                grant_id=gid,
-                phase=phase_name,
-                outcome="failed",
-                observed_revision="failed",
-                reason=reason,
-                runner=runner,
-            )
-        else:
-            _revoke_authoritative_controller(
-                controller_cmd=controller_cmd,
-                controller_dir=controller_dir,
+        auth_err: Exception | None = None
+        local_err: Exception | None = None
+        # R11 H2: attempt the authoritative transition independently of the local detached write.
+        try:
+            if active_in_flight is not None:
+                phase_name, gid = active_in_flight
+                _complete_authoritative_operation(
+                    controller_cmd=controller_cmd,
+                    controller_dir=controller_dir,
+                    host=host,
+                    grant_id=gid,
+                    phase=phase_name,
+                    outcome="failed",
+                    observed_revision="failed",
+                    reason=reason,
+                    runner=runner,
+                )
+            else:
+                _revoke_authoritative_controller(
+                    controller_cmd=controller_cmd,
+                    controller_dir=controller_dir,
+                    host=host,
+                    reason=reason,
+                    rollout_id=admission["rollout_id"],
+                    runner=runner,
+                )
+        except Exception as err:
+            auth_err = err
+        try:
+            mcr.revoke_detached_control_state_snapshot(
+                control_state_path=control_state_path,
                 host=host,
                 reason=reason,
                 rollout_id=admission["rollout_id"],
-                runner=runner,
+                now=now,
             )
-        raise
+        except Exception as err:
+            local_err = err
+        if auth_err is None and local_err is None:
+            raise
+        secondary: list[str] = []
+        if auth_err is not None:
+            secondary.append(f"authoritative failure transition failed: {auth_err}")
+        if local_err is not None:
+            secondary.append(f"local detached snapshot revoke failed: {local_err}")
+        raise RuntimeError(f"{exc}; " + "; ".join(secondary)) from exc
 
     return {
         "ok": True,

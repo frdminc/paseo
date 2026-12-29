@@ -432,39 +432,6 @@ def _canonical_json_bytes(obj: dict[str, Any]) -> bytes:
     return (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-_INIT_MARKER_NAME = ".initializing.json"
-
-
-def _validate_init_marker(gen_dir: Path, cs_path: Path, label: str) -> tuple[bool, str | None]:
-    """Check whether a pointer-less generations directory holds a valid pre-first-commit init marker."""
-    marker_path = gen_dir / _INIT_MARKER_NAME
-    if marker_path.is_symlink():
-        raise ValueError(f"{label} initialization marker must not be a symlink: {marker_path}")
-    if not marker_path.exists():
-        return False, None
-    for entry in gen_dir.iterdir():
-        m = _CTRL_GEN_RE.fullmatch(entry.name)
-        if m and int(m.group(1)) >= 2:
-            raise ValueError(
-                f"{label} generations directory has post-init history without CURRENT.json pointer: {gen_dir}"
-            )
-    marker_data, _marker_sha = _read_regular_json(marker_path, f"{label} initialization marker")
-    if marker_data.get("schema") != SCHEMA:
-        raise ValueError(f"{label} initialization marker has unsupported schema: {marker_data.get('schema')!r}")
-    m_sha = marker_data.get("marker_sha256")
-    if not isinstance(m_sha, str) or not SHA256_RE.fullmatch(m_sha):
-        raise ValueError(f"{label} initialization marker has invalid marker_sha256: {m_sha!r}")
-    body = {k: v for k, v in marker_data.items() if k != "marker_sha256"}
-    if _sha256_bytes(_canonical_json_bytes(body)) != m_sha:
-        raise ValueError(f"{label} initialization marker marker_sha256 mismatch")
-    mig_sha = body.get("migrating_from_mirror_sha256")
-    if mig_sha is not None and (not isinstance(mig_sha, str) or not SHA256_RE.fullmatch(mig_sha)):
-        raise ValueError(
-            f"{label} initialization marker has invalid migrating_from_mirror_sha256: {mig_sha!r}"
-        )
-    return True, mig_sha
-
-
 def _repair_mirror_to_committed_generation(
     cs_path: Path,
     ptr_body: dict[str, Any],
@@ -480,37 +447,21 @@ def _repair_mirror_to_committed_generation(
         committed_body = {**ptr_body, "mirror_pending": False}
         committed_env = {**committed_body, "pointer_sha256": _sha256_bytes(_canonical_json_bytes(committed_body))}
         _atomic_write_0600(ptr_path, _canonical_json_bytes(committed_env))
-    init_marker = gen_dir / _INIT_MARKER_NAME
-    if init_marker.exists() or init_marker.is_symlink():
-        if init_marker.is_symlink():
-            raise ValueError(f"controller initialization marker must not be a symlink: {init_marker}")
-        init_marker.unlink()
-        _fsync_dir(gen_dir)
 
 
 def _control_state_exists(cs_path: Path) -> bool:
     sha_path = cs_path.with_name(cs_path.name + ".sha256")
     gen_dir = cs_path.parent / f".{cs_path.name}.generations"
     ptr_path = gen_dir / "CURRENT.json"
-    if (
-        cs_path.is_symlink()
+    return (
+        cs_path.exists()
+        or cs_path.is_symlink()
         or sha_path.is_symlink()
+        or gen_dir.exists()
         or gen_dir.is_symlink()
+        or ptr_path.exists()
         or ptr_path.is_symlink()
-        or (gen_dir.exists() and not gen_dir.is_dir())
-    ):
-        return True
-    if ptr_path.exists() or cs_path.exists():
-        return True
-    if gen_dir.exists():
-        try:
-            has_init, init_mirror_sha = _validate_init_marker(gen_dir, cs_path, "controller state")
-        except ValueError:
-            return True
-        if has_init and init_mirror_sha is None and not sha_path.exists():
-            return False
-        return True
-    return False
+    )
 
 
 def _validate_and_load_committed_generation(
@@ -595,8 +546,11 @@ def _write_control_state_atomic(
         raise ValueError(f"controller state pointer must not be a symlink: {ptr_path}")
 
     prev_digest: str | None = None
-    first_commit = False
+    raw = _canonical_json_bytes(state)
+    digest = _sha256_bytes(raw)
     if not gen_dir.exists():
+        # Single atomic first publication: stage seq-000001.json + .sha256 + CURRENT.json
+        # in a temp directory, fsync, and rename into place with no intermediate marker.
         if cs_path.exists():
             if allow_corrupt_pointer:
                 try:
@@ -606,16 +560,26 @@ def _write_control_state_atomic(
             else:
                 _old_cs, prev_digest = _read_regular_json(cs_path, "existing controller state")
                 _verify_mandatory_sidecar(cs_path, prev_digest, "existing controller state")
+        next_seq = 1
+        gen_name = f"seq-{next_seq:06d}.json"
+        pending_body: dict[str, Any] = {
+            "schema": SCHEMA,
+            "seq": next_seq,
+            "record_file": gen_name,
+            "record_sha256": digest,
+            "prev_record_sha256": prev_digest,
+            "mirror_pending": True,
+        }
+        pending_env = {**pending_body, "pointer_sha256": _sha256_bytes(_canonical_json_bytes(pending_body))}
         tmp_gen = cs_path.parent / f".{cs_path.name}.generations.init.{os.getpid()}.{secrets.token_hex(6)}"
         try:
             tmp_gen.mkdir(mode=0o700, parents=False, exist_ok=False)
-            marker_body: dict[str, Any] = {
-                "schema": SCHEMA,
-                "migrating_from_mirror_sha256": prev_digest,
-            }
-            marker_env = {**marker_body, "marker_sha256": _sha256_bytes(_canonical_json_bytes(marker_body))}
-            _atomic_write_0600(tmp_gen / _INIT_MARKER_NAME, _canonical_json_bytes(marker_env))
+            _atomic_write_0600(tmp_gen / gen_name, raw)
+            _atomic_write_0600(tmp_gen / f"{gen_name}.sha256", f"{digest}  {gen_name}\n".encode("utf-8"))
+            _atomic_write_0600(tmp_gen / "CURRENT.json", _canonical_json_bytes(pending_env))
             _fsync_dir(tmp_gen)
+            if _CONTROL_STATE_WRITE_HOOK is not None:
+                _CONTROL_STATE_WRITE_HOOK("before_first_commit", cs_path)
             os.rename(tmp_gen, gen_dir)
             _fsync_dir(cs_path.parent)
         except BaseException:
@@ -630,8 +594,6 @@ def _write_control_state_atomic(
                 except OSError:
                     pass
             raise
-        next_seq = 1
-        first_commit = True
     else:
         max_seq = 0
         for entry in gen_dir.iterdir():
@@ -660,59 +622,32 @@ def _write_control_state_atomic(
                 if p_seq > max_seq:
                     max_seq = p_seq
                 prev_digest = gen_digest
-            next_seq = max_seq + 1
         elif allow_corrupt_pointer:
             # Preserve ALL existing seq-*.json files untouched when recording indeterminate failure.
             prev_digest = None
-            next_seq = max_seq + 1
         else:
-            has_init, init_mirror_sha = _validate_init_marker(gen_dir, cs_path, "controller state")
-            if not has_init:
-                raise ValueError(
-                    f"controller state generations directory exists without CURRENT.json pointer: {gen_dir}"
-                )
-            if init_mirror_sha is not None:
-                _old_cs, cur_cs_sha = _read_regular_json(cs_path, "existing controller state")
-                _verify_mandatory_sidecar(cs_path, cur_cs_sha, "existing controller state")
-                if cur_cs_sha != init_mirror_sha:
-                    raise ValueError(
-                        f"controller state mirror digest {cur_cs_sha} != initialization marker {init_mirror_sha}"
-                    )
-                prev_digest = init_mirror_sha
-            else:
-                if cs_path.exists():
-                    raise ValueError(
-                        f"controller state mirror unexpectedly exists during fresh init retry: {cs_path}"
-                    )
-                prev_digest = None
-            next_seq = 1
-            first_commit = True
+            raise ValueError(
+                f"controller state generations directory exists without CURRENT.json pointer: {gen_dir}"
+            )
+        next_seq = max_seq + 1
+        gen_name = f"seq-{next_seq:06d}.json"
+        gen_file = gen_dir / gen_name
+        gen_sha = gen_dir / f"{gen_name}.sha256"
+        _atomic_write_0600(gen_file, raw)
+        _atomic_write_0600(gen_sha, f"{digest}  {gen_name}\n".encode("utf-8"))
+        if _CONTROL_STATE_WRITE_HOOK is not None:
+            _CONTROL_STATE_WRITE_HOOK("before_commit", cs_path)
+        pending_body = {
+            "schema": SCHEMA,
+            "seq": next_seq,
+            "record_file": gen_name,
+            "record_sha256": digest,
+            "prev_record_sha256": prev_digest,
+            "mirror_pending": True,
+        }
+        pending_env = {**pending_body, "pointer_sha256": _sha256_bytes(_canonical_json_bytes(pending_body))}
+        _atomic_write_0600(ptr_path, _canonical_json_bytes(pending_env))
 
-    raw = _canonical_json_bytes(state)
-    digest = _sha256_bytes(raw)
-    gen_name = f"seq-{next_seq:06d}.json"
-    gen_file = gen_dir / gen_name
-    gen_sha = gen_dir / f"{gen_name}.sha256"
-    _atomic_write_0600(gen_file, raw)
-    _atomic_write_0600(gen_sha, f"{digest}  {gen_name}\n".encode("utf-8"))
-    if _CONTROL_STATE_WRITE_HOOK is not None:
-        _CONTROL_STATE_WRITE_HOOK("before_first_commit" if first_commit else "before_commit", cs_path)
-
-    pending_body: dict[str, Any] = {
-        "schema": SCHEMA,
-        "seq": next_seq,
-        "record_file": gen_name,
-        "record_sha256": digest,
-        "prev_record_sha256": prev_digest,
-        "mirror_pending": True,
-    }
-    pending_env = {**pending_body, "pointer_sha256": _sha256_bytes(_canonical_json_bytes(pending_body))}
-    _atomic_write_0600(ptr_path, _canonical_json_bytes(pending_env))
-    init_marker = gen_dir / _INIT_MARKER_NAME
-    if init_marker.exists() or init_marker.is_symlink():
-        if not init_marker.is_symlink():
-            init_marker.unlink()
-            _fsync_dir(gen_dir)
     if _CONTROL_STATE_WRITE_HOOK is not None:
         _CONTROL_STATE_WRITE_HOOK("after_commit", cs_path)
 
@@ -758,22 +693,11 @@ def _read_control_state_atomic(
         _verify_mandatory_sidecar(cs_path, cs_digest, label)
         return cs_data, cs_digest
 
-    # Case 2: generations directory exists without CURRENT.json pointer (H2).
+    # Case 2: any generations directory without CURRENT.json pointer unconditionally fails closed (R11 H1).
     if not ptr_path.exists():
-        has_init, init_mirror_sha = _validate_init_marker(gen_dir, cs_path, label)
-        if not has_init:
-            raise ValueError(
-                f"{label} generations directory exists without CURRENT.json pointer: {gen_dir}"
-            )
-        if init_mirror_sha is None:
-            raise ValueError(f"{label} has no committed generation yet (interrupted initial setup)")
-        cs_data, cs_digest = _read_regular_json(cs_path, label)
-        _verify_mandatory_sidecar(cs_path, cs_digest, label)
-        if cs_digest != init_mirror_sha:
-            raise ValueError(
-                f"{label} mirror digest {cs_digest} != initialization marker {init_mirror_sha}"
-            )
-        return cs_data, cs_digest
+        raise ValueError(
+            f"{label} generations directory exists without CURRENT.json pointer: {gen_dir}"
+        )
 
     # Case 3: authoritative controller directory with CURRENT.json pointer.
     ptr_body, gen_data, gen_digest = _validate_and_load_committed_generation(cs_path, label)
@@ -2512,25 +2436,10 @@ def _revoke_admission_locked(
         except Exception as exc:
             indeterminate_err = f"unrecoverable committed controller generation: {exc}"
     elif gen_exists:
-        # H2: NEVER fall back to mirror when generations history exists without CURRENT.json.
-        try:
-            has_init, init_mirror_sha = _validate_init_marker(gen_dir, control_state_path, "controller state")
-            if has_init and init_mirror_sha is None and not control_state_path.exists() and not sha_path.exists():
-                existing = {}
-            elif has_init and init_mirror_sha is not None:
-                parsed, digest = _read_regular_json(control_state_path, "controller state")
-                _verify_mandatory_sidecar(control_state_path, digest, "controller state")
-                if digest != init_mirror_sha:
-                    raise ValueError(
-                        f"mirror digest {digest} != initialization marker {init_mirror_sha}"
-                    )
-                existing = parsed
-            else:
-                indeterminate_err = (
-                    f"controller state generations directory exists without CURRENT.json pointer: {gen_dir}"
-                )
-        except Exception as exc:
-            indeterminate_err = f"unrecoverable controller state without CURRENT.json: {exc}"
+        # R11 H1: NEVER fall back to mirror when generations directory exists without CURRENT.json.
+        indeterminate_err = (
+            f"controller state generations directory exists without CURRENT.json pointer: {gen_dir}"
+        )
     else:
         try:
             parsed, digest = _read_regular_json(control_state_path, "controller state")

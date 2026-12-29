@@ -2712,6 +2712,146 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertIn(str(remote_target_run / "pins.json"), mirrored_writes[0][1])
         self.assertIn(str(remote_target_run / "pins.json.sha256"), mirrored_writes[1][1])
 
+    def test_r11_h2_local_revoke_failure_still_completes_or_revokes_authority(self) -> None:
+        from unittest import mock
+
+        def _snap_auth(name: str) -> Path:
+            dest = self.tmp / f"r11-snap-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(self.auth_ctrl / "control_state.json", dest / "control_state.json")
+            shutil.copy2(self.auth_ctrl / "control_state.json.sha256", dest / "control_state.json.sha256")
+            if (self.auth_ctrl / ".control_state.json.generations").exists():
+                shutil.copytree(
+                    self.auth_ctrl / ".control_state.json.generations",
+                    dest / ".control_state.json.generations",
+                )
+            return dest
+
+        def _reset_state(snap: Path) -> None:
+            shutil.copy2(snap / "control_state.json", self.auth_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.auth_ctrl / "control_state.json.sha256")
+            gen_dst = self.auth_ctrl / ".control_state.json.generations"
+            if gen_dst.exists():
+                shutil.rmtree(gen_dst)
+            if (snap / ".control_state.json.generations").exists():
+                shutil.copytree(snap / ".control_state.json.generations", gen_dst)
+            shutil.copy2(snap / "control_state.json", self.vps_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.vps_ctrl / "control_state.json.sha256")
+            vps_gen = self.vps_ctrl / ".control_state.json.generations"
+            if vps_gen.exists():
+                shutil.rmtree(vps_gen)
+            subprocess.run(
+                ["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+                check=True,
+            )
+
+        snap = _snap_auth("base")
+
+        # Case A: failure BETWEEN pre-promote (completed) and pre-activate + local detached revoke fails
+        _reset_state(snap)
+        run_a = self.tmp / "r11-h2-a"
+        run_a.mkdir(mode=0o700)
+        base_a = self._hybrid_runner(host="vps-hub")
+
+        def runner_a(argv, *, label, **kw):
+            if label == "fork10_quiet_gate --check (pre-upgrade)":
+                raise RuntimeError("quiet gate boom between grants")
+            return base_a(argv, label=label, **kw)
+
+        with mock.patch.object(
+            mcr, "revoke_detached_control_state_snapshot",
+            side_effect=PermissionError("read-only detached dir"),
+        ):
+            with self.assertRaises(RuntimeError) as cm_a:
+                lp.run_linux_promote(
+                    host="vps-hub", run_dir=run_a, paseo_home=self.vps_home,
+                    paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                    deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                    target_sha=self.target_sha, approval_file=self.vps_approval,
+                    receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                    pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                    kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                    controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                    repo_root=self.repo, apply=True, runner=runner_a,
+                    hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+                )
+        self.assertIn("quiet gate boom between grants", str(cm_a.exception))
+        self.assertIn("read-only detached dir", str(cm_a.exception))
+        self.assertIsInstance(cm_a.exception.__cause__, RuntimeError)
+        auth_a = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_a["status"], "REVOKED")
+        self.assertTrue(auth_a["revoked"])
+
+        # Case B: failure WITH active pre-promote in_flight slot + local detached revoke fails
+        _reset_state(snap)
+        run_b = self.tmp / "r11-h2-b"
+        run_b.mkdir(mode=0o700)
+        base_b = self._hybrid_runner(host="vps-hub")
+
+        def runner_b(argv, *, label, **kw):
+            if label == "deploy branch promotion push":
+                raise RuntimeError("push boom mid-slot")
+            return base_b(argv, label=label, **kw)
+
+        with mock.patch.object(
+            mcr, "revoke_detached_control_state_snapshot",
+            side_effect=OSError("disk full"),
+        ):
+            with self.assertRaises(RuntimeError) as cm_b:
+                lp.run_linux_promote(
+                    host="vps-hub", run_dir=run_b, paseo_home=self.vps_home,
+                    paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                    deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                    target_sha=self.target_sha, approval_file=self.vps_approval,
+                    receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                    pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                    kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                    controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                    repo_root=self.repo, apply=True, runner=runner_b,
+                    hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+                )
+        self.assertIn("push boom mid-slot", str(cm_b.exception))
+        self.assertIn("disk full", str(cm_b.exception))
+        auth_b = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_b["status"], "REVOKED")
+        self.assertEqual(auth_b["in_flight"], {})
+
+        # Case C: authoritative revoke fails AND local detached revoke still runs + both errors reported
+        _reset_state(snap)
+        run_c = self.tmp / "r11-h2-c"
+        run_c.mkdir(mode=0o700)
+        base_c = self._hybrid_runner(host="vps-hub")
+
+        def runner_c(argv, *, label, **kw):
+            if label == "fork10_quiet_gate --check (pre-upgrade)":
+                raise RuntimeError("quiet gate boom case c")
+            if "controller-revoke" in argv:
+                raise RuntimeError("controller unreachable")
+            return base_c(argv, label=label, **kw)
+
+        with self.assertRaises(RuntimeError) as cm_c:
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_c, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=runner_c,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        self.assertIn("quiet gate boom case c", str(cm_c.exception))
+        self.assertIn("controller unreachable", str(cm_c.exception))
+        self.assertEqual(
+            json.loads((self.vps_ctrl / "control_state.json").read_text(encoding="utf-8"))["status"],
+            "REVOKED",
+        )
+        self.assertFalse((self.vps_ctrl / ".control_state.json.generations").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
