@@ -2685,24 +2685,49 @@ def revoke_admission(
         )
 
 
+_DETACHED_REVOKE_LOCK_HOOK: Callable[[str, Path], None] | None = None
+
+
 def revoke_detached_control_state_snapshot(
     *,
     control_state_path: Path,
     host: str,
     reason: str,
     rollout_id: str | None = None,
+    detached_only: bool = False,
+    authoritative_control_dir: Path | None = None,
+    expect_rollout_id: str | None = None,
+    max_generation: int | None = None,
+    expect_snapshot_sha256: str | None = None,
+    revoke_corrupt_only_if_revoked: bool = False,
+    authoritative_status: str | None = None,
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed local revocation preserving the two-file contract on detached host snapshots.
 
-    If `control_state_path` belongs to a generation-journaled controller directory,
-    delegates to `_revoke_admission_locked` under the single lock acquisition.
+    When `detached_only=True`, enforces controller-directory exclusion, snapshot existence,
+    and expected rollout/generation/digest guards atomically under `_control_lock`, never
+    delegating to `_revoke_admission_locked` on a generation-journaled controller directory.
+    Legacy callers (`detached_only=False`) retain delegation when a generations directory exists.
     """
     if not isinstance(host, str) or not host.strip():
         raise ValueError("host must be a non-empty string")
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("reason must be a non-empty string")
+    clean_expect_rollout: str | None = None
+    if expect_rollout_id is not None:
+        if not isinstance(expect_rollout_id, str) or not expect_rollout_id.strip():
+            raise ValueError("expect_rollout_id must be a non-empty string")
+        clean_expect_rollout = expect_rollout_id.strip()
+    if max_generation is not None and (isinstance(max_generation, bool) or type(max_generation) is not int or max_generation < 1):
+        raise ValueError(f"max_generation must be an int >= 1, got {max_generation!r}")
+    if expect_snapshot_sha256 is not None and (
+        not isinstance(expect_snapshot_sha256, str) or not SHA256_RE.fullmatch(expect_snapshot_sha256)
+    ):
+        raise ValueError(f"expect_snapshot_sha256 must be 64-char lowercase hex, got {expect_snapshot_sha256!r}")
+    if _DETACHED_REVOKE_LOCK_HOOK is not None:
+        _DETACHED_REVOKE_LOCK_HOOK("before_lock", control_state_path)
     with _control_lock(control_state_path.parent):
         sha_path = control_state_path.with_name(control_state_path.name + ".sha256")
         gen_dir = control_state_path.parent / f".{control_state_path.name}.generations"
@@ -2714,7 +2739,23 @@ def revoke_detached_control_state_snapshot(
             raise ValueError(f"controller state generations directory must not be a symlink: {gen_dir}")
         if gen_dir.exists() and not gen_dir.is_dir():
             raise ValueError(f"controller state generations path is not a directory: {gen_dir}")
-        if gen_dir.exists():
+        if detached_only:
+            if authoritative_control_dir is not None:
+                try:
+                    same_dir = control_state_path.parent.resolve() == authoritative_control_dir.resolve()
+                except OSError as exc:
+                    raise ValueError(f"cannot resolve controller directory path: {exc}") from exc
+                if same_dir:
+                    return {
+                        "ok": True,
+                        "skipped": True,
+                        "skip_reason": "authoritative_controller_dir",
+                    }
+            if gen_dir.exists():
+                raise ValueError(
+                    f"refusing detached snapshot revocation on generation-journaled controller directory: {gen_dir}"
+                )
+        elif gen_dir.exists():
             return _revoke_admission_locked(
                 control_state_path=control_state_path,
                 host=host,
@@ -2725,6 +2766,12 @@ def revoke_detached_control_state_snapshot(
             )
 
         has_snapshot = control_state_path.exists() or sha_path.exists()
+        if detached_only and not has_snapshot:
+            return {
+                "ok": True,
+                "skipped": True,
+                "skip_reason": "no_detached_snapshot",
+            }
         existing: dict[str, Any] | None = None
         indeterminate_err: str | None = None
         if not has_snapshot:
@@ -2736,6 +2783,46 @@ def revoke_detached_control_state_snapshot(
                 existing = parsed
             except Exception as exc:
                 indeterminate_err = f"unrecoverable detached controller snapshot: {exc}"
+            else:
+                if detached_only:
+                    if expect_snapshot_sha256 is not None and digest != expect_snapshot_sha256:
+                        return {
+                            "ok": True,
+                            "skipped": True,
+                            "skip_reason": "snapshot_digest_changed",
+                            "status": parsed.get("status"),
+                            "generation": parsed.get("generation"),
+                            "rollout_id": parsed.get("rollout_id"),
+                            "control_state_sha256": digest,
+                        }
+                    det_gen = parsed.get("generation")
+                    matches_rollout = (
+                        clean_expect_rollout is None or parsed.get("rollout_id") == clean_expect_rollout
+                    )
+                    matches_gen = max_generation is None or (
+                        type(det_gen) is int and det_gen <= max_generation
+                    )
+                    if not (parsed.get("status") == "ADMITTED" and matches_rollout and matches_gen):
+                        return {
+                            "ok": True,
+                            "skipped": True,
+                            "skip_reason": "snapshot_not_stale_admitted",
+                            "status": parsed.get("status"),
+                            "generation": det_gen,
+                            "rollout_id": parsed.get("rollout_id"),
+                            "control_state_sha256": digest,
+                        }
+        if (
+            detached_only
+            and indeterminate_err is not None
+            and revoke_corrupt_only_if_revoked
+            and authoritative_status != "REVOKED"
+        ):
+            return {
+                "ok": True,
+                "skipped": True,
+                "skip_reason": "corrupt_snapshot_ignored_non_revoked",
+            }
 
         if indeterminate_err is None and has_snapshot and isinstance(existing, dict):
             if (
@@ -2812,7 +2899,7 @@ def revoke_detached_control_state_snapshot(
             if "rollout_scope" in existing:
                 state["rollout_scope"] = existing["rollout_scope"]
         digest = _write_json_with_sidecar(control_state_path, state)
-    return {**state, "control_state_sha256": digest}
+    return {**state, "ok": True, "skipped": False, "control_state_sha256": digest}
 
 
 _ROLLBACK_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
@@ -4806,27 +4893,53 @@ def _resolve_claude_transcript_for_agent(
     else:
         eff_claude_dir = Path.home() / ".claude"
     projects_root = eff_claude_dir / "projects"
-    if projects_root.is_symlink() or not projects_root.is_dir():
+    if (
+        projects_root.is_symlink()
+        or not projects_root.exists()
+        or not stat.S_ISDIR(projects_root.lstat().st_mode)
+    ):
         raise ValueError(f"missing or non-directory Claude projects dir: {projects_root}")
+    projects_root_real = projects_root.resolve()
     jsonl_name = f"{session_id}.jsonl"
+
+    def _validate_transcript_in_project_dir(
+        project_dir: Path,
+        *,
+        reject_symlink_dir: bool,
+    ) -> Path | None:
+        if project_dir.is_symlink():
+            if reject_symlink_dir:
+                raise ValueError(f"Claude project dir must not be a symlink: {project_dir}")
+            return None
+        if not project_dir.exists():
+            return None
+        if not stat.S_ISDIR(project_dir.lstat().st_mode):
+            return None
+        proj_real = project_dir.resolve()
+        if proj_real.parent != projects_root_real:
+            raise ValueError(f"Claude project dir escapes projects root: {project_dir}")
+        cand = project_dir / jsonl_name
+        if cand.is_symlink():
+            raise ValueError(f"Claude transcript must not be a symlink: {cand}")
+        if not cand.exists():
+            return None
+        if not stat.S_ISREG(cand.lstat().st_mode):
+            raise ValueError(f"Claude transcript is not a regular file: {cand}")
+        if cand.resolve().parent != proj_real:
+            raise ValueError(f"Claude transcript escapes project dir: {cand}")
+        return cand
+
     if cwd is not None:
-        expected = projects_root / _claude_project_dir_encode(cwd) / jsonl_name
-        if expected.is_symlink():
-            raise ValueError(f"Claude transcript must not be a symlink: {expected}")
-        if expected.exists():
-            if not expected.is_file():
-                raise ValueError(f"Claude transcript is not a regular file: {expected}")
+        expected = _validate_transcript_in_project_dir(
+            projects_root / _claude_project_dir_encode(cwd),
+            reject_symlink_dir=True,
+        )
+        if expected is not None:
             return expected, session_id
     found: list[Path] = []
     for entry in sorted(projects_root.iterdir()):
-        if entry.is_symlink() or not entry.is_dir():
-            continue
-        cand = entry / jsonl_name
-        if cand.is_symlink():
-            raise ValueError(f"Claude transcript must not be a symlink: {cand}")
-        if cand.exists():
-            if not cand.is_file():
-                raise ValueError(f"Claude transcript is not a regular file: {cand}")
+        cand = _validate_transcript_in_project_dir(entry, reject_symlink_dir=False)
+        if cand is not None:
             found.append(cand)
     if len(found) != 1:
         raise ValueError(
@@ -4841,9 +4954,23 @@ def _extract_claude_transcript_question_and_answer(
     qcid: str,
 ) -> tuple[str, list[str], str]:
     """Read original AskUserQuestion question, options, and recorded answer from a Claude JSONL transcript."""
-    if transcript_path.is_symlink() or not transcript_path.is_file():
+    if (
+        transcript_path.is_symlink()
+        or not transcript_path.exists()
+        or not stat.S_ISREG(transcript_path.lstat().st_mode)
+    ):
         raise ValueError(f"missing or non-regular Claude transcript: {transcript_path}")
-    raw_text = transcript_path.read_text(encoding="utf-8")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(transcript_path), flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"Claude transcript is not a regular file: {transcript_path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            raw_text = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
     tool_uses: list[tuple[dict[str, Any], dict[str, Any]]] = []
     tool_results: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for lineno, raw_line in enumerate(raw_text.splitlines(), 1):

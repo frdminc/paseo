@@ -7992,6 +7992,386 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertFalse(in_fence, "unclosed fenced code block in docs/rollout/RUNBOOK.md")
         self.assertEqual(bad_fences, [], f"closing fence with trailing text in docs/rollout/RUNBOOK.md: {bad_fences}")
 
+    def test_r23_m1_m2_l1_locked_detached_revoke_local_cleanup_retry_and_symlink_proj_dir(self) -> None:
+        import contextlib
+        import io
+        import sqlite3
+        from unittest import mock
+
+        class _HardCrash(BaseException):
+            pass
+
+        def _snap_auth(name: str) -> Path:
+            dest = self.tmp / f"r23-snap-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(self.auth_ctrl / "control_state.json", dest / "control_state.json")
+            shutil.copy2(self.auth_ctrl / "control_state.json.sha256", dest / "control_state.json.sha256")
+            if (self.auth_ctrl / ".control_state.json.generations").exists():
+                shutil.copytree(
+                    self.auth_ctrl / ".control_state.json.generations",
+                    dest / ".control_state.json.generations",
+                )
+            return dest
+
+        def _reset_state(snap: Path) -> None:
+            shutil.copy2(snap / "control_state.json", self.auth_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.auth_ctrl / "control_state.json.sha256")
+            gen_dst = self.auth_ctrl / ".control_state.json.generations"
+            if gen_dst.exists():
+                shutil.rmtree(gen_dst)
+            if (snap / ".control_state.json.generations").exists():
+                shutil.copytree(snap / ".control_state.json.generations", gen_dst)
+            shutil.copy2(snap / "control_state.json", self.vps_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.vps_ctrl / "control_state.json.sha256")
+            g = self.vps_ctrl / ".control_state.json.generations"
+            if g.exists():
+                shutil.rmtree(g)
+            for sub in ("approvals", "switch-resolutions"):
+                p = self.auth_ctrl / sub
+                if p.exists():
+                    shutil.rmtree(p)
+            subprocess.run(
+                ["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+                check=True,
+            )
+
+        def _snap_intent(intent_path: Path, name: str) -> Path:
+            dest = self.tmp / f"r23-intent-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(intent_path, dest / intent_path.name)
+            gdir = intent_path.parent / f".{intent_path.name}.generations"
+            if gdir.exists():
+                shutil.copytree(gdir, dest / gdir.name)
+            return dest
+
+        def _restore_intent(intent_path: Path, snap_dir: Path) -> None:
+            shutil.copy2(snap_dir / intent_path.name, intent_path)
+            gdir = intent_path.parent / f".{intent_path.name}.generations"
+            if gdir.exists():
+                shutil.rmtree(gdir)
+            src_g = snap_dir / gdir.name
+            if src_g.exists():
+                shutil.copytree(src_g, gdir)
+
+        base_vps = self._hybrid_runner(host="vps-hub")
+        run_dir = self.tmp / "r23"
+        run_dir.mkdir(mode=0o700)
+
+        def _crash_runner(argv, *, label, **kw):
+            if label == "pinned nixos-rebuild switch activation":
+                raise _HardCrash("simulated crash")
+            return base_vps(argv, label=label, **kw)
+
+        with self.assertRaises(_HardCrash):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_dir, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=_crash_runner,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        intent_path = sorted(run_dir.glob("consume-intent-pre-activate-*.json"))[0]
+        intent = mcr._read_atomic_journal(intent_path, "r23-intent")
+        sw_unit = intent["switch_unit"]
+        grant_id = intent["grant_id"]
+        agent_id = "01e043c2-daa2-4bcf-b66f-3cad14f88df5"
+        res_file = run_dir / "switch-exit-resolution.json"
+        mcr._atomic_write_0600(
+            run_dir / f".promote-switch-{sw_unit}.json",
+            (json.dumps({
+                "schema": 1,
+                "host": "vps-hub",
+                "rollout_id": self.rollout_id,
+                "grant_id": grant_id,
+                "switch_unit": sw_unit,
+                "state": "exited_nonzero",
+                "returncode": 1,
+                "launcher_pid": os.getpid(),
+                "updated_at": mcr._format_utc(mcr._utc_now()),
+            }, sort_keys=True) + "\n").encode("utf-8"),
+        )
+        snap = _snap_auth("in-flight")
+        intent_snap = _snap_intent(intent_path, "pre-replay")
+
+        # Prepare a committed historical completion followed by readmission (ADMITTED gen 3).
+        _reset_state(snap)
+        _restore_intent(intent_path, intent_snap)
+        self._ingest_signed_switch_card(
+            run_dir, question_card_id="qc-r23-m1", host="vps-hub", grant_id=grant_id, switch_unit=sw_unit
+        )
+        mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+            question_card_id="qc-r23-m1", issued_by=agent_id,
+            observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha, summary="testing R23 locked snapshot guard and retry",
+            journal_checked=True, process_tree_checked=True,
+        )
+        short_live = self.prev_sha[:12]
+
+        def _drop_after_commit(argv, *, label, **kw):
+            if label == "verify promote switch target revision":
+                return subprocess.CompletedProcess(argv, 0, short_live + "\n", "")
+            out = base_vps(argv, label=label, **kw)
+            if label.startswith("authoritative controller-complete"):
+                raise _HardCrash("drop reply after commit")
+            return out
+
+        with self.assertRaises(_HardCrash):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="lost completion reply for r23",
+                runner=_drop_after_commit,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub", cgroup_probe=lambda _cg: {"status": "absent"},
+                resolution_receipt_path=res_file,
+            )
+        stale_vps_bytes = (self.vps_ctrl / "control_state.json").read_bytes()
+        stale_vps_sha_bytes = (self.vps_ctrl / "control_state.json.sha256").read_bytes()
+        revoked_gen = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["generation"]
+        mcr.readmit_control_state(
+            control_state_path=self.auth_ctrl / "control_state.json",
+            pins_file=self.auth_ctrl / "pins.json",
+            from_revoked_generation=revoked_gen,
+            recovery_reason="readmit for r23 race test",
+            admitted_hosts=["vps-hub"],
+            expected_canary_run_dir=self.pins["expected_canary_run_dir"],
+            repo_root=self.repo,
+        )
+        newer_bytes = (self.auth_ctrl / "control_state.json").read_bytes()
+        newer_sha_bytes = (self.auth_ctrl / "control_state.json.sha256").read_bytes()
+        mcr.revoke_switch_approval(
+            control_dir=self.auth_ctrl, question_card_id="qc-r23-m1", reason="revoked post-readmit"
+        )
+
+        def _lookup_only(argv, *, label, **kw):
+            if label == "authoritative controller-lookup-completion":
+                return lp._run_cmd(argv, label=label, **kw)
+            raise AssertionError(f"forbidden call during r23 historical recovery: {label}")
+
+        def _forbid_all(argv, *, label, **kw):
+            raise AssertionError(f"forbidden call during local_cleanup_pending retry: {label}")
+
+        # ---- M1a: readmission refresh race right before _control_lock preserves newer gen 3 snapshot ----
+        orig_lock_hook = mcr._DETACHED_REVOKE_LOCK_HOOK
+        try:
+            def _race_install_newer(stage: str, cs_path: Path) -> None:
+                if stage == "before_lock" and cs_path == self.vps_ctrl / "control_state.json":
+                    cs_path.write_bytes(newer_bytes)
+                    cs_path.with_name(cs_path.name + ".sha256").write_bytes(newer_sha_bytes)
+
+            mcr._DETACHED_REVOKE_LOCK_HOOK = _race_install_newer
+            rec_race = lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="r23 readmission refresh race",
+                runner=_lookup_only,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                resolution_receipt_path=res_file,
+                now=mcr._utc_now() + dt.timedelta(hours=2),
+            )
+            self.assertTrue(rec_race["ok"])
+            self.assertEqual(rec_race["state"], "reconciled_revoked")
+            self.assertEqual((self.vps_ctrl / "control_state.json").read_bytes(), newer_bytes)
+            self.assertEqual((self.vps_ctrl / "control_state.json.sha256").read_bytes(), newer_sha_bytes)
+
+            # ---- M1b: controller generations directory appearing before lock refuses delegation ----
+            (self.vps_ctrl / "control_state.json").write_bytes(stale_vps_bytes)
+            (self.vps_ctrl / "control_state.json.sha256").write_bytes(stale_vps_sha_bytes)
+            raced_gen_dir = self.vps_ctrl / ".control_state.json.generations"
+
+            def _race_create_gen_dir(stage: str, cs_path: Path) -> None:
+                if stage == "before_lock" and cs_path == self.vps_ctrl / "control_state.json":
+                    raced_gen_dir.mkdir(mode=0o700, exist_ok=True)
+
+            mcr._DETACHED_REVOKE_LOCK_HOOK = _race_create_gen_dir
+            with self.assertRaisesRegex(ValueError, "generation-journaled controller directory"):
+                mcr.revoke_detached_control_state_snapshot(
+                    control_state_path=self.vps_ctrl / "control_state.json",
+                    host="vps-hub",
+                    reason="must refuse delegation on detached_only",
+                    rollout_id=self.rollout_id,
+                    detached_only=True,
+                    authoritative_control_dir=self.auth_ctrl,
+                    expect_rollout_id=self.rollout_id,
+                    max_generation=intent["controller_generation"],
+                )
+            self.assertEqual((self.vps_ctrl / "control_state.json").read_bytes(), stale_vps_bytes)
+            shutil.rmtree(raced_gen_dir)
+        finally:
+            mcr._DETACHED_REVOKE_LOCK_HOOK = orig_lock_hook
+
+        # ---- M2a: historical recovery first-attempt local failure -> local_cleanup_pending -> zero-probe retry ----
+        _restore_intent(intent_path, intent_snap)
+        (self.vps_ctrl / "control_state.json").write_bytes(stale_vps_bytes)
+        (self.vps_ctrl / "control_state.json.sha256").write_bytes(stale_vps_sha_bytes)
+        with mock.patch.object(
+            mcr, "revoke_detached_control_state_snapshot",
+            side_effect=OSError("transient local disk error"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "transient local disk error"):
+                lp.reconcile_consume_intent_file(
+                    intent_path, controller_cmd=self.controller_cmd,
+                    reason="r23 m2a transient local failure",
+                    runner=_lookup_only,
+                    control_state_path=self.vps_ctrl / "control_state.json",
+                    resolution_receipt_path=res_file,
+                    now=mcr._utc_now() + dt.timedelta(hours=2),
+                )
+        cp_intent = mcr._read_atomic_journal(intent_path, "r23-m2a-checkpoint")
+        self.assertEqual(cp_intent["state"], "local_cleanup_pending")
+        self.assertEqual(cp_intent["switch_exit_resolution"]["live_observed_revision"], short_live)
+        self.assertEqual((self.vps_ctrl / "control_state.json").read_bytes(), stale_vps_bytes)
+
+        rec_retry = lp.reconcile_consume_intent_file(
+            intent_path, controller_cmd=self.controller_cmd,
+            reason="r23 m2a retry finishes local cleanup",
+            runner=_forbid_all,
+            control_state_path=self.vps_ctrl / "control_state.json",
+            resolution_receipt_path=res_file,
+            now=mcr._utc_now() + dt.timedelta(hours=2),
+        )
+        self.assertTrue(rec_retry["ok"])
+        self.assertEqual(rec_retry["state"], "reconciled_revoked")
+        self.assertEqual(rec_retry["switch_exit_resolution"]["live_observed_revision"], short_live)
+        self.assertEqual(json.loads((self.vps_ctrl / "control_state.json").read_text(encoding="utf-8"))["status"], "REVOKED")
+        with self.assertRaisesRegex(ValueError, "terminal state 'reconciled_revoked'"):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="r23 m2a third attempt refused",
+                runner=_forbid_all,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                resolution_receipt_path=res_file,
+            )
+
+        # ---- M2b: Path B normal failure reconciliation local failure -> local_cleanup_pending -> zero-probe retry ----
+        _reset_state(snap)
+        _restore_intent(intent_path, intent_snap)
+        self._ingest_signed_switch_card(
+            run_dir, question_card_id="qc-r23-m2b", host="vps-hub", grant_id=grant_id, switch_unit=sw_unit
+        )
+        mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+            question_card_id="qc-r23-m2b", issued_by=agent_id,
+            observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha, summary="testing R23 Path B local cleanup retry",
+            journal_checked=True, process_tree_checked=True,
+        )
+        with mock.patch.object(
+            mcr, "revoke_detached_control_state_snapshot",
+            side_effect=OSError("path b disk full"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "path b disk full"):
+                lp.reconcile_consume_intent_file(
+                    intent_path, controller_cmd=self.controller_cmd,
+                    reason="r23 m2b transient local failure",
+                    runner=base_vps,
+                    control_state_path=self.vps_ctrl / "control_state.json",
+                    hostname_fn=lambda: "vps-hub",
+                    cgroup_probe=lambda _cg: {"status": "absent"},
+                    resolution_receipt_path=res_file,
+                )
+        self.assertEqual(mcr._read_atomic_journal(intent_path, "r23-m2b-cp")["state"], "local_cleanup_pending")
+        # Install newer gen 3 snapshot before retry -> zero-probe retry preserves newer snapshot & commits terminal state.
+        (self.vps_ctrl / "control_state.json").write_bytes(newer_bytes)
+        (self.vps_ctrl / "control_state.json.sha256").write_bytes(newer_sha_bytes)
+        rec_m2b = lp.reconcile_consume_intent_file(
+            intent_path, controller_cmd=self.controller_cmd,
+            reason="r23 m2b retry after newer snapshot installed",
+            runner=_forbid_all,
+            control_state_path=self.vps_ctrl / "control_state.json",
+            resolution_receipt_path=res_file,
+        )
+        self.assertTrue(rec_m2b["ok"])
+        self.assertEqual(rec_m2b["state"], "reconciled_revoked")
+        self.assertEqual((self.vps_ctrl / "control_state.json").read_bytes(), newer_bytes)
+        self.assertEqual((self.vps_ctrl / "control_state.json.sha256").read_bytes(), newer_sha_bytes)
+
+        # ---- L1: preferred and fallback Claude project-dir symlinks fail closed ----
+        paseo_home_l1 = self.tmp / "r23-paseo-l1"
+        paseo_home_l1.mkdir(mode=0o700)
+        (paseo_home_l1 / "server-id").write_text("srv_Tx7RCZhoP1fs\n", encoding="utf-8")
+        claude_cfg_l1 = self.tmp / "r23-claude-l1"
+        projects_l1 = claude_cfg_l1 / "projects"
+        projects_l1.mkdir(parents=True, mode=0o700)
+        outside_dir = self.tmp / "r23-outside-projects"
+        outside_dir.mkdir(mode=0o700)
+        claude_sid_l1 = "b4580917-8480-4867-8448-3d8ee9c34edb"
+        agent_cwd_l1 = str(self.repo)
+        agents_l1 = paseo_home_l1 / "agents" / "Users-test-l1"
+        agents_l1.mkdir(parents=True, mode=0o700)
+        (agents_l1 / f"{agent_id}.json").write_text(json.dumps({
+            "id": agent_id,
+            "provider": "claude",
+            "cwd": agent_cwd_l1,
+            "runtimeInfo": {"provider": "claude", "sessionId": claude_sid_l1},
+            "persistence": {"provider": "claude", "sessionId": claude_sid_l1, "metadata": {"cwd": agent_cwd_l1}},
+        }), encoding="utf-8")
+        (outside_dir / f"{claude_sid_l1}.jsonl").write_text("{}\n", encoding="utf-8")
+        pref_link = projects_l1 / mcr._claude_project_dir_encode(agent_cwd_l1)
+        pref_link.symlink_to(outside_dir)
+
+        scope_l1 = (
+            f"host=vps-hub expected_server_id=srv_N-kMZYxz7uv1 rollout_id={self.rollout_id} "
+            f"grant_id={grant_id} switch_unit={sw_unit} "
+            f"observed_fence_state=exited_nonzero disposition=unsubmitted_pre_launch_refusal "
+            f"observed_revision={self.prev_sha}"
+        )
+        q_l1 = f"Authorize switch-exit resolution? {scope_l1}"
+        opt_l1 = f"APPROVE switch_exit_resolution {scope_l1}"
+        db_l1 = paseo_home_l1 / "paseo.db"
+        conn = sqlite3.connect(str(db_l1))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE timeline_scopes (id INTEGER PRIMARY KEY, agent_id TEXT NOT NULL, subagent_id TEXT);
+                CREATE TABLE timeline_rows (
+                  scope_id INTEGER NOT NULL REFERENCES timeline_scopes (id),
+                  seq_start INTEGER NOT NULL, seq_end INTEGER NOT NULL,
+                  retired_by INTEGER, item_type TEXT NOT NULL, row TEXT NOT NULL,
+                  PRIMARY KEY (scope_id, seq_start)
+                );
+                """
+            )
+            conn.execute("INSERT INTO timeline_scopes (id, agent_id, subagent_id) VALUES (1, ?, NULL)", (agent_id,))
+            conn.execute(
+                "INSERT INTO timeline_rows (scope_id, seq_start, seq_end, retired_by, item_type, row) VALUES (1, 1, 2, NULL, 'tool_call', ?)",
+                (json.dumps({
+                    "item": {
+                        "type": "tool_call", "callId": "qc-l1-sym", "name": "AskUserQuestion",
+                        "detail": {"type": "plain_text", "label": q_l1, "text": f"{q_l1}\n{opt_l1}"},
+                        "status": "completed", "error": None,
+                    },
+                    "timestamp": mcr._format_utc(mcr._utc_now()),
+                    "provider": "claude",
+                }),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        ev_l1 = run_dir / "l1-sym.json"
+        with self.assertRaisesRegex(ValueError, "project dir must not be a symlink"):
+            mcr.export_switch_approval_event(
+                paseo_home=paseo_home_l1, agent_id=agent_id, question_card_id="qc-l1-sym",
+                out_path=ev_l1, claude_config_dir=claude_cfg_l1,
+            )
+
+        pref_link.unlink()
+        (projects_l1 / "other-symlink-project").symlink_to(outside_dir)
+        with self.assertRaisesRegex(ValueError, "expected exactly 1 Claude transcript .* found 0"):
+            mcr.export_switch_approval_event(
+                paseo_home=paseo_home_l1, agent_id=agent_id, question_card_id="qc-l1-sym",
+                out_path=ev_l1, claude_config_dir=claude_cfg_l1,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

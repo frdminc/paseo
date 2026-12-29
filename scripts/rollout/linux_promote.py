@@ -201,6 +201,7 @@ UNRESOLVED_CONSUME_INTENT_STATES = frozenset({
     "switch_pending",
     "complete_pending",
     "reconciliation_incomplete",
+    "local_cleanup_pending",
 })
 TERMINAL_CONSUME_INTENT_STATES = frozenset({
     "completed",
@@ -3525,39 +3526,72 @@ def _check_switch_exit_resolution_freshness(
         )
 
 
-def _should_revoke_detached_snapshot_after_historical_recovery(
+def _finalize_reconciled_intent_with_local_cleanup(
     *,
-    control_state_path: Path,
+    intent_path: Path,
+    payload: dict[str, Any],
+    control_state_path: Path | None,
     controller_dir: str,
+    host: str,
     rollout_id: str,
     ctrl_gen: int,
-    controller_status: str | None,
-) -> bool:
-    """Only revoke a detached pre-failure ADMITTED snapshot; never touch authoritative or readmitted state."""
+    reason: str,
+    now: dt.datetime | None,
+) -> dict[str, Any]:
+    """Checkpoint `local_cleanup_pending`, run locked guarded detached revoke, then publish `reconciled_revoked`."""
+    clean_payload = {
+        k: v for k, v in payload.items() if k not in ("generation", *mcr._JOURNAL_ENVELOPE_KEYS)
+    }
+    clean_payload.pop("last_fence_error", None)
+    clean_payload.pop("reconciliation_errors", None)
+    now_str = mcr._format_utc(now or mcr._utc_now())
+    if control_state_path is None:
+        committed = mcr._write_atomic_journal(intent_path, {
+            **clean_payload,
+            "state": "reconciled_revoked",
+            "updated_at": now_str,
+        })
+        return {"ok": True, **committed}
+
+    pending_payload = {
+        **clean_payload,
+        "state": "local_cleanup_pending",
+        "updated_at": now_str,
+    }
+    mcr._write_atomic_journal(intent_path, pending_payload)
     try:
-        if control_state_path.parent.resolve() == Path(controller_dir).resolve():
-            return False
-    except OSError:
-        return False
-    gen_dir = control_state_path.parent / f".{control_state_path.name}.generations"
-    if gen_dir.exists() or gen_dir.is_symlink():
-        return False
-    if not control_state_path.exists() and not control_state_path.is_symlink():
-        return False
-    if control_state_path.is_symlink():
-        return False
-    try:
-        det_data, det_sha = mcr._read_regular_json(control_state_path, "detached controller state")
-        mcr._verify_mandatory_sidecar(control_state_path, det_sha, "detached controller state")
-    except Exception:
-        return controller_status == "REVOKED"
-    det_gen = det_data.get("generation")
-    return (
-        det_data.get("rollout_id") == rollout_id
-        and det_data.get("status") == "ADMITTED"
-        and type(det_gen) is int
-        and det_gen <= ctrl_gen
-    )
+        mcr.revoke_detached_control_state_snapshot(
+            control_state_path=control_state_path,
+            host=host,
+            reason=reason,
+            rollout_id=rollout_id,
+            detached_only=True,
+            authoritative_control_dir=Path(controller_dir),
+            expect_rollout_id=rollout_id,
+            max_generation=ctrl_gen,
+            revoke_corrupt_only_if_revoked=True,
+            authoritative_status=clean_payload.get("controller_status"),
+            now=now,
+        )
+    except Exception as err:
+        try:
+            mcr._write_atomic_journal(intent_path, {
+                **pending_payload,
+                "reconciliation_errors": [f"local detached snapshot revoke failed: {err}"],
+                "updated_at": mcr._format_utc(now or mcr._utc_now()),
+            })
+        except Exception:
+            pass
+        raise RuntimeError(
+            f"consume intent reconciliation incomplete for {intent_path}: "
+            f"local detached snapshot revoke failed: {err}"
+        ) from err
+    committed = mcr._write_atomic_journal(intent_path, {
+        **clean_payload,
+        "state": "reconciled_revoked",
+        "updated_at": mcr._format_utc(now or mcr._utc_now()),
+    })
+    return {"ok": True, **committed}
 
 
 def _lookup_authoritative_completion(
@@ -3866,6 +3900,79 @@ def reconcile_consume_intent_file(
             base_payload = {
                 k: v for k, v in intent.items() if k not in ("generation", *mcr._JOURNAL_ENVELOPE_KEYS)
             }
+            if state == "local_cleanup_pending":
+                rec_action = intent.get("reconciled_action")
+                if rec_action not in (
+                    "recovered_committed_completion",
+                    "completed_failed",
+                    "revoked",
+                    "preserved_and_revoked",
+                    "revoked_unconsumed",
+                ):
+                    raise ValueError(
+                        f"local_cleanup_pending intent has invalid reconciled_action: {rec_action!r}"
+                    )
+                rec_unit = intent.get("switch_unit")
+                if phase == "pre-activate" and not is_legacy_r13 and rec_unit is not None:
+                    if (
+                        intent.get("switch_launched") is not False
+                        or intent.get("switch_exited") is not True
+                        or not isinstance(rec_unit, str)
+                        or not SWITCH_UNIT_RE.fullmatch(rec_unit)
+                        or not rec_unit.startswith(f"paseo-promote-{host}-")
+                    ):
+                        raise ValueError(
+                            f"local_cleanup_pending pre-activate intent has invalid switch fields: "
+                            f"launched={intent.get('switch_launched')!r}, "
+                            f"exited={intent.get('switch_exited')!r}, unit={rec_unit!r}"
+                        )
+                checkpoint_swr = intent.get("switch_exit_resolution")
+                if checkpoint_swr is not None:
+                    if (
+                        not isinstance(checkpoint_swr, dict)
+                        or not isinstance(checkpoint_swr.get("resolution_id"), str)
+                        or not mcr.SWITCH_RESOLUTION_ID_RE.fullmatch(checkpoint_swr["resolution_id"].strip())
+                        or not isinstance(checkpoint_swr.get("live_observed_revision"), str)
+                        or not REV_HEX_RE.fullmatch(checkpoint_swr["live_observed_revision"])
+                    ):
+                        raise ValueError(
+                            f"local_cleanup_pending intent has invalid switch_exit_resolution: {checkpoint_swr!r}"
+                        )
+                if resolution_receipt_path is not None:
+                    if checkpoint_swr is None or rec_unit is None:
+                        raise ValueError(
+                            "resolution_receipt_path does not match local_cleanup_pending intent "
+                            "without switch_exit_resolution"
+                        )
+                    verified_cp = _verify_switch_exit_resolution_receipt(
+                        resolution_receipt_path=resolution_receipt_path,
+                        host=host,
+                        rollout_id=rollout_id,
+                        grant_id=grant_id,
+                        switch_unit=rec_unit,
+                        max_age_minutes=resolution_max_age_minutes,
+                        now=now,
+                        check_freshness=False,
+                    )
+                    if (
+                        verified_cp["resolution_id"].strip() != checkpoint_swr["resolution_id"].strip()
+                        or verified_cp["decision_sha256"].strip() != checkpoint_swr.get("decision_sha256")
+                        or verified_cp["switch_unit"] != checkpoint_swr.get("switch_unit")
+                    ):
+                        raise ValueError(
+                            "resolution_receipt_path conflicts with local_cleanup_pending checkpoint"
+                        )
+                return _finalize_reconciled_intent_with_local_cleanup(
+                    intent_path=intent_path,
+                    payload=base_payload,
+                    control_state_path=control_state_path,
+                    controller_dir=controller_dir,
+                    host=host,
+                    rollout_id=rollout_id,
+                    ctrl_gen=ctrl_gen,
+                    reason=reason.strip(),
+                    now=now,
+                )
             if resolution_receipt_path is not None and not need_switch_verify:
                 raise ValueError(
                     "resolution_receipt_path is only valid when reconciling an unresolved pre-activate switch"
@@ -3932,8 +4039,6 @@ def reconcile_consume_intent_file(
                             "switch_unit": switch_unit,
                             "switch_target_ssh": recorded_ssh,
                             "switch_exit_resolution": hist_swr,
-                            "state": "reconciled_revoked",
-                            "updated_at": mcr._format_utc(now or mcr._utc_now()),
                         }
                         if eff_ssh is not None:
                             updated_hist["reconciled_via_ssh"] = eff_ssh
@@ -3941,24 +4046,17 @@ def reconcile_consume_intent_file(
                             updated_hist["switch_target_run_dir"] = switch_target_run_dir
                         if switch_paseo_home is not None:
                             updated_hist["switch_paseo_home"] = switch_paseo_home
-                        updated_hist.pop("last_fence_error", None)
-                        updated_hist.pop("reconciliation_errors", None)
-                        committed_hist = mcr._write_atomic_journal(intent_path, updated_hist)
-                        if control_state_path is not None and _should_revoke_detached_snapshot_after_historical_recovery(
+                        return _finalize_reconciled_intent_with_local_cleanup(
+                            intent_path=intent_path,
+                            payload=updated_hist,
                             control_state_path=control_state_path,
                             controller_dir=controller_dir,
+                            host=host,
                             rollout_id=rollout_id,
                             ctrl_gen=ctrl_gen,
-                            controller_status=hist_status,
-                        ):
-                            mcr.revoke_detached_control_state_snapshot(
-                                control_state_path=control_state_path,
-                                host=host,
-                                reason=reason.strip(),
-                                rollout_id=rollout_id,
-                                now=now,
-                            )
-                        return {"ok": True, **committed_hist}
+                            reason=reason.strip(),
+                            now=now,
+                        )
                     _check_switch_exit_resolution_freshness(
                         verified_resolution,
                         max_age_minutes=resolution_max_age_minutes,
@@ -4082,7 +4180,7 @@ def reconcile_consume_intent_file(
                 "switch_exited": switch_exited,
                 "switch_unit": switch_unit,
                 "switch_target_ssh": recorded_ssh,
-                "state": "reconciled_revoked" if not auth_errors else "reconciliation_incomplete",
+                "state": "reconciliation_incomplete",
                 "updated_at": mcr._format_utc(now or mcr._utc_now()),
             }
             if eff_ssh is not None:
@@ -4096,40 +4194,43 @@ def reconcile_consume_intent_file(
             elif auth_errors:
                 updated.pop("switch_exit_resolution", None)
             updated.pop("last_fence_error", None)
-            if auth_errors:
-                updated["reconciliation_errors"] = list(auth_errors)
-            else:
-                updated.pop("reconciliation_errors", None)
-            committed = mcr._write_atomic_journal(intent_path, updated)
+            if not auth_errors:
+                return _finalize_reconciled_intent_with_local_cleanup(
+                    intent_path=intent_path,
+                    payload=updated,
+                    control_state_path=control_state_path,
+                    controller_dir=controller_dir,
+                    host=host,
+                    rollout_id=rollout_id,
+                    ctrl_gen=ctrl_gen,
+                    reason=reason.strip(),
+                    now=now,
+                )
+            updated["reconciliation_errors"] = list(auth_errors)
+            mcr._write_atomic_journal(intent_path, updated)
 
         local_err: Exception | None = None
         if control_state_path is not None:
-            should_revoke_local = True
-            if updated.get("reconciled_action") == "recovered_committed_completion":
-                should_revoke_local = _should_revoke_detached_snapshot_after_historical_recovery(
+            try:
+                mcr.revoke_detached_control_state_snapshot(
                     control_state_path=control_state_path,
-                    controller_dir=controller_dir,
+                    host=host,
+                    reason=reason.strip(),
                     rollout_id=rollout_id,
-                    ctrl_gen=ctrl_gen,
-                    controller_status=updated.get("controller_status"),
+                    detached_only=True,
+                    authoritative_control_dir=Path(controller_dir),
+                    expect_rollout_id=rollout_id,
+                    max_generation=ctrl_gen,
+                    revoke_corrupt_only_if_revoked=True,
+                    authoritative_status=updated.get("controller_status") or "REVOKED",
+                    now=now,
                 )
-            if should_revoke_local:
-                try:
-                    mcr.revoke_detached_control_state_snapshot(
-                        control_state_path=control_state_path,
-                        host=host,
-                        reason=reason.strip(),
-                        rollout_id=rollout_id,
-                        now=now,
-                    )
-                except Exception as err:
-                    local_err = err
-        if auth_errors or local_err is not None:
-            parts = list(auth_errors)
-            if local_err is not None:
-                parts.append(f"local detached snapshot revoke failed: {local_err}")
-            raise RuntimeError(f"consume intent reconciliation incomplete for {intent_path}: " + "; ".join(parts))
-        return {"ok": True, **committed}
+            except Exception as err:
+                local_err = err
+        parts = list(auth_errors)
+        if local_err is not None:
+            parts.append(f"local detached snapshot revoke failed: {local_err}")
+        raise RuntimeError(f"consume intent reconciliation incomplete for {intent_path}: " + "; ".join(parts))
     finally:
         _close_lock_fd(grant_lock_fd)
         _close_lock_fd(run_lock_fd)
@@ -5686,7 +5787,7 @@ def run_linux_promote(
             try:
                 _write_consume_intent(
                     active_in_flight[0],
-                    state="reconciled_revoked" if not auth_errors else "reconciliation_incomplete",
+                    state="local_cleanup_pending" if not auth_errors else "reconciliation_incomplete",
                     grant_id=active_in_flight[1],
                     controller_generation=active_in_flight[2],
                     consume_uncertain_flag=consume_uncertain,
@@ -5699,15 +5800,45 @@ def run_linux_promote(
                 pass
             current_intent_created = False
         try:
-            mcr.revoke_detached_control_state_snapshot(
-                control_state_path=control_state_path,
-                host=host,
-                reason=reason,
-                rollout_id=rollout_id,
-                now=now,
-            )
+            if active_in_flight is not None:
+                mcr.revoke_detached_control_state_snapshot(
+                    control_state_path=control_state_path,
+                    host=host,
+                    reason=reason,
+                    rollout_id=rollout_id,
+                    detached_only=True,
+                    authoritative_control_dir=Path(controller_dir),
+                    expect_rollout_id=rollout_id,
+                    max_generation=active_in_flight[2],
+                    revoke_corrupt_only_if_revoked=True,
+                    authoritative_status=rec_meta.get("controller_status") or ("REVOKED" if auth_errors else None),
+                    now=now,
+                )
+            else:
+                mcr.revoke_detached_control_state_snapshot(
+                    control_state_path=control_state_path,
+                    host=host,
+                    reason=reason,
+                    rollout_id=rollout_id,
+                    now=now,
+                )
         except Exception as err:
             local_err = err
+        if active_in_flight is not None and not auth_errors and local_err is None:
+            try:
+                _write_consume_intent(
+                    active_in_flight[0],
+                    state="reconciled_revoked",
+                    grant_id=active_in_flight[1],
+                    controller_generation=active_in_flight[2],
+                    consume_uncertain_flag=consume_uncertain,
+                    switch_launched=False,
+                    switch_exited=bool(active_switch_exited),
+                    switch_unit=active_switch_unit,
+                    **dict(rec_meta),
+                )
+            except Exception:
+                pass
         if not auth_errors and local_err is None:
             raise
         secondary: list[str] = list(auth_errors)
