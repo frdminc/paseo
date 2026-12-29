@@ -34,6 +34,110 @@ def _hex(ch: str, n: int = 64) -> str:
 
 
 class LinuxPromoteTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._key_tmp = tempfile.TemporaryDirectory()
+        kdir = Path(cls._key_tmp.name)
+        cls.op_key = kdir / "op_ed25519"
+        cls.wrong_key = kdir / "wrong_ed25519"
+        subprocess.run(
+            ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(cls.op_key)],
+            check=True,
+        )
+        subprocess.run(
+            ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(cls.wrong_key)],
+            check=True,
+        )
+        cls.op_pubkey = cls.op_key.with_name(cls.op_key.name + ".pub").read_text(encoding="utf-8").strip()
+        cls.wrong_pubkey = cls.wrong_key.with_name(cls.wrong_key.name + ".pub").read_text(encoding="utf-8").strip()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._key_tmp.cleanup()
+
+    def _write_signed_switch_card_event(
+        self,
+        out_dir: Path,
+        *,
+        question_card_id: str,
+        host: str = "vps-hub",
+        expected_server_id: str | None = None,
+        rollout_id: str | None = None,
+        grant_id: str,
+        switch_unit: str,
+        observed_fence_state: str = "exited_nonzero",
+        disposition: str = "unsubmitted_pre_launch_refusal",
+        observed_revision: str | None = None,
+        call_status: str = "completed",
+        selected_option: str | None = None,
+        options: list[str] | None = None,
+        question_override: str | None = None,
+        tool_name: str = "ask_question",
+        answered_at: str | None = None,
+        signing_key: Path | None = None,
+    ) -> tuple[Path, Path]:
+        eff_sid = expected_server_id or lp.HOST_DEPLOY_CONTRACTS[host]["expected_server_id"]
+        eff_rollout = rollout_id or self.rollout_id
+        eff_rev = (observed_revision or self.prev_sha).lower()
+        scope_str = (
+            f"host={host} expected_server_id={eff_sid} rollout_id={eff_rollout} "
+            f"grant_id={grant_id} switch_unit={switch_unit} "
+            f"observed_fence_state={observed_fence_state} disposition={disposition} "
+            f"observed_revision={eff_rev}"
+        )
+        approve_opt = f"APPROVE switch_exit_resolution {scope_str}"
+        deny_opt = "DENY — keep controller slot fenced"
+        eff_options = options if options is not None else [approve_opt, deny_opt]
+        eff_selected = approve_opt if (selected_option is None and call_status == "completed") else selected_option
+        event = {
+            "schema": 1,
+            "kind": "paseo_question_card_event",
+            "event_id": f"evt-{question_card_id}",
+            "question_card_id": question_card_id,
+            "agent_id": "01e043c2-daa2-4bcf-b66f-3cad14f88df5",
+            "server_id": "srv_Tx7RCZhoP1fs",
+            "tool_name": tool_name,
+            "question": question_override if question_override is not None else f"Authorize switch-exit resolution? {scope_str}",
+            "options": eff_options,
+            "call_status": call_status,
+            "selected_option": eff_selected,
+            "answered_at": answered_at or mcr._format_utc(mcr._utc_now()),
+        }
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ev_path = out_dir / f"{question_card_id}-event.json"
+        sig_path = ev_path.with_name(ev_path.name + ".sig")
+        if sig_path.exists():
+            sig_path.unlink()
+        ev_path.write_bytes((json.dumps(event, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        subprocess.run(
+            [
+                "/usr/bin/ssh-keygen", "-q", "-Y", "sign",
+                "-f", str(signing_key or self.op_key),
+                "-n", mcr.SWITCH_APPROVAL_NAMESPACE,
+                str(ev_path),
+            ],
+            check=True,
+        )
+        return ev_path, sig_path
+
+    def _ingest_signed_switch_card(self, out_dir: Path, **kw) -> dict[str, Any]:
+        import contextlib
+        import io
+
+        ev_path, sig_path = self._write_signed_switch_card_event(out_dir, **kw)
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            rc = mcr.main([
+                "controller-ingest-switch-approval",
+                "--control-dir", str(self.auth_ctrl),
+                "--event-file", str(ev_path),
+                "--sig-file", str(sig_path),
+            ])
+        if rc != 0:
+            raise ValueError(stderr_buf.getvalue() or stdout_buf.getvalue() or f"ingest failed rc={rc}")
+        return json.loads(stdout_buf.getvalue())
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
@@ -157,6 +261,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 "vps-hub": self.vps_url,
                 "dann": self.dann_url,
             },
+            "operator_signing_public_keys": [self.op_pubkey],
         }
         mcr._write_json_with_sidecar(self.auth_ctrl / "pins.json", self.pins)
         mcr.write_control_state(
@@ -5332,15 +5437,10 @@ class LinuxPromoteTests(unittest.TestCase):
                 now=self.now,
             )
 
-        dec_m1b = mcr.record_question_card_decision(
-            control_dir=self.auth_ctrl,
+        dec_m1b = self._ingest_signed_switch_card(
+            run_m1b,
             question_card_id="qc-res-01",
-            status="approved",
-            approved=True,
-            responded_by="djbclark",
-            action="switch_exit_resolution",
             host="vps-hub",
-            rollout_id=self.rollout_id,
             grant_id=pre_m1b["grant_id"],
             switch_unit=sw_unit_m1b,
             observed_fence_state="exited_nonzero",
@@ -5445,15 +5545,10 @@ class LinuxPromoteTests(unittest.TestCase):
             capture_output=True, text=True, timeout=15, check=False,
         )
         self.assertEqual(proc_m1c.returncode, 128 + signal.SIGKILL, proc_m1c.stderr)
-        mcr.record_question_card_decision(
-            control_dir=self.auth_ctrl,
+        self._ingest_signed_switch_card(
+            run_m1c,
             question_card_id="qc-res-02",
-            status="approved",
-            approved=True,
-            responded_by="djbclark",
-            action="switch_exit_resolution",
             host="vps-hub",
-            rollout_id=self.rollout_id,
             grant_id=pre_m1c["grant_id"],
             switch_unit=sw_unit_m1c,
             observed_fence_state="interrupted",
@@ -5517,15 +5612,10 @@ class LinuxPromoteTests(unittest.TestCase):
                 "updated_at": mcr._format_utc(self.now),
             }, sort_keys=True) + "\n").encode("utf-8"),
         )
-        mcr.record_question_card_decision(
-            control_dir=self.auth_ctrl,
+        self._ingest_signed_switch_card(
+            run_m1d,
             question_card_id="qc-res-03",
-            status="approved",
-            approved=True,
-            responded_by="djbclark",
-            action="switch_exit_resolution",
             host="vps-hub",
-            rollout_id=self.rollout_id,
             grant_id=pre_m1d["grant_id"],
             switch_unit=sw_unit_m1d,
             observed_fence_state="exited_nonzero",
@@ -5560,9 +5650,14 @@ class LinuxPromoteTests(unittest.TestCase):
         wrong_unit = run_m1d / "wrong-unit.json"
         mcr._write_json_with_sidecar(wrong_unit, {**issued_m1d, "switch_unit": "paseo-promote-vps-hub-other-000000.service"})
         expired_res = run_m1d / "expired.json"
+        old_now = mcr._utc_now() - dt.timedelta(hours=2)
         mcr._write_json_with_sidecar(
             expired_res,
-            {**issued_m1d, "issued_at": mcr._format_utc(mcr._utc_now() - dt.timedelta(hours=2))},
+            {
+                **issued_m1d,
+                "issued_at": mcr._format_utc(old_now),
+                "expires_at": mcr._format_utc(old_now + dt.timedelta(minutes=30)),
+            },
         )
         for bad_path, regex in (
             (missing_sc, "sidecar"),
@@ -5582,15 +5677,10 @@ class LinuxPromoteTests(unittest.TestCase):
         # Even with a VALID resolution receipt, live contradictions MUST stay fenced (SwitchStillActiveError).
         def _run_contradiction(label_name: str, runner_fn, *, target_ssh: str | None = None, cg_fn=None) -> None:
             _reset_state(snap_m1d)
-            mcr.record_question_card_decision(
-                control_dir=self.auth_ctrl,
+            self._ingest_signed_switch_card(
+                run_m1d,
                 question_card_id="qc-res-03",
-                status="approved",
-                approved=True,
-                responded_by="djbclark",
-                action="switch_exit_resolution",
                 host="vps-hub",
-                rollout_id=self.rollout_id,
                 grant_id=pre_m1d["grant_id"],
                 switch_unit=sw_unit_m1d,
                 observed_fence_state="exited_nonzero",
@@ -5774,13 +5864,9 @@ class LinuxPromoteTests(unittest.TestCase):
         res_file = run_dir / "switch-exit-resolution.json"
 
         def _rec_card(**overrides):
-            params = {
-                "control_dir": self.auth_ctrl,
-                "question_card_id": "qc-r19-01",
-                "status": "approved",
-                "approved": True,
-                "responded_by": "djbclark",
-                "action": "switch_exit_resolution",
+            qcid = overrides.pop("question_card_id", "qc-r19-01")
+            params: dict[str, Any] = {
+                "question_card_id": qcid,
                 "host": "vps-hub",
                 "rollout_id": self.rollout_id,
                 "grant_id": grant_id,
@@ -5790,7 +5876,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 "observed_revision": self.prev_sha,
             }
             params.update(overrides)
-            return mcr.record_question_card_decision(**params)
+            return self._ingest_signed_switch_card(run_dir, **params)
 
         def _auth_res(qcid: str = "qc-r19-01"):
             return mcr.authorize_switch_exit_resolution(
@@ -5808,15 +5894,17 @@ class LinuxPromoteTests(unittest.TestCase):
             )
 
         # ---- H1a: pending/denied cards, fabricated receipt, post-issuance revoked card ----
-        for bad_status in ("pending", "denied"):
-            _reset_state(snap)
-            _rec_card(question_card_id=f"qc-r19-{bad_status}", status=bad_status, approved=False)
-            with self.assertRaisesRegex(ValueError, "not approved"):
-                _auth_res(qcid=f"qc-r19-{bad_status}")
+        _reset_state(snap)
+        with self.assertRaisesRegex(ValueError, "not approved"):
+            _rec_card(question_card_id="qc-r19-pending", call_status="running", selected_option=None)
+        with self.assertRaisesRegex(ValueError, "not approved"):
+            _rec_card(question_card_id="qc-r19-denied", selected_option="DENY — keep controller slot fenced")
 
         # Fabricated local receipt with valid sidecar and valid-looking fields, no controller backing.
         _reset_state(snap)
         fab_path = run_dir / "fabricated.json"
+        now_iso = mcr._format_utc(mcr._utc_now())
+        exp_iso = mcr._format_utc(mcr._utc_now() + dt.timedelta(minutes=30))
         mcr._write_json_with_sidecar(fab_path, {
             "schema": 1,
             "kind": "switch_exit_resolution",
@@ -5839,7 +5927,8 @@ class LinuxPromoteTests(unittest.TestCase):
                 "observed_revision": self.prev_sha,
                 "summary": "fabricated local receipt claiming operator approval",
             },
-            "issued_at": mcr._format_utc(mcr._utc_now()),
+            "issued_at": now_iso,
+            "expires_at": exp_iso,
         })
         fab_calls: list[str] = []
 
@@ -5859,11 +5948,13 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertEqual(fab_calls, ["authoritative controller-verify-switch-resolution"])
         self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
 
-        # Valid decision + issued receipt, then post-issuance revocation before replay.
+        # Valid decision + issued receipt, then post-issuance revocation tombstone before replay.
         _reset_state(snap)
         _rec_card(question_card_id="qc-r19-rev")
         _auth_res(qcid="qc-r19-rev")
-        _rec_card(question_card_id="qc-r19-rev", status="revoked", approved=False)
+        mcr.revoke_switch_approval(
+            control_dir=self.auth_ctrl, question_card_id="qc-r19-rev", reason="revoked before replay"
+        )
         rev_calls: list[str] = []
         with self.assertRaisesRegex(ValueError, "authoritative switch exit resolution verification failed"):
             lp.reconcile_consume_intent_file(
@@ -5880,12 +5971,17 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
 
         # ---- H1b: unrelated/mismatched cards, group-readable approval file, unregistered resolution_id ----
+        _reset_state(snap)
+        with self.assertRaisesRegex(ValueError, "not approved"):
+            _rec_card(question_card_id="qc-r19-unrelated-action", selected_option="APPROVE promote vps-hub", options=["APPROVE promote vps-hub", "DENY"])
+        with self.assertRaisesRegex(ValueError, "signature verification failed"):
+            _rec_card(question_card_id="qc-r19-wrong-responder", signing_key=self.wrong_key)
+        with self.assertRaisesRegex(ValueError, "invalid switch_unit for 'dann'"):
+            _rec_card(question_card_id="qc-r19-host-unit-mismatch", host="dann")
         for case_name, overrides, err_re in (
-            ("unrelated-action", {"action": "promote"}, "action"),
             ("wrong-unit", {"switch_unit": "paseo-promote-vps-hub-other-000000.service"}, "switch_unit"),
             ("wrong-grant", {"grant_id": "grt_other"}, "grant_id"),
-            ("wrong-host", {"host": "dann"}, "host"),
-            ("wrong-responder", {"responded_by": "peer-agent"}, "responded_by"),
+            ("wrong-host", {"host": "dann", "switch_unit": "paseo-promote-dann-other-000000.service"}, "host"),
         ):
             _reset_state(snap)
             _rec_card(question_card_id=f"qc-r19-{case_name}", **overrides)
@@ -6062,6 +6158,481 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertEqual(swr_audit["approved_observed_revision"], self.prev_sha)
         self.assertEqual(swr_audit["live_observed_revision"], short_live)
         self.assertEqual(json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"], {})
+
+    def test_r20_h1_h2_m1_authenticated_provenance_atomic_complete_and_pinned_rev_cmd(self) -> None:
+        import contextlib
+        import io
+
+        class _HardCrash(BaseException):
+            pass
+
+        def _snap_auth(name: str) -> Path:
+            dest = self.tmp / f"r20-snap-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(self.auth_ctrl / "control_state.json", dest / "control_state.json")
+            shutil.copy2(self.auth_ctrl / "control_state.json.sha256", dest / "control_state.json.sha256")
+            if (self.auth_ctrl / ".control_state.json.generations").exists():
+                shutil.copytree(
+                    self.auth_ctrl / ".control_state.json.generations",
+                    dest / ".control_state.json.generations",
+                )
+            return dest
+
+        def _reset_state(snap: Path) -> None:
+            shutil.copy2(snap / "control_state.json", self.auth_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.auth_ctrl / "control_state.json.sha256")
+            gen_dst = self.auth_ctrl / ".control_state.json.generations"
+            if gen_dst.exists():
+                shutil.rmtree(gen_dst)
+            if (snap / ".control_state.json.generations").exists():
+                shutil.copytree(snap / ".control_state.json.generations", gen_dst)
+            shutil.copy2(snap / "control_state.json", self.vps_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.vps_ctrl / "control_state.json.sha256")
+            g = self.vps_ctrl / ".control_state.json.generations"
+            if g.exists():
+                shutil.rmtree(g)
+            for sub in ("approvals", "switch-resolutions"):
+                p = self.auth_ctrl / sub
+                if p.exists():
+                    shutil.rmtree(p)
+            subprocess.run(
+                ["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+                check=True,
+            )
+
+        base_vps = self._hybrid_runner(host="vps-hub")
+        run_dir = self.tmp / "r20"
+        run_dir.mkdir(mode=0o700)
+
+        def _crash_runner(argv, *, label, **kw):
+            if label == "pinned nixos-rebuild switch activation":
+                raise _HardCrash("simulated crash")
+            return base_vps(argv, label=label, **kw)
+
+        with self.assertRaises(_HardCrash):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_dir, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=_crash_runner,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        intent_path = sorted(run_dir.glob("consume-intent-pre-activate-*.json"))[0]
+        intent = mcr._read_atomic_journal(intent_path, "r20-intent")
+        sw_unit = intent["switch_unit"]
+        grant_id = intent["grant_id"]
+        mcr._atomic_write_0600(
+            run_dir / f".promote-switch-{sw_unit}.json",
+            (json.dumps({
+                "schema": 1,
+                "host": "vps-hub",
+                "rollout_id": self.rollout_id,
+                "grant_id": grant_id,
+                "switch_unit": sw_unit,
+                "state": "exited_nonzero",
+                "returncode": 1,
+                "launcher_pid": os.getpid(),
+                "updated_at": mcr._format_utc(mcr._utc_now()),
+            }, sort_keys=True) + "\n").encode("utf-8"),
+        )
+        snap = _snap_auth("in-flight")
+        res_file = run_dir / "switch-exit-resolution.json"
+
+        # ---- H1: authenticated provenance via controller-ingest-switch-approval ----
+        self.assertFalse(hasattr(mcr, "record_question_card_decision"))
+        for label_name, kw, err_re in (
+            ("unanswered", {"call_status": "running", "selected_option": None}, "not approved"),
+            ("denied", {"selected_option": "DENY — keep controller slot fenced"}, "not approved"),
+            ("canceled", {"call_status": "canceled", "selected_option": None}, "not approved"),
+            ("wrong-key", {"signing_key": self.wrong_key}, "signature verification failed"),
+            (
+                "scope-mismatch",
+                {
+                    "question_override": (
+                        f"Authorize? host=vps-hub expected_server_id=srv_N-kMZYxz7uv1 "
+                        f"rollout_id={self.rollout_id} grant_id=grt_other switch_unit={sw_unit} "
+                        f"observed_fence_state=exited_nonzero disposition=unsubmitted_pre_launch_refusal "
+                        f"observed_revision={self.prev_sha}"
+                    )
+                },
+                "scope mismatch",
+            ),
+        ):
+            _reset_state(snap)
+            with self.assertRaisesRegex(ValueError, err_re, msg=label_name):
+                self._ingest_signed_switch_card(
+                    run_dir,
+                    question_card_id=f"qc-r20-{label_name}",
+                    host="vps-hub",
+                    grant_id=grant_id,
+                    switch_unit=sw_unit,
+                    **kw,
+                )
+
+        # Tampered event byte after signing rejected.
+        _reset_state(snap)
+        ev_tamper, sig_tamper = self._write_signed_switch_card_event(
+            run_dir,
+            question_card_id="qc-r20-tamper",
+            host="vps-hub",
+            grant_id=grant_id,
+            switch_unit=sw_unit,
+        )
+        ev_tamper.write_bytes(ev_tamper.read_bytes() + b" ")
+        t_err = io.StringIO()
+        with contextlib.redirect_stderr(t_err):
+            rc_t = mcr.main([
+                "controller-ingest-switch-approval",
+                "--control-dir", str(self.auth_ctrl),
+                "--event-file", str(ev_tamper),
+                "--sig-file", str(sig_tamper),
+            ])
+        self.assertEqual(rc_t, 1)
+        self.assertIn("signature verification failed", t_err.getvalue())
+
+        # Forged unauthenticated approvals/<qcid>.json dropped directly on disk fails authorize.
+        _reset_state(snap)
+        approvals_dir = self.auth_ctrl / "approvals"
+        approvals_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        mcr._write_json_with_sidecar(
+            approvals_dir / "qc-r20-forged.json",
+            {
+                "schema": 1,
+                "kind": "question_card_decision",
+                "question_card_id": "qc-r20-forged",
+                "status": "approved",
+                "approved": True,
+                "responded_by": "djbclark",
+                "action": "switch_exit_resolution",
+                "host": "vps-hub",
+                "expected_server_id": "srv_N-kMZYxz7uv1",
+                "rollout_id": self.rollout_id,
+                "phase": "pre-activate",
+                "grant_id": grant_id,
+                "switch_unit": sw_unit,
+                "observed_fence_state": "exited_nonzero",
+                "disposition": "unsubmitted_pre_launch_refusal",
+                "observed_revision": self.prev_sha,
+                "responded_at": mcr._format_utc(mcr._utc_now()),
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "event_b64"):
+            mcr.authorize_switch_exit_resolution(
+                control_dir=self.auth_ctrl,
+                out_path=res_file,
+                intent_path=intent_path,
+                question_card_id="qc-r20-forged",
+                issued_by="01e043c2-daa2-4bcf-b66f-3cad14f88df5",
+                observed_fence_state="exited_nonzero",
+                disposition="unsubmitted_pre_launch_refusal",
+                observed_revision=self.prev_sha,
+                summary="attempt authorize using forged unauthenticated file",
+                journal_checked=True,
+                process_tree_checked=True,
+            )
+
+        # ---- H2a: revocation AFTER verify and BEFORE controller-complete retains in_flight & blocks rollback ----
+        _reset_state(snap)
+        self._ingest_signed_switch_card(
+            run_dir,
+            question_card_id="qc-r20-race",
+            host="vps-hub",
+            grant_id=grant_id,
+            switch_unit=sw_unit,
+        )
+        mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl,
+            out_path=res_file,
+            intent_path=intent_path,
+            question_card_id="qc-r20-race",
+            issued_by="01e043c2-daa2-4bcf-b66f-3cad14f88df5",
+            observed_fence_state="exited_nonzero",
+            disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha,
+            summary="sudo refused pre-launch; testing revocation race during probes",
+            journal_checked=True,
+            process_tree_checked=True,
+        )
+
+        def _revoke_mid_replay_runner(argv, *, label, **kw):
+            res = base_vps(argv, label=label, **kw)
+            if label == "verify promote switch target revision":
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc_rev = mcr.main([
+                        "controller-revoke-switch-approval",
+                        "--control-dir", str(self.auth_ctrl),
+                        "--question-card-id", "qc-r20-race",
+                        "--reason", "operator revoked during live probes",
+                    ])
+                self.assertEqual(rc_rev, 0)
+            return res
+
+        with self.assertRaisesRegex(RuntimeError, "reconciliation incomplete"):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="replay hitting mid-flight approval revocation",
+                runner=_revoke_mid_replay_runner,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub",
+                cgroup_probe=lambda _cg: {"status": "absent"},
+                resolution_receipt_path=res_file,
+            )
+        auth_after_race = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_after_race["status"], "REVOKED")
+        self.assertIn("vps-hub", auth_after_race["in_flight"])
+        with self.assertRaises(ValueError):
+            mcr.claim_controller_rollback(
+                control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+                approval_sha256="4" * 64, reason="must stay blocked after revoked resolution", now=self.now,
+            )
+        intent_after_race = mcr._read_atomic_journal(intent_path, "r20-after-race")
+        self.assertEqual(intent_after_race["state"], "reconciliation_incomplete")
+        self.assertIs(intent_after_race["switch_launched"], True)
+        self.assertIs(intent_after_race["switch_exited"], False)
+        self.assertNotIn("switch_exit_resolution", intent_after_race)
+        with self.assertRaisesRegex(lp.SwitchStillActiveError, "indeterminate"):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="subsequent replay without resolution must stay fenced",
+                runner=base_vps,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub",
+                cgroup_probe=lambda _cg: {"status": "absent"},
+            )
+
+        # ---- H2b: expiry AFTER verify and BEFORE controller-complete refuses atomically ----
+        _reset_state(snap)
+        dec_exp = self._ingest_signed_switch_card(
+            run_dir,
+            question_card_id="qc-r20-exp",
+            host="vps-hub",
+            grant_id=grant_id,
+            switch_unit=sw_unit,
+        )
+        issued_exp = mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl,
+            out_path=res_file,
+            intent_path=intent_path,
+            question_card_id="qc-r20-exp",
+            issued_by="01e043c2-daa2-4bcf-b66f-3cad14f88df5",
+            observed_fence_state="exited_nonzero",
+            disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha,
+            summary="sudo refused pre-launch; testing expiry deadline at completion",
+            journal_checked=True,
+            process_tree_checked=True,
+        )
+        with self.assertRaisesRegex(mcr.DefinitivePreCommitRefusal, "expired"):
+            mcr.complete_controller_operation(
+                control_dir=self.auth_ctrl,
+                host="vps-hub",
+                grant_id=grant_id,
+                phase="pre-activate",
+                outcome="failed",
+                observed_revision="failed",
+                reason="expired before completion",
+                rollout_id=self.rollout_id,
+                switch_resolution_id=issued_exp["resolution_id"],
+                switch_resolution_sha256=issued_exp["resolution_sha256"],
+                switch_question_card_id="qc-r20-exp",
+                switch_decision_sha256=dec_exp["decision_sha256"],
+                switch_unit=sw_unit,
+                switch_observed_fence_state="exited_nonzero",
+                switch_disposition="unsubmitted_pre_launch_refusal",
+                switch_approved_revision=self.prev_sha,
+                switch_live_revision=self.prev_sha,
+                now=mcr._utc_now() + dt.timedelta(minutes=45),
+            )
+        self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
+
+        # ---- H2c: idempotent response-loss recovery preserves switch_exit_resolution & rejects mismatch ----
+        comp_kwargs = dict(
+            control_dir=self.auth_ctrl,
+            host="vps-hub",
+            grant_id=grant_id,
+            phase="pre-activate",
+            outcome="failed",
+            observed_revision="failed",
+            reason="operator-authorized recovery",
+            rollout_id=self.rollout_id,
+            switch_resolution_id=issued_exp["resolution_id"],
+            switch_resolution_sha256=issued_exp["resolution_sha256"],
+            switch_question_card_id="qc-r20-exp",
+            switch_decision_sha256=dec_exp["decision_sha256"],
+            switch_unit=sw_unit,
+            switch_observed_fence_state="exited_nonzero",
+            switch_disposition="unsubmitted_pre_launch_refusal",
+            switch_approved_revision=self.prev_sha,
+            switch_live_revision=self.prev_sha,
+        )
+        first_comp = mcr.complete_controller_operation(**comp_kwargs)
+        self.assertTrue(first_comp["ok"])
+        self.assertFalse(first_comp["idempotent_retry"])
+        self.assertEqual(first_comp["record"]["switch_exit_resolution"]["resolution_id"], issued_exp["resolution_id"])
+        retry_comp = mcr.complete_controller_operation(**comp_kwargs)
+        self.assertTrue(retry_comp["ok"])
+        self.assertTrue(retry_comp["idempotent_retry"])
+        self.assertTrue(retry_comp["already_completed"])
+        self.assertEqual(retry_comp["record"]["switch_exit_resolution"]["resolution_id"], issued_exp["resolution_id"])
+        with self.assertRaises(ValueError):
+            mcr.complete_controller_operation(**{**comp_kwargs, "switch_resolution_id": "swr_" + "9" * 16})
+        with self.assertRaises(ValueError):
+            mcr.complete_controller_operation(
+                control_dir=self.auth_ctrl,
+                host="vps-hub",
+                grant_id=grant_id,
+                phase="pre-activate",
+                outcome="failed",
+                observed_revision="failed",
+                reason="omitted resolution fields",
+                rollout_id=self.rollout_id,
+            )
+
+        # ---- M1: reject alternate --verify-revision-cmd before any controller call; assert pinned argv ----
+        _reset_state(snap)
+        self._ingest_signed_switch_card(
+            run_dir,
+            question_card_id="qc-r20-ok",
+            host="vps-hub",
+            grant_id=grant_id,
+            switch_unit=sw_unit,
+        )
+        mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl,
+            out_path=res_file,
+            intent_path=intent_path,
+            question_card_id="qc-r20-ok",
+            issued_by="01e043c2-daa2-4bcf-b66f-3cad14f88df5",
+            observed_fence_state="exited_nonzero",
+            disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha,
+            summary="sudo refused pre-launch; testing pinned revision probe command",
+            journal_checked=True,
+            process_tree_checked=True,
+        )
+        cli_err = io.StringIO()
+        with contextlib.redirect_stderr(cli_err):
+            bad_cli_rc = lp.main([
+                "--reconcile-intent-file", str(intent_path),
+                "--controller-cmd", self.controller_cmd,
+                "--control-state", str(self.vps_ctrl / "control_state.json"),
+                "--reason", "reject alternate probe",
+                "--switch-exit-resolution", str(res_file),
+                "--verify-revision-cmd", "cat /tmp/cached-rev",
+            ])
+        self.assertEqual(bad_cli_rc, 1)
+        self.assertIn("pinned nixos-version --configuration-revision", cli_err.getvalue())
+
+        m1_calls: list[str] = []
+        with self.assertRaisesRegex(ValueError, "pinned nixos-version --configuration-revision"):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="reject shell wrapper probe",
+                runner=lambda argv, *, label, **kw: m1_calls.append(label) or (_ for _ in ()).throw(AssertionError(label)),
+                resolution_receipt_path=res_file,
+                verify_revision_cmd="sh -c 'echo aaaaaaa'",
+            )
+        self.assertEqual(m1_calls, [])
+
+        # Snapshot intent journal before local replay mutates it to reconciled_revoked.
+        intent_gen_dir = intent_path.parent / f".{intent_path.name}.generations"
+        intent_snap = self.tmp / "r20-intent-snap"
+        intent_snap.mkdir(mode=0o700, exist_ok=True)
+        shutil.copy2(intent_path, intent_snap / intent_path.name)
+        if intent_gen_dir.exists():
+            shutil.copytree(intent_gen_dir, intent_snap / intent_gen_dir.name)
+
+        # Assert exact pinned argv on local replay.
+        local_rev_argvs: list[list[str]] = []
+
+        def _capture_local(argv, *, label, **kw):
+            if label == "verify promote switch target revision":
+                local_rev_argvs.append(list(argv))
+            return base_vps(argv, label=label, **kw)
+
+        rec_local = lp.reconcile_consume_intent_file(
+            intent_path, controller_cmd=self.controller_cmd,
+            reason="verify exact local pinned revision argv",
+            runner=_capture_local,
+            control_state_path=self.vps_ctrl / "control_state.json",
+            hostname_fn=lambda: "vps-hub",
+            cgroup_probe=lambda _cg: {"status": "absent"},
+            resolution_receipt_path=res_file,
+        )
+        self.assertTrue(rec_local["ok"])
+        self.assertEqual(local_rev_argvs, [["/run/current-system/sw/bin/nixos-version", "--configuration-revision"]])
+
+        # Assert exact pinned argv embedded in remote SSH probe.
+        _reset_state(snap)
+        shutil.copy2(intent_snap / intent_path.name, intent_path)
+        if intent_gen_dir.exists():
+            shutil.rmtree(intent_gen_dir)
+        if (intent_snap / intent_gen_dir.name).exists():
+            shutil.copytree(intent_snap / intent_gen_dir.name, intent_gen_dir)
+        self._ingest_signed_switch_card(
+            run_dir,
+            question_card_id="qc-r20-ssh",
+            host="vps-hub",
+            grant_id=grant_id,
+            switch_unit=sw_unit,
+        )
+        mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl,
+            out_path=res_file,
+            intent_path=intent_path,
+            question_card_id="qc-r20-ssh",
+            issued_by="01e043c2-daa2-4bcf-b66f-3cad14f88df5",
+            observed_fence_state="exited_nonzero",
+            disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha,
+            summary="sudo refused pre-launch; testing remote SSH pinned revision argv",
+            journal_checked=True,
+            process_tree_checked=True,
+        )
+        ssh_rev_cmds: list[str] = []
+
+        def _capture_ssh(argv, *, label, **kw):
+            if label == "fence promote switch launch":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({
+                        "status": "exited_nonzero", "state": "exited_nonzero", "returncode": 1,
+                        "hostname": "vps-hub", "server_id": "srv_N-kMZYxz7uv1",
+                    }),
+                    "",
+                )
+            if label == "verify promote switch target revision":
+                ssh_rev_cmds.append(" ".join(argv))
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({
+                        "ok": True, "hostname": "vps-hub", "server_id": "srv_N-kMZYxz7uv1",
+                        "stdout": self.prev_sha + "\n",
+                    }),
+                    "",
+                )
+            return base_vps(argv, label=label, **kw)
+
+        rec_ssh = lp.reconcile_consume_intent_file(
+            intent_path, controller_cmd=self.controller_cmd,
+            reason="verify exact remote SSH pinned revision argv",
+            runner=_capture_ssh,
+            control_state_path=self.vps_ctrl / "control_state.json",
+            target_ssh="vps-hub",
+            hostname_fn=lambda: "vps-hub",
+            resolution_receipt_path=res_file,
+        )
+        self.assertTrue(rec_ssh["ok"])
+        self.assertEqual(len(ssh_rev_cmds), 1)
+        self.assertIn("/run/current-system/sw/bin/nixos-version --configuration-revision", ssh_rev_cmds[0])
 
 
 if __name__ == "__main__":

@@ -219,6 +219,31 @@ class SwitchStillActiveError(RuntimeError):
 
 AMBIGUOUS_SWITCH_FENCE_STATES = frozenset({"submitting", "interrupted", "exited_nonzero", "exited"})
 SWITCH_EXIT_RESOLUTION_DISPOSITIONS = frozenset({"unsubmitted_pre_launch_refusal", "completed_and_unloaded"})
+MANUAL_VERIFY_REVISION_ARGV = ("/run/current-system/sw/bin/nixos-version", "--configuration-revision")
+ALLOWED_MANUAL_VERIFY_REVISION_CMDS = frozenset({
+    ("nixos-version", "--configuration-revision"),
+    MANUAL_VERIFY_REVISION_ARGV,
+})
+
+
+def _validate_manual_verify_revision_cmd(verify_revision_cmd: str) -> list[str]:
+    if not isinstance(verify_revision_cmd, str) or not verify_revision_cmd.strip():
+        raise ValueError(
+            f"manual switch-exit resolution requires pinned nixos-version --configuration-revision probe, "
+            f"got {verify_revision_cmd!r}"
+        )
+    try:
+        tokens = tuple(shlex.split(verify_revision_cmd))
+    except ValueError as exc:
+        raise ValueError(
+            f"manual switch-exit resolution verify_revision_cmd cannot be parsed: {exc}"
+        ) from exc
+    if tokens not in ALLOWED_MANUAL_VERIFY_REVISION_CMDS:
+        raise ValueError(
+            f"manual switch-exit resolution requires pinned nixos-version --configuration-revision probe, "
+            f"got {verify_revision_cmd!r}"
+        )
+    return list(MANUAL_VERIFY_REVISION_ARGV)
 
 
 def _normalize_git_url(url: str) -> str:
@@ -1441,9 +1466,7 @@ def _verify_promote_switch_exited(
         # Stage 6 (R18 M1): confirm live target configuration revision matches approved observation
         # over the same identity-verified transport before clearing the controller slot.
         try:
-            rev_argv = shlex.split(verify_revision_cmd)
-            if not rev_argv:
-                raise ValueError("verify_revision_cmd must not be empty")
+            rev_argv = _validate_manual_verify_revision_cmd(verify_revision_cmd)
             if target_ssh:
                 rev_inner = " ".join([
                     "python3 -I -B -c",
@@ -3092,6 +3115,7 @@ def _complete_authoritative_operation(
     reason: str | None,
     runner,
     rollout_id: str | None = None,
+    switch_resolution: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     argv = [
         *shlex.split(controller_cmd),
@@ -3107,6 +3131,18 @@ def _complete_authoritative_operation(
         argv.extend(["--reason", reason])
     if rollout_id is not None:
         argv.extend(["--rollout-id", rollout_id])
+    if switch_resolution is not None:
+        argv.extend([
+            "--switch-resolution-id", switch_resolution["resolution_id"],
+            "--switch-resolution-sha256", switch_resolution["resolution_sha256"],
+            "--switch-question-card-id", switch_resolution["question_card_id"],
+            "--switch-decision-sha256", switch_resolution["decision_sha256"],
+            "--switch-unit", switch_resolution["switch_unit"],
+            "--switch-observed-fence-state", switch_resolution["observed_fence_state"],
+            "--switch-disposition", switch_resolution["disposition"],
+            "--switch-approved-revision", switch_resolution["approved_observed_revision"],
+            "--switch-live-revision", switch_resolution["live_observed_revision"],
+        ])
     proc = runner(argv, label=f"authoritative controller-complete ({phase}:{outcome})")
     try:
         res = json.loads(proc.stdout or "")
@@ -3125,6 +3161,13 @@ def _complete_authoritative_operation(
         or (rollout_id is not None and rec.get("rollout_id") != rollout_id)
     ):
         raise RuntimeError(f"authoritative controller-complete record binding mismatch: {res!r}")
+    if switch_resolution is not None:
+        rec_swr = rec.get("switch_exit_resolution")
+        if (
+            not isinstance(rec_swr, dict)
+            or rec_swr.get("resolution_id") != switch_resolution["resolution_id"]
+        ):
+            raise RuntimeError(f"authoritative controller-complete switch_exit_resolution mismatch: {res!r}")
     return res
 
 
@@ -3259,6 +3302,7 @@ def _reconcile_authoritative_failure(
     consume_uncertain: bool,
     reason: str,
     runner,
+    switch_resolution: dict[str, Any] | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Reconcile an active or uncertain slot via failed completion, falling back to guarded revoke."""
     need_guarded_revoke = True
@@ -3276,6 +3320,7 @@ def _reconcile_authoritative_failure(
                 observed_revision="failed",
                 reason=reason,
                 rollout_id=rollout_id,
+                switch_resolution=switch_resolution,
                 runner=runner,
             )
             if comp_res.get("controller_status") == "REVOKED":
@@ -3317,6 +3362,16 @@ def _reconcile_authoritative_failure(
                     if isinstance(rev_completed, list)
                     else None
                 )
+                if (
+                    matched_completed is not None
+                    and switch_resolution is not None
+                    and (
+                        not isinstance(matched_completed.get("switch_exit_resolution"), dict)
+                        or matched_completed["switch_exit_resolution"].get("resolution_id")
+                        != switch_resolution["resolution_id"]
+                    )
+                ):
+                    matched_completed = None
                 if host_still_in_flight or (not consume_uncertain and matched_completed is None):
                     auth_errors.append(
                         f"authoritative failure completion failed "
@@ -3399,10 +3454,17 @@ def _verify_switch_exit_resolution_receipt(
     if not isinstance(summary, str) or len(summary.strip()) < 10:
         raise ValueError("switch exit resolution evidence.summary must be at least 10 characters")
     issued_at = mcr._parse_utc(data.get("issued_at"), "switch exit resolution issued_at")
+    expires_at = mcr._parse_utc(data.get("expires_at"), "switch exit resolution expires_at")
+    if issued_at > expires_at:
+        raise ValueError(
+            f"switch exit resolution expires_at {data.get('expires_at')!r} precedes issued_at {data.get('issued_at')!r}"
+        )
     current = (now or mcr._utc_now()).astimezone(dt.timezone.utc)
     age_s = (current - issued_at).total_seconds()
     if age_s < -MAX_FUTURE_SKEW_SECONDS:
         raise ValueError(f"switch exit resolution timestamp is in the future: {data.get('issued_at')!r}")
+    if current > expires_at:
+        raise ValueError(f"switch exit resolution expired at {data.get('expires_at')!r}")
     if age_s > max_age_minutes * 60.0:
         raise ValueError(
             f"switch exit resolution expired: age {age_s / 60.0:.2f}m exceeds {max_age_minutes:g}m"
@@ -3462,6 +3524,7 @@ def _verify_authoritative_switch_resolution(
         ("observed_fence_state", receipt["observed_fence_state"]),
         ("disposition", receipt["disposition"]),
         ("observed_revision", obs_rev),
+        ("expires_at", receipt["expires_at"]),
     ):
         if res.get(key) != exp:
             raise ValueError(
@@ -3680,11 +3743,13 @@ def reconcile_consume_intent_file(
                 )
             verified_resolution: dict[str, Any] | None = None
             sw_exit_info: dict[str, Any] | None = None
+            swr_binding: dict[str, Any] | None = None
             if need_switch_verify:
                 assert switch_unit is not None
                 assert switch_target_run_dir is not None
                 assert switch_paseo_home is not None
                 if resolution_receipt_path is not None:
+                    _validate_manual_verify_revision_cmd(verify_revision_cmd)
                     verified_resolution = _verify_switch_exit_resolution_receipt(
                         resolution_receipt_path=resolution_receipt_path,
                         host=host,
@@ -3756,8 +3821,25 @@ def reconcile_consume_intent_file(
                         except Exception:
                             pass
                     raise
-                switch_launched = False
-                switch_exited = True
+                if verified_resolution is not None:
+                    assert sw_exit_info is not None
+                    live_obs_rev = sw_exit_info.get("live_observed_revision")
+                    if not isinstance(live_obs_rev, str) or not REV_HEX_RE.fullmatch(live_obs_rev):
+                        raise ValueError(
+                            f"missing live_observed_revision after verified switch exit: {sw_exit_info!r}"
+                        )
+                    swr_binding = {
+                        "resolution_id": verified_resolution["resolution_id"],
+                        "question_card_id": verified_resolution["question_card_id"],
+                        "authorized_by": verified_resolution["authorized_by"],
+                        "decision_sha256": verified_resolution["decision_sha256"],
+                        "switch_unit": switch_unit,
+                        "disposition": verified_resolution["disposition"],
+                        "observed_fence_state": verified_resolution["observed_fence_state"],
+                        "approved_observed_revision": verified_resolution["evidence"]["observed_revision"],
+                        "live_observed_revision": live_obs_rev,
+                        "resolution_sha256": verified_resolution["resolution_sha256"],
+                    }
 
             auth_errors, rec_meta = _reconcile_authoritative_failure(
                 controller_cmd=controller_cmd,
@@ -3769,8 +3851,12 @@ def reconcile_consume_intent_file(
                 revoke_gen=ctrl_gen,
                 consume_uncertain=consume_uncertain,
                 reason=reason.strip(),
+                switch_resolution=swr_binding,
                 runner=runner,
             )
+            if not auth_errors and need_switch_verify:
+                switch_launched = False
+                switch_exited = True
             updated: dict[str, Any] = {
                 **base_payload,
                 **rec_meta,
@@ -3788,24 +3874,10 @@ def reconcile_consume_intent_file(
                 updated["switch_target_run_dir"] = switch_target_run_dir
             if switch_paseo_home is not None:
                 updated["switch_paseo_home"] = switch_paseo_home
-            if verified_resolution is not None:
-                assert sw_exit_info is not None
-                live_obs_rev = sw_exit_info.get("live_observed_revision")
-                if not isinstance(live_obs_rev, str) or not REV_HEX_RE.fullmatch(live_obs_rev):
-                    raise ValueError(
-                        f"missing live_observed_revision after verified switch exit: {sw_exit_info!r}"
-                    )
-                updated["switch_exit_resolution"] = {
-                    "resolution_id": verified_resolution["resolution_id"],
-                    "question_card_id": verified_resolution["question_card_id"],
-                    "authorized_by": verified_resolution["authorized_by"],
-                    "decision_sha256": verified_resolution["decision_sha256"],
-                    "disposition": verified_resolution["disposition"],
-                    "observed_fence_state": verified_resolution["observed_fence_state"],
-                    "approved_observed_revision": verified_resolution["evidence"]["observed_revision"],
-                    "live_observed_revision": live_obs_rev,
-                    "resolution_sha256": verified_resolution["resolution_sha256"],
-                }
+            if swr_binding is not None and not auth_errors:
+                updated["switch_exit_resolution"] = swr_binding
+            elif auth_errors:
+                updated.pop("switch_exit_resolution", None)
             updated.pop("last_fence_error", None)
             if auth_errors:
                 updated["reconciliation_errors"] = list(auth_errors)
@@ -5515,6 +5587,8 @@ def main(argv: list[str] | None = None) -> int:
             ]
             if missing:
                 raise ValueError(f"--reconcile-intent-file missing required flag(s): {', '.join(missing)}")
+            if args.switch_exit_resolution is not None:
+                _validate_manual_verify_revision_cmd(args.verify_revision_cmd)
             result = reconcile_consume_intent_file(
                 args.reconcile_intent_file,
                 controller_cmd=args.controller_cmd,
