@@ -85,6 +85,7 @@ export class ChatFindModel {
   private resolved = new Map<Location, Target>();
   private current = -1;
   private inMessage = { occurrence: 0, count: 0 };
+  private pendingJumpTarget: { seq: number; expectedEpoch: string | null } | null = null;
   private abort = new AbortController();
   private timer: ReturnType<typeof setTimeout> | undefined;
   constructor(private operations: ChatFindOperations) {}
@@ -112,10 +113,12 @@ export class ChatFindModel {
   };
   readonly close = () => {
     this.cancel();
+    this.pendingJumpTarget = null;
     this.publish({ open: false, phase: "idle", selectedItemId: null, count: 0, failure: null });
   };
   readonly setQuery = (query: string) => {
     this.cancel();
+    this.pendingJumpTarget = null;
     const bounded = clampChatSearchQuery(query);
     const trimmed = clampChatSearchQuery(bounded.trim());
     this.locations = [];
@@ -138,10 +141,16 @@ export class ChatFindModel {
       void this.search(signal);
     }, 120);
   };
-  readonly openAndJumpToSeq = (query: string, targetSeq: number | null) => {
+  readonly openAndJumpToSeq = (
+    query: string,
+    targetSeq: number | null,
+    expectedEpoch: string | null = null,
+  ) => {
     this.cancel();
     const bounded = clampChatSearchQuery(query);
     const trimmed = clampChatSearchQuery(bounded.trim());
+    this.pendingJumpTarget =
+      targetSeq !== null && trimmed ? { seq: targetSeq, expectedEpoch } : null;
     this.locations = [];
     this.resultEpoch = null;
     this.searchedRewindSeq = undefined;
@@ -159,9 +168,20 @@ export class ChatFindModel {
     });
     if (!trimmed) return;
     const signal = this.abort.signal;
-    void this.search(signal, targetSeq ?? undefined);
+    void this.search(signal, this.pendingJumpTarget);
   };
-  readonly retry = () => this.setQuery(this.state.query);
+  readonly retry = () => {
+    if (this.pendingJumpTarget !== null && this.state.failure !== "historyChanged") {
+      this.openAndJumpToSeq(
+        this.state.query,
+        this.pendingJumpTarget.seq,
+        this.pendingJumpTarget.expectedEpoch,
+      );
+      return;
+    }
+    this.pendingJumpTarget = null;
+    this.setQuery(this.state.query);
+  };
   private fail(error: unknown, signal: AbortSignal) {
     if (signal.aborted) return;
     this.cancel();
@@ -174,7 +194,30 @@ export class ChatFindModel {
       failure: error instanceof ChatFindFailureError ? error.failure : "connection",
     });
   }
-  private async search(signal: AbortSignal, preferredSeq?: number) {
+  private assertResultEpoch(
+    resultEpoch: string,
+    jumpTarget: { seq: number; expectedEpoch: string | null } | null,
+  ) {
+    const historyChanged = this.epoch !== null && resultEpoch !== this.epoch;
+    const searchChanged = this.resultEpoch !== null && resultEpoch !== this.resultEpoch;
+    const expectedEpochMismatch =
+      jumpTarget?.expectedEpoch != null && resultEpoch !== jumpTarget.expectedEpoch;
+    if (historyChanged || searchChanged || expectedEpochMismatch) {
+      throw new ChatFindFailureError("historyChanged");
+    }
+  }
+  private resolveJumpStartIndex(
+    jumpTarget: { seq: number; expectedEpoch: string | null } | null,
+  ): number {
+    if (jumpTarget === null) return 0;
+    const exactIndex = this.locations.findIndex((loc) => loc.seq === jumpTarget.seq);
+    if (exactIndex < 0) throw new ChatFindFailureError("historyChanged");
+    return exactIndex;
+  }
+  private async search(
+    signal: AbortSignal,
+    jumpTarget: { seq: number; expectedEpoch: string | null } | null = null,
+  ) {
     this.searchedRewindSeq = this.rewindSeq;
     const wireQuery = clampChatSearchQuery(this.state.query.trim());
     if (!wireQuery) return;
@@ -183,9 +226,7 @@ export class ChatFindModel {
       do {
         const result = await tagged("connection", this.operations.search(wireQuery, cursor));
         if (signal.aborted) return;
-        const historyChanged = this.epoch !== null && result.epoch !== this.epoch;
-        const searchChanged = this.resultEpoch !== null && result.epoch !== this.resultEpoch;
-        if (historyChanged || searchChanged) throw new ChatFindFailureError("historyChanged");
+        this.assertResultEpoch(result.epoch, jumpTarget);
         this.resultEpoch = result.epoch;
         this.locations.push(
           ...result.locations.map((location) => ({
@@ -201,17 +242,10 @@ export class ChatFindModel {
           (cursor === undefined || result.nextCursor > cursor);
         cursor = advances && result.nextCursor !== null ? result.nextCursor : undefined;
       } while (cursor !== undefined);
-      let startIndex = 0;
-      if (preferredSeq !== undefined && this.locations.length > 0) {
-        const exactIndex = this.locations.findIndex((loc) => loc.seq === preferredSeq);
-        if (exactIndex >= 0) {
-          startIndex = exactIndex;
-        } else {
-          const nextIndex = this.locations.findIndex((loc) => loc.seq >= preferredSeq);
-          startIndex = nextIndex >= 0 ? nextIndex : 0;
-        }
+      await this.navigate(this.resolveJumpStartIndex(jumpTarget), 1, signal);
+      if (!signal.aborted && this.state.phase === "ready") {
+        this.pendingJumpTarget = null;
       }
-      await this.navigate(startIndex, 1, signal);
     } catch (error) {
       this.fail(error, signal);
     }

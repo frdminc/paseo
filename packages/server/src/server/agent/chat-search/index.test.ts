@@ -127,11 +127,17 @@ it("returns plain-text snippets stripped of Markdown syntax from the first match
 
 it("clamps oversized multi-thousand-token queries without throwing RegExp stack overflow", async () => {
   const hugeQuery = Array.from({ length: 5000 }, () => "a").join(" ");
-  const result = await searchTimeline({
+  const tooShort = await searchTimeline({
     rows: rows([{ type: "user_message", text: Array.from({ length: 80 }, () => "a").join(" ") }]),
     query: hugeQuery,
   });
-  expect(result.locations).toHaveLength(1);
+  expect(tooShort.locations).toHaveLength(0);
+
+  const longEnough = await searchTimeline({
+    rows: rows([{ type: "user_message", text: Array.from({ length: 300 }, () => "a").join(" ") }]),
+    query: hugeQuery,
+  });
+  expect(longEnough.locations).toHaveLength(1);
 });
 
 it("preserves full matched tokens longer than 110 chars inside snippets so client highlighting succeeds", async () => {
@@ -178,4 +184,16 @@ it("safely handles whitespace-only and oversized single-token queries", async ()
     ],
     nextCursor: null,
   });
+});
+
+it("matches all tokens within the 512-character limit without silent 64-token truncation", async () => {
+  const onlySixtyFour = Array.from({ length: 64 }, () => "a").join(" ");
+  const withMissing = `${onlySixtyFour} missing`;
+  expect(withMissing.length).toBeLessThan(512);
+  const source = rows([
+    { type: "user_message", text: onlySixtyFour },
+    { type: "user_message", text: withMissing },
+  ]);
+  const result = await searchTimeline({ rows: source, query: withMissing });
+  expect(result.locations).toEqual([{ seq: 2, role: "user", count: 1, snippet: withMissing }]);
 });

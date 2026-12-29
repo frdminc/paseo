@@ -1,3 +1,4 @@
+import { MAX_CHAT_SEARCH_QUERY_LENGTH } from "@getpaseo/protocol/messages";
 import {
   createContext,
   useCallback,
@@ -112,7 +113,7 @@ export function ChatFind({
     if (pendingJump.serverId !== serverId || pendingJump.agentId !== agentId) return;
     const jump = useCrossTabFindStore.getState().consumeJump(serverId, agentId);
     if (!jump) return;
-    model.openAndJumpToSeq(jump.query, jump.seq);
+    model.openAndJumpToSeq(jump.query, jump.seq, jump.epoch);
     widget.current?.focus();
   }, [active, isInteractive, pendingJump, serverId, agentId, model]);
   useEffect(() => {
@@ -181,6 +182,7 @@ export function ChatFind({
           <PaneFind
             ref={widget}
             query={state.query}
+            maxQueryLength={MAX_CHAT_SEARCH_QUERY_LENGTH}
             status={status}
             canNavigate={state.phase === "ready" && state.count > 0}
             onQueryChange={model.setQuery}

@@ -1,3 +1,6 @@
+import { MAX_CHAT_SEARCH_QUERY_LENGTH } from "@getpaseo/protocol/messages";
+import { clampChatSearchQuery } from "@/stores/cross-tab-find-store";
+
 const BLOCKS = [
   ...["p", "pre", "li", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"].flatMap((tag) => [
     tag,
@@ -66,12 +69,11 @@ function renderedTextGroups(row: HTMLElement): Text[][] {
 
 /** Local offsets belong to the DOM that supplied the text, never to a host parser. */
 export function findRenderedMatches(row: HTMLElement, query: string): Range[] {
-  if (!query.trim()) return [];
-  const pattern = query
-    .trim()
-    .split(/\s+/)
-    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-    .join("\\s+");
+  const clamped = clampChatSearchQuery(query.trim(), MAX_CHAT_SEARCH_QUERY_LENGTH);
+  if (!clamped) return [];
+  const parts = clamped.split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return [];
+  const pattern = parts.map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
   const ranges: Range[] = [];
   for (const texts of renderedTextGroups(row)) {
     const points = texts.map((node) => ({ node, start: 0, end: 0 }));

@@ -1,7 +1,16 @@
-import { describe, expect, it } from "vitest";
-import type { Agent, WorkspaceDescriptor } from "@/stores/session-store";
-import type { SheetTab, WorkspaceLayout } from "@/stores/workspace-layout-store";
-import { resolveActiveAgentTabTarget, resolveCrossTabTargets } from "./targets";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as hostRuntime from "@/runtime/host-runtime";
+import { useSessionStore, type Agent, type WorkspaceDescriptor } from "@/stores/session-store";
+import {
+  useWorkspaceLayoutStore,
+  type SheetTab,
+  type WorkspaceLayout,
+} from "@/stores/workspace-layout-store";
+import {
+  collectLiveCrossTabTargets,
+  resolveActiveAgentTabTarget,
+  resolveCrossTabTargets,
+} from "./targets";
 
 function makeLayout(
   focusedPaneId: string,
@@ -89,9 +98,11 @@ describe("resolveCrossTabTargets", () => {
       },
       hostLabels: { "srv-1": "Mac", "srv-2": "VPS" },
       isServerConnected: () => true,
+      isServerSupported: () => true,
     });
 
     expect(result.disconnectedTabCount).toBe(0);
+    expect(result.unsupportedTabCount).toBe(0);
     expect(result.targets.map((t) => ({ agentId: t.agentId, current: t.isCurrentTab }))).toEqual([
       { agentId: "a2", current: true },
       { agentId: "a1", current: false },
@@ -152,9 +163,11 @@ describe("resolveCrossTabTargets", () => {
       },
       hostLabels: { "srv-1": "Mac", "srv-2": "VPS" },
       isServerConnected: (serverId) => serverId !== "srv-offline",
+      isServerSupported: () => true,
     });
 
     expect(result.disconnectedTabCount).toBe(2);
+    expect(result.unsupportedTabCount).toBe(0);
     expect(result.targets.map((t) => `${t.serverId}:${t.agentId}`)).toEqual([
       "srv-1:a5",
       "srv-1:a1",
@@ -238,10 +251,61 @@ describe("resolveCrossTabTargets", () => {
       },
       hostLabels: { "srv-1": "Mac", "srv-offline": "Laptop" },
       isServerConnected: (serverId) => serverId !== "srv-offline",
+      isServerSupported: () => true,
     });
 
     expect(result.targets.map((t) => `${t.serverId}:${t.agentId}`)).toEqual(["srv-1:a-live"]);
     expect(result.disconnectedTabCount).toBe(1);
+    expect(result.unsupportedTabCount).toBe(0);
+  });
+
+  it("excludes connected hosts lacking crossTabTimelineSearch and counts only live tabs", () => {
+    const layoutByWorkspace = {
+      "srv-new:ws-a": makeLayout("p1", [
+        { id: "p1", focusedTabId: "t1", tabs: [{ tabId: "t1", agentId: "a-new" }] },
+      ]),
+      "srv-old:ws-b": makeLayout("p2", [
+        {
+          id: "p2",
+          focusedTabId: "t2",
+          tabs: [
+            { tabId: "t2", agentId: "a-old-live" },
+            { tabId: "t3", agentId: "a-old-archived" },
+            { tabId: "t4", agentId: "a-old-deleted" },
+          ],
+        },
+      ]),
+    };
+    const archivedAgent = {
+      ...makeAgent("a-old-archived", "Old Archived"),
+      archivedAt: new Date("2026-12-01T00:00:00Z"),
+    } as Agent;
+    const result = resolveCrossTabTargets({
+      scope: "all",
+      currentSelection: { serverId: "srv-new", workspaceId: "ws-a" },
+      layoutByWorkspace,
+      sheetsByWorkspace: {},
+      sessions: {
+        "srv-new": {
+          workspaces: new Map([["ws-a", makeWorkspace("ws-a", "Alpha")]]),
+          agents: new Map([["a-new", makeAgent("a-new", "New Agent")]]),
+        },
+        "srv-old": {
+          workspaces: new Map([["ws-b", makeWorkspace("ws-b", "Beta")]]),
+          agents: new Map([
+            ["a-old-live", makeAgent("a-old-live", "Old Live")],
+            ["a-old-archived", archivedAgent],
+          ]),
+        },
+      },
+      hostLabels: { "srv-new": "Mac", "srv-old": "Legacy" },
+      isServerConnected: () => true,
+      isServerSupported: (serverId) => serverId !== "srv-old",
+    });
+
+    expect(result.targets.map((t) => `${t.serverId}:${t.agentId}`)).toEqual(["srv-new:a-new"]);
+    expect(result.disconnectedTabCount).toBe(0);
+    expect(result.unsupportedTabCount).toBe(1);
   });
 
   it("returns empty targets for workspace scope when no workspace is focused", () => {
@@ -257,8 +321,9 @@ describe("resolveCrossTabTargets", () => {
       sessions: {},
       hostLabels: {},
       isServerConnected: () => true,
+      isServerSupported: () => true,
     });
-    expect(result).toEqual({ targets: [], disconnectedTabCount: 0 });
+    expect(result).toEqual({ targets: [], disconnectedTabCount: 0, unsupportedTabCount: 0 });
   });
 
   it("resolves the focused active agent tab target", () => {
@@ -278,6 +343,7 @@ describe("resolveCrossTabTargets", () => {
       },
       hostLabels: { "srv-1": "Mac" },
       isServerConnected: () => true,
+      isServerSupported: () => true,
     });
     expect(active).toMatchObject({
       serverId: "srv-1",
@@ -306,6 +372,7 @@ describe("resolveCrossTabTargets", () => {
       },
       hostLabels: { "srv-1": "Mac" },
       isServerConnected: () => true,
+      isServerSupported: () => true,
     };
 
     const withAgentSheet = resolveActiveAgentTabTarget({
@@ -352,5 +419,55 @@ describe("resolveCrossTabTargets", () => {
       },
     });
     expect(withCoveringFileSheet).toBeNull();
+  });
+});
+
+describe("collectLiveCrossTabTargets", () => {
+  afterEach(() => {
+    useSessionStore.getState().clearSession("srv-offline-with-client");
+    useWorkspaceLayoutStore.setState({ layoutByWorkspace: {}, sheetsByWorkspace: {} });
+    vi.restoreAllMocks();
+  });
+
+  it("treats an offline host snapshot that retains its SDK client as disconnected", () => {
+    const serverId = "srv-offline-with-client";
+    useSessionStore.getState().initializeSession(serverId, null);
+    useSessionStore.setState((prev) => ({
+      ...prev,
+      sessions: {
+        ...prev.sessions,
+        [serverId]: {
+          ...prev.sessions[serverId]!,
+          workspaces: new Map([["ws-off", makeWorkspace("ws-off", "Offline WS")]]),
+          agents: new Map([["a-off", makeAgent("a-off", "Offline Agent")]]),
+          serverInfo: {
+            serverId,
+            hostname: null,
+            version: "0.21.1",
+            features: { crossTabTimelineSearch: true },
+          },
+        },
+      },
+    }));
+    useWorkspaceLayoutStore.setState({
+      layoutByWorkspace: {
+        [`${serverId}:ws-off`]: makeLayout("p1", [
+          { id: "p1", focusedTabId: "t1", tabs: [{ tabId: "t1", agentId: "a-off" }] },
+        ]),
+      },
+      sheetsByWorkspace: {},
+    });
+    const fakeClient = { getLastServerInfoMessage: () => null };
+    vi.spyOn(hostRuntime, "getHostRuntimeStore").mockReturnValue({
+      getHosts: () => [{ serverId, label: "Offline Host" }],
+      getClient: (id: string) => (id === serverId ? fakeClient : null),
+      getSnapshot: (id: string) =>
+        id === serverId ? { serverId, connectionStatus: "offline", client: fakeClient } : null,
+    } as unknown as ReturnType<typeof hostRuntime.getHostRuntimeStore>);
+
+    const result = collectLiveCrossTabTargets("all");
+    expect(result.targets).toEqual([]);
+    expect(result.disconnectedTabCount).toBe(1);
+    expect(result.unsupportedTabCount).toBe(0);
   });
 });

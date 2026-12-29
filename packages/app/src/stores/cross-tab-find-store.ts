@@ -6,9 +6,12 @@ export type CrossTabFindScope = "workspace" | "all";
 export interface PendingChatFindJump {
   serverId: string;
   agentId: string;
+  workspaceKey: string;
+  tabId: string;
   query: string;
   /** `null` opens single-tab Find with `query` without jumping to a specific seq. */
   seq: number | null;
+  epoch: string | null;
   requestedAt: number;
 }
 
@@ -48,6 +51,7 @@ interface CrossTabFindState {
   requestJump: (jump: Omit<PendingChatFindJump, "requestedAt">, now?: number) => void;
   consumeJump: (serverId: string, agentId: string, now?: number) => PendingChatFindJump | null;
   clearJump: () => void;
+  clearJumpIfWorkspaceDiffers: (workspaceKey: string) => void;
 }
 
 export const useCrossTabFindStore = create<CrossTabFindState>((set, get) => ({
@@ -61,6 +65,7 @@ export const useCrossTabFindStore = create<CrossTabFindState>((set, get) => ({
       open: true,
       scope: options?.scope ?? state.scope,
       query: options?.query !== undefined ? clampChatSearchQuery(options.query) : state.query,
+      pendingJump: null,
     })),
 
   closeFind: () => set({ open: false }),
@@ -93,4 +98,11 @@ export const useCrossTabFindStore = create<CrossTabFindState>((set, get) => ({
   },
 
   clearJump: () => set({ pendingJump: null }),
+
+  clearJumpIfWorkspaceDiffers: (workspaceKey) => {
+    const pending = get().pendingJump;
+    if (pending && pending.workspaceKey !== workspaceKey) {
+      set({ pendingJump: null });
+    }
+  },
 }));

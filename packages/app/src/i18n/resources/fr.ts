@@ -32,10 +32,13 @@ export const fr: TranslationResources = {
     summary: "{{matches}} résultats dans {{tabs}} onglets",
     truncatedNote: "Certains onglets sont limités à 50 messages",
     disconnectedNote: "{{count}} onglets déconnectés ignorés",
+    unsupportedHostNote:
+      "{{count}} onglets sur des hôtes obsolètes ignorés — mettez à jour l'hôte pour rechercher",
     failedNote: "{{count}} onglets en échec",
     retry: "Réessayer",
     noMatches: "Aucun résultat dans les onglets ouverts",
     noWorkspacePrompt: "Ouvrez un espace ou passez à Tous pour rechercher.",
+    updateHostPrompt: "Mettez à jour le démon de l'hôte pour rechercher dans les onglets ouverts.",
     switchToAll: "Tout rechercher",
     emptyPrompt: "Saisissez du texte pour rechercher dans les onglets ouverts.",
     roleUser: "Vous",

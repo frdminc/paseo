@@ -305,6 +305,19 @@ describe("wire schema compatibility", () => {
     ).toBe("djbclark fork 11");
   });
 
+  test("server info accepts optional crossTabTimelineSearch feature flag", () => {
+    const payload = { status: "server_info", serverId: "search-daemon" };
+    expect(
+      ServerInfoStatusPayloadSchema.parse(payload).features?.crossTabTimelineSearch,
+    ).toBeUndefined();
+    expect(
+      ServerInfoStatusPayloadSchema.parse({
+        ...payload,
+        features: { crossTabTimelineSearch: true },
+      }).features?.crossTabTimelineSearch,
+    ).toBe(true);
+  });
+
   test("server info accepts optional machineKind and older clients drop it cleanly", () => {
     const legacyServerInfo = z.object({
       status: z.literal("server_info"),

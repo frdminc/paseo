@@ -31,10 +31,13 @@ export const ja: TranslationResources = {
     summary: "{{tabs}} タブで {{matches}} 件一致",
     truncatedNote: "一部のタブは50件のメッセージで上限に達しました",
     disconnectedNote: "未接続のタブ {{count}} 件をスキップ",
+    unsupportedHostNote:
+      "古いホストのタブ {{count}} 件をスキップ — 検索するにはホストを更新してください",
     failedNote: "{{count}} タブで失敗",
     retry: "再試行",
     noMatches: "開いているタブに一致するメッセージはありません",
     noWorkspacePrompt: "ワークスペースを開くか「すべて」に切り替えてください。",
+    updateHostPrompt: "開いているタブを検索するにはホストデーモンを更新してください。",
     switchToAll: "すべてのタブを検索",
     emptyPrompt: "入力して開いているチャットタブを検索します。",
     roleUser: "あなた",

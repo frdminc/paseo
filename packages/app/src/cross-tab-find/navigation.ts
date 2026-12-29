@@ -11,39 +11,47 @@ import type { CrossTabSearchTarget } from "./targets";
 export function revealAgentTargetTab(
   target: Pick<CrossTabSearchTarget, "workspaceKey" | "tabId" | "agentId">,
   overlays: AppOverlays = "follow",
-): void {
+): string | null {
   const store = useWorkspaceLayoutStore.getState();
   const destination = store.getTabDestination(target.workspaceKey, target.tabId);
+  if (!destination) return null;
   const tabId =
-    destination?.kind === "sheet"
+    destination.kind === "sheet"
       ? store.openTab({
           workspaceKey: target.workspaceKey,
           target: { kind: "agent", agentId: target.agentId },
           intent: "reveal",
         })
       : target.tabId;
-  revealWorkspaceTab(target.workspaceKey, tabId, { overlays });
+  return revealWorkspaceTab(target.workspaceKey, tabId, { overlays });
 }
 
 export function openSelectedMatch(
   target: CrossTabSearchTarget,
   match: CrossTabMatchItem,
   options?: { isCompact?: boolean },
-): void {
+): boolean {
   const currentQuery = useCrossTabFindStore.getState().query;
+  const liveSelection = getFocusedWorkspaceSelection();
+  const liveWorkspaceKey = liveSelection ? buildWorkspaceTabPersistenceKey(liveSelection) : null;
+  const isSameWorkspace = liveWorkspaceKey === target.workspaceKey;
+  const revealedTabId = revealAgentTargetTab(target, isSameWorkspace ? "follow" : "keep");
+  if (!revealedTabId) {
+    useCrossTabFindStore.getState().clearJump();
+    return false;
+  }
   useCrossTabFindStore.getState().requestJump({
     serverId: target.serverId,
     agentId: target.agentId,
+    workspaceKey: target.workspaceKey,
+    tabId: revealedTabId,
     query: currentQuery,
     seq: match.seq,
+    epoch: match.epoch,
   });
-  const liveSelection = getFocusedWorkspaceSelection();
-  const liveWorkspaceKey = liveSelection ? buildWorkspaceTabPersistenceKey(liveSelection) : null;
-  if (liveWorkspaceKey === target.workspaceKey) {
-    revealAgentTargetTab(target, "follow");
-    return;
+  if (isSameWorkspace) {
+    return true;
   }
-  revealAgentTargetTab(target, "keep");
   navigateToWorkspace({
     serverId: target.serverId,
     workspaceId: target.workspaceId,
@@ -53,4 +61,5 @@ export function openSelectedMatch(
     workspaceId: target.workspaceId,
     isCompact: options?.isCompact ?? false,
   });
+  return true;
 }

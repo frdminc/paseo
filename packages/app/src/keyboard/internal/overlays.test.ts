@@ -68,6 +68,9 @@ describe("overlay registration lifecycle", () => {
       },
     });
     expect(registry.dispatch({ ...keyEvent("Enter"), isComposing: true })).toBe(false);
+    expect(registry.dispatch({ ...keyEvent("Enter"), isComposing: false, keyCode: 229 })).toBe(
+      false,
+    );
     expect(calls).toEqual([]);
     expect(registry.dispatch(keyEvent("Enter"))).toBe(true);
     expect(calls).toEqual(["second"]);

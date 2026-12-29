@@ -1,8 +1,5 @@
 import type { AgentTimelineSearchPayload } from "@getpaseo/client/internal/daemon-client";
-import {
-  MAX_CHAT_SEARCH_QUERY_LENGTH,
-  MAX_CHAT_SEARCH_QUERY_TOKENS,
-} from "@getpaseo/protocol/messages";
+import { MAX_CHAT_SEARCH_QUERY_LENGTH } from "@getpaseo/protocol/messages";
 import {
   clampChatSearchQuery,
   clipWithoutSplittingSurrogate,
@@ -17,6 +14,7 @@ export const SNIPPET_FALLBACK_MAX_CHARS = 160;
 const SNIPPET_FALLBACK_LEAD_CHARS = 50;
 
 export interface CrossTabMatchItem {
+  epoch: string;
   seq: number;
   role: "user" | "assistant";
   count: number;
@@ -43,6 +41,7 @@ export interface CrossTabFindSnapshot {
   totalTabs: number;
   completedTabs: number;
   disconnectedTabCount: number;
+  unsupportedTabCount: number;
   failedTabs: number;
   hasTruncatedTabs: boolean;
   totalMatchCount: number;
@@ -82,7 +81,7 @@ function escapeRegExp(part: string): string {
 export function buildHighlightPattern(query: string): RegExp | null {
   const clamped = clampChatSearchQuery(query.trim(), MAX_CHAT_SEARCH_QUERY_LENGTH);
   if (!clamped) return null;
-  const parts = clamped.split(/\s+/).filter(Boolean).slice(0, MAX_CHAT_SEARCH_QUERY_TOKENS);
+  const parts = clamped.split(/\s+/).filter(Boolean);
   if (parts.length === 0) return null;
   try {
     return new RegExp(parts.map(escapeRegExp).join("\\s+"), "giu");
@@ -149,6 +148,22 @@ function flattenGroups(groups: readonly CrossTabTabResultGroup[]): CrossTabFlatM
   return flat;
 }
 
+function matchIdentity(entry: CrossTabFlatMatch): string {
+  return `${entry.target.key}:${entry.match.seq}:${entry.match.role}`;
+}
+
+interface ActiveSearchJob {
+  runId: number;
+  signal: AbortSignal;
+  targets: readonly CrossTabSearchTarget[];
+  query: string;
+  nextIndex: number;
+  groupsByIndex: Map<number, CrossTabTabResultGroup>;
+  completedTabs: number;
+  failedTabs: number;
+  hasTruncatedTabs: boolean;
+}
+
 const INITIAL_SNAPSHOT: CrossTabFindSnapshot = {
   query: "",
   scope: "workspace",
@@ -157,6 +172,7 @@ const INITIAL_SNAPSHOT: CrossTabFindSnapshot = {
   totalTabs: 0,
   completedTabs: 0,
   disconnectedTabCount: 0,
+  unsupportedTabCount: 0,
   failedTabs: 0,
   hasTruncatedTabs: false,
   totalMatchCount: 0,
@@ -171,6 +187,9 @@ export class CrossTabFindModel {
   private abort = new AbortController();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private runId = 0;
+  private inFlightCount = 0;
+  private activeJob: ActiveSearchJob | null = null;
+  private selectedMatchKey: string | null = null;
   private readonly debounceMs: number;
   private readonly concurrency: number;
   private readonly maxLocationsPerTab: number;
@@ -199,6 +218,7 @@ export class CrossTabFindModel {
   }
 
   readonly cancel = () => {
+    this.activeJob = null;
     this.runId += 1;
     this.abort.abort();
     this.abort = new AbortController();
@@ -207,6 +227,7 @@ export class CrossTabFindModel {
 
   readonly reset = () => {
     this.cancel();
+    this.selectedMatchKey = null;
     if (this.state === INITIAL_SNAPSHOT) return;
     this.state = INITIAL_SNAPSHOT;
     this.listeners.forEach((listener) => listener());
@@ -214,6 +235,7 @@ export class CrossTabFindModel {
 
   readonly start = (scope: CrossTabFindScope, query: string, immediate = false) => {
     this.cancel();
+    this.selectedMatchKey = null;
     const boundedQuery = clampChatSearchQuery(query);
     const trimmed = clampChatSearchQuery(boundedQuery.trim());
     if (!trimmed) {
@@ -226,6 +248,7 @@ export class CrossTabFindModel {
         totalTabs: resolved.targets.length,
         completedTabs: 0,
         disconnectedTabCount: resolved.disconnectedTabCount,
+        unsupportedTabCount: resolved.unsupportedTabCount,
         failedTabs: 0,
         hasTruncatedTabs: false,
         totalMatchCount: 0,
@@ -247,6 +270,7 @@ export class CrossTabFindModel {
       totalTabs: resolved.targets.length,
       completedTabs: 0,
       disconnectedTabCount: resolved.disconnectedTabCount,
+      unsupportedTabCount: resolved.unsupportedTabCount,
       failedTabs: 0,
       hasTruncatedTabs: false,
       totalMatchCount: 0,
@@ -258,7 +282,19 @@ export class CrossTabFindModel {
     if (resolved.targets.length === 0) return;
 
     const execute = () => {
-      void this.runSearch(activeRunId, signal, resolved.targets, trimmed);
+      if (signal.aborted || activeRunId !== this.runId) return;
+      this.activeJob = {
+        runId: activeRunId,
+        signal,
+        targets: resolved.targets,
+        query: trimmed,
+        nextIndex: 0,
+        groupsByIndex: new Map(),
+        completedTabs: 0,
+        failedTabs: 0,
+        hasTruncatedTabs: false,
+      };
+      this.pump();
     };
     if (immediate || this.debounceMs <= 0) {
       execute();
@@ -275,6 +311,7 @@ export class CrossTabFindModel {
     const total = this.state.flatMatches.length;
     if (total === 0) return;
     const nextIndex = (this.state.activeFlatIndex + delta + total) % total;
+    this.selectedMatchKey = matchIdentity(this.state.flatMatches[nextIndex]!);
     this.publish({ activeFlatIndex: nextIndex });
   };
 
@@ -282,6 +319,7 @@ export class CrossTabFindModel {
     const total = this.state.flatMatches.length;
     if (total === 0) return;
     const clamped = Math.max(0, Math.min(index, total - 1));
+    this.selectedMatchKey = matchIdentity(this.state.flatMatches[clamped]!);
     if (clamped !== this.state.activeFlatIndex) {
       this.publish({ activeFlatIndex: clamped });
     }
@@ -291,94 +329,137 @@ export class CrossTabFindModel {
     return this.state.flatMatches[this.state.activeFlatIndex] ?? null;
   };
 
-  private async runSearch(
-    runId: number,
-    signal: AbortSignal,
-    targets: readonly CrossTabSearchTarget[],
-    query: string,
-  ): Promise<void> {
-    const groupsByIndex = new Map<number, CrossTabTabResultGroup>();
-    let nextIndex = 0;
-    let completedTabs = 0;
-    let failedTabs = 0;
-    let hasTruncatedTabs = false;
-
-    const publishProgress = (phase: "searching" | "ready") => {
-      if (runId !== this.runId || signal.aborted) return;
-      const groups = Array.from(groupsByIndex.entries())
-        .sort(([a], [b]) => a - b)
-        .map(([, group]) => group);
-      const flatMatches = flattenGroups(groups);
-      const totalMatchCount = groups.reduce((sum, group) => sum + group.totalMatches, 0);
-      const activeFlatIndex =
-        flatMatches.length === 0 ? 0 : Math.min(this.state.activeFlatIndex, flatMatches.length - 1);
-      this.publish({
-        phase,
-        completedTabs,
-        failedTabs,
-        hasTruncatedTabs,
-        totalMatchCount,
-        groups,
-        flatMatches,
-        activeFlatIndex,
-      });
-    };
-
-    const worker = async () => {
-      while (!signal.aborted && runId === this.runId) {
-        const index = nextIndex;
-        nextIndex += 1;
-        if (index >= targets.length) return;
-        const target = targets[index]!;
-        try {
-          const result = await this.searchOneTab(target, query, signal);
-          if (signal.aborted || runId !== this.runId) return;
-          if (result.truncated) hasTruncatedTabs = true;
-          if (result.matches.length > 0) {
-            groupsByIndex.set(index, {
-              target,
-              totalMatches: result.matches.reduce((sum, item) => sum + item.count, 0),
-              truncated: result.truncated,
-              matches: result.matches,
-            });
-          }
-        } catch {
-          if (signal.aborted || runId !== this.runId) return;
-          failedTabs += 1;
-        }
-        completedTabs += 1;
-        publishProgress(completedTabs >= targets.length ? "ready" : "searching");
-      }
-    };
-
-    const workerCount = Math.min(this.concurrency, targets.length);
-    await Promise.all(Array.from({ length: workerCount }, () => worker()));
-    if (!signal.aborted && runId === this.runId) {
-      publishProgress("ready");
+  private publishJobProgress(job: ActiveSearchJob, phase: "searching" | "ready") {
+    if (job.runId !== this.runId || job.signal.aborted) return;
+    const groups = Array.from(job.groupsByIndex.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([, group]) => group);
+    const flatMatches = flattenGroups(groups);
+    const totalMatchCount = groups.reduce((sum, group) => sum + group.totalMatches, 0);
+    let activeFlatIndex = 0;
+    if (flatMatches.length > 0 && this.selectedMatchKey !== null) {
+      const preserved = flatMatches.findIndex(
+        (item) => matchIdentity(item) === this.selectedMatchKey,
+      );
+      activeFlatIndex =
+        preserved >= 0 ? preserved : Math.min(this.state.activeFlatIndex, flatMatches.length - 1);
     }
+    this.publish({
+      phase,
+      completedTabs: job.completedTabs,
+      failedTabs: job.failedTabs,
+      hasTruncatedTabs: job.hasTruncatedTabs,
+      totalMatchCount,
+      groups,
+      flatMatches,
+      activeFlatIndex,
+    });
+  }
+
+  private pump(): void {
+    while (this.inFlightCount < this.concurrency && this.activeJob !== null) {
+      const job = this.activeJob;
+      if (job.signal.aborted || job.runId !== this.runId) {
+        this.activeJob = null;
+        break;
+      }
+      if (job.nextIndex >= job.targets.length) {
+        break;
+      }
+      const index = job.nextIndex;
+      job.nextIndex += 1;
+      const target = job.targets[index]!;
+      this.inFlightCount += 1;
+      void this.executeJobTarget(job, index, target);
+    }
+  }
+
+  private async executeJobTarget(
+    job: ActiveSearchJob,
+    index: number,
+    target: CrossTabSearchTarget,
+  ): Promise<void> {
+    try {
+      const result = await this.searchOneTab(target, job.query, job.signal, job.runId);
+      if (job.signal.aborted || job.runId !== this.runId) return;
+      if (result.truncated) job.hasTruncatedTabs = true;
+      if (result.matches.length > 0) {
+        job.groupsByIndex.set(index, {
+          target,
+          totalMatches: result.matches.reduce((sum, item) => sum + item.count, 0),
+          truncated: result.truncated,
+          matches: result.matches,
+        });
+      }
+      job.completedTabs += 1;
+      const done = job.completedTabs >= job.targets.length;
+      if (done && this.activeJob === job) {
+        this.activeJob = null;
+      }
+      this.publishJobProgress(job, done ? "ready" : "searching");
+    } catch {
+      if (job.signal.aborted || job.runId !== this.runId) return;
+      job.failedTabs += 1;
+      job.completedTabs += 1;
+      const done = job.completedTabs >= job.targets.length;
+      if (done && this.activeJob === job) {
+        this.activeJob = null;
+      }
+      this.publishJobProgress(job, done ? "ready" : "searching");
+    } finally {
+      this.inFlightCount -= 1;
+      this.pump();
+    }
+  }
+
+  private nextSearchCursor(
+    cursor: number | undefined,
+    payload: AgentTimelineSearchPayload,
+    matchCount: number,
+  ): { cursor: number | undefined; truncated: boolean } {
+    const advances =
+      payload.nextCursor !== null &&
+      payload.locations.length > 0 &&
+      (cursor === undefined || payload.nextCursor > cursor);
+    if (advances && payload.nextCursor !== null) {
+      if (matchCount >= this.maxLocationsPerTab) {
+        return { cursor: undefined, truncated: true };
+      }
+      return { cursor: payload.nextCursor, truncated: false };
+    }
+    return {
+      cursor: undefined,
+      truncated: payload.nextCursor !== null && matchCount >= this.maxLocationsPerTab,
+    };
   }
 
   private async searchOneTab(
     target: CrossTabSearchTarget,
     query: string,
     signal: AbortSignal,
+    runId: number,
   ): Promise<{ matches: CrossTabMatchItem[]; truncated: boolean }> {
     const matches: CrossTabMatchItem[] = [];
     let cursor: number | undefined;
     let truncated = false;
+    let expectedEpoch: string | null = null;
     do {
       const payload = await this.operations.searchTab(target, query, cursor, signal);
-      if (signal.aborted) return { matches, truncated };
+      if (signal.aborted || runId !== this.runId) return { matches, truncated };
+      if (expectedEpoch !== null && payload.epoch !== expectedEpoch) {
+        throw new Error("Timeline epoch changed during search");
+      }
+      expectedEpoch = payload.epoch;
       for (const location of payload.locations) {
         if (matches.length >= this.maxLocationsPerTab) {
-          truncated = true;
-          return { matches, truncated };
+          return { matches, truncated: true };
         }
         const snippet =
           location.snippet?.trim() ||
           this.operations.fallbackSnippet?.(target, location.seq, location.role, query) ||
           null;
         matches.push({
+          epoch: payload.epoch,
           seq: location.seq,
           role: location.role,
           // COMPAT(timelineSearchCount): hosts before v0.9.0 send no count; remove after 2027-09-22.
@@ -386,22 +467,9 @@ export class CrossTabFindModel {
           snippet,
         });
       }
-      const advances =
-        payload.nextCursor !== null &&
-        payload.locations.length > 0 &&
-        (cursor === undefined || payload.nextCursor > cursor);
-      if (advances && payload.nextCursor !== null) {
-        if (matches.length >= this.maxLocationsPerTab) {
-          truncated = true;
-          break;
-        }
-        cursor = payload.nextCursor;
-      } else {
-        if (payload.nextCursor !== null && matches.length >= this.maxLocationsPerTab) {
-          truncated = true;
-        }
-        cursor = undefined;
-      }
+      const next = this.nextSearchCursor(cursor, payload, matches.length);
+      if (next.truncated) truncated = true;
+      cursor = next.cursor;
     } while (cursor !== undefined);
     return { matches, truncated };
   }

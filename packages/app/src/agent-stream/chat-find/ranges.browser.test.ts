@@ -145,3 +145,20 @@ it("ignores KaTeX MathML and annotations while keeping block math as a boundary"
   expect(findRenderedMatches(row, "fallbacknext")).toEqual([]);
   expect(findRenderedMatches(row, "after fallbacknext")).toEqual([]);
 });
+
+it("matches all tokens within 512 characters and clamps oversized queries consistently with server search", () => {
+  const onlySixtyFour = Array.from({ length: 64 }, () => "a").join(" ");
+  const withMissing = `${onlySixtyFour} missing`;
+  expect(withMissing.length).toBeLessThan(512);
+  const shortRow = content(`<p>${onlySixtyFour}</p>`);
+  const fullRow = content(`<p>${withMissing}</p>`);
+
+  expect(findRenderedMatches(shortRow, withMissing)).toEqual([]);
+  expect(findRenderedMatches(fullRow, withMissing).map((range) => range.toString())).toEqual([
+    withMissing,
+  ]);
+
+  const hugeQuery = Array.from({ length: 5000 }, () => "a").join(" ");
+  expect(() => findRenderedMatches(fullRow, hugeQuery)).not.toThrow();
+  expect(findRenderedMatches(shortRow, hugeQuery)).toEqual([]);
+});

@@ -1,5 +1,5 @@
 import { getFocusedWorkspaceSelection } from "@/navigation/workspace-route-navigation";
-import { getHostRuntimeStore } from "@/runtime/host-runtime";
+import { getHostRuntimeStore, isHostRuntimeConnected } from "@/runtime/host-runtime";
 import { useSessionStore, type Agent, type WorkspaceDescriptor } from "@/stores/session-store";
 import type { CrossTabFindScope } from "@/stores/cross-tab-find-store";
 import {
@@ -33,6 +33,7 @@ export interface CrossTabSearchTarget {
 export interface ResolvedCrossTabTargets {
   targets: CrossTabSearchTarget[];
   disconnectedTabCount: number;
+  unsupportedTabCount: number;
 }
 
 export interface CrossTabSessionSnapshot {
@@ -51,6 +52,7 @@ export interface ResolveCrossTabTargetsInput {
   sessions: Record<string, CrossTabSessionSnapshot | undefined>;
   hostLabels: Record<string, string | undefined>;
   isServerConnected: (serverId: string) => boolean;
+  isServerSupported: (serverId: string) => boolean;
 }
 
 function getFocusedTabId(layout: WorkspaceLayout | undefined): string | null {
@@ -231,21 +233,56 @@ function upsertCrossTabTarget(
   }
 }
 
-function collectDisconnectedAgentKeys(
-  disconnectedKeys: Set<string>,
+function collectSkippedAgentKeys(
+  skippedKeys: Set<string>,
   serverId: string,
   workspaceId: string,
   isCurrentWorkspace: boolean,
   session: CrossTabSessionSnapshot | undefined,
   agentTabs: ReadonlyArray<WorkspaceTab & { target: { kind: "agent"; agentId: string } }>,
+  requireSession: boolean,
 ): void {
   const workspace = lookupSessionWorkspace(session, workspaceId);
-  if (!isWorkspaceSearchable(session, workspace, isCurrentWorkspace, false)) return;
+  if (!isWorkspaceSearchable(session, workspace, isCurrentWorkspace, requireSession)) return;
   for (const tab of agentTabs) {
     const agentId = tab.target.agentId;
     const agent = session?.agents?.get(agentId) ?? session?.agentDetails?.get(agentId);
-    if (!isAgentSearchable(session, agent, isCurrentWorkspace, false)) continue;
-    disconnectedKeys.add(`${serverId}:${agentId}`);
+    if (!isAgentSearchable(session, agent, isCurrentWorkspace, requireSession)) continue;
+    skippedKeys.add(`${serverId}:${agentId}`);
+  }
+}
+
+function addWorkspaceTargets(
+  byKey: Map<string, CrossTabSearchTarget>,
+  serverId: string,
+  serverLabel: string,
+  workspaceId: string,
+  workspaceKey: string,
+  isCurrentWorkspace: boolean,
+  currentFocusedTabId: string | null,
+  session: CrossTabSessionSnapshot | undefined,
+  agentTabs: ReadonlyArray<WorkspaceTab & { target: { kind: "agent"; agentId: string } }>,
+): void {
+  const workspace = lookupSessionWorkspace(session, workspaceId);
+  if (!isWorkspaceSearchable(session, workspace, isCurrentWorkspace, true)) return;
+  const workspaceName = workspaceDisplayName(workspaceId, workspace);
+  for (const tab of agentTabs) {
+    const agentId = tab.target.agentId;
+    const agent = session?.agents?.get(agentId) ?? session?.agentDetails?.get(agentId);
+    if (!isAgentSearchable(session, agent, isCurrentWorkspace, true)) continue;
+    upsertCrossTabTarget(byKey, {
+      key: `${serverId}:${agentId}`,
+      serverId,
+      serverLabel,
+      workspaceId,
+      workspaceKey,
+      workspaceName,
+      tabId: tab.tabId,
+      agentId,
+      agentTitle: agentDisplayTitle(agentId, agent),
+      isCurrentWorkspace,
+      isCurrentTab: isCurrentWorkspace && tab.tabId === currentFocusedTabId,
+    });
   }
 }
 
@@ -262,6 +299,7 @@ export function resolveCrossTabTargets(
   const workspaceKeys = collectOrderedWorkspaceKeys(input, currentWorkspaceKey);
   const byKey = new Map<string, CrossTabSearchTarget>();
   const disconnectedKeys = new Set<string>();
+  const unsupportedKeys = new Set<string>();
 
   for (const workspaceKey of workspaceKeys) {
     const parsed = parseWorkspaceTabPersistenceKey(workspaceKey);
@@ -281,46 +319,48 @@ export function resolveCrossTabTargets(
     const isCurrentWorkspace = workspaceKey === currentWorkspaceKey;
 
     if (!input.isServerConnected(serverId)) {
-      collectDisconnectedAgentKeys(
+      collectSkippedAgentKeys(
         disconnectedKeys,
         serverId,
         workspaceId,
         isCurrentWorkspace,
         session,
         agentTabs,
+        false,
       );
       continue;
     }
 
-    const workspace = lookupSessionWorkspace(session, workspaceId);
-    if (!isWorkspaceSearchable(session, workspace, isCurrentWorkspace, true)) continue;
-
-    const workspaceName = workspaceDisplayName(workspaceId, workspace);
-    const serverLabel = input.hostLabels[serverId]?.trim() || serverId;
-
-    for (const tab of agentTabs) {
-      const agentId = tab.target.agentId;
-      const agent = session?.agents?.get(agentId) ?? session?.agentDetails?.get(agentId);
-      if (!isAgentSearchable(session, agent, isCurrentWorkspace, true)) continue;
-      upsertCrossTabTarget(byKey, {
-        key: `${serverId}:${agentId}`,
+    if (!input.isServerSupported(serverId)) {
+      collectSkippedAgentKeys(
+        unsupportedKeys,
         serverId,
-        serverLabel,
         workspaceId,
-        workspaceKey,
-        workspaceName,
-        tabId: tab.tabId,
-        agentId,
-        agentTitle: agentDisplayTitle(agentId, agent),
         isCurrentWorkspace,
-        isCurrentTab: isCurrentWorkspace && tab.tabId === currentFocusedTabId,
-      });
+        session,
+        agentTabs,
+        true,
+      );
+      continue;
     }
+
+    addWorkspaceTargets(
+      byKey,
+      serverId,
+      input.hostLabels[serverId]?.trim() || serverId,
+      workspaceId,
+      workspaceKey,
+      isCurrentWorkspace,
+      currentFocusedTabId,
+      session,
+      agentTabs,
+    );
   }
 
   return {
     targets: Array.from(byKey.values()).sort(compareCrossTabTargets),
     disconnectedTabCount: disconnectedKeys.size,
+    unsupportedTabCount: unsupportedKeys.size,
   };
 }
 
@@ -338,7 +378,13 @@ function readLiveInputs(): Omit<ResolveCrossTabTargetsInput, "scope"> {
     sheetsByWorkspace: layoutState.sheetsByWorkspace,
     sessions: sessionState.sessions,
     hostLabels,
-    isServerConnected: (serverId) => runtime.getClient(serverId) !== null,
+    isServerConnected: (serverId) => isHostRuntimeConnected(runtime.getSnapshot(serverId)),
+    isServerSupported: (serverId) => {
+      const features =
+        sessionState.sessions[serverId]?.serverInfo?.features ??
+        runtime.getClient(serverId)?.getLastServerInfoMessage()?.features;
+      return features?.crossTabTimelineSearch === true;
+    },
   };
 }
 

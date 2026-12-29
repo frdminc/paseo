@@ -21,7 +21,6 @@ import ArrowUp from "lucide-react-native/icons/arrow-up";
 import ChevronDown from "lucide-react-native/icons/chevron-down";
 import ChevronRight from "lucide-react-native/icons/chevron-right";
 import X from "lucide-react-native/icons/x";
-import { MAX_CHAT_SEARCH_QUERY_LENGTH } from "@getpaseo/protocol/messages";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -60,6 +59,7 @@ export interface PaneFindHandle {
 
 export interface PaneFindProps {
   query: string;
+  maxQueryLength?: number;
   status: string;
   canNavigate: boolean;
   onQueryChange(query: string): void;
@@ -150,7 +150,17 @@ const FindField = forwardRef<
 
 /** Pane-local chrome. The content owner supplies search state and commands. */
 export const PaneFind = forwardRef<PaneFindHandle, PaneFindProps>(function PaneFind(
-  { query, status, canNavigate, onQueryChange, onNext, onPrevious, onClose, replace },
+  {
+    query,
+    maxQueryLength,
+    status,
+    canNavigate,
+    onQueryChange,
+    onNext,
+    onPrevious,
+    onClose,
+    replace,
+  },
   ref,
 ) {
   const { t } = useTranslation();
@@ -270,7 +280,7 @@ export const PaneFind = forwardRef<PaneFindHandle, PaneFindProps>(function PaneF
             label={t("paneFind.placeholder")}
             initialValue={query}
             height={rowHeight}
-            maxLength={MAX_CHAT_SEARCH_QUERY_LENGTH}
+            maxLength={maxQueryLength}
             returnKeyType="search"
             trailing={matchCount}
             onChangeText={onQueryChange}

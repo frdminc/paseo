@@ -16,6 +16,7 @@ import {
   type NavigateToWorkspaceDeps,
   type NavigateToWorkspaceInput,
 } from "./navigation";
+import { useCrossTabFindStore } from "@/stores/cross-tab-find-store";
 import { useSessionStore } from "@/stores/session-store";
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
 import { stripHostWorkspaceRouteEchoSearchFromBrowserUrlAfterCommit } from "@/utils/host-route-browser";
@@ -41,6 +42,7 @@ function navigateDeps(): NavigateToWorkspaceDeps {
     revealTab: revealWorkspaceTab,
     clearSettingsSidebarReturn: clearSettingsSidebarVisit,
     revealWorkspace: (workspaceKey, surface) => {
+      useCrossTabFindStore.getState().clearJumpIfWorkspaceDiffers(workspaceKey);
       useWorkspaceLayoutStore.getState().focusWorkspace(workspaceKey);
       const panels = usePanelStore.getState();
       if (surface === "sidebar") panels.showMobileAgentList();

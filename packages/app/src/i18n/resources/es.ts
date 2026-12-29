@@ -31,10 +31,13 @@ export const es: TranslationResources = {
     summary: "{{matches}} coincidencias en {{tabs}} pestañas",
     truncatedNote: "Algunas pestañas limitadas a 50 mensajes",
     disconnectedNote: "{{count}} pestañas desconectadas omitidas",
+    unsupportedHostNote:
+      "{{count}} pestañas en hosts desactualizados omitidas — actualiza el host para buscar",
     failedNote: "{{count}} pestañas fallaron",
     retry: "Reintentar",
     noMatches: "Sin coincidencias en las pestañas abiertas",
     noWorkspacePrompt: "Abre un espacio o cambia a Todas para buscar.",
+    updateHostPrompt: "Actualiza el daemon del host para buscar en pestañas abiertas.",
     switchToAll: "Buscar en todas",
     emptyPrompt: "Escribe para buscar en los chats abiertos.",
     roleUser: "Tú",

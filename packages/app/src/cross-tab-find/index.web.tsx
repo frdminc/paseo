@@ -23,7 +23,7 @@ import type { EditingTextInputHandle } from "@/components/ui/text-input";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useOverlayRegistration, type KeyboardInputEvent } from "@/keyboard";
 import { OverlayLayerProvider, useGlobalOverlayLayer } from "@/lib/overlay-root";
-import { getHostRuntimeStore } from "@/runtime/host-runtime";
+import { getHostRuntimeStore, isHostRuntimeConnected } from "@/runtime/host-runtime";
 import {
   clampChatSearchQuery,
   useCrossTabFindStore,
@@ -80,7 +80,6 @@ function shouldYieldEnterToFocusedControl(): boolean {
   if (typeof document === "undefined") return false;
   const activeEl = document.activeElement;
   if (!activeEl) return false;
-  if (activeEl.hasAttribute("data-cross-tab-match-index")) return false;
   const role = activeEl.getAttribute("role");
   return role === "button" || role === "tab" || activeEl.tagName === "BUTTON";
 }
@@ -117,7 +116,7 @@ interface MatchRowProps {
   flatIndex: number;
   active: boolean;
   onOpen: (target: CrossTabSearchTarget, match: CrossTabMatchItem) => void;
-  onHoverIndex: (index: number) => void;
+  onSelectIndex: (index: number) => void;
 }
 
 const CrossTabMatchRow = memo(function CrossTabMatchRow({
@@ -127,12 +126,12 @@ const CrossTabMatchRow = memo(function CrossTabMatchRow({
   flatIndex,
   active,
   onOpen,
-  onHoverIndex,
+  onSelectIndex,
 }: MatchRowProps) {
   const { t } = useTranslation();
   const dataSet = useMemo(() => ({ crossTabMatchIndex: String(flatIndex) }), [flatIndex]);
   const handlePress = useCallback(() => onOpen(target, match), [onOpen, target, match]);
-  const handleHoverIn = useCallback(() => onHoverIndex(flatIndex), [onHoverIndex, flatIndex]);
+  const handleSelect = useCallback(() => onSelectIndex(flatIndex), [onSelectIndex, flatIndex]);
   const roleLabel =
     match.role === "user" ? t("crossTabFind.roleUser") : t("crossTabFind.roleAssistant");
   const rowStyle = active ? [styles.matchRow, styles.matchRowActive] : styles.matchRow;
@@ -140,35 +139,37 @@ const CrossTabMatchRow = memo(function CrossTabMatchRow({
     match.role === "user" ? [styles.roleChip, styles.roleChipUser] : styles.roleChip;
 
   return (
-    <PressHighlight
-      testID={`cross-tab-find-match-${flatIndex}`}
-      dataSet={dataSet}
-      accessibilityRole="button"
-      accessibilityState={active ? SELECTED_STATE : UNSELECTED_STATE}
-      onPress={handlePress}
-      onHoverIn={handleHoverIn}
-      style={rowStyle}
-    >
-      <View style={styles.matchMeta}>
-        <View style={roleStyle}>
-          <Text style={styles.roleChipText}>{roleLabel}</Text>
+    <View style={styles.matchRowContainer} onPointerEnter={handleSelect}>
+      <PressHighlight
+        testID={`cross-tab-find-match-${flatIndex}`}
+        dataSet={dataSet}
+        accessibilityRole="button"
+        accessibilityState={active ? SELECTED_STATE : UNSELECTED_STATE}
+        onPress={handlePress}
+        onFocus={handleSelect}
+        style={rowStyle}
+      >
+        <View style={styles.matchMeta}>
+          <View style={roleStyle}>
+            <Text style={styles.roleChipText}>{roleLabel}</Text>
+          </View>
+          {match.count > 1 && (
+            <Text style={styles.occurrenceBadge}>
+              {t("crossTabFind.moreMatches", { count: match.count })}
+            </Text>
+          )}
         </View>
-        {match.count > 1 && (
-          <Text style={styles.occurrenceBadge}>
-            {t("crossTabFind.moreMatches", { count: match.count })}
-          </Text>
-        )}
-      </View>
-      <View style={styles.snippetWrap}>
-        {match.snippet ? (
-          <HighlightedSnippet text={match.snippet} query={query} />
-        ) : (
-          <Text style={styles.snippetFallback} numberOfLines={1}>
-            {t("crossTabFind.fallbackSnippet", { seq: match.seq })}
-          </Text>
-        )}
-      </View>
-    </PressHighlight>
+        <View style={styles.snippetWrap}>
+          {match.snippet ? (
+            <HighlightedSnippet text={match.snippet} query={query} />
+          ) : (
+            <Text style={styles.snippetFallback} numberOfLines={1}>
+              {t("crossTabFind.fallbackSnippet", { seq: match.seq })}
+            </Text>
+          )}
+        </View>
+      </PressHighlight>
+    </View>
   );
 });
 
@@ -180,7 +181,7 @@ interface GroupSectionProps {
   query: string;
   activeFlatIndex: number;
   onOpenMatch: (target: CrossTabSearchTarget, match: CrossTabMatchItem) => void;
-  onHoverIndex: (index: number) => void;
+  onSelectIndex: (index: number) => void;
 }
 
 const CrossTabGroupSection = memo(function CrossTabGroupSection({
@@ -191,7 +192,7 @@ const CrossTabGroupSection = memo(function CrossTabGroupSection({
   query,
   activeFlatIndex,
   onOpenMatch,
-  onHoverIndex,
+  onSelectIndex,
 }: GroupSectionProps) {
   const { t } = useTranslation();
   const countLabel = group.truncated
@@ -231,7 +232,7 @@ const CrossTabGroupSection = memo(function CrossTabGroupSection({
             flatIndex={flatIndex}
             active={flatIndex === activeFlatIndex}
             onOpen={onOpenMatch}
-            onHoverIndex={onHoverIndex}
+            onSelectIndex={onSelectIndex}
           />
         );
       })}
@@ -360,6 +361,11 @@ function CrossTabFindStatusBar({ snapshot, trimmedQuery, onRetry }: StatusBarPro
             {t("crossTabFind.disconnectedNote", { count: snapshot.disconnectedTabCount })}
           </Text>
         )}
+        {snapshot.unsupportedTabCount > 0 && (
+          <Text style={styles.statusWarning} testID="cross-tab-find-unsupported-note">
+            {t("crossTabFind.unsupportedHostNote", { count: snapshot.unsupportedTabCount })}
+          </Text>
+        )}
         {snapshot.failedTabs > 0 && (
           <Text style={styles.statusDanger}>
             {t("crossTabFind.failedNote", { count: snapshot.failedTabs })}
@@ -381,7 +387,7 @@ interface ResultsProps {
   showHostBadge: boolean;
   onSwitchToAll: () => void;
   onOpenMatch: (target: CrossTabSearchTarget, match: CrossTabMatchItem) => void;
-  onHoverIndex: (index: number) => void;
+  onSelectIndex: (index: number) => void;
 }
 
 function CrossTabFindResults({
@@ -390,12 +396,29 @@ function CrossTabFindResults({
   showHostBadge,
   onSwitchToAll,
   onOpenMatch,
-  onHoverIndex,
+  onSelectIndex,
 }: ResultsProps) {
   const { t } = useTranslation();
 
   if (!snapshot.resolved) {
     return null;
+  }
+  if (snapshot.totalTabs === 0 && snapshot.unsupportedTabCount > 0) {
+    return (
+      <View style={styles.emptyState}>
+        <Text style={styles.emptyText}>{t("crossTabFind.updateHostPrompt")}</Text>
+        {snapshot.scope === "workspace" && (
+          <Button
+            size="sm"
+            variant="secondary"
+            testID="cross-tab-find-switch-all"
+            onPress={onSwitchToAll}
+          >
+            {t("crossTabFind.switchToAll")}
+          </Button>
+        )}
+      </View>
+    );
   }
   if (snapshot.scope === "workspace" && snapshot.totalTabs === 0) {
     return (
@@ -443,7 +466,7 @@ function CrossTabFindResults({
             query={trimmedQuery}
             activeFlatIndex={snapshot.activeFlatIndex}
             onOpenMatch={onOpenMatch}
-            onHoverIndex={onHoverIndex}
+            onSelectIndex={onSelectIndex}
           />
         );
       })}
@@ -469,8 +492,18 @@ export function CrossTabFindHost() {
       new CrossTabFindModel({
         resolveTargets: collectLiveCrossTabTargets,
         searchTab: (target, searchQuery, cursor) => {
-          const client = getHostRuntimeStore().getClient(target.serverId);
+          const runtime = getHostRuntimeStore();
+          const hostSnapshot = runtime.getSnapshot(target.serverId);
+          const client = isHostRuntimeConnected(hostSnapshot)
+            ? (hostSnapshot?.client ?? null)
+            : null;
           if (!client) return Promise.reject(new Error("Host disconnected"));
+          const features =
+            useSessionStore.getState().sessions[target.serverId]?.serverInfo?.features ??
+            client.getLastServerInfoMessage()?.features;
+          if (features?.crossTabTimelineSearch !== true) {
+            return Promise.reject(new Error("Host does not support cross-tab timeline search"));
+          }
           return client.searchAgentTimeline({
             agentId: target.agentId,
             query: searchQuery,
@@ -504,9 +537,17 @@ export function CrossTabFindHost() {
   useEffect(() => {
     if (!open || typeof document === "undefined") return;
     const selector = `[data-cross-tab-match-index="${snapshot.activeFlatIndex}"]`;
-    const el = document.querySelector(selector);
+    const el = document.querySelector<HTMLElement>(selector);
     if (el && "scrollIntoView" in el && typeof el.scrollIntoView === "function") {
       el.scrollIntoView({ block: "nearest" });
+    }
+    if (
+      el &&
+      document.activeElement?.hasAttribute("data-cross-tab-match-index") &&
+      document.activeElement !== el &&
+      typeof el.focus === "function"
+    ) {
+      el.focus({ preventScroll: true });
     }
   }, [open, snapshot.activeFlatIndex, snapshot.flatMatches.length]);
 
@@ -544,14 +585,22 @@ export function CrossTabFindHost() {
 
   const handleSwitchToThisTab = useCallback(() => {
     if (!activeTabTarget) return;
+    const currentQuery = useCrossTabFindStore.getState().query;
+    handleClose();
+    const revealedTabId = revealAgentTargetTab(activeTabTarget, "follow");
+    if (!revealedTabId) {
+      useCrossTabFindStore.getState().clearJump();
+      return;
+    }
     useCrossTabFindStore.getState().requestJump({
       serverId: activeTabTarget.serverId,
       agentId: activeTabTarget.agentId,
-      query: useCrossTabFindStore.getState().query,
+      workspaceKey: activeTabTarget.workspaceKey,
+      tabId: revealedTabId,
+      query: currentQuery,
       seq: null,
+      epoch: null,
     });
-    handleClose();
-    revealAgentTargetTab(activeTabTarget, "follow");
   }, [activeTabTarget, handleClose]);
 
   const handleScopeChange = useCallback(
@@ -653,7 +702,7 @@ export function CrossTabFindHost() {
                   showHostBadge={showHostBadge}
                   onSwitchToAll={handleSwitchToAll}
                   onOpenMatch={handleOpenMatch}
-                  onHoverIndex={model.selectIndex}
+                  onSelectIndex={model.selectIndex}
                 />
               </ScrollView>
             </View>
@@ -815,6 +864,9 @@ const styles = StyleSheet.create((theme) => ({
     fontSize: theme.fontSize.sm,
     color: theme.colors.foregroundMuted,
     fontWeight: theme.fontWeight.medium,
+  },
+  matchRowContainer: {
+    position: "relative",
   },
   matchRow: {
     paddingHorizontal: theme.spacing[4],

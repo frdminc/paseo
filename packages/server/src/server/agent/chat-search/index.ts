@@ -1,9 +1,6 @@
 import MarkdownIt from "markdown-it";
 import { setImmediate } from "node:timers/promises";
-import {
-  MAX_CHAT_SEARCH_QUERY_LENGTH,
-  MAX_CHAT_SEARCH_QUERY_TOKENS,
-} from "@getpaseo/protocol/messages";
+import { MAX_CHAT_SEARCH_QUERY_LENGTH } from "@getpaseo/protocol/messages";
 import type { AgentTimelineRow } from "../agent-timeline-store-types.js";
 import { projectTimelineRows } from "../timeline-projection.js";
 
@@ -66,7 +63,7 @@ function clipWithoutSplittingSurrogate(text: string, start: number, end: number)
 export function buildQueryRegex(query: string): RegExp | null {
   const clamped = clipWithoutSplittingSurrogate(query.trim(), 0, MAX_CHAT_SEARCH_QUERY_LENGTH);
   if (!clamped) return null;
-  const parts = clamped.split(/\s+/).filter(Boolean).slice(0, MAX_CHAT_SEARCH_QUERY_TOKENS);
+  const parts = clamped.split(/\s+/).filter(Boolean);
   if (parts.length === 0) return null;
   const source = parts.map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
   try {

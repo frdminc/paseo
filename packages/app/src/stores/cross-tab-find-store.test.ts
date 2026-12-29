@@ -33,9 +33,18 @@ describe("useCrossTabFindStore", () => {
   });
 
   it("consumes matching jumps once and leaves non-matching jumps intact", () => {
-    useCrossTabFindStore
-      .getState()
-      .requestJump({ serverId: "srv-a", agentId: "agent-1", query: "hello", seq: 42 }, 1_000);
+    useCrossTabFindStore.getState().requestJump(
+      {
+        serverId: "srv-a",
+        agentId: "agent-1",
+        workspaceKey: "srv-a:ws-1",
+        tabId: "tab-1",
+        query: "hello",
+        seq: 42,
+        epoch: "epoch-1",
+      },
+      1_000,
+    );
 
     expect(useCrossTabFindStore.getState().consumeJump("srv-b", "agent-1", 1_500)).toBeNull();
     expect(useCrossTabFindStore.getState().consumeJump("srv-a", "agent-2", 1_500)).toBeNull();
@@ -44,17 +53,65 @@ describe("useCrossTabFindStore", () => {
     expect(useCrossTabFindStore.getState().consumeJump("srv-a", "agent-1", 2_000)).toEqual({
       serverId: "srv-a",
       agentId: "agent-1",
+      workspaceKey: "srv-a:ws-1",
+      tabId: "tab-1",
       query: "hello",
       seq: 42,
+      epoch: "epoch-1",
       requestedAt: 1_000,
     });
     expect(useCrossTabFindStore.getState().pendingJump).toBeNull();
   });
 
+  it("clears pending jumps on superseding workspace navigation and reopening find", () => {
+    useCrossTabFindStore.getState().requestJump(
+      {
+        serverId: "srv-a",
+        agentId: "agent-1",
+        workspaceKey: "srv-a:ws-1",
+        tabId: "tab-1",
+        query: "hello",
+        seq: 42,
+        epoch: "epoch-1",
+      },
+      1_000,
+    );
+
+    useCrossTabFindStore.getState().clearJumpIfWorkspaceDiffers("srv-a:ws-1");
+    expect(useCrossTabFindStore.getState().pendingJump).not.toBeNull();
+
+    useCrossTabFindStore.getState().clearJumpIfWorkspaceDiffers("srv-a:ws-2");
+    expect(useCrossTabFindStore.getState().pendingJump).toBeNull();
+
+    useCrossTabFindStore.getState().requestJump(
+      {
+        serverId: "srv-a",
+        agentId: "agent-1",
+        workspaceKey: "srv-a:ws-1",
+        tabId: "tab-1",
+        query: "hello",
+        seq: 42,
+        epoch: "epoch-1",
+      },
+      1_000,
+    );
+    useCrossTabFindStore.getState().openFind({ query: "new" });
+    expect(useCrossTabFindStore.getState().pendingJump).toBeNull();
+  });
+
   it("expires stale jumps beyond TTL", () => {
-    useCrossTabFindStore
-      .getState()
-      .requestJump({ serverId: "srv-a", agentId: "agent-1", query: "hello", seq: 42 }, 1_000);
+    useCrossTabFindStore.getState().requestJump(
+      {
+        serverId: "srv-a",
+        agentId: "agent-1",
+        workspaceKey: "srv-a:ws-1",
+        tabId: "tab-1",
+        query: "hello",
+        seq: 42,
+        epoch: "epoch-1",
+      },
+      1_000,
+    );
 
     expect(
       useCrossTabFindStore

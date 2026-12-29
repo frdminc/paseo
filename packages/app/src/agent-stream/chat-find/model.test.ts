@@ -482,9 +482,14 @@ it("opens immediately and jumps straight to the requested seq", async () => {
   }
 });
 
-it("falls back to the next seq when the requested seq is absent and handles null seq", async () => {
+it("reports historyChanged on missing target seq or mismatched epoch, keeps target seq across connection retries, and handles null seq", async () => {
+  let failOnce = false;
   const model = new ChatFindModel({
     async search() {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("Host disconnected");
+      }
       return response([
         { seq: 2, role: "assistant", count: 1 },
         { seq: 9, role: "assistant", count: 1 },
@@ -498,9 +503,32 @@ it("falls back to the next seq when the requested seq is absent and handles null
   });
   try {
     model.updateHistory("epoch", [message(2), message(9)], null);
-    model.openAndJumpToSeq("target", 5);
+
+    // Missing requested seq fails as historyChanged rather than jumping to another message.
+    model.openAndJumpToSeq("target", 5, "epoch");
+    await expect.poll(() => model.getSnapshot().phase).toBe("error");
+    expect(model.getSnapshot().failure).toBe("historyChanged");
+    expect(model.getSnapshot().selectedItemId).toBeNull();
+
+    // Retrying after historyChanged runs a fresh search from the first match.
+    model.retry();
+    await expect.poll(() => model.getSnapshot().selectedItemId).toBe("row-2");
+
+    // Mismatched expectedEpoch also fails as historyChanged.
+    model.openAndJumpToSeq("target", 9, "old-epoch");
+    await expect.poll(() => model.getSnapshot().phase).toBe("error");
+    expect(model.getSnapshot().failure).toBe("historyChanged");
+
+    // Connection failure preserves the requested target seq on retry.
+    failOnce = true;
+    model.openAndJumpToSeq("target", 9, "epoch");
+    await expect.poll(() => model.getSnapshot().phase).toBe("error");
+    expect(model.getSnapshot().failure).toBe("connection");
+    model.retry();
     await expect.poll(() => model.getSnapshot().selectedItemId).toBe("row-9");
-    model.openAndJumpToSeq("target", null);
+
+    // Null seq opens at the first match.
+    model.openAndJumpToSeq("target", null, null);
     await expect.poll(() => model.getSnapshot().selectedItemId).toBe("row-2");
   } finally {
     model.close();

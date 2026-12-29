@@ -28,10 +28,13 @@ export const ko: TranslationResources = {
     summary: "{{tabs}}개 탭에서 {{matches}}건 일치",
     truncatedNote: "일부 탭은 메시지 50건으로 제한됨",
     disconnectedNote: "연결 끊긴 탭 {{count}}개 건너뜀",
+    unsupportedHostNote:
+      "오래된 호스트의 탭 {{count}}개 건너뜀 — 검색하려면 호스트를 업데이트하세요",
     failedNote: "탭 {{count}}개 실패",
     retry: "다시 시도",
     noMatches: "열린 탭에 일치하는 메시지가 없습니다",
     noWorkspacePrompt: "워크스페이스를 열거나 모든 탭으로 전환하세요.",
+    updateHostPrompt: "열린 탭을 검색하려면 호스트 데몬을 업데이트하세요.",
     switchToAll: "모든 탭 검색",
     emptyPrompt: "열린 채팅 탭을 검색하려면 입력하세요.",
     roleUser: "나",

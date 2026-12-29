@@ -32,10 +32,13 @@ export const ru: TranslationResources = {
     summary: "Совпадений: {{matches}} во вкладках: {{tabs}}",
     truncatedNote: "Некоторые вкладки ограничены 50 сообщениями",
     disconnectedNote: "Пропущено отключённых вкладок: {{count}}",
+    unsupportedHostNote:
+      "Пропущено вкладок на устаревших хостах: {{count}} — обновите хост для поиска",
     failedNote: "Ошибок вкладок: {{count}}",
     retry: "Повторить",
     noMatches: "Нет совпадений в открытых вкладках",
     noWorkspacePrompt: "Откройте рабочую область или выберите «Все».",
+    updateHostPrompt: "Обновите демон хоста для поиска по открытым вкладкам.",
     switchToAll: "Искать во всех",
     emptyPrompt: "Введите запрос для поиска по открытым чатам.",
     roleUser: "Вы",

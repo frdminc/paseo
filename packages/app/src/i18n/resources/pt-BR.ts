@@ -31,10 +31,13 @@ export const ptBR: TranslationResources = {
     summary: "{{matches}} resultados em {{tabs}} abas",
     truncatedNote: "Algumas abas limitadas a 50 mensagens",
     disconnectedNote: "{{count}} abas desconectadas ignoradas",
+    unsupportedHostNote:
+      "{{count}} abas em hosts desatualizados ignoradas — atualize o host para buscar",
     failedNote: "{{count}} abas falharam",
     retry: "Tentar novamente",
     noMatches: "Nenhum resultado nas abas abertas",
     noWorkspacePrompt: "Abra um espaço ou mude para Todas para buscar.",
+    updateHostPrompt: "Atualize o daemon do host para buscar nas abas abertas.",
     switchToAll: "Buscar em todas",
     emptyPrompt: "Digite para buscar nos chats abertos.",
     roleUser: "Você",

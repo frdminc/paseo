@@ -127,8 +127,15 @@ describe("openSelectedMatch", () => {
       isCurrentTab: false,
     };
 
-    openSelectedMatch(target, { seq: 19, role: "assistant", count: 1, snippet: "error needle" });
+    const opened = openSelectedMatch(target, {
+      epoch: "epoch-1",
+      seq: 19,
+      role: "assistant",
+      count: 1,
+      snippet: "error needle",
+    });
 
+    expect(opened).toBe(true);
     const sheetsAfter = useWorkspaceLayoutStore.getState().sheetsByWorkspace[workspaceKey];
     expect(sheetsAfter).toHaveLength(1);
     expect(sheetsAfter?.at(-1)?.tab.tabId).toBe(sheet1TabId);
@@ -136,8 +143,11 @@ describe("openSelectedMatch", () => {
     expect(useCrossTabFindStore.getState().pendingJump).toMatchObject({
       serverId: "srv-1",
       agentId: "sub-1",
+      workspaceKey,
+      tabId: sheet1TabId,
       query: "error needle",
       seq: 19,
+      epoch: "epoch-1",
     });
   });
 
@@ -182,12 +192,22 @@ describe("openSelectedMatch", () => {
       isCurrentTab: false,
     };
 
-    openSelectedMatch(
+    const opened = openSelectedMatch(
       target,
-      { seq: 7, role: "user", count: 1, snippet: "error needle" },
+      { epoch: "epoch-2", seq: 7, role: "user", count: 1, snippet: "error needle" },
       { isCompact: false },
     );
 
+    expect(opened).toBe(true);
+    expect(useCrossTabFindStore.getState().pendingJump).toMatchObject({
+      serverId: "srv-1",
+      agentId: "agent-cross",
+      workspaceKey: "srv-1:ws-b",
+      tabId,
+      query: "error needle",
+      seq: 7,
+      epoch: "epoch-2",
+    });
     expect(navigateSpy).toHaveBeenCalledTimes(1);
     expect(navigateSpy).toHaveBeenCalledWith({
       serverId: "srv-1",
@@ -199,5 +219,44 @@ describe("openSelectedMatch", () => {
       workspaceId: "ws-b",
       isCompact: false,
     });
+  });
+
+  it("clears pendingJump and skips navigation when the target tab no longer exists", () => {
+    const navigateSpy = vi.spyOn(workspaceNavigationStore, "navigateToWorkspace");
+    useCrossTabFindStore.getState().requestJump({
+      serverId: "srv-1",
+      agentId: "stale-agent",
+      workspaceKey: "srv-1:ws-old",
+      tabId: "old-tab",
+      query: "old",
+      seq: 1,
+      epoch: "epoch-old",
+    });
+
+    const target: CrossTabSearchTarget = {
+      key: "srv-1:missing",
+      serverId: "srv-1",
+      serverLabel: "Mac",
+      workspaceId: "ws-missing",
+      workspaceKey: "srv-1:ws-missing",
+      workspaceName: "Missing",
+      tabId: "gone-tab",
+      agentId: "missing",
+      agentTitle: "Missing Agent",
+      isCurrentWorkspace: false,
+      isCurrentTab: false,
+    };
+
+    const opened = openSelectedMatch(target, {
+      epoch: "epoch-1",
+      seq: 3,
+      role: "assistant",
+      count: 1,
+      snippet: "needle",
+    });
+
+    expect(opened).toBe(false);
+    expect(navigateSpy).not.toHaveBeenCalled();
+    expect(useCrossTabFindStore.getState().pendingJump).toBeNull();
   });
 });

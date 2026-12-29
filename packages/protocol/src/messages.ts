@@ -2443,7 +2443,6 @@ export const FetchAgentTimelineRequestMessageSchema = z.object({
 });
 
 export const MAX_CHAT_SEARCH_QUERY_LENGTH = 512;
-export const MAX_CHAT_SEARCH_QUERY_TOKENS = 64;
 
 export const AgentTimelineSearchRequestMessageSchema = z.object({
   type: z.literal("agent.timeline.search.request"),
@@ -4725,6 +4724,8 @@ export const ServerInfoStatusPayloadSchema = z
         agentTimelinePromptIndex: z.boolean().optional(),
         // COMPAT(agentHistorySearch): added in v0.3.0, remove gate after 2027-02-07.
         agentHistorySearch: z.boolean().optional(),
+        // COMPAT(crossTabTimelineSearch): added in v0.21.1-fork16, remove gate after 2027-06-29.
+        crossTabTimelineSearch: z.boolean().optional(),
         // COMPAT(checkoutRefresh): added in v0.1.86, remove gate after 2026-11-29.
         checkoutRefresh: z.boolean().optional(),
         // COMPAT(workspaceMultiplicity): added in v0.1.97, drop the gate when floor >= v0.1.97

@@ -61,6 +61,17 @@ describe("findHighlightSegments", () => {
       { text: "no match here", match: false },
     ]);
   });
+
+  it("matches all tokens within 512 chars without silent 64-token truncation", () => {
+    const onlySixtyFour = Array.from({ length: 64 }, () => "a").join(" ");
+    const withMissing = `${onlySixtyFour} missing`;
+    expect(findHighlightSegments(onlySixtyFour, withMissing)).toEqual([
+      { text: onlySixtyFour, match: false },
+    ]);
+    expect(findHighlightSegments(withMissing, withMissing)).toEqual([
+      { text: withMissing, match: true },
+    ]);
+  });
 });
 
 describe("extractFallbackSnippet", () => {
@@ -89,7 +100,7 @@ describe("CrossTabFindModel", () => {
     const model = new CrossTabFindModel({
       debounceMs: 0,
       concurrency: 2,
-      resolveTargets: () => ({ targets, disconnectedTabCount: 1 }),
+      resolveTargets: () => ({ targets, disconnectedTabCount: 1, unsupportedTabCount: 0 }),
       async searchTab(t) {
         inFlight += 1;
         peak = Math.max(peak, inFlight);
@@ -145,7 +156,11 @@ describe("CrossTabFindModel", () => {
     let rpcCalls = 0;
     const model = new CrossTabFindModel({
       debounceMs: 0,
-      resolveTargets: () => ({ targets: [target("a1")], disconnectedTabCount: 0 }),
+      resolveTargets: () => ({
+        targets: [target("a1")],
+        disconnectedTabCount: 0,
+        unsupportedTabCount: 0,
+      }),
       async searchTab(_t, q, cursor) {
         seenQueries.push(q);
         rpcCalls += 1;
@@ -168,7 +183,11 @@ describe("CrossTabFindModel", () => {
     const model = new CrossTabFindModel({
       debounceMs: 0,
       maxLocationsPerTab: 2,
-      resolveTargets: () => ({ targets: [target("a1")], disconnectedTabCount: 0 }),
+      resolveTargets: () => ({
+        targets: [target("a1")],
+        disconnectedTabCount: 0,
+        unsupportedTabCount: 0,
+      }),
       async searchTab(_t, _q, cursor) {
         if (cursor === undefined) {
           return payload(
@@ -191,29 +210,176 @@ describe("CrossTabFindModel", () => {
     expect(model.getSnapshot().groups[0]?.truncated).toBe(true);
   });
 
-  it("ignores stale replies after a newer query supersedes them", async () => {
-    const resolvers: Array<(v: AgentTimelineSearchPayload) => void> = [];
+  it("ignores stale replies after a newer query supersedes them while bounding cross-run concurrency", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const calls: Array<{
+      query: string;
+      agentId: string;
+      resolve: (v: AgentTimelineSearchPayload) => void;
+    }> = [];
     const model = new CrossTabFindModel({
       debounceMs: 0,
-      resolveTargets: () => ({ targets: [target("a1")], disconnectedTabCount: 0 }),
-      searchTab() {
+      concurrency: 2,
+      resolveTargets: () => ({
+        targets: [target("a1"), target("a2"), target("a3")],
+        disconnectedTabCount: 0,
+        unsupportedTabCount: 0,
+      }),
+      searchTab(t, q) {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
         return new Promise((resolve) => {
-          resolvers.push(resolve);
+          calls.push({
+            query: q,
+            agentId: t.agentId,
+            resolve: (v) => {
+              inFlight -= 1;
+              resolve(v);
+            },
+          });
         });
       },
     });
 
-    model.start("workspace", "old", true);
-    model.start("workspace", "new", true);
-    expect(resolvers).toHaveLength(2);
+    model.start("workspace", "q1", true);
+    expect(calls.map((c) => `${c.query}:${c.agentId}`)).toEqual(["q1:a1", "q1:a2"]);
 
-    resolvers[0]!(payload("a1", [{ seq: 1, role: "user", count: 1, snippet: "stale" }]));
+    // Replacing q1 with q2 and then q3 while 2 q1 RPCs are in flight must not dispatch q2/q3 yet.
+    model.start("workspace", "q2", true);
+    model.start("workspace", "q3", true);
+    expect(calls).toHaveLength(2);
+
+    // Completing the first stale q1 RPC frees one slot for q3 (skipping q2 completely).
+    calls[0]!.resolve(payload("a1", [{ seq: 1, role: "user", count: 1, snippet: "stale" }]));
     await Promise.resolve();
+    await Promise.resolve();
+    expect(peak).toBe(2);
     expect(model.getSnapshot().groups).toEqual([]);
     expect(model.getSnapshot().phase).toBe("searching");
+    expect(calls.map((c) => `${c.query}:${c.agentId}`)).toEqual(["q1:a1", "q1:a2", "q3:a1"]);
 
-    resolvers[1]!(payload("a1", [{ seq: 2, role: "assistant", count: 1, snippet: "fresh" }]));
+    // Completing the second stale q1 RPC frees the second slot for q3:a2.
+    calls[1]!.resolve(payload("a2", [{ seq: 1, role: "user", count: 1, snippet: "stale2" }]));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(calls.map((c) => `${c.query}:${c.agentId}`)).toEqual([
+      "q1:a1",
+      "q1:a2",
+      "q3:a1",
+      "q3:a2",
+    ]);
+
+    calls[2]!.resolve(payload("a1", [{ seq: 2, role: "assistant", count: 1, snippet: "fresh1" }]));
+    await Promise.resolve();
+    await Promise.resolve();
+    calls[3]!.resolve(payload("a2", [{ seq: 3, role: "assistant", count: 1, snippet: "fresh2" }]));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(calls[4]).toMatchObject({ query: "q3", agentId: "a3" });
+    calls[4]!.resolve(payload("a3", []));
+
     await expect.poll(() => model.getSnapshot().phase).toBe("ready");
-    expect(model.getSnapshot().groups[0]?.matches[0]?.snippet).toBe("fresh");
+    expect(peak).toBe(2);
+    expect(model.getSnapshot().groups.map((g) => g.matches[0]?.snippet)).toEqual([
+      "fresh1",
+      "fresh2",
+    ]);
+    expect(model.getSnapshot().groups[0]?.matches[0]?.epoch).toBe("epoch-1");
+
+    // Closing/resetting while RPCs are in flight prevents dispatching queued targets.
+    calls.length = 0;
+    model.start("workspace", "q4", true);
+    expect(calls).toHaveLength(2);
+    model.reset();
+    calls[0]!.resolve(payload("a1", []));
+    calls[1]!.resolve(payload("a2", []));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(calls).toHaveLength(2);
+  });
+
+  it("preserves user selection identity when an earlier group resolves later and defaults unselected to index 0", async () => {
+    const resolvers = new Map<string, (v: AgentTimelineSearchPayload) => void>();
+    const model = new CrossTabFindModel({
+      debounceMs: 0,
+      resolveTargets: () => ({
+        targets: [target("a1"), target("a2")],
+        disconnectedTabCount: 0,
+        unsupportedTabCount: 0,
+      }),
+      searchTab(t) {
+        return new Promise((resolve) => {
+          resolvers.set(t.agentId, resolve);
+        });
+      },
+    });
+
+    model.start("workspace", "needle", true);
+    resolvers.get("a2")!(
+      payload("a2", [
+        { seq: 10, role: "assistant", count: 1, snippet: "a2 hit 1" },
+        { seq: 11, role: "user", count: 1, snippet: "a2 hit 2" },
+      ]),
+    );
+    await expect.poll(() => model.getSnapshot().flatMatches.length).toBe(2);
+    model.selectIndex(1);
+    expect(model.getSelectedMatch()?.match.seq).toBe(11);
+
+    resolvers.get("a1")!(payload("a1", [{ seq: 1, role: "user", count: 1, snippet: "a1 hit" }]));
+    await expect.poll(() => model.getSnapshot().phase).toBe("ready");
+    expect(model.getSnapshot().activeFlatIndex).toBe(2);
+    expect(model.getSelectedMatch()).toMatchObject({
+      target: { agentId: "a2" },
+      match: { seq: 11, role: "user", epoch: "epoch-1" },
+    });
+
+    // Without explicit selection, earlier group arriving later becomes default index 0.
+    resolvers.clear();
+    model.start("workspace", "needle2", true);
+    resolvers.get("a2")!(
+      payload("a2", [{ seq: 20, role: "assistant", count: 1, snippet: "later" }]),
+    );
+    await expect.poll(() => model.getSnapshot().flatMatches.length).toBe(1);
+    resolvers.get("a1")!(payload("a1", [{ seq: 2, role: "user", count: 1, snippet: "earlier" }]));
+    await expect.poll(() => model.getSnapshot().phase).toBe("ready");
+    expect(model.getSnapshot().activeFlatIndex).toBe(0);
+    expect(model.getSelectedMatch()?.target.agentId).toBe("a1");
+  });
+
+  it("marks a tab failed if its timeline epoch changes mid-pagination", async () => {
+    const model = new CrossTabFindModel({
+      debounceMs: 0,
+      resolveTargets: () => ({
+        targets: [target("a1")],
+        disconnectedTabCount: 0,
+        unsupportedTabCount: 0,
+      }),
+      async searchTab(_t, _q, cursor) {
+        if (cursor === undefined) {
+          return {
+            requestId: "r1",
+            agentId: "a1",
+            epoch: "epoch-1",
+            locations: [{ seq: 1, role: "user", count: 1, snippet: "first" }],
+            nextCursor: 1,
+            error: null,
+          };
+        }
+        return {
+          requestId: "r2",
+          agentId: "a1",
+          epoch: "epoch-2",
+          locations: [{ seq: 2, role: "assistant", count: 1, snippet: "second" }],
+          nextCursor: null,
+          error: null,
+        };
+      },
+    });
+
+    model.start("workspace", "hit", true);
+    await expect.poll(() => model.getSnapshot().phase).toBe("ready");
+    expect(model.getSnapshot().failedTabs).toBe(1);
+    expect(model.getSnapshot().groups).toEqual([]);
   });
 });

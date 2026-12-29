@@ -31,83 +31,163 @@ async function expectChatFindHighlight(page: Page, text: string) {
     .toEqual([text]);
 }
 
+async function expectHighlightedMessageContains(
+  page: Page,
+  needle: string,
+  expectedText: string,
+  forbiddenText: string,
+) {
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const entry = Array.from(CSS.highlights.entries()).find(([name]) =>
+          name.startsWith("paseo-chat-find-"),
+        );
+        const ranges = entry ? Array.from(entry[1]) : [];
+        const range = ranges[0];
+        if (!(range instanceof Range)) return null;
+        const message =
+          range.startContainer.parentElement?.closest<HTMLElement>("[data-message-id]");
+        return {
+          texts: ranges.map((item) => item.toString()),
+          messageText: message?.textContent ?? "",
+        };
+      }),
+    )
+    .toEqual({
+      texts: [needle],
+      messageText: expect.stringContaining(expectedText),
+    });
+  const messageText = await page.evaluate(() => {
+    const entry = Array.from(CSS.highlights.entries()).find(([name]) =>
+      name.startsWith("paseo-chat-find-"),
+    );
+    const range = entry && Array.from(entry[1])[0];
+    if (!(range instanceof Range)) return "";
+    return (
+      range.startContainer.parentElement?.closest<HTMLElement>("[data-message-id]")?.textContent ??
+      ""
+    );
+  });
+  expect(messageText).not.toContain(forbiddenText);
+}
+
 async function openCrossTabFindShortcut(page: Page) {
   await page.keyboard.press("ControlOrMeta+Alt+f");
   await expect(crossTabPanel(page)).toBeVisible();
   await expect(crossTabInput(page)).toBeFocused();
 }
 
-test("searches across open agent tabs, switches workspace/tab, and highlights matched message", async ({
+test("searches across open agent tabs, loads older matches on jump, highlights sidebar, and supports Tab+Enter", async ({
   page,
 }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(180_000);
   const needle = "cross-tab-shared-needle";
+  const oldMarker = "marker-old";
+  const recentMarker = "marker-recent";
   const wsA = await seedMockAgentWorkspace({
     repoPrefix: "cross-tab-a-",
     title: "Alpha One",
     initialPrompt: "Seed alpha one",
     featureValues: { mockAssistantResponse: `Alpha one mentions ${needle} first.` },
   });
-  const agentA2 = await wsA.client.createAgent({
-    provider: "mock",
-    cwd: wsA.cwd,
-    workspaceId: wsA.workspaceId,
-    title: "Alpha Two",
-    modeId: "load-test",
-    model: "e2e-fast-stream",
-    initialPrompt: "Seed alpha two",
-    featureValues: { mockAssistantResponse: `Alpha two mentions ${needle} second.` },
-  });
-  const wsB = await seedMockAgentWorkspace({
-    repoPrefix: "cross-tab-b-",
-    title: "Beta One",
-    initialPrompt: "Seed beta one",
-    featureValues: { mockAssistantResponse: `Beta one mentions ${needle} remotely.` },
-  });
   try {
-    await Promise.all([
-      wsA.client.waitForFinish(wsA.agentId, 15_000),
-      wsA.client.waitForFinish(agentA2.id, 15_000),
-      wsB.client.waitForFinish(wsB.agentId, 15_000),
-    ]);
-
-    // Open all three tabs so layoutByWorkspace holds both Workspace A tabs and Workspace B's tab.
-    await openAgentRoute(page, wsB);
-    await expect(page.getByTestId("assistant-message").first()).toBeVisible();
-    await openAgentRoute(page, { workspaceId: wsA.workspaceId, agentId: agentA2.id });
-    await expect(page.getByTestId("assistant-message").first()).toBeVisible();
-    await openAgentRoute(page, wsA);
-    await expect(page.getByTestId("assistant-message").first()).toBeVisible();
-
-    await openCrossTabFindShortcut(page);
-    await crossTabInput(page).fill(needle);
-
-    const panel = crossTabPanel(page);
-    await expect(panel.getByText("Alpha One", { exact: true })).toBeVisible({ timeout: 15_000 });
-    await expect(panel.getByText("Alpha Two", { exact: true })).toBeVisible();
-    await expect(panel.getByText("Beta One", { exact: true })).toHaveCount(0);
-
-    await panel.getByTestId("cross-tab-find-scope-all").click();
-    await expect(panel.getByText("Beta One", { exact: true })).toBeVisible({ timeout: 15_000 });
-    await expect(panel.getByText("Alpha One", { exact: true })).toBeVisible();
-    await expect(panel.getByText("Alpha Two", { exact: true })).toBeVisible();
-
-    // Jump to Beta One's match using keyboard selection and verify workspace + tab + highlight.
-    await crossTabInput(page).focus();
-    await page.keyboard.press("ArrowDown");
-    await page.keyboard.press("ArrowDown");
-    await page.keyboard.press("Enter");
-
-    await expect(crossTabPanel(page)).toHaveCount(0);
-    await page.waitForURL((url) => url.pathname.includes(`/workspace/${wsB.workspaceId}`), {
-      timeout: 15_000,
+    const agentA2 = await wsA.client.createAgent({
+      provider: "mock",
+      cwd: wsA.cwd,
+      workspaceId: wsA.workspaceId,
+      title: "Alpha Two",
+      modeId: "load-test",
+      model: "e2e-fast-stream",
+      initialPrompt: "Seed alpha two",
+      featureValues: { mockAssistantResponse: `Alpha two mentions ${needle} second.` },
     });
-    await expect(findInPaneInput(page)).toHaveValue(needle);
-    await expectChatFindHighlight(page, needle);
-    await expect(page.getByText(`Beta one mentions ${needle} remotely.`)).toBeVisible();
+    const wsB = await seedMockAgentWorkspace({
+      repoPrefix: "cross-tab-b-",
+      title: "Beta One",
+      initialPrompt: `Beta older user ${needle} ${oldMarker}`,
+      featureValues: { mockAssistantResponse: "Acknowledged." },
+    });
+    try {
+      await Promise.all([
+        wsA.client.waitForFinish(wsA.agentId, 15_000),
+        wsA.client.waitForFinish(agentA2.id, 15_000),
+        wsB.client.waitForFinish(wsB.agentId, 15_000),
+      ]);
+      for (let index = 1; index < 44; index++) {
+        await wsB.client.sendAgentMessage(wsB.agentId, `Beta filler turn ${index}`);
+        await wsB.client.waitForFinish(wsB.agentId, 15_000);
+      }
+      await wsB.client.sendAgentMessage(wsB.agentId, `Beta recent user ${needle} ${recentMarker}`);
+      await wsB.client.waitForFinish(wsB.agentId, 15_000);
+
+      // Open all three tabs so layoutByWorkspace holds both Workspace A tabs and Workspace B's tab.
+      await openAgentRoute(page, wsB);
+      await expect(page.getByText(`Beta recent user ${needle} ${recentMarker}`)).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(page.getByText(oldMarker)).toHaveCount(0);
+
+      await openAgentRoute(page, { workspaceId: wsA.workspaceId, agentId: agentA2.id });
+      await expect(page.getByTestId("assistant-message").first()).toBeVisible();
+      await openAgentRoute(page, wsA);
+      await expect(page.getByTestId("assistant-message").first()).toBeVisible();
+
+      await openCrossTabFindShortcut(page);
+      await crossTabInput(page).fill(needle);
+
+      const panel = crossTabPanel(page);
+      await expect(panel.getByText("Alpha One", { exact: true })).toBeVisible({ timeout: 15_000 });
+      await expect(panel.getByText("Alpha Two", { exact: true })).toBeVisible();
+      await expect(panel.getByText("Beta One", { exact: true })).toHaveCount(0);
+
+      await panel.getByTestId("cross-tab-find-scope-all").click();
+      await expect(panel.getByText("Beta One", { exact: true })).toBeVisible({ timeout: 15_000 });
+      await expect(panel.getByText(oldMarker)).toBeVisible();
+      await expect(panel.getByText(recentMarker)).toBeVisible();
+
+      // Jump to Beta One's older out-of-tail match using keyboard selection.
+      await crossTabInput(page).focus();
+      await page.keyboard.press("ArrowDown"); // Alpha Two
+      await page.keyboard.press("ArrowDown"); // Beta One marker-old
+      await page.keyboard.press("Enter");
+
+      await expect(
+        page.locator(
+          `[data-testid^="sidebar-workspace-reveal-highlight-"][data-testid$=":${wsB.workspaceId}"]`,
+        ),
+      ).toBeVisible({ timeout: 5_000 });
+      await expect(crossTabPanel(page)).toHaveCount(0);
+      await page.waitForURL((url) => url.pathname.includes(`/workspace/${wsB.workspaceId}`), {
+        timeout: 15_000,
+      });
+      await expect(
+        page.locator(`[data-testid^="sidebar-workspace-row-"][data-testid$=":${wsB.workspaceId}"]`),
+      ).toBeVisible();
+      await expect(findInPaneInput(page)).toHaveValue(needle);
+      await expectHighlightedMessageContains(page, needle, oldMarker, recentMarker);
+
+      // Reopen Cross-Tab Find on Beta, Tab directly onto the second match row (marker-recent), and press Enter.
+      await openCrossTabFindShortcut(page);
+      await crossTabInput(page).fill(needle);
+      const betaPanel = crossTabPanel(page);
+      await expect(betaPanel.getByTestId("cross-tab-find-match-1")).toBeVisible({
+        timeout: 15_000,
+      });
+      const secondRow = betaPanel.getByTestId("cross-tab-find-match-1");
+      await secondRow.focus();
+      await expect(secondRow).toBeFocused();
+      await expect(secondRow).toContainText(recentMarker);
+      await page.keyboard.press("Enter");
+
+      await expect(crossTabPanel(page)).toHaveCount(0);
+      await expect(findInPaneInput(page)).toHaveValue(needle);
+      await expectHighlightedMessageContains(page, needle, recentMarker, oldMarker);
+    } finally {
+      await wsB.cleanup();
+    }
   } finally {
     await wsA.cleanup();
-    await wsB.cleanup();
   }
 });
 
