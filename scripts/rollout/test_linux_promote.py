@@ -5663,7 +5663,6 @@ class LinuxPromoteTests(unittest.TestCase):
             (missing_sc, "sidecar"),
             (wrong_auth, "authorized_by"),
             (wrong_unit, "switch_unit"),
-            (expired_res, "expired"),
         ):
             with self.assertRaisesRegex(ValueError, regex):
                 lp.reconcile_consume_intent_file(
@@ -5673,6 +5672,23 @@ class LinuxPromoteTests(unittest.TestCase):
                     resolution_receipt_path=bad_path,
                 )
         self.assertEqual(no_ctrl_calls, [])
+
+        expired_calls: list[str] = []
+
+        def _lookup_only(argv, *, label, **kw):
+            expired_calls.append(label)
+            if label == "authoritative controller-lookup-completion":
+                return lp._run_cmd(argv, label=label, **kw)
+            raise AssertionError(f"unexpected call on expired uncommitted receipt: {label}")
+
+        with self.assertRaisesRegex(ValueError, "expired"):
+            lp.reconcile_consume_intent_file(
+                intent_m1d, controller_cmd=self.controller_cmd,
+                reason="reject expired uncommitted resolution receipt",
+                runner=_lookup_only,
+                resolution_receipt_path=expired_res,
+            )
+        self.assertEqual(expired_calls, ["authoritative controller-lookup-completion"])
 
         # Even with a VALID resolution receipt, live contradictions MUST stay fenced (SwitchStillActiveError).
         def _run_contradiction(label_name: str, runner_fn, *, target_ssh: str | None = None, cg_fn=None) -> None:
@@ -5945,7 +5961,10 @@ class LinuxPromoteTests(unittest.TestCase):
                 runner=_ctrl_only_runner,
                 resolution_receipt_path=fab_path,
             )
-        self.assertEqual(fab_calls, ["authoritative controller-verify-switch-resolution"])
+        self.assertEqual(
+            fab_calls,
+            ["authoritative controller-lookup-completion", "authoritative controller-verify-switch-resolution"],
+        )
         self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
 
         # Valid decision + issued receipt, then post-issuance revocation tombstone before replay.
@@ -5967,7 +5986,10 @@ class LinuxPromoteTests(unittest.TestCase):
                 ),
                 resolution_receipt_path=res_file,
             )
-        self.assertEqual(rev_calls, ["authoritative controller-verify-switch-resolution"])
+        self.assertEqual(
+            rev_calls,
+            ["authoritative controller-lookup-completion", "authoritative controller-verify-switch-resolution"],
+        )
         self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
 
         # ---- H1b: unrelated/mismatched cards, group-readable approval file, unregistered resolution_id ----
@@ -6013,7 +6035,10 @@ class LinuxPromoteTests(unittest.TestCase):
                 ),
                 resolution_receipt_path=unreg_file,
             )
-        self.assertEqual(unreg_calls, ["authoritative controller-verify-switch-resolution"])
+        self.assertEqual(
+            unreg_calls,
+            ["authoritative controller-lookup-completion", "authoritative controller-verify-switch-resolution"],
+        )
 
         # Expired decision rejected by direct mcr.verify_switch_exit_resolution.
         _reset_state(snap)
@@ -6633,6 +6658,646 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertTrue(rec_ssh["ok"])
         self.assertEqual(len(ssh_rev_cmds), 1)
         self.assertIn("/run/current-system/sw/bin/nixos-version --configuration-revision", ssh_rev_cmds[0])
+
+    def test_r21_h1_m1_m2_m3_requirement_historical_recovery_paseo_export_and_clock(self) -> None:
+        import contextlib
+        import io
+        import sqlite3
+        from unittest import mock
+
+        class _HardCrash(BaseException):
+            pass
+
+        def _snap_auth(name: str) -> Path:
+            dest = self.tmp / f"r21-snap-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(self.auth_ctrl / "control_state.json", dest / "control_state.json")
+            shutil.copy2(self.auth_ctrl / "control_state.json.sha256", dest / "control_state.json.sha256")
+            if (self.auth_ctrl / ".control_state.json.generations").exists():
+                shutil.copytree(
+                    self.auth_ctrl / ".control_state.json.generations",
+                    dest / ".control_state.json.generations",
+                )
+            return dest
+
+        def _reset_state(snap: Path) -> None:
+            shutil.copy2(snap / "control_state.json", self.auth_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.auth_ctrl / "control_state.json.sha256")
+            gen_dst = self.auth_ctrl / ".control_state.json.generations"
+            if gen_dst.exists():
+                shutil.rmtree(gen_dst)
+            if (snap / ".control_state.json.generations").exists():
+                shutil.copytree(snap / ".control_state.json.generations", gen_dst)
+            shutil.copy2(snap / "control_state.json", self.vps_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.vps_ctrl / "control_state.json.sha256")
+            g = self.vps_ctrl / ".control_state.json.generations"
+            if g.exists():
+                shutil.rmtree(g)
+            for sub in ("approvals", "switch-resolutions"):
+                p = self.auth_ctrl / sub
+                if p.exists():
+                    shutil.rmtree(p)
+            subprocess.run(
+                ["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+                check=True,
+            )
+
+        def _snap_intent(intent_path: Path, name: str) -> Path:
+            dest = self.tmp / f"r21-intent-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(intent_path, dest / intent_path.name)
+            gdir = intent_path.parent / f".{intent_path.name}.generations"
+            if gdir.exists():
+                shutil.copytree(gdir, dest / gdir.name)
+            return dest
+
+        def _restore_intent(intent_path: Path, snap_dir: Path) -> None:
+            shutil.copy2(snap_dir / intent_path.name, intent_path)
+            gdir = intent_path.parent / f".{intent_path.name}.generations"
+            if gdir.exists():
+                shutil.rmtree(gdir)
+            src_g = snap_dir / gdir.name
+            if src_g.exists():
+                shutil.copytree(src_g, gdir)
+
+        base_vps = self._hybrid_runner(host="vps-hub")
+        run_dir = self.tmp / "r21"
+        run_dir.mkdir(mode=0o700)
+
+        def _crash_runner(argv, *, label, **kw):
+            if label == "pinned nixos-rebuild switch activation":
+                raise _HardCrash("simulated crash")
+            return base_vps(argv, label=label, **kw)
+
+        with self.assertRaises(_HardCrash):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_dir, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=_crash_runner,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        intent_path = sorted(run_dir.glob("consume-intent-pre-activate-*.json"))[0]
+        intent = mcr._read_atomic_journal(intent_path, "r21-intent")
+        sw_unit = intent["switch_unit"]
+        grant_id = intent["grant_id"]
+        mcr._atomic_write_0600(
+            run_dir / f".promote-switch-{sw_unit}.json",
+            (json.dumps({
+                "schema": 1,
+                "host": "vps-hub",
+                "rollout_id": self.rollout_id,
+                "grant_id": grant_id,
+                "switch_unit": sw_unit,
+                "state": "exited_nonzero",
+                "returncode": 1,
+                "launcher_pid": os.getpid(),
+                "updated_at": mcr._format_utc(mcr._utc_now()),
+            }, sort_keys=True) + "\n").encode("utf-8"),
+        )
+        snap = _snap_auth("in-flight")
+        intent_snap = _snap_intent(intent_path, "pre-replay")
+        res_file = run_dir / "switch-exit-resolution.json"
+
+        # ---- H1: controller-owned recovery requirement blocks generic completion & validates settled path ----
+        _reset_state(snap)
+        self._ingest_signed_switch_card(
+            run_dir,
+            question_card_id="qc-r21-req",
+            host="vps-hub",
+            grant_id=grant_id,
+            switch_unit=sw_unit,
+        )
+        mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl,
+            out_path=res_file,
+            intent_path=intent_path,
+            question_card_id="qc-r21-req",
+            issued_by="01e043c2-daa2-4bcf-b66f-3cad14f88df5",
+            observed_fence_state="exited_nonzero",
+            disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha,
+            summary="sudo refused pre-launch; testing recovery requirement enforcement",
+            journal_checked=True,
+            process_tree_checked=True,
+        )
+        self.assertTrue((self.auth_ctrl / "switch-resolutions" / f"{grant_id}.required.json").is_file())
+        mcr.revoke_switch_approval(
+            control_dir=self.auth_ctrl, question_card_id="qc-r21-req", reason="revoke after issuing"
+        )
+        with self.assertRaisesRegex(mcr.DefinitivePreCommitRefusal, "recovery requirement"):
+            mcr.complete_controller_operation(
+                control_dir=self.auth_ctrl,
+                host="vps-hub",
+                grant_id=grant_id,
+                phase="pre-activate",
+                outcome="failed",
+                observed_revision="failed",
+                reason="generic stale completion after revocation",
+                rollout_id=self.rollout_id,
+            )
+        self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
+        with self.assertRaises(ValueError):
+            mcr.claim_controller_rollback(
+                control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+                approval_sha256="5" * 64, reason="must remain blocked", now=self.now,
+            )
+        with self.assertRaisesRegex(ValueError, "InvocationID"):
+            mcr.complete_controller_operation(
+                control_dir=self.auth_ctrl,
+                host="vps-hub",
+                grant_id=grant_id,
+                phase="pre-activate",
+                outcome="failed",
+                observed_revision="failed",
+                reason="invalid settled evidence",
+                rollout_id=self.rollout_id,
+                settled_switch_unit=sw_unit,
+                settled_fence_state="exited_nonzero",
+                settled_load_state="not-found",
+                settled_active_state="inactive",
+                settled_sub_state="dead",
+                settled_invocation_id="",
+                settled_cgroup_status="absent",
+                settled_fence_rc=1,
+            )
+        settled_ok = mcr.complete_controller_operation(
+            control_dir=self.auth_ctrl,
+            host="vps-hub",
+            grant_id=grant_id,
+            phase="pre-activate",
+            outcome="failed",
+            observed_revision="failed",
+            reason="manager-backed settled failure",
+            rollout_id=self.rollout_id,
+            settled_switch_unit=sw_unit,
+            settled_fence_state="exited_nonzero",
+            settled_load_state="loaded",
+            settled_active_state="failed",
+            settled_sub_state="failed",
+            settled_invocation_id="inv-settled-123",
+            settled_cgroup_status="absent",
+            settled_fence_rc=1,
+        )
+        self.assertTrue(settled_ok["ok"])
+        self.assertEqual(settled_ok["record"]["settled_switch_evidence"]["invocation_id"], "inv-settled-123")
+        self.assertEqual(json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"], {})
+
+        # ---- M1: lost controller-complete reply recovers after revocation & expiry preserving live_observed_revision ----
+        _reset_state(snap)
+        _restore_intent(intent_path, intent_snap)
+        self._ingest_signed_switch_card(
+            run_dir,
+            question_card_id="qc-r21-m1",
+            host="vps-hub",
+            grant_id=grant_id,
+            switch_unit=sw_unit,
+        )
+        mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl,
+            out_path=res_file,
+            intent_path=intent_path,
+            question_card_id="qc-r21-m1",
+            issued_by="01e043c2-daa2-4bcf-b66f-3cad14f88df5",
+            observed_fence_state="exited_nonzero",
+            disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha,
+            summary="sudo refused pre-launch; testing lost completion reply recovery",
+            journal_checked=True,
+            process_tree_checked=True,
+        )
+        short_live_m1 = self.prev_sha[:12]
+
+        def _drop_complete_reply(argv, *, label, **kw):
+            if label == "verify promote switch target revision":
+                return subprocess.CompletedProcess(argv, 0, short_live_m1 + "\n", "")
+            res = base_vps(argv, label=label, **kw)
+            if label.startswith("authoritative controller-complete"):
+                raise _HardCrash("simulated worker crash after commit before updating intent journal")
+            return res
+
+        with self.assertRaises(_HardCrash):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="lost reply after committed manual completion",
+                runner=_drop_complete_reply,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub",
+                cgroup_probe=lambda _cg: {"status": "absent"},
+                resolution_receipt_path=res_file,
+            )
+        # Controller committed with short_live_m1 and cleared in_flight; local intent is still switch_pending.
+        self.assertEqual(json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"], {})
+        self.assertEqual(mcr._read_atomic_journal(intent_path, "r21-pre-recover")["state"], "switch_pending")
+
+        # M1a: revoke approval, then replay with target probes forbidden -> recovers historical completion.
+        mcr.revoke_switch_approval(
+            control_dir=self.auth_ctrl, question_card_id="qc-r21-m1", reason="revoked after commit"
+        )
+        hist_calls_a: list[str] = []
+
+        def _lookup_only_a(argv, *, label, **kw):
+            hist_calls_a.append(label)
+            if label == "authoritative controller-lookup-completion":
+                return lp._run_cmd(argv, label=label, **kw)
+            raise AssertionError(f"must recover from historical lookup without calling: {label}")
+
+        rec_m1a = lp.reconcile_consume_intent_file(
+            intent_path, controller_cmd=self.controller_cmd,
+            reason="recover committed completion after revocation",
+            runner=_lookup_only_a,
+            control_state_path=self.vps_ctrl / "control_state.json",
+            resolution_receipt_path=res_file,
+        )
+        self.assertTrue(rec_m1a["ok"])
+        self.assertEqual(rec_m1a["state"], "reconciled_revoked")
+        self.assertEqual(rec_m1a["reconciled_action"], "recovered_committed_completion")
+        self.assertIs(rec_m1a["switch_launched"], False)
+        self.assertIs(rec_m1a["switch_exited"], True)
+        self.assertEqual(rec_m1a["switch_exit_resolution"]["live_observed_revision"], short_live_m1)
+        self.assertEqual(hist_calls_a, ["authoritative controller-lookup-completion"])
+        self.assertEqual(json.loads((self.vps_ctrl / "control_state.json").read_text(encoding="utf-8"))["status"], "REVOKED")
+
+        # M1b: replay 2 hours later (expired) -> still recovers original live_observed_revision.
+        _restore_intent(intent_path, intent_snap)
+        hist_calls_b: list[str] = []
+
+        def _lookup_only_b(argv, *, label, **kw):
+            hist_calls_b.append(label)
+            if label == "authoritative controller-lookup-completion":
+                return lp._run_cmd(argv, label=label, **kw)
+            raise AssertionError(f"must recover from historical lookup without calling: {label}")
+
+        rec_m1b = lp.reconcile_consume_intent_file(
+            intent_path, controller_cmd=self.controller_cmd,
+            reason="recover committed completion after expiry",
+            runner=_lookup_only_b,
+            control_state_path=self.vps_ctrl / "control_state.json",
+            resolution_receipt_path=res_file,
+            now=mcr._utc_now() + dt.timedelta(hours=2),
+        )
+        self.assertTrue(rec_m1b["ok"])
+        self.assertEqual(rec_m1b["switch_exit_resolution"]["live_observed_revision"], short_live_m1)
+        self.assertEqual(hist_calls_b, ["authoritative controller-lookup-completion"])
+
+        # M1c: uncommitted slot still rejects expired and revoked receipts with zero target probes.
+        _reset_state(snap)
+        _restore_intent(intent_path, intent_snap)
+        self._ingest_signed_switch_card(
+            run_dir,
+            question_card_id="qc-r21-m1c",
+            host="vps-hub",
+            grant_id=grant_id,
+            switch_unit=sw_unit,
+        )
+        mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl,
+            out_path=res_file,
+            intent_path=intent_path,
+            question_card_id="qc-r21-m1c",
+            issued_by="01e043c2-daa2-4bcf-b66f-3cad14f88df5",
+            observed_fence_state="exited_nonzero",
+            disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha,
+            summary="sudo refused pre-launch; testing uncommitted expiry and revocation",
+            journal_checked=True,
+            process_tree_checked=True,
+        )
+        with self.assertRaisesRegex(ValueError, "expired"):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="uncommitted expired",
+                runner=_lookup_only_b,
+                resolution_receipt_path=res_file,
+                now=mcr._utc_now() + dt.timedelta(hours=2),
+            )
+        mcr.revoke_switch_approval(
+            control_dir=self.auth_ctrl, question_card_id="qc-r21-m1c", reason="uncommitted revoked"
+        )
+        with self.assertRaisesRegex(ValueError, "authoritative switch exit resolution verification failed"):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="uncommitted revoked",
+                runner=lambda argv, *, label, **kw: (
+                    lp._run_cmd(argv, label=label, **kw)
+                    if "controller-" in label
+                    else (_ for _ in ()).throw(AssertionError(f"target probe forbidden: {label}"))
+                ),
+                resolution_receipt_path=res_file,
+            )
+
+        # ---- M2: production SQLite paseo.db exporter -> sign -> ingest -> authorize -> replay ----
+        paseo_home_db = self.tmp / "r21-paseo-db-home"
+        paseo_home_db.mkdir(mode=0o700)
+        (paseo_home_db / "server-id").write_text("srv_Tx7RCZhoP1fs\n", encoding="utf-8")
+        db_file = paseo_home_db / "paseo.db"
+        scope_str = (
+            f"host=vps-hub expected_server_id=srv_N-kMZYxz7uv1 rollout_id={self.rollout_id} "
+            f"grant_id={grant_id} switch_unit={sw_unit} "
+            f"observed_fence_state=exited_nonzero disposition=unsubmitted_pre_launch_refusal "
+            f"observed_revision={self.prev_sha}"
+        )
+        q_text = f"Authorize switch-exit resolution? {scope_str}"
+        opt_approve = f"APPROVE switch_exit_resolution {scope_str}"
+        opt_deny = "DENY — keep controller slot fenced"
+        ts_now = mcr._format_utc(mcr._utc_now())
+        agent_id = "01e043c2-daa2-4bcf-b66f-3cad14f88df5"
+        conn = sqlite3.connect(str(db_file))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE timeline_scopes (
+                  id INTEGER PRIMARY KEY,
+                  agent_id TEXT NOT NULL,
+                  subagent_id TEXT
+                );
+                CREATE TABLE timeline_rows (
+                  scope_id INTEGER NOT NULL REFERENCES timeline_scopes (id),
+                  seq_start INTEGER NOT NULL,
+                  seq_end INTEGER NOT NULL,
+                  retired_by INTEGER,
+                  item_type TEXT NOT NULL,
+                  row TEXT NOT NULL,
+                  PRIMARY KEY (scope_id, seq_start)
+                );
+                """
+            )
+            conn.execute("INSERT INTO timeline_scopes (id, agent_id, subagent_id) VALUES (1, ?, NULL)", (agent_id,))
+            db_rows = [
+                (
+                    1, 10, 12, None, "tool_call",
+                    json.dumps({
+                        "item": {
+                            "type": "tool_call",
+                            "callId": "qc-db-cc-approve",
+                            "name": "AskUserQuestion",
+                            "status": "completed",
+                            "error": None,
+                            "detail": {
+                                "type": "unknown",
+                                "input": {"questions": [{"question": q_text, "options": [{"label": opt_approve}, {"label": opt_deny}]}]},
+                                "output": {"output": f'Your questions have been answered: "{q_text}"="{opt_approve}". You can now continue with these answers in mind.'},
+                            },
+                        },
+                        "timestamp": ts_now,
+                        "provider": "claude",
+                    }),
+                ),
+                (
+                    1, 20, 22, None, "tool_call",
+                    json.dumps({
+                        "item": {
+                            "type": "tool_call",
+                            "callId": "qc-db-cc-deny",
+                            "name": "AskUserQuestion",
+                            "status": "completed",
+                            "error": None,
+                            "detail": {
+                                "type": "unknown",
+                                "input": {"questions": [{"question": q_text, "options": [{"label": opt_approve}, {"label": opt_deny}]}]},
+                                "output": {"output": f'Your questions have been answered: "{q_text}"="{opt_deny}". You can now continue with these answers in mind.'},
+                            },
+                        },
+                        "timestamp": ts_now,
+                        "provider": "claude",
+                    }),
+                ),
+                (
+                    1, 30, 32, None, "tool_call",
+                    json.dumps({
+                        "item": {
+                            "type": "tool_call",
+                            "callId": "qc-db-running",
+                            "name": "ask_question",
+                            "status": "running",
+                            "error": None,
+                            "detail": {
+                                "type": "unknown",
+                                "input": {"questions": [{"question": q_text, "options": [opt_approve, opt_deny]}]},
+                                "output": None,
+                            },
+                        },
+                        "timestamp": ts_now,
+                        "provider": "antigravity",
+                    }),
+                ),
+                (
+                    1, 40, 42, None, "tool_call",
+                    json.dumps({
+                        "item": {
+                            "type": "tool_call",
+                            "callId": "qc-db-agy-null",
+                            "name": "ask_question",
+                            "status": "completed",
+                            "error": None,
+                            "detail": {
+                                "type": "unknown",
+                                "input": {"questions": [{"question": q_text, "options": [opt_approve, opt_deny]}]},
+                                "output": None,
+                            },
+                        },
+                        "timestamp": ts_now,
+                        "provider": "antigravity",
+                    }),
+                ),
+            ]
+            conn.executemany(
+                "INSERT INTO timeline_rows (scope_id, seq_start, seq_end, retired_by, item_type, row) VALUES (?, ?, ?, ?, ?, ?)",
+                db_rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        def _export_sign_ingest(qcid: str, *, attest: str | None = None) -> tuple[Path, int, str]:
+            ev_out = run_dir / f"{qcid}-exported.json"
+            sig_out = ev_out.with_name(ev_out.name + ".sig")
+            if sig_out.exists():
+                sig_out.unlink()
+            exp_args = [
+                "controller-export-switch-approval",
+                "--paseo-home", str(paseo_home_db),
+                "--agent-id", agent_id,
+                "--question-card-id", qcid,
+                "--out", str(ev_out),
+            ]
+            if attest is not None:
+                exp_args.extend(["--attest-selected-option", attest])
+            ebuf, eerr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(ebuf), contextlib.redirect_stderr(eerr):
+                erc = mcr.main(exp_args)
+            if erc != 0:
+                return ev_out, erc, eerr.getvalue()
+            subprocess.run(
+                ["/usr/bin/ssh-keygen", "-q", "-Y", "sign", "-f", str(self.op_key), "-n", mcr.SWITCH_APPROVAL_NAMESPACE, str(ev_out)],
+                check=True,
+            )
+            ibuf, ierr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(ibuf), contextlib.redirect_stderr(ierr):
+                irc = mcr.main([
+                    "controller-ingest-switch-approval",
+                    "--control-dir", str(self.auth_ctrl),
+                    "--event-file", str(ev_out),
+                    "--sig-file", str(sig_out),
+                ])
+            return ev_out, irc, ierr.getvalue() if irc != 0 else ibuf.getvalue()
+
+        # Claude Code approved -> full end-to-end replay clears slot.
+        _reset_state(snap)
+        _restore_intent(intent_path, intent_snap)
+        _ev, rc_cc_ok, _msg = _export_sign_ingest("qc-db-cc-approve")
+        self.assertEqual(rc_cc_ok, 0, _msg)
+        mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl,
+            out_path=res_file,
+            intent_path=intent_path,
+            question_card_id="qc-db-cc-approve",
+            issued_by=agent_id,
+            observed_fence_state="exited_nonzero",
+            disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha,
+            summary="exported from paseo.db Claude Code AskUserQuestion approved card",
+            journal_checked=True,
+            process_tree_checked=True,
+        )
+        rec_db_ok = lp.reconcile_consume_intent_file(
+            intent_path, controller_cmd=self.controller_cmd,
+            reason="end-to-end exported paseo.db approval",
+            runner=base_vps,
+            control_state_path=self.vps_ctrl / "control_state.json",
+            hostname_fn=lambda: "vps-hub",
+            cgroup_probe=lambda _cg: {"status": "absent"},
+            resolution_receipt_path=res_file,
+        )
+        self.assertTrue(rec_db_ok["ok"])
+        self.assertEqual(rec_db_ok["state"], "reconciled_revoked")
+
+        # Claude Code denied -> conflicting attestation rejected; plain export fails ingestion.
+        _reset_state(snap)
+        _ev, rc_cc_conflict, msg_conflict = _export_sign_ingest("qc-db-cc-deny", attest=opt_approve)
+        self.assertEqual(rc_cc_conflict, 1)
+        self.assertIn("disagrees", msg_conflict)
+        _ev, rc_cc_deny, msg_deny = _export_sign_ingest("qc-db-cc-deny")
+        self.assertEqual(rc_cc_deny, 1)
+        self.assertIn("not approved", msg_deny)
+
+        # Running/unanswered card -> attestation rejected; plain export fails ingestion.
+        _ev, rc_run_att, msg_run_att = _export_sign_ingest("qc-db-running", attest=opt_approve)
+        self.assertEqual(rc_run_att, 1)
+        self.assertIn("non-completed", msg_run_att)
+        _ev, rc_run, msg_run = _export_sign_ingest("qc-db-running")
+        self.assertEqual(rc_run, 1)
+        self.assertIn("not approved", msg_run)
+
+        # Antigravity null-output completed card -> plain fails ingestion; explicit attestation succeeds.
+        _ev, rc_agy_plain, msg_agy_plain = _export_sign_ingest("qc-db-agy-null")
+        self.assertEqual(rc_agy_plain, 1)
+        self.assertIn("not approved", msg_agy_plain)
+        _ev, rc_agy_att, msg_agy_att = _export_sign_ingest("qc-db-agy-null", attest=opt_approve)
+        self.assertEqual(rc_agy_att, 0, msg_agy_att)
+        agy_ingested = json.loads(msg_agy_att)
+        self.assertEqual(agy_ingested["question_card_id"], "qc-db-agy-null")
+
+        # ---- M3: post-signature clock sampling catches deadline crossed during verification ----
+        _reset_state(snap)
+        _restore_intent(intent_path, intent_snap)
+        dec_m3 = self._ingest_signed_switch_card(
+            run_dir,
+            question_card_id="qc-r21-m3",
+            host="vps-hub",
+            grant_id=grant_id,
+            switch_unit=sw_unit,
+        )
+        issued_m3 = mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl,
+            out_path=res_file,
+            intent_path=intent_path,
+            question_card_id="qc-r21-m3",
+            issued_by=agent_id,
+            observed_fence_state="exited_nonzero",
+            disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha,
+            summary="testing post-signature clock deadline check",
+            journal_checked=True,
+            process_tree_checked=True,
+        )
+        exp_dt = mcr._parse_utc(issued_m3["expires_at"], "m3 expires_at")
+        real_verify_ssh = mcr._verify_ssh_signed_payload
+
+        # M3a: clock starts 5s BEFORE expires_at and crosses to 5s AFTER expires_at during ssh-keygen verify.
+        clock_a = [exp_dt - dt.timedelta(seconds=5)]
+
+        def _verify_advances_past_exp(*a, **kw):
+            out = real_verify_ssh(*a, **kw)
+            clock_a[0] = exp_dt + dt.timedelta(seconds=5)
+            return out
+
+        with mock.patch.object(mcr, "_verify_ssh_signed_payload", side_effect=_verify_advances_past_exp):
+            with self.assertRaisesRegex(mcr.DefinitivePreCommitRefusal, "expired"):
+                mcr.complete_controller_operation(
+                    control_dir=self.auth_ctrl,
+                    host="vps-hub",
+                    grant_id=grant_id,
+                    phase="pre-activate",
+                    outcome="failed",
+                    observed_revision="failed",
+                    reason="crosses expiry during signature verification",
+                    rollout_id=self.rollout_id,
+                    switch_resolution_id=issued_m3["resolution_id"],
+                    switch_resolution_sha256=issued_m3["resolution_sha256"],
+                    switch_question_card_id="qc-r21-m3",
+                    switch_decision_sha256=dec_m3["decision_sha256"],
+                    switch_unit=sw_unit,
+                    switch_observed_fence_state="exited_nonzero",
+                    switch_disposition="unsubmitted_pre_launch_refusal",
+                    switch_approved_revision=self.prev_sha,
+                    switch_live_revision=self.prev_sha,
+                    clock=lambda: clock_a[0],
+                )
+        self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
+
+        # M3b: clock advances within window (t0 -> t1 < expires_at) -> completed_at uses post-verify t1.
+        t0_b = exp_dt - dt.timedelta(seconds=60)
+        t1_b = exp_dt - dt.timedelta(seconds=45)
+        clock_b = [t0_b]
+
+        def _verify_advances_within(*a, **kw):
+            out = real_verify_ssh(*a, **kw)
+            clock_b[0] = t1_b
+            return out
+
+        with mock.patch.object(mcr, "_verify_ssh_signed_payload", side_effect=_verify_advances_within):
+            comp_b = mcr.complete_controller_operation(
+                control_dir=self.auth_ctrl,
+                host="vps-hub",
+                grant_id=grant_id,
+                phase="pre-activate",
+                outcome="failed",
+                observed_revision="failed",
+                reason="advances within window during signature verification",
+                rollout_id=self.rollout_id,
+                switch_resolution_id=issued_m3["resolution_id"],
+                switch_resolution_sha256=issued_m3["resolution_sha256"],
+                switch_question_card_id="qc-r21-m3",
+                switch_decision_sha256=dec_m3["decision_sha256"],
+                switch_unit=sw_unit,
+                switch_observed_fence_state="exited_nonzero",
+                switch_disposition="unsubmitted_pre_launch_refusal",
+                switch_approved_revision=self.prev_sha,
+                switch_live_revision=self.prev_sha,
+                clock=lambda: clock_b[0],
+            )
+        self.assertTrue(comp_b["ok"])
+        self.assertEqual(comp_b["record"]["completed_at"], mcr._format_utc(t1_b))
 
 
 if __name__ == "__main__":

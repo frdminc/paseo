@@ -1378,6 +1378,7 @@ def _verify_promote_switch_exited(
 
     # Stage 4 (M1): normalize all cgroup probe operational errors to SwitchStillActiveError (identity-bound on SSH)
     settled_failed = triple[1] == "failed" and triple[2] == "failed"
+    cgroup_status = "absent" if triple == ("not-found", "inactive", "dead") else "unpopulated"
     if settled_failed or cg or cgroup_probe is not None or target_ssh is not None or sys.platform.startswith("linux"):
         probe_fn = cgroup_probe or (
             _make_remote_cgroup_probe(
@@ -1419,6 +1420,7 @@ def _verify_promote_switch_exited(
             raise SwitchStillActiveError(
                 f"cgroup probe failed for promote switch unit {switch_unit!r} ({target_cg!r}): {probe_res!r}"
             )
+        cgroup_status = status
 
     # Stage 5 (M1): inspect queued systemd jobs (identity-bound on SSH)
     jobs_argv = ["systemctl", "list-jobs", "--no-legend"]
@@ -1513,9 +1515,12 @@ def _verify_promote_switch_exited(
     out_res = {
         "switch_unit": switch_unit,
         "fence_state": fence_status,
+        "fence_returncode": fence_rc,
         "load_state": triple[0],
         "active_state": triple[1],
         "sub_state": triple[2],
+        "invocation_id": inv_id,
+        "cgroup_status": cgroup_status,
         "result": svc_kv.get("Result", ""),
     }
     if operator_resolution is not None:
@@ -3116,7 +3121,10 @@ def _complete_authoritative_operation(
     runner,
     rollout_id: str | None = None,
     switch_resolution: dict[str, Any] | None = None,
+    settled_switch_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if switch_resolution is not None and settled_switch_evidence is not None:
+        raise ValueError("switch_resolution and settled_switch_evidence are mutually exclusive")
     argv = [
         *shlex.split(controller_cmd),
         "controller-complete",
@@ -3143,6 +3151,18 @@ def _complete_authoritative_operation(
             "--switch-approved-revision", switch_resolution["approved_observed_revision"],
             "--switch-live-revision", switch_resolution["live_observed_revision"],
         ])
+    if settled_switch_evidence is not None:
+        argv.extend([
+            "--settled-switch-unit", settled_switch_evidence["switch_unit"],
+            "--settled-fence-state", settled_switch_evidence["fence_state"],
+            "--settled-load-state", settled_switch_evidence["load_state"],
+            "--settled-active-state", settled_switch_evidence["active_state"],
+            "--settled-sub-state", settled_switch_evidence["sub_state"],
+            "--settled-invocation-id", settled_switch_evidence["invocation_id"],
+            "--settled-cgroup-status", settled_switch_evidence["cgroup_status"],
+        ])
+        if settled_switch_evidence.get("fence_returncode") is not None:
+            argv.extend(["--settled-fence-rc", str(settled_switch_evidence["fence_returncode"])])
     proc = runner(argv, label=f"authoritative controller-complete ({phase}:{outcome})")
     try:
         res = json.loads(proc.stdout or "")
@@ -3168,6 +3188,13 @@ def _complete_authoritative_operation(
             or rec_swr.get("resolution_id") != switch_resolution["resolution_id"]
         ):
             raise RuntimeError(f"authoritative controller-complete switch_exit_resolution mismatch: {res!r}")
+    if settled_switch_evidence is not None:
+        rec_set = rec.get("settled_switch_evidence")
+        if (
+            not isinstance(rec_set, dict)
+            or rec_set.get("switch_unit") != settled_switch_evidence["switch_unit"]
+        ):
+            raise RuntimeError(f"authoritative controller-complete settled_switch_evidence mismatch: {res!r}")
     return res
 
 
@@ -3303,6 +3330,7 @@ def _reconcile_authoritative_failure(
     reason: str,
     runner,
     switch_resolution: dict[str, Any] | None = None,
+    settled_switch_evidence: dict[str, Any] | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Reconcile an active or uncertain slot via failed completion, falling back to guarded revoke."""
     need_guarded_revoke = True
@@ -3321,6 +3349,7 @@ def _reconcile_authoritative_failure(
                 reason=reason,
                 rollout_id=rollout_id,
                 switch_resolution=switch_resolution,
+                settled_switch_evidence=settled_switch_evidence,
                 runner=runner,
             )
             if comp_res.get("controller_status") == "REVOKED":
@@ -3407,6 +3436,7 @@ def _verify_switch_exit_resolution_receipt(
     switch_unit: str,
     max_age_minutes: float = DEFAULT_APPROVAL_MAX_AGE_MINUTES,
     now: dt.datetime | None = None,
+    check_freshness: bool = True,
 ) -> dict[str, Any]:
     mcr._validate_positive_finite(max_age_minutes, "resolution_max_age_minutes")
     data, digest = mcr._read_regular_json(resolution_receipt_path, "switch exit resolution receipt")
@@ -3459,17 +3489,71 @@ def _verify_switch_exit_resolution_receipt(
         raise ValueError(
             f"switch exit resolution expires_at {data.get('expires_at')!r} precedes issued_at {data.get('issued_at')!r}"
         )
+    receipt = {**data, "resolution_sha256": digest}
+    if check_freshness:
+        _check_switch_exit_resolution_freshness(receipt, max_age_minutes=max_age_minutes, now=now)
+    return receipt
+
+
+def _check_switch_exit_resolution_freshness(
+    receipt: dict[str, Any],
+    *,
+    max_age_minutes: float = DEFAULT_APPROVAL_MAX_AGE_MINUTES,
+    now: dt.datetime | None = None,
+) -> None:
+    issued_at = mcr._parse_utc(receipt.get("issued_at"), "switch exit resolution issued_at")
+    expires_at = mcr._parse_utc(receipt.get("expires_at"), "switch exit resolution expires_at")
     current = (now or mcr._utc_now()).astimezone(dt.timezone.utc)
     age_s = (current - issued_at).total_seconds()
     if age_s < -MAX_FUTURE_SKEW_SECONDS:
-        raise ValueError(f"switch exit resolution timestamp is in the future: {data.get('issued_at')!r}")
+        raise ValueError(f"switch exit resolution timestamp is in the future: {receipt.get('issued_at')!r}")
     if current > expires_at:
-        raise ValueError(f"switch exit resolution expired at {data.get('expires_at')!r}")
+        raise ValueError(f"switch exit resolution expired at {receipt.get('expires_at')!r}")
     if age_s > max_age_minutes * 60.0:
         raise ValueError(
             f"switch exit resolution expired: age {age_s / 60.0:.2f}m exceeds {max_age_minutes:g}m"
         )
-    return {**data, "resolution_sha256": digest}
+
+
+def _lookup_authoritative_completion(
+    *,
+    controller_cmd: str,
+    controller_dir: str,
+    host: str,
+    rollout_id: str,
+    phase: str,
+    grant_id: str,
+    receipt: dict[str, Any] | None = None,
+    runner,
+) -> dict[str, Any]:
+    argv = [
+        *shlex.split(controller_cmd),
+        "controller-lookup-completion",
+        "--control-dir", controller_dir,
+        "--host", host,
+        "--rollout-id", rollout_id,
+        "--phase", phase,
+        "--grant-id", grant_id,
+    ]
+    if receipt is not None:
+        argv.extend([
+            "--switch-resolution-id", receipt["resolution_id"].strip(),
+            "--switch-resolution-sha256", receipt["resolution_sha256"].strip(),
+            "--switch-question-card-id", receipt["question_card_id"].strip(),
+            "--switch-decision-sha256", receipt["decision_sha256"].strip(),
+            "--switch-unit", receipt["switch_unit"],
+            "--switch-observed-fence-state", receipt["observed_fence_state"],
+            "--switch-disposition", receipt["disposition"],
+            "--switch-approved-revision", receipt["evidence"]["observed_revision"].strip().lower(),
+        ])
+    try:
+        proc = runner(argv, label="authoritative controller-lookup-completion")
+        res = json.loads(proc.stdout or "")
+    except Exception as exc:
+        raise ValueError(f"authoritative completion lookup failed: {exc}") from exc
+    if not isinstance(res, dict) or res.get("ok") is not True or not isinstance(res.get("found"), bool):
+        raise ValueError(f"authoritative completion lookup returned invalid response: {res!r}")
+    return res
 
 
 def _verify_authoritative_switch_resolution(
@@ -3744,6 +3828,7 @@ def reconcile_consume_intent_file(
             verified_resolution: dict[str, Any] | None = None
             sw_exit_info: dict[str, Any] | None = None
             swr_binding: dict[str, Any] | None = None
+            settled_binding: dict[str, Any] | None = None
             if need_switch_verify:
                 assert switch_unit is not None
                 assert switch_target_run_dir is not None
@@ -3756,6 +3841,69 @@ def reconcile_consume_intent_file(
                         rollout_id=rollout_id,
                         grant_id=grant_id,
                         switch_unit=switch_unit,
+                        max_age_minutes=resolution_max_age_minutes,
+                        now=now,
+                        check_freshness=False,
+                    )
+                    # M1: check committed historical completion read-only BEFORE freshness/revocation checks.
+                    hist = _lookup_authoritative_completion(
+                        controller_cmd=controller_cmd,
+                        controller_dir=controller_dir,
+                        host=host,
+                        rollout_id=rollout_id,
+                        phase=phase,
+                        grant_id=grant_id,
+                        receipt=verified_resolution,
+                        runner=runner,
+                    )
+                    if hist.get("found") is True:
+                        hist_rec = hist.get("record")
+                        hist_swr = hist_rec.get("switch_exit_resolution") if isinstance(hist_rec, dict) else None
+                        if (
+                            hist.get("conflict") is True
+                            or hist.get("matched_resolution") is not True
+                            or hist.get("controller_status") != "REVOKED"
+                            or not isinstance(hist_swr, dict)
+                            or not isinstance(hist_swr.get("live_observed_revision"), str)
+                            or not REV_HEX_RE.fullmatch(hist_swr["live_observed_revision"])
+                        ):
+                            raise ValueError(
+                                f"authoritative historical completion conflicts with switch exit resolution: {hist!r}"
+                            )
+                        updated_hist: dict[str, Any] = {
+                            **base_payload,
+                            "reconciled_action": "recovered_committed_completion",
+                            "controller_status": "REVOKED",
+                            "reconciled_generation": hist.get("generation"),
+                            "controller_generation": ctrl_gen,
+                            "switch_launched": False,
+                            "switch_exited": True,
+                            "switch_unit": switch_unit,
+                            "switch_target_ssh": recorded_ssh,
+                            "switch_exit_resolution": hist_swr,
+                            "state": "reconciled_revoked",
+                            "updated_at": mcr._format_utc(now or mcr._utc_now()),
+                        }
+                        if eff_ssh is not None:
+                            updated_hist["reconciled_via_ssh"] = eff_ssh
+                        if switch_target_run_dir is not None:
+                            updated_hist["switch_target_run_dir"] = switch_target_run_dir
+                        if switch_paseo_home is not None:
+                            updated_hist["switch_paseo_home"] = switch_paseo_home
+                        updated_hist.pop("last_fence_error", None)
+                        updated_hist.pop("reconciliation_errors", None)
+                        committed_hist = mcr._write_atomic_journal(intent_path, updated_hist)
+                        if control_state_path is not None:
+                            mcr.revoke_detached_control_state_snapshot(
+                                control_state_path=control_state_path,
+                                host=host,
+                                reason=reason.strip(),
+                                rollout_id=rollout_id,
+                                now=now,
+                            )
+                        return {"ok": True, **committed_hist}
+                    _check_switch_exit_resolution_freshness(
+                        verified_resolution,
                         max_age_minutes=resolution_max_age_minutes,
                         now=now,
                     )
@@ -3840,6 +3988,17 @@ def reconcile_consume_intent_file(
                         "live_observed_revision": live_obs_rev,
                         "resolution_sha256": verified_resolution["resolution_sha256"],
                     }
+                elif sw_exit_info is not None:
+                    settled_binding = {
+                        "switch_unit": sw_exit_info["switch_unit"],
+                        "fence_state": sw_exit_info["fence_state"],
+                        "fence_returncode": sw_exit_info.get("fence_returncode"),
+                        "load_state": sw_exit_info["load_state"],
+                        "active_state": sw_exit_info["active_state"],
+                        "sub_state": sw_exit_info["sub_state"],
+                        "invocation_id": sw_exit_info.get("invocation_id", ""),
+                        "cgroup_status": sw_exit_info.get("cgroup_status", "absent"),
+                    }
 
             auth_errors, rec_meta = _reconcile_authoritative_failure(
                 controller_cmd=controller_cmd,
@@ -3852,6 +4011,7 @@ def reconcile_consume_intent_file(
                 consume_uncertain=consume_uncertain,
                 reason=reason.strip(),
                 switch_resolution=swr_binding,
+                settled_switch_evidence=settled_binding,
                 runner=runner,
             )
             if not auth_errors and need_switch_verify:
