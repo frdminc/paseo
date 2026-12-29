@@ -71,6 +71,7 @@ import { isNative, isWeb } from "@/constants/platform";
 import { usesCompactBottomSheet } from "@/constants/presentation";
 import { useAggregatedAgents, type AggregatedAgent } from "@/hooks/use-aggregated-agents";
 import { useProjects } from "@/hooks/use-projects";
+import { revealWorkspaceInVisibleSidebar } from "@/hooks/use-reveal-workspace-in-sidebar";
 import { useTimeAgo } from "@/hooks/use-time-ago";
 import { createProjectIconTarget } from "@/projects/icon-target";
 import { useProjectIcons } from "@/projects/icons";
@@ -140,17 +141,35 @@ const ThemedLoadingSpinner = withUnistyles(LoadingSpinner, (theme) => ({
 }));
 const KEYBOARD_SHOULD_PERSIST_TAPS = "always" as const;
 
-function createWorkspaceResultAction(serverId: string, workspaceId: string) {
+function createWorkspaceResultAction(
+  serverId: string,
+  workspaceId: string,
+  getIsCompact: () => boolean,
+) {
   return () => {
     clearCommandCenterFocusRestoreElement();
     navigateToWorkspace({ serverId, workspaceId });
+    revealWorkspaceInVisibleSidebar({
+      serverId,
+      workspaceId,
+      isCompact: getIsCompact(),
+    });
   };
 }
 
-function createAgentResultAction(serverId: string) {
+function createAgentResultAction(
+  serverId: string,
+  workspaceId: string,
+  getIsCompact: () => boolean,
+) {
   return (agentId: string) => {
     clearCommandCenterFocusRestoreElement();
     navigateToAgent({ serverId, agentId });
+    revealWorkspaceInVisibleSidebar({
+      serverId,
+      workspaceId,
+      isCompact: getIsCompact(),
+    });
   };
 }
 
@@ -219,6 +238,9 @@ function useWorkspaceRows(
   open: boolean,
   archivedWorkspaces: readonly ArchivedWorkspace[],
 ): WorkspaceRows {
+  const isCompact = useIsCompactFormFactor();
+  const isCompactRef = useRef(isCompact);
+  isCompactRef.current = isCompact;
   const previousRows = useRef(new Map<string, CommandCenterWorkspaceResult>());
   const { agents, isInitialLoad: agentsLoading } = useAggregatedAgents({ demand: open });
   const { projects, isLoading: projectsLoading } = useProjects({ enabled: open });
@@ -292,8 +314,16 @@ function useWorkspaceRows(
               matchedAgent: null,
               archived: false,
               background: workspace.background,
-              run: createWorkspaceResultAction(host.serverId, workspace.id),
-              openAgent: createAgentResultAction(host.serverId),
+              run: createWorkspaceResultAction(
+                host.serverId,
+                workspace.id,
+                () => isCompactRef.current,
+              ),
+              openAgent: createAgentResultAction(
+                host.serverId,
+                workspace.id,
+                () => isCompactRef.current,
+              ),
             }),
           );
         }

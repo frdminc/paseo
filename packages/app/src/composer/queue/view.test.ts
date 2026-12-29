@@ -1,5 +1,6 @@
 import type { PaseoAgentQueueItem } from "@getpaseo/client";
 import { describe, expect, it } from "vitest";
+import type { AgentQueueSnapshot } from "@/agent-queue";
 import { i18n } from "@/i18n/i18next";
 import { presentQueue } from "./view";
 
@@ -18,11 +19,16 @@ function item(id: string, patch: Partial<PaseoAgentQueueItem> = {}): PaseoAgentQ
 
 function present(
   items: PaseoAgentQueueItem[],
-  options: { held?: boolean; busy?: string[]; titles?: Record<string, string> } = {},
+  options: {
+    held?: boolean;
+    busy?: string[];
+    titles?: Record<string, string>;
+    status?: AgentQueueSnapshot["status"];
+  } = {},
 ) {
   return presentQueue(
     {
-      status: "ready",
+      status: options.status ?? "ready",
       held: options.held ?? false,
       items,
       busy: new Set(options.busy),
@@ -36,6 +42,25 @@ function present(
 }
 
 describe("presentQueue", () => {
+  it("counts every visible item, including rows below the scroll fold", () => {
+    const items = Array.from({ length: 12 }, (_, index) => item(String(index)));
+    expect(present(items).title).toBe("Queue (12)");
+  });
+
+  it("distinguishes a synced empty queue from a queue whose data is unavailable", () => {
+    expect(present([])).toMatchObject({ title: null, syncNotice: null });
+    expect(present([], { status: "loading" })).toMatchObject({
+      title: null,
+      syncNotice: "Loading queue…",
+    });
+    expect(present([], { status: "retrying" }).syncNotice).toBe("Refreshing queue…");
+    expect(present([], { status: "error" }).syncNotice).toBe("Couldn't load the queue");
+    expect(present([item("cached")], { status: "stale" })).toMatchObject({
+      title: "Queue (1)",
+      syncNotice: "Queue may be out of date",
+    });
+  });
+
   it("lists a user message with its attachments and lets it be edited", () => {
     const queue = present([
       item("a", {
@@ -191,6 +216,7 @@ describe("presentQueue", () => {
       },
     );
     expect(dispatchingDelivered.rows.map((row) => row.id)).toEqual(["b"]);
+    expect(dispatchingDelivered.title).toBe("Queue (1)");
     expect(dispatchingDelivered.notice).toBeNull();
 
     // A row handed back to `state: "queued"` after a failed or stopped startTurn stays visible

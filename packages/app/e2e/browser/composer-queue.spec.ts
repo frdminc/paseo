@@ -237,6 +237,7 @@ test.describe("Composer queue", () => {
       await expectComposerVisible(page);
       await queueThroughHost(agent, texts);
       await expect(queuedRows(page)).toHaveCount(20);
+      const count = page.getByRole("heading", { name: `Queue (${texts.length})` });
 
       for (const viewport of [
         { width: 1280, height: 800 },
@@ -248,10 +249,12 @@ test.describe("Composer queue", () => {
           await page.setViewportSize(viewport);
           await expect(queuedRow(page, first)).toBeVisible();
           await expectComposerOnScreen(page);
+          await expect(count).toBeInViewport({ ratio: 1 });
 
           await scrollQueueFrom(page, first, 5000);
           // Scrolled to the end, a fractional frame height can clip a sub-pixel of the row.
           await expect(queuedRow(page, last)).toBeInViewport({ ratio: 0.99 });
+          await expect(count).toBeInViewport({ ratio: 1 });
           await expectComposerOnScreen(page);
 
           await scrollQueueFrom(page, last, -5000);

@@ -225,6 +225,10 @@ export const ja: TranslationResources = {
     },
     queue: {
       title: "キュー内のメッセージ",
+      titleWithCount: "キュー（{{count}} 件）",
+      loading: "キューを読み込み中…",
+      stale: "キューの表示が最新でない可能性があります",
+      retrying: "キューを更新中…",
       edit: "キュー内のメッセージを編集",
       sendNow: "キュー内のメッセージを今すぐ送信",
       cancel: "キュー内のメッセージを取り消す",

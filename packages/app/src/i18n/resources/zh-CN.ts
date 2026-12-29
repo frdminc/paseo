@@ -220,6 +220,10 @@ export const zhCN: TranslationResources = {
     },
     queue: {
       title: "排队消息",
+      titleWithCount: "队列（{{count}} 条）",
+      loading: "正在加载队列…",
+      stale: "队列可能不是最新的",
+      retrying: "正在刷新队列…",
       edit: "编辑排队消息",
       sendNow: "立即发送排队消息",
       cancel: "取消排队消息",

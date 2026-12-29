@@ -221,6 +221,10 @@ export const ko: TranslationResources = {
     },
     queue: {
       title: "대기 중인 메시지",
+      titleWithCount: "대기열 ({{count}}개)",
+      loading: "대기열 불러오는 중…",
+      stale: "대기열이 최신 상태가 아닐 수 있음",
+      retrying: "대기열 새로 고치는 중…",
       edit: "대기 중인 메시지 편집",
       sendNow: "대기 중인 메시지 지금 보내기",
       cancel: "대기 중인 메시지 취소",

@@ -225,6 +225,10 @@ export const ptBR: TranslationResources = {
     },
     queue: {
       title: "Mensagens na fila",
+      titleWithCount: "Fila ({{count}})",
+      loading: "Carregando a fila…",
+      stale: "A fila pode estar desatualizada",
+      retrying: "Atualizando a fila…",
       edit: "Editar mensagem na fila",
       sendNow: "Enviar agora a mensagem na fila",
       cancel: "Cancelar mensagem na fila",

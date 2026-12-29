@@ -219,6 +219,10 @@ export const en = {
     },
     queue: {
       title: "Queued messages",
+      titleWithCount: "Queue ({{count}})",
+      loading: "Loading queue…",
+      stale: "Queue may be out of date",
+      retrying: "Refreshing queue…",
       edit: "Edit queued message",
       sendNow: "Send queued message now",
       cancel: "Cancel queued message",

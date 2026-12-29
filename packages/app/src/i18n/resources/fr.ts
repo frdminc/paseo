@@ -227,6 +227,10 @@ export const fr: TranslationResources = {
     },
     queue: {
       title: "Messages en attente",
+      titleWithCount: "File d’attente ({{count}})",
+      loading: "Chargement de la file d’attente…",
+      stale: "La file d’attente est peut-être obsolète",
+      retrying: "Actualisation de la file d’attente…",
       edit: "Modifier le message en attente",
       sendNow: "Envoyer maintenant le message en attente",
       cancel: "Annuler le message en attente",

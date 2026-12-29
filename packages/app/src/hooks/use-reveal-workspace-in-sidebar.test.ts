@@ -1,7 +1,11 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { revealWorkspaceInSidebar } from "./use-reveal-workspace-in-sidebar";
+import {
+  revealWorkspaceInSidebar,
+  revealWorkspaceInVisibleSidebar,
+} from "./use-reveal-workspace-in-sidebar";
 import { useSidebarCollapsedSectionsStore } from "@/stores/sidebar-collapsed-sections-store";
 import { usePanelStore } from "@/stores/panel-store";
+import { useSessionStore } from "@/stores/session-store";
 import { useSidebarRevealStore } from "@/stores/sidebar-reveal-store";
 import {
   setPinnedCollapsed,
@@ -105,5 +109,125 @@ describe("sidebar-collapsed-sections-store idempotent setters", () => {
     const expandedGroup = setWorkspaceGroupCollapsed(initial, "running", false);
     expect(expandedGroup.collapsedWorkspaceGroupKeys.has("running")).toBe(false);
     expect(setWorkspaceGroupCollapsed(expandedGroup, "running", false)).toBe(expandedGroup);
+  });
+});
+
+describe("revealWorkspaceInVisibleSidebar", () => {
+  beforeEach(() => {
+    useSidebarRevealStore.getState().clearHighlight();
+    const pending = useSidebarRevealStore.getState().request;
+    if (pending) {
+      useSidebarRevealStore.getState().clearRequest(pending.requestId);
+    }
+    usePanelStore.setState((state) => ({
+      ...state,
+      desktop: { agentListOpen: true, focusModeEnabled: false },
+      mobilePanel: { target: "agent", revision: 0 },
+    }));
+  });
+
+  it("queues a reveal and highlight when desktop sidebar is open and leaves mobilePanel unchanged", () => {
+    const requestId = revealWorkspaceInVisibleSidebar({
+      serverId: "srv_1",
+      workspaceId: "wks_10",
+      isCompact: false,
+    });
+
+    expect(requestId).not.toBeNull();
+    expect(usePanelStore.getState().desktop).toEqual({
+      agentListOpen: true,
+      focusModeEnabled: false,
+    });
+    expect(usePanelStore.getState().mobilePanel.target).toBe("agent");
+    expect(useSidebarRevealStore.getState().request).toEqual({
+      requestId,
+      serverId: "srv_1",
+      workspaceId: "wks_10",
+      workspaceKey: "srv_1:wks_10",
+    });
+    expect(useSidebarRevealStore.getState().highlightedWorkspaceKey).toBe("srv_1:wks_10");
+  });
+
+  it("does nothing when the desktop sidebar is closed", () => {
+    usePanelStore.setState((state) => ({
+      ...state,
+      desktop: { agentListOpen: false, focusModeEnabled: false },
+    }));
+
+    const requestId = revealWorkspaceInVisibleSidebar({
+      serverId: "srv_1",
+      workspaceId: "wks_10",
+      isCompact: false,
+    });
+
+    expect(requestId).toBeNull();
+    expect(usePanelStore.getState().desktop.agentListOpen).toBe(false);
+    expect(useSidebarRevealStore.getState().request).toBeNull();
+    expect(useSidebarRevealStore.getState().highlightedWorkspaceKey).toBeNull();
+  });
+
+  it("does nothing when desktop focus mode is enabled", () => {
+    usePanelStore.setState((state) => ({
+      ...state,
+      desktop: { agentListOpen: true, focusModeEnabled: true },
+    }));
+
+    const requestId = revealWorkspaceInVisibleSidebar({
+      serverId: "srv_1",
+      workspaceId: "wks_10",
+      isCompact: false,
+    });
+
+    expect(requestId).toBeNull();
+    expect(usePanelStore.getState().desktop.focusModeEnabled).toBe(true);
+    expect(useSidebarRevealStore.getState().request).toBeNull();
+    expect(useSidebarRevealStore.getState().highlightedWorkspaceKey).toBeNull();
+  });
+
+  it("does nothing on compact layouts even when the drawer target is agent-list", () => {
+    usePanelStore.setState((state) => ({
+      ...state,
+      mobilePanel: { target: "agent-list", revision: 1 },
+    }));
+
+    const requestId = revealWorkspaceInVisibleSidebar({
+      serverId: "srv_1",
+      workspaceId: "wks_10",
+      isCompact: true,
+    });
+
+    expect(requestId).toBeNull();
+    expect(useSidebarRevealStore.getState().request).toBeNull();
+    expect(useSidebarRevealStore.getState().highlightedWorkspaceKey).toBeNull();
+  });
+
+  it("canonicalizes route workspace ID via session store workspaces map", () => {
+    const previousSessions = useSessionStore.getState().sessions;
+    try {
+      const workspaces = new Map([["wks_route", { id: "wks_canonical" } as never]]);
+      useSessionStore.setState({
+        sessions: {
+          ...previousSessions,
+          srv_1: { ...previousSessions.srv_1, workspaces } as never,
+        },
+      });
+
+      const requestId = revealWorkspaceInVisibleSidebar({
+        serverId: "srv_1",
+        workspaceId: "wks_route",
+        isCompact: false,
+      });
+
+      expect(requestId).not.toBeNull();
+      expect(useSidebarRevealStore.getState().request).toEqual({
+        requestId,
+        serverId: "srv_1",
+        workspaceId: "wks_canonical",
+        workspaceKey: "srv_1:wks_canonical",
+      });
+      expect(useSidebarRevealStore.getState().highlightedWorkspaceKey).toBe("srv_1:wks_canonical");
+    } finally {
+      useSessionStore.setState({ sessions: previousSessions });
+    }
   });
 });

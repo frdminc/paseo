@@ -402,6 +402,7 @@ const LEGACY_PROVIDER_IDS = new Set(["claude", "codex", "opencode"]);
 const FULL_AGENT_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const MIN_VERSION_ALL_PROVIDERS = "0.1.45";
 const MIN_VERSION_EXPLICIT_WORKSPACE_RECOVERY = "0.1.105";
+const QUEUE_PROMOTE_DISPATCH_WAIT_MS = 2_000;
 function errorToFriendlyMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
@@ -10076,8 +10077,21 @@ export class Session {
         msg.activeTurnBehavior,
       );
       if (outcome.status === "promoted") {
-        const dispatchedIds = [...(await outcome.dispatched)];
-        await this.agentQueue.flush({ agentId: msg.agentId });
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let dispatchedIds: readonly string[] | undefined;
+        try {
+          dispatchedIds = await Promise.race([
+            outcome.dispatched.then(async (ids) => {
+              await this.agentQueue.flush({ agentId: msg.agentId });
+              return ids;
+            }),
+            new Promise<undefined>((onTimeout) => {
+              timer = setTimeout(() => onTimeout(undefined), QUEUE_PROMOTE_DISPATCH_WAIT_MS);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
         this.emit({
           type: "agent.queue.promote.response",
           payload: {
@@ -10085,7 +10099,9 @@ export class Session {
             agentId: msg.agentId,
             messageId: msg.messageId,
             promoted: true,
-            dispatchedIds,
+            // Omit the optional receipt while admission is still pending. The
+            // queue stream continues to report the authoritative item state.
+            ...(dispatchedIds === undefined ? {} : { dispatchedIds: [...dispatchedIds] }),
             reason: null,
             error: null,
           },

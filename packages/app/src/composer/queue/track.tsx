@@ -128,17 +128,36 @@ export function ComposerQueueTrack({
     [agentId, model, onError, onMessageSent, sendBehavior, serverId],
   );
 
-  const failedToLoad = queue.status === "error";
-  if (view.rows.length === 0 && !failedToLoad) return null;
+  if (!view.title && !view.syncNotice) return null;
+  // Initial queue hydration can begin while a new chat mounts its transcript.
+  // Announce it without resizing the scroll viewport before any row is known.
+  if (!view.title && queue.status === "loading") {
+    return (
+      <Text accessibilityLiveRegion="polite" style={styles.initialSyncNotice}>
+        {view.syncNotice}
+      </Text>
+    );
+  }
 
   return (
     <View style={styles.track}>
-      {failedToLoad ? (
+      {view.title ? (
         <View style={styles.status}>
-          <Text style={styles.muted}>{t("composer.queue.loadFailed")}</Text>
-          <Button variant="ghost" size="sm" onPress={model.retry}>
-            {t("composer.queue.retry")}
-          </Button>
+          <Text role="heading" style={styles.muted} accessibilityLiveRegion="polite">
+            {view.title}
+          </Text>
+        </View>
+      ) : null}
+      {view.syncNotice ? (
+        <View style={styles.status}>
+          <Text style={styles.muted} accessibilityLiveRegion="polite">
+            {view.syncNotice}
+          </Text>
+          {queue.status === "error" ? (
+            <Button variant="ghost" size="sm" onPress={model.retry}>
+              {t("composer.queue.retry")}
+            </Button>
+          ) : null}
         </View>
       ) : null}
       {view.notice ? (
@@ -150,21 +169,23 @@ export function ComposerQueueTrack({
         </View>
       ) : null}
       {/* The frame sizes the list: a style on this ScrollView is dropped on web. */}
-      <View style={[styles.rowsFrame, isCompact && styles.rowsFrameCompact]}>
-        <ScrollView keyboardShouldPersistTaps="handled" nestedScrollEnabled>
-          <View style={styles.rows} role="list" aria-label={t("composer.queue.title")}>
-            {view.rows.map((row) => (
-              <QueueRow
-                key={row.id}
-                row={row}
-                onEdit={handleEdit}
-                onCancel={handleCancel}
-                onSendNow={handleSendNow}
-              />
-            ))}
-          </View>
-        </ScrollView>
-      </View>
+      {view.rows.length > 0 ? (
+        <View style={[styles.rowsFrame, isCompact && styles.rowsFrameCompact]}>
+          <ScrollView keyboardShouldPersistTaps="handled" nestedScrollEnabled>
+            <View style={styles.rows} role="list" aria-label={t("composer.queue.title")}>
+              {view.rows.map((row) => (
+                <QueueRow
+                  key={row.id}
+                  row={row}
+                  onEdit={handleEdit}
+                  onCancel={handleCancel}
+                  onSendNow={handleSendNow}
+                />
+              ))}
+            </View>
+          </ScrollView>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -283,6 +304,12 @@ function QueueRow({
 }
 
 const styles = StyleSheet.create((theme) => ({
+  initialSyncNotice: {
+    position: "absolute",
+    width: 1,
+    height: 1,
+    overflow: "hidden",
+  },
   // The composer's height is capped. When it runs out, the queue gives up height and its rows
   // scroll before the message input shrinks.
   track: {

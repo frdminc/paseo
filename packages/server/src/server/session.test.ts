@@ -8061,112 +8061,165 @@ describe("agent.queue RPCs and live updates in Session", () => {
     }
   });
 
-  test("promotes queued messages and distinguishes not_found and already_dispatching", async () => {
-    const receiptDir = mkdtempSync(join(tmpdir(), "paseo-queue-promote-"));
-    const inFlight = deferred<"turn_started">();
-    const dispatchedBehaviors: string[] = [];
-    const agentMessages = createAgentMessageDelivery({
-      store: createMemoryAgentMessageQueueStore(),
-      paseoHome: receiptDir,
-      isRunning: () => true,
-      canSteer: () => true,
-      dispatch: async (request) => {
-        dispatchedBehaviors.push(request.activeTurnBehavior);
-        return inFlight.promise;
-      },
-      onError: (error) => {
-        throw error;
-      },
-    });
-    const messages: SessionOutboundMessage[] = [];
-    const session = createSessionForTest({
-      messages,
-      agentMessages,
-      messageReceipts: new MessageReceipts(receiptDir),
-      paseoHome: receiptDir,
-      agentManager: {
-        getAgent: (id: string) =>
-          id === "agent-1"
-            ? ({ id: "agent-1", status: "running", config: {} } as never)
-            : undefined,
-      },
-      agentStorage: {
-        get: async (id: string) => (id === "agent-1" ? ({ id: "agent-1" } as never) : null),
-      },
-    });
-
-    try {
-      await agentMessages.enqueue({
-        recipientId: "agent-1",
-        messageId: "m-1",
-        text: "First queued",
-        activeTurnBehavior: "queue",
+  test.each(["fast", "slow"] as const)(
+    "reports %s promotion and refuses retries while the recipient is dispatching",
+    async (speed) => {
+      const receiptDir = mkdtempSync(join(tmpdir(), "paseo-queue-promote-"));
+      const inFlight = deferred<"turn_started">();
+      const entered = deferred<void>();
+      const dispatchedBehaviors: string[] = [];
+      const agentMessages = createAgentMessageDelivery({
+        store: createMemoryAgentMessageQueueStore(),
+        paseoHome: receiptDir,
+        isRunning: () => true,
+        canSteer: () => true,
+        dispatch: async (request) => {
+          dispatchedBehaviors.push(request.activeTurnBehavior);
+          entered.resolve();
+          return inFlight.promise;
+        },
+        onError: (error) => {
+          throw error;
+        },
+      });
+      const messages: SessionOutboundMessage[] = [];
+      const session = createSessionForTest({
+        messages,
+        agentMessages,
+        messageReceipts: new MessageReceipts(receiptDir),
+        paseoHome: receiptDir,
+        agentManager: {
+          getAgent: (id: string) =>
+            id === "agent-1"
+              ? ({ id: "agent-1", status: "running", config: {} } as never)
+              : undefined,
+        },
+        agentStorage: {
+          get: async (id: string) => (id === "agent-1" ? ({ id: "agent-1" } as never) : null),
+        },
       });
 
-      const promoteOk = session.handleMessage({
-        type: "agent.queue.promote.request",
-        requestId: "promote-ok",
-        agentId: "agent-1",
-        messageId: "m-1",
-        activeTurnBehavior: "steer",
-      });
-      await expect.poll(() => dispatchedBehaviors).toEqual(["steer"]);
-      expect(findByType(messages, "agent.queue.promote.response")).toBeUndefined();
+      try {
+        await agentMessages.enqueue({
+          recipientId: "agent-1",
+          messageId: "m-1",
+          text: "First queued",
+          activeTurnBehavior: "queue",
+        });
 
-      messages.length = 0;
-      await session.handleMessage({
-        type: "agent.queue.promote.request",
-        requestId: "promote-busy",
-        agentId: "agent-1",
-        messageId: "m-1",
-        activeTurnBehavior: "interrupt",
-      });
-      expect(findByType(messages, "agent.queue.promote.response")?.payload).toEqual({
-        requestId: "promote-busy",
-        agentId: "agent-1",
-        messageId: "m-1",
-        promoted: false,
-        reason: "already_dispatching",
-        error: null,
-      });
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const promoteOk = session.handleMessage({
+          type: "agent.queue.promote.request",
+          requestId: "promote-ok",
+          agentId: "agent-1",
+          messageId: "m-1",
+          activeTurnBehavior: "steer",
+        });
+        await entered.promise;
+        expect(dispatchedBehaviors).toEqual(["steer"]);
+        expect(findByType(messages, "agent.queue.promote.response")).toBeUndefined();
 
-      messages.length = 0;
-      await session.handleMessage({
-        type: "agent.queue.promote.request",
-        requestId: "promote-missing",
-        agentId: "agent-1",
-        messageId: "missing-msg",
-        activeTurnBehavior: "interrupt",
-      });
-      expect(findByType(messages, "agent.queue.promote.response")?.payload).toEqual({
-        requestId: "promote-missing",
-        agentId: "agent-1",
-        messageId: "missing-msg",
-        promoted: false,
-        reason: "not_found",
-        error: null,
-      });
+        if (speed === "slow") {
+          await vi.advanceTimersByTimeAsync(2_000);
+          await promoteOk;
+          expect(findByType(messages, "agent.queue.promote.response")?.payload).toEqual({
+            requestId: "promote-ok",
+            agentId: "agent-1",
+            messageId: "m-1",
+            promoted: true,
+            reason: null,
+            error: null,
+          });
+        }
 
-      messages.length = 0;
-      inFlight.resolve("turn_started");
-      await promoteOk;
-      expect(findByType(messages, "agent.queue.promote.response")?.payload).toEqual({
-        requestId: "promote-ok",
-        agentId: "agent-1",
-        messageId: "m-1",
-        promoted: true,
-        dispatchedIds: ["m-1"],
-        reason: null,
-        error: null,
-      });
-      await expect.poll(async () => (await agentMessages.list("agent-1")).items.length).toBe(0);
-    } finally {
-      inFlight.resolve("turn_started");
-      await session.cleanup();
-      await agentMessages.close();
-      rmSync(receiptDir, { recursive: true, force: true });
-    }
-  });
+        messages.length = 0;
+        await session.handleMessage({
+          type: "agent.queue.promote.request",
+          requestId: "promote-busy",
+          agentId: "agent-1",
+          messageId: "m-1",
+          activeTurnBehavior: "interrupt",
+        });
+        expect(findByType(messages, "agent.queue.promote.response")?.payload).toEqual({
+          requestId: "promote-busy",
+          agentId: "agent-1",
+          messageId: "m-1",
+          promoted: false,
+          reason: "already_dispatching",
+          error: null,
+        });
+
+        messages.length = 0;
+        await session.handleMessage({
+          type: "agent.queue.promote.request",
+          requestId: "promote-missing",
+          agentId: "agent-1",
+          messageId: "missing-msg",
+          activeTurnBehavior: "interrupt",
+        });
+        expect(findByType(messages, "agent.queue.promote.response")?.payload).toEqual({
+          requestId: "promote-missing",
+          agentId: "agent-1",
+          messageId: "missing-msg",
+          promoted: false,
+          reason: "not_found",
+          error: null,
+        });
+
+        await agentMessages.enqueue({
+          recipientId: "agent-1",
+          messageId: "m-2",
+          text: "Keep this queued",
+          activeTurnBehavior: "queue",
+        });
+        messages.length = 0;
+        if (speed === "slow") {
+          const other = session.handleMessage({
+            type: "agent.queue.promote.request",
+            requestId: "promote-other",
+            agentId: "agent-1",
+            messageId: "m-2",
+            activeTurnBehavior: "interrupt",
+          });
+          await vi.advanceTimersByTimeAsync(2_000);
+          await other;
+          expect(findByType(messages, "agent.queue.promote.response")?.payload).toMatchObject({
+            requestId: "promote-other",
+            promoted: false,
+            reason: "already_dispatching",
+          });
+        }
+
+        messages.length = 0;
+        inFlight.resolve("turn_started");
+        await promoteOk;
+        vi.useRealTimers();
+        if (speed === "fast") {
+          expect(findByType(messages, "agent.queue.promote.response")?.payload).toEqual({
+            requestId: "promote-ok",
+            agentId: "agent-1",
+            messageId: "m-1",
+            promoted: true,
+            dispatchedIds: ["m-1"],
+            reason: null,
+            error: null,
+          });
+        } else {
+          expect(findByType(messages, "agent.queue.promote.response")).toBeUndefined();
+        }
+        await expect
+          .poll(async () => (await agentMessages.list("agent-1")).items)
+          .toMatchObject([{ id: "m-2", urgency: null, state: "queued" }]);
+        expect(dispatchedBehaviors).toEqual(["steer"]);
+      } finally {
+        vi.useRealTimers();
+        inFlight.resolve("turn_started");
+        await session.cleanup();
+        await agentMessages.close();
+        rmSync(receiptDir, { recursive: true, force: true });
+      }
+    },
+  );
 
   test("pushes agent.queue.update only to owned subscribers, never for internal agents, and catches reconnects up with changes", async () => {
     const receiptDir = mkdtempSync(join(tmpdir(), "paseo-queue-push-"));

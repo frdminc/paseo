@@ -3216,7 +3216,18 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     if (this.closed) {
       return;
     }
+    const abandonedTurnId = this.activeForegroundTurnId;
+    // Refuse new turns first: subscribers run synchronously on the event below.
     this.closed = true;
+    if (abandonedTurnId) {
+      this.synthesizeCanceledToolCalls();
+      this.finishTurn({
+        type: "turn_failed",
+        provider: this.provider,
+        error: `${this.provider} session is closed`,
+        turnId: abandonedTurnId,
+      });
+    }
     this.activeTurn?.resolveSettled();
     this.activeTurn = null;
 
@@ -3227,7 +3238,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
     if (this.connection && this.sessionId) {
       try {
-        if (this.activeForegroundTurnId) {
+        if (abandonedTurnId) {
           await withTimeout(
             this.connection.cancel({ sessionId: this.sessionId }),
             ACP_CLOSE_REQUEST_TIMEOUT_MS,

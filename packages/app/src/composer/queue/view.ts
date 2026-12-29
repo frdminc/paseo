@@ -16,6 +16,8 @@ export interface QueueRowView {
 }
 
 export interface QueueView {
+  title: string | null;
+  syncNotice: string | null;
   /** In send order: the first row goes next. */
   rows: QueueRowView[];
   notice: string | null;
@@ -42,6 +44,11 @@ export function presentQueue(queue: AgentQueueSnapshot, context: PresentQueueCon
       })
     : queue.items;
   return {
+    title:
+      visibleItems.length > 0
+        ? context.t("composer.queue.titleWithCount", { count: visibleItems.length })
+        : null,
+    syncNotice: queue.status === "ready" ? null : context.t(QUEUE_SYNC_NOTICE_KEYS[queue.status]),
     rows: visibleItems.map((item) => ({
       id: item.id,
       ...presentSender(item, context),
@@ -62,6 +69,13 @@ export function presentQueue(queue: AgentQueueSnapshot, context: PresentQueueCon
         : null,
   };
 }
+
+const QUEUE_SYNC_NOTICE_KEYS = {
+  loading: "composer.queue.loading",
+  stale: "composer.queue.stale",
+  retrying: "composer.queue.retrying",
+  error: "composer.queue.loadFailed",
+} as const;
 
 function presentSender(
   item: PaseoAgentQueueItem,

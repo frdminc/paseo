@@ -1,6 +1,6 @@
 import { useCallback } from "react";
 import { useIsCompactFormFactor } from "@/constants/layout";
-import { usePanelStore } from "@/stores/panel-store";
+import { selectIsAgentListOpen, usePanelStore } from "@/stores/panel-store";
 import { useSessionStore } from "@/stores/session-store";
 import { useSidebarRevealStore } from "@/stores/sidebar-reveal-store";
 import { resolveWorkspaceMapKeyByIdentity } from "@/utils/workspace-identity";
@@ -12,6 +12,30 @@ function canonicalizeRevealWorkspaceId(serverId: string, workspaceId: string): s
     return workspaceId;
   }
   return workspaces.get(mapKey)?.id ?? mapKey;
+}
+
+/**
+ * Reveals a workspace in the left sidebar only when a non-compact desktop sidebar is already
+ * open and focus mode is off, so jumping from Cmd+K scrolls and highlights the row without
+ * forcing a closed sidebar or phone drawer open.
+ */
+export function revealWorkspaceInVisibleSidebar(input: {
+  serverId: string;
+  workspaceId: string;
+  isCompact: boolean;
+}): number | null {
+  const { serverId, workspaceId, isCompact } = input;
+  if (isCompact) {
+    return null;
+  }
+  const panelState = usePanelStore.getState();
+  if (panelState.desktop.focusModeEnabled || !selectIsAgentListOpen(panelState, { isCompact })) {
+    return null;
+  }
+  const resolvedWorkspaceId = canonicalizeRevealWorkspaceId(serverId, workspaceId);
+  return useSidebarRevealStore
+    .getState()
+    .requestReveal({ serverId, workspaceId: resolvedWorkspaceId });
 }
 
 /**

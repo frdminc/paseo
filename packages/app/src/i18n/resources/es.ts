@@ -225,6 +225,10 @@ export const es: TranslationResources = {
     },
     queue: {
       title: "Mensajes en cola",
+      titleWithCount: "Cola ({{count}})",
+      loading: "Cargando la cola…",
+      stale: "La cola puede estar desactualizada",
+      retrying: "Actualizando la cola…",
       edit: "Editar mensaje en cola",
       sendNow: "Enviar ahora el mensaje en cola",
       cancel: "Cancelar mensaje en cola",
