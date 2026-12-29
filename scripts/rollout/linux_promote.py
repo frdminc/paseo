@@ -168,8 +168,25 @@ SYSTEMD_UTC_RE = re.compile(
 )
 
 
+CONSUME_INTENT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
 class ControllerRefusedError(RuntimeError):
     """Raised when the authoritative controller refuses a grant or consume before mutation."""
+
+
+class CommandFailedError(RuntimeError):
+    """Raised by _run_cmd when a subprocess exits non-zero, retaining exit code and streams."""
+
+    def __init__(self, message: str, *, returncode: int, stdout: str, stderr: str) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+class UncertainConsumeError(RuntimeError):
+    """Raised when controller-consume fails ambiguously or loses its reply after possible commit."""
 
 
 def _normalize_git_url(url: str) -> str:
@@ -772,7 +789,12 @@ def _run_cmd(
     proc = subprocess.run(argv, capture_output=capture, text=True, timeout=timeout, check=False, env=env)
     if proc.returncode != 0 and not allow_fail:
         detail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[:400]
-        raise RuntimeError(f"{label} exited {proc.returncode}: {detail}")
+        raise CommandFailedError(
+            f"{label} exited {proc.returncode}: {detail}",
+            returncode=proc.returncode,
+            stdout=proc.stdout or "",
+            stderr=proc.stderr or "",
+        )
     return proc
 
 
@@ -1792,6 +1814,33 @@ def _verify_activated_revision(
     return rev.lower()
 
 
+def _parse_definitive_controller_refusal(exc: Exception) -> str | None:
+    """Return refusal message ONLY for a strict pre-commit REFUSED response from the controller."""
+    if not isinstance(exc, CommandFailedError) or exc.returncode != 1:
+        return None
+    if exc.stdout.strip() != "":
+        return None
+    raw_err = exc.stderr.strip()
+    if not raw_err:
+        return None
+    try:
+        payload = json.loads(raw_err)
+    except json.JSONDecodeError:
+        return None
+    if (
+        not isinstance(payload, dict)
+        or payload.get("ok") is not False
+        or payload.get("status") != "REFUSED"
+        or payload.get("definitive_refusal") is not True
+        or payload.get("committed") is not False
+    ):
+        return None
+    msg = payload.get("error")
+    if not isinstance(msg, str) or not msg.strip():
+        return None
+    return msg.strip()
+
+
 def _request_authoritative_grant(
     *,
     controller_cmd: str,
@@ -1821,23 +1870,31 @@ def _request_authoritative_grant(
     try:
         proc = runner(argv, label=f"authoritative controller-grant ({phase})")
     except Exception as exc:
-        raise ControllerRefusedError(str(exc)) from exc
+        refusal_msg = _parse_definitive_controller_refusal(exc)
+        if refusal_msg is not None:
+            raise ControllerRefusedError(refusal_msg) from exc
+        raise RuntimeError(f"uncertain controller-grant ({phase}) outcome: {exc}") from exc
     try:
         grant = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        raise ControllerRefusedError(f"authoritative controller-grant returned invalid JSON: {exc}") from exc
+        raise RuntimeError(f"authoritative controller-grant returned invalid JSON: {exc}") from exc
     if not isinstance(grant, dict) or grant.get("ok") is not True:
-        raise ControllerRefusedError(f"authoritative controller refused grant ({phase}): {grant!r}")
+        raise RuntimeError(f"authoritative controller returned unexpected grant response ({phase}): {grant!r}")
+    if not isinstance(grant.get("grant_id"), str) or not grant["grant_id"].strip():
+        raise RuntimeError(f"authoritative grant missing valid grant_id: {grant!r}")
+    gen = grant.get("generation")
+    if isinstance(gen, bool) or type(gen) is not int or gen < 1:
+        raise RuntimeError(f"authoritative grant missing valid positive generation: {grant!r}")
     if grant.get("host") != host or grant.get("target_sha") != target_sha or grant.get("phase") != phase:
-        raise ControllerRefusedError(f"authoritative grant binding mismatch: {grant!r}")
+        raise RuntimeError(f"authoritative grant binding mismatch: {grant!r}")
     if grant.get("rollout_id") != rollout_id:
-        raise ControllerRefusedError(f"authoritative grant rollout_id {grant.get('rollout_id')!r} != {rollout_id!r}")
+        raise RuntimeError(f"authoritative grant rollout_id {grant.get('rollout_id')!r} != {rollout_id!r}")
     if grant.get("pins_sha256") != expect_pins_sha256:
-        raise ControllerRefusedError(
+        raise RuntimeError(
             f"authoritative grant pins_sha256 {grant.get('pins_sha256')!r} != {expect_pins_sha256!r}"
         )
     if grant.get("rollout_scope") != expect_scope:
-        raise ControllerRefusedError(
+        raise RuntimeError(
             f"authoritative grant rollout_scope {grant.get('rollout_scope')!r} != {expect_scope!r}"
         )
     expires = mcr._parse_utc(grant.get("expires_at"), "grant.expires_at")
@@ -1877,13 +1934,27 @@ def _consume_authoritative_grant(
     try:
         proc = runner(argv, label=f"authoritative controller-consume ({phase})")
     except Exception as exc:
-        raise ControllerRefusedError(str(exc)) from exc
+        refusal_msg = _parse_definitive_controller_refusal(exc)
+        if refusal_msg is not None:
+            raise ControllerRefusedError(refusal_msg) from exc
+        raise UncertainConsumeError(
+            f"uncertain controller-consume ({phase}) outcome for grant {grant_id!r}: {exc}"
+        ) from exc
     try:
         consumed = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        raise ControllerRefusedError(f"authoritative controller-consume returned invalid JSON: {exc}") from exc
+        raise UncertainConsumeError(
+            f"authoritative controller-consume returned invalid JSON for grant {grant_id!r}: {exc}"
+        ) from exc
     if not isinstance(consumed, dict) or consumed.get("ok") is not True or consumed.get("status") != "CONSUMED":
-        raise ControllerRefusedError(f"authoritative controller refused consume ({phase}): {consumed!r}")
+        raise UncertainConsumeError(
+            f"authoritative controller returned unexpected consume response ({phase}) for grant {grant_id!r}: {consumed!r}"
+        )
+    gen = consumed.get("generation")
+    if isinstance(gen, bool) or type(gen) is not int or gen < 1:
+        raise UncertainConsumeError(
+            f"authoritative consume missing valid positive generation for grant {grant_id!r}: {consumed!r}"
+        )
     if (
         consumed.get("host") != host
         or consumed.get("grant_id") != grant_id
@@ -1893,7 +1964,9 @@ def _consume_authoritative_grant(
         or consumed.get("pins_sha256") != expect_pins_sha256
         or consumed.get("rollout_scope") != expect_scope
     ):
-        raise ControllerRefusedError(f"authoritative consume binding mismatch: {consumed!r}")
+        raise UncertainConsumeError(
+            f"authoritative consume binding mismatch for grant {grant_id!r}: {consumed!r}"
+        )
     return consumed
 
 
@@ -1910,11 +1983,14 @@ def _acquire_and_consume_grant(
     repo_root: Path | None,
     runner,
     pre_held_grants: dict[str, str] | None = None,
+    default_generation: int | None = None,
+    on_before_consume: Callable[[str, str, int | None], None] | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Immediately before mutation, acquire (if not pre-held) and atomically consume the grant."""
+    """Immediately before mutation, acquire (if not pre-held), record intent, and consume the grant."""
     if pre_held_grants and phase in pre_held_grants:
         grant_id = pre_held_grants[phase]
+        grant_generation = default_generation
     else:
         grant = _request_authoritative_grant(
             controller_cmd=controller_cmd,
@@ -1930,6 +2006,9 @@ def _acquire_and_consume_grant(
             now=now,
         )
         grant_id = grant["grant_id"]
+        grant_generation = grant["generation"]
+    if on_before_consume is not None:
+        on_before_consume(phase, grant_id, grant_generation)
     return _consume_authoritative_grant(
         controller_cmd=controller_cmd,
         controller_dir=controller_dir,
@@ -2029,6 +2108,191 @@ def _revoke_authoritative_controller(
     ):
         raise RuntimeError(f"authoritative controller-revoke returned unexpected response: {res!r}")
     return res
+
+
+def _consume_intent_path(run_dir: Path, phase: str, grant_id: str) -> Path:
+    if phase not in ("pre-promote", "pre-activate"):
+        raise ValueError(f"unsupported consume-intent phase: {phase!r}")
+    if not isinstance(grant_id, str) or not CONSUME_INTENT_ID_RE.fullmatch(grant_id):
+        raise ValueError(f"invalid grant_id for consume-intent path: {grant_id!r}")
+    return run_dir / f"consume-intent-{phase}-{grant_id}.json"
+
+
+def _reconcile_authoritative_failure(
+    *,
+    controller_cmd: str,
+    controller_dir: str,
+    host: str,
+    rollout_id: str,
+    phase_name: str | None,
+    gid: str | None,
+    revoke_gen: int,
+    consume_uncertain: bool,
+    reason: str,
+    runner,
+) -> tuple[list[str], dict[str, Any]]:
+    """Reconcile an active or uncertain slot via failed completion, falling back to guarded revoke."""
+    need_guarded_revoke = True
+    completed_failure_err: Exception | None = None
+    auth_errors: list[str] = []
+    if phase_name is not None and gid is not None:
+        try:
+            comp_res = _complete_authoritative_operation(
+                controller_cmd=controller_cmd,
+                controller_dir=controller_dir,
+                host=host,
+                grant_id=gid,
+                phase=phase_name,
+                outcome="failed",
+                observed_revision="failed",
+                reason=reason,
+                rollout_id=rollout_id,
+                runner=runner,
+            )
+            if comp_res.get("controller_status") == "REVOKED":
+                need_guarded_revoke = False
+                return (
+                    [],
+                    {
+                        "reconciled_action": "completed_failed",
+                        "controller_status": "REVOKED",
+                        "reconciled_generation": comp_res.get("generation"),
+                    },
+                )
+        except Exception as err:
+            completed_failure_err = err
+    if need_guarded_revoke:
+        try:
+            rev_res = _revoke_authoritative_controller(
+                controller_cmd=controller_cmd,
+                controller_dir=controller_dir,
+                host=host,
+                reason=reason,
+                rollout_id=rollout_id,
+                expect_rollout_id=rollout_id,
+                expect_generation=revoke_gen,
+                runner=runner,
+            )
+            if phase_name is not None and gid is not None and completed_failure_err is not None:
+                rev_in_flight = rev_res.get("in_flight")
+                rev_completed = rev_res.get("completed_operations")
+                host_still_in_flight = isinstance(rev_in_flight, dict) and host in rev_in_flight
+                matched_completed = (
+                    mcr._find_completed_operation_record(
+                        rev_completed,
+                        host=host,
+                        phase=phase_name,
+                        grant_id=gid,
+                        rollout_id=rollout_id,
+                    )
+                    if isinstance(rev_completed, list)
+                    else None
+                )
+                if host_still_in_flight or (not consume_uncertain and matched_completed is None):
+                    auth_errors.append(
+                        f"authoritative failure completion failed "
+                        f"(rollout revoked, slot reconciliation incomplete): {completed_failure_err}"
+                    )
+                reconciled_action = (
+                    "preserved_and_revoked" if matched_completed is not None else "revoked_unconsumed"
+                )
+            else:
+                reconciled_action = "revoked"
+            return (
+                auth_errors,
+                {
+                    "reconciled_action": reconciled_action,
+                    "controller_status": rev_res.get("status"),
+                    "reconciled_generation": rev_res.get("generation"),
+                    "already_revoked": bool(rev_res.get("already_revoked", False)),
+                },
+            )
+        except Exception as err:
+            if completed_failure_err is not None:
+                auth_errors.append(f"authoritative failure completion failed: {completed_failure_err}")
+            auth_errors.append(f"authoritative guarded revoke failed: {err}")
+    return (auth_errors, {})
+
+
+def reconcile_consume_intent_file(
+    intent_path: Path,
+    *,
+    controller_cmd: str,
+    reason: str,
+    runner=_run_cmd,
+    control_state_path: Path | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Replay authoritative failure reconciliation from a preserved pre-consume intent artifact."""
+    intent, digest = mcr._read_regular_json(intent_path, "consume intent receipt")
+    mcr._verify_mandatory_sidecar(intent_path, digest, "consume intent receipt")
+    if intent.get("schema") != 1:
+        raise ValueError(f"unsupported consume intent schema: {intent.get('schema')!r}")
+    host = intent.get("host")
+    if host not in NIX_HOSTS:
+        raise ValueError(f"consume intent host must be one of {NIX_HOSTS!r}, got {host!r}")
+    phase = intent.get("phase")
+    if phase not in ("pre-promote", "pre-activate"):
+        raise ValueError(f"consume intent phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
+    for key in ("rollout_id", "grant_id", "controller_dir"):
+        val = intent.get(key)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"consume intent missing non-empty {key!r}")
+    gen = intent.get("generation")
+    if isinstance(gen, bool) or type(gen) is not int or gen < 1:
+        raise ValueError(f"consume intent missing valid positive generation: {gen!r}")
+    if intent.get("state") == "consume_refused":
+        raise ValueError(
+            f"consume intent {intent_path} records definitive consume_refused; refusing reconciliation"
+        )
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("reason must be a non-empty string")
+
+    rollout_id = intent["rollout_id"].strip()
+    grant_id = intent["grant_id"].strip()
+    controller_dir = intent["controller_dir"].strip()
+    auth_errors, rec_meta = _reconcile_authoritative_failure(
+        controller_cmd=controller_cmd,
+        controller_dir=controller_dir,
+        host=host,
+        rollout_id=rollout_id,
+        phase_name=phase,
+        gid=grant_id,
+        revoke_gen=gen,
+        consume_uncertain=bool(intent.get("consume_uncertain", True)),
+        reason=reason.strip(),
+        runner=runner,
+    )
+    updated: dict[str, Any] = {
+        **intent,
+        **rec_meta,
+        "state": "reconciled_revoked" if not auth_errors else "reconciliation_incomplete",
+        "updated_at": mcr._format_utc(now or mcr._utc_now()),
+    }
+    if auth_errors:
+        updated["reconciliation_errors"] = list(auth_errors)
+    else:
+        updated.pop("reconciliation_errors", None)
+    mcr._write_json_with_sidecar(intent_path, updated)
+
+    local_err: Exception | None = None
+    if control_state_path is not None:
+        try:
+            mcr.revoke_detached_control_state_snapshot(
+                control_state_path=control_state_path,
+                host=host,
+                reason=reason.strip(),
+                rollout_id=rollout_id,
+                now=now,
+            )
+        except Exception as err:
+            local_err = err
+    if auth_errors or local_err is not None:
+        parts = list(auth_errors)
+        if local_err is not None:
+            parts.append(f"local detached snapshot revoke failed: {local_err}")
+        raise RuntimeError(f"consume intent reconciliation incomplete for {intent_path}: " + "; ".join(parts))
+    return {"ok": True, **updated}
 
 
 @contextlib.contextmanager
@@ -2682,8 +2946,55 @@ def run_linux_promote(
     activated_rev: str | None = None
     post_svc_info: dict[str, Any] | None = None
     active_in_flight: tuple[str, str, int] | None = None
+    consume_uncertain = False
     authoritative_generation: int = admission["control_generation"]
+    consume_intent_files: dict[str, str] = {}
     race_acc = approval["mutable_branch_race_acceptance"]
+
+    def _write_consume_intent(
+        phase: str,
+        *,
+        state: str,
+        grant_id: str,
+        generation: int,
+        consume_uncertain_flag: bool,
+        **extra: Any,
+    ) -> Path:
+        path = _consume_intent_path(run_dir, phase, grant_id)
+        payload = {
+            "schema": 1,
+            "state": state,
+            "host": host,
+            "rollout_id": admission["rollout_id"],
+            "phase": phase,
+            "grant_id": grant_id,
+            "generation": generation,
+            "consume_uncertain": consume_uncertain_flag,
+            "target_sha": target_sha,
+            "pins_sha256": admitted_pins_sha,
+            "rollout_scope": admitted_scope,
+            "controller_dir": controller_dir,
+            "deploy_branch": deploy_branch,
+            "updated_at": mcr._format_utc(now or mcr._utc_now()),
+            **extra,
+        }
+        mcr._write_json_with_sidecar(path, payload)
+        consume_intent_files[phase] = str(path)
+        return path
+
+    def _on_before_consume(phase: str, grant_id: str, grant_gen: int | None) -> None:
+        nonlocal active_in_flight, consume_uncertain, authoritative_generation
+        eff_gen = grant_gen if grant_gen is not None else authoritative_generation
+        authoritative_generation = eff_gen
+        _write_consume_intent(
+            phase,
+            state="consume_pending",
+            grant_id=grant_id,
+            generation=eff_gen,
+            consume_uncertain_flag=True,
+        )
+        active_in_flight = (phase, grant_id, eff_gen)
+        consume_uncertain = True
 
     def _write_promote_intent(phase: str, **extra: Any) -> None:
         payload = {
@@ -2784,10 +3095,20 @@ def run_linux_promote(
                 repo_root=repo_root,
                 runner=runner,
                 pre_held_grants=pre_held_grants,
+                default_generation=authoritative_generation,
+                on_before_consume=_on_before_consume,
                 now=now,
             )
+            consume_uncertain = False
             authoritative_generation = pre_promote_consumed["generation"]
             active_in_flight = ("pre-promote", pre_promote_consumed["grant_id"], pre_promote_consumed["generation"])
+            _write_consume_intent(
+                "pre-promote",
+                state="consumed",
+                grant_id=pre_promote_consumed["grant_id"],
+                generation=pre_promote_consumed["generation"],
+                consume_uncertain_flag=False,
+            )
             if (time.monotonic() - t_ctrl) > DEFAULT_MAX_CONTROLLER_ROUNDTRIP_SECONDS:
                 raise RuntimeError("controller round-trip exceeded 60s before deploy push")
             # Fresh live target re-probe right before push (never trust cached timer timestamp alone).
@@ -2934,6 +3255,15 @@ def run_linux_promote(
                     runner,
                     label="mirror remote pins.json.sha256",
                 )
+            _write_consume_intent(
+                "pre-promote",
+                state="complete_pending",
+                grant_id=pre_promote_consumed["grant_id"],
+                generation=pre_promote_consumed["generation"],
+                consume_uncertain_flag=False,
+                expected_outcome="succeeded",
+                observed_revision=verified_sha,
+            )
             _complete_authoritative_operation(
                 controller_cmd=controller_cmd,
                 controller_dir=controller_dir,
@@ -2947,6 +3277,15 @@ def run_linux_promote(
                 runner=runner,
             )
             active_in_flight = None
+            _write_consume_intent(
+                "pre-promote",
+                state="completed",
+                grant_id=pre_promote_consumed["grant_id"],
+                generation=pre_promote_consumed["generation"],
+                consume_uncertain_flag=False,
+                outcome="succeeded",
+                observed_revision=verified_sha,
+            )
             if mode == "promote-only":
                 receipt_obj = {
                     "schema": 1,
@@ -2995,6 +3334,7 @@ def run_linux_promote(
                     "mode": "promote-only",
                     "promote_receipt": str(eff_promote_receipt),
                     "target_pre_promote_deploy_sha_file": target_pre_promote_sha_path,
+                    "consume_intent_files": dict(consume_intent_files),
                 }
 
         # Step B: Pre-activation checks ALL complete BEFORE acquiring/consuming pre-activate grant
@@ -3087,10 +3427,20 @@ def run_linux_promote(
             repo_root=repo_root,
             runner=runner,
             pre_held_grants=pre_held_grants,
+            default_generation=authoritative_generation,
+            on_before_consume=_on_before_consume,
             now=now,
         )
+        consume_uncertain = False
         authoritative_generation = pre_activate_consumed["generation"]
         active_in_flight = ("pre-activate", pre_activate_consumed["grant_id"], pre_activate_consumed["generation"])
+        _write_consume_intent(
+            "pre-activate",
+            state="consumed",
+            grant_id=pre_activate_consumed["grant_id"],
+            generation=pre_activate_consumed["generation"],
+            consume_uncertain_flag=False,
+        )
         if (time.monotonic() - t_ctrl) > DEFAULT_MAX_CONTROLLER_ROUNDTRIP_SECONDS:
             raise RuntimeError("controller round-trip exceeded 60s before activation")
         # Immediately before start: verify deploy branch STILL at target_sha + fresh live target probe.
@@ -3199,6 +3549,15 @@ def run_linux_promote(
             activated_revision=activated_rev,
             verified_remote_sha=verified_sha or target_sha,
         )
+        _write_consume_intent(
+            "pre-activate",
+            state="complete_pending",
+            grant_id=pre_activate_consumed["grant_id"],
+            generation=pre_activate_consumed["generation"],
+            consume_uncertain_flag=False,
+            expected_outcome="succeeded",
+            observed_revision=activated_rev,
+        )
         _complete_authoritative_operation(
             controller_cmd=controller_cmd,
             controller_dir=controller_dir,
@@ -3212,7 +3571,30 @@ def run_linux_promote(
             runner=runner,
         )
         active_in_flight = None
+        _write_consume_intent(
+            "pre-activate",
+            state="completed",
+            grant_id=pre_activate_consumed["grant_id"],
+            generation=pre_activate_consumed["generation"],
+            consume_uncertain_flag=False,
+            outcome="succeeded",
+            observed_revision=activated_rev,
+        )
     except ControllerRefusedError as exc:
+        if active_in_flight is not None:
+            try:
+                _write_consume_intent(
+                    active_in_flight[0],
+                    state="consume_refused",
+                    grant_id=active_in_flight[1],
+                    generation=active_in_flight[2],
+                    consume_uncertain_flag=False,
+                    error=str(exc)[:400],
+                )
+            except Exception:
+                pass
+            active_in_flight = None
+            consume_uncertain = False
         try:
             mcr.revoke_detached_control_state_snapshot(
                 control_state_path=control_state_path,
@@ -3229,72 +3611,40 @@ def run_linux_promote(
     except Exception as exc:
         rollout_id = admission["rollout_id"]
         reason = f"linux_promote failed on {host}: {exc}"
+        phase_arg = active_in_flight[0] if active_in_flight is not None else None
+        gid_arg = active_in_flight[1] if active_in_flight is not None else None
         revoke_gen = active_in_flight[2] if active_in_flight is not None else authoritative_generation
-        need_guarded_revoke = True
-        completed_failure_err: Exception | None = None
-        auth_errors: list[str] = []
         local_err: Exception | None = None
-        phase_name = ""
-        gid = ""
-        # R12 H1: reconcile an uncertain completion by exact (rollout_id, host, phase, grant_id),
-        # preserving any committed outcome, and fall back to a rollout/generation-guarded revoke
-        # independently of the local detached snapshot write whenever failure completion cannot
-        # establish REVOKED.
+        # R12/R13 H1: reconcile an active or uncertain slot (including lost grant-consume replies)
+        # by exact (rollout_id, host, phase, grant_id), preserving any committed outcome, and fall
+        # back to a rollout/generation-guarded revoke independently of the local detached snapshot.
+        auth_errors, rec_meta = _reconcile_authoritative_failure(
+            controller_cmd=controller_cmd,
+            controller_dir=controller_dir,
+            host=host,
+            rollout_id=rollout_id,
+            phase_name=phase_arg,
+            gid=gid_arg,
+            revoke_gen=revoke_gen,
+            consume_uncertain=consume_uncertain,
+            reason=reason,
+            runner=runner,
+        )
         if active_in_flight is not None:
-            phase_name, gid, _slot_gen = active_in_flight
+            intent_extra: dict[str, Any] = dict(rec_meta)
+            if auth_errors:
+                intent_extra["reconciliation_errors"] = list(auth_errors)
             try:
-                comp_res = _complete_authoritative_operation(
-                    controller_cmd=controller_cmd,
-                    controller_dir=controller_dir,
-                    host=host,
-                    grant_id=gid,
-                    phase=phase_name,
-                    outcome="failed",
-                    observed_revision="failed",
-                    reason=reason,
-                    rollout_id=rollout_id,
-                    runner=runner,
+                _write_consume_intent(
+                    active_in_flight[0],
+                    state="reconciled_revoked" if not auth_errors else "reconciliation_incomplete",
+                    grant_id=active_in_flight[1],
+                    generation=active_in_flight[2],
+                    consume_uncertain_flag=consume_uncertain,
+                    **intent_extra,
                 )
-                if comp_res.get("controller_status") == "REVOKED":
-                    need_guarded_revoke = False
-            except Exception as err:
-                completed_failure_err = err
-        if need_guarded_revoke:
-            try:
-                rev_res = _revoke_authoritative_controller(
-                    controller_cmd=controller_cmd,
-                    controller_dir=controller_dir,
-                    host=host,
-                    reason=reason,
-                    rollout_id=rollout_id,
-                    expect_rollout_id=rollout_id,
-                    expect_generation=revoke_gen,
-                    runner=runner,
-                )
-                if completed_failure_err is not None and active_in_flight is not None:
-                    rev_in_flight = rev_res.get("in_flight")
-                    rev_completed = rev_res.get("completed_operations")
-                    host_still_in_flight = isinstance(rev_in_flight, dict) and host in rev_in_flight
-                    matched_completed = (
-                        mcr._find_completed_operation_record(
-                            rev_completed,
-                            host=host,
-                            phase=phase_name,
-                            grant_id=gid,
-                            rollout_id=rollout_id,
-                        )
-                        if isinstance(rev_completed, list)
-                        else None
-                    )
-                    if host_still_in_flight or matched_completed is None:
-                        auth_errors.append(
-                            f"authoritative failure completion failed "
-                            f"(rollout revoked, slot reconciliation incomplete): {completed_failure_err}"
-                        )
-            except Exception as err:
-                if completed_failure_err is not None:
-                    auth_errors.append(f"authoritative failure completion failed: {completed_failure_err}")
-                auth_errors.append(f"authoritative guarded revoke failed: {err}")
+            except Exception:
+                pass
         try:
             mcr.revoke_detached_control_state_snapshot(
                 control_state_path=control_state_path,
@@ -3341,6 +3691,7 @@ def run_linux_promote(
         "readiness_after": str(after_path),
         "target_readiness_before": target_readiness_before_path,
         "target_readiness_after": target_readiness_after_path,
+        "consume_intent_files": dict(consume_intent_files),
         "mutable_branch_race_acceptance": approval["mutable_branch_race_acceptance"],
     }
 

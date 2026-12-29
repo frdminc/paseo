@@ -3074,6 +3074,314 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertEqual(len(auth_d["completed_operations"]), 1)
         self.assertEqual(auth_d["completed_operations"][0]["outcome"], "succeeded")
 
+    def test_r13_h1_lost_consume_reply_reconciles_slot_revokes_and_unblocks_rollback(self) -> None:
+        def _snap_auth(name: str) -> Path:
+            dest = self.tmp / f"r13-snap-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(self.auth_ctrl / "control_state.json", dest / "control_state.json")
+            shutil.copy2(self.auth_ctrl / "control_state.json.sha256", dest / "control_state.json.sha256")
+            if (self.auth_ctrl / ".control_state.json.generations").exists():
+                shutil.copytree(
+                    self.auth_ctrl / ".control_state.json.generations",
+                    dest / ".control_state.json.generations",
+                )
+            return dest
+
+        def _reset_state(snap: Path) -> None:
+            shutil.copy2(snap / "control_state.json", self.auth_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.auth_ctrl / "control_state.json.sha256")
+            gen_dst = self.auth_ctrl / ".control_state.json.generations"
+            if gen_dst.exists():
+                shutil.rmtree(gen_dst)
+            if (snap / ".control_state.json.generations").exists():
+                shutil.copytree(snap / ".control_state.json.generations", gen_dst)
+            shutil.copy2(snap / "control_state.json", self.vps_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.vps_ctrl / "control_state.json.sha256")
+            vps_gen = self.vps_ctrl / ".control_state.json.generations"
+            if vps_gen.exists():
+                shutil.rmtree(vps_gen)
+            subprocess.run(
+                ["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+                check=True,
+            )
+
+        def _arg_value(argv: list[str], flag: str) -> str:
+            return argv[argv.index(flag) + 1]
+
+        snap = _snap_auth("base")
+
+        # Case A (EXACT R12 H1): branch published, real pre-activate consume commits, reply lost.
+        _reset_state(snap)
+        run_a = self.tmp / "r13-h1-a"
+        run_a.mkdir(mode=0o700)
+        calls_a: list[str] = []
+        gid_a: list[str] = []
+        base_a = self._hybrid_runner(host="vps-hub", calls=calls_a)
+
+        def runner_a(argv, *, label, **kw):
+            res = base_a(argv, label=label, **kw)
+            if label == "authoritative controller-consume (pre-activate)":
+                gid_a.append(_arg_value(argv, "--grant-id"))
+                raise RuntimeError("lost pre-activate consume reply")
+            return res
+
+        with self.assertRaises(lp.UncertainConsumeError) as cm_a:
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_a, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=runner_a,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        self.assertNotIsInstance(cm_a.exception, lp.ControllerRefusedError)
+        self.assertIn("lost pre-activate consume reply", str(cm_a.exception))
+        self.assertNotIn("pinned nixos-rebuild switch activation", calls_a)
+        remote_a = subprocess.run(
+            ["git", "--git-dir", str(self.bare_vps), "rev-parse", "refs/heads/deploy-vps-hub"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(remote_a, self.target_sha)
+        auth_a = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_a["status"], "REVOKED")
+        self.assertEqual(auth_a["in_flight"], {})
+        self.assertEqual(
+            [(op["phase"], op["outcome"]) for op in auth_a["completed_operations"]],
+            [("pre-promote", "succeeded"), ("pre-activate", "failed")],
+        )
+        rb_a = mcr.claim_controller_rollback(
+            control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+            approval_sha256="a" * 64, reason="rollback after lost pre-activate consume", now=self.now,
+        )
+        self.assertTrue(rb_a["ok"])
+        self.assertEqual(rb_a["status"], "REVOKED")
+        self.assertEqual(rb_a["rollback_owner"]["host"], "vps-hub")
+        intent_a_path = run_a / f"consume-intent-pre-activate-{gid_a[0]}.json"
+        intent_a, intent_a_sha = mcr._read_regular_json(intent_a_path, "intent-a")
+        mcr._verify_mandatory_sidecar(intent_a_path, intent_a_sha, "intent-a")
+        self.assertEqual(intent_a["state"], "reconciled_revoked")
+        self.assertEqual(intent_a["reconciled_action"], "completed_failed")
+        self.assertEqual(
+            json.loads((self.vps_ctrl / "control_state.json").read_text(encoding="utf-8"))["status"],
+            "REVOKED",
+        )
+        self.assertFalse((self.vps_ctrl / ".control_state.json.generations").exists())
+
+        # Case B: real pre-promote consume commits and loses reply -> push & switch skipped, slot reconciled.
+        _reset_state(snap)
+        run_b = self.tmp / "r13-h1-b"
+        run_b.mkdir(mode=0o700)
+        calls_b: list[str] = []
+        gid_b: list[str] = []
+        base_b = self._hybrid_runner(host="vps-hub", calls=calls_b)
+
+        def runner_b(argv, *, label, **kw):
+            res = base_b(argv, label=label, **kw)
+            if label == "authoritative controller-consume (pre-promote)":
+                gid_b.append(_arg_value(argv, "--grant-id"))
+                raise RuntimeError("lost pre-promote consume reply")
+            return res
+
+        with self.assertRaises(lp.UncertainConsumeError) as cm_b:
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_b, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=runner_b,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        self.assertNotIsInstance(cm_b.exception, lp.ControllerRefusedError)
+        self.assertNotIn("deploy branch promotion push", calls_b)
+        self.assertNotIn("pinned nixos-rebuild switch activation", calls_b)
+        remote_b = subprocess.run(
+            ["git", "--git-dir", str(self.bare_vps), "rev-parse", "refs/heads/deploy-vps-hub"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(remote_b, self.prev_sha)
+        auth_b = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_b["status"], "REVOKED")
+        self.assertEqual(auth_b["in_flight"], {})
+        self.assertEqual(
+            [(op["phase"], op["outcome"]) for op in auth_b["completed_operations"]],
+            [("pre-promote", "failed")],
+        )
+        intent_b = json.loads((run_b / f"consume-intent-pre-promote-{gid_b[0]}.json").read_text(encoding="utf-8"))
+        self.assertEqual(intent_b["state"], "reconciled_revoked")
+
+        # Case C: pre-activate consume times out BEFORE commit -> no phantom failed record, revoked_unconsumed.
+        _reset_state(snap)
+        run_c = self.tmp / "r13-h1-c"
+        run_c.mkdir(mode=0o700)
+        calls_c: list[str] = []
+        gid_c: list[str] = []
+        base_c = self._hybrid_runner(host="vps-hub", calls=calls_c)
+
+        def runner_c(argv, *, label, **kw):
+            if label == "authoritative controller-consume (pre-activate)":
+                gid_c.append(_arg_value(argv, "--grant-id"))
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=30)
+            return base_c(argv, label=label, **kw)
+
+        with self.assertRaises(lp.UncertainConsumeError):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_c, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=runner_c,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        self.assertNotIn("pinned nixos-rebuild switch activation", calls_c)
+        auth_c = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_c["status"], "REVOKED")
+        self.assertEqual(auth_c["grants"], {})
+        self.assertEqual(auth_c["in_flight"], {})
+        self.assertEqual(
+            [(op["phase"], op["outcome"]) for op in auth_c["completed_operations"]],
+            [("pre-promote", "succeeded")],
+        )
+        intent_c = json.loads((run_c / f"consume-intent-pre-activate-{gid_c[0]}.json").read_text(encoding="utf-8"))
+        self.assertEqual(intent_c["state"], "reconciled_revoked")
+        self.assertEqual(intent_c["reconciled_action"], "revoked_unconsumed")
+
+        # Case D: abrupt process loss (BaseException) right after real pre-activate consume commit.
+        class _HardCrash(BaseException):
+            pass
+
+        _reset_state(snap)
+        run_d = self.tmp / "r13-h1-d"
+        run_d.mkdir(mode=0o700)
+        base_d = self._hybrid_runner(host="vps-hub")
+
+        def runner_d(argv, *, label, **kw):
+            res = base_d(argv, label=label, **kw)
+            if label == "authoritative controller-consume (pre-activate)":
+                raise _HardCrash("simulated SIGKILL after commit")
+            return res
+
+        with self.assertRaises(_HardCrash):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_d, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=runner_d,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        intent_files_d = sorted(run_d.glob("consume-intent-pre-activate-*.json"))
+        self.assertEqual(len(intent_files_d), 1)
+        intent_d_pre, intent_d_sha = mcr._read_regular_json(intent_files_d[0], "intent-d")
+        mcr._verify_mandatory_sidecar(intent_files_d[0], intent_d_sha, "intent-d")
+        self.assertEqual(intent_d_pre["state"], "consume_pending")
+        self.assertIs(intent_d_pre["consume_uncertain"], True)
+        auth_d_pre = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_d_pre["status"], "ADMITTED")
+        self.assertIn("vps-hub", auth_d_pre["in_flight"])
+        with self.assertRaisesRegex(ValueError, "in_flight"):
+            mcr.claim_controller_rollback(
+                control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+                approval_sha256="b" * 64, reason="blocked by stranded slot", now=self.now,
+            )
+        rec_d = lp.reconcile_consume_intent_file(
+            intent_files_d[0],
+            controller_cmd=self.controller_cmd,
+            reason="replay reconciliation after hard crash",
+            runner=self._hybrid_runner(host="vps-hub"),
+            control_state_path=self.vps_ctrl / "control_state.json",
+            now=self.now,
+        )
+        self.assertTrue(rec_d["ok"])
+        self.assertEqual(rec_d["state"], "reconciled_revoked")
+        auth_d_post = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_d_post["status"], "REVOKED")
+        self.assertEqual(auth_d_post["in_flight"], {})
+        self.assertEqual(
+            [(op["phase"], op["outcome"]) for op in auth_d_post["completed_operations"]],
+            [("pre-promote", "succeeded"), ("pre-activate", "failed")],
+        )
+        self.assertEqual(
+            json.loads((self.vps_ctrl / "control_state.json").read_text(encoding="utf-8"))["status"],
+            "REVOKED",
+        )
+        rb_d = mcr.claim_controller_rollback(
+            control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+            approval_sha256="b" * 64, reason="unblocked after replay", now=self.now,
+        )
+        self.assertTrue(rb_d["ok"])
+        self.assertEqual(rb_d["status"], "REVOKED")
+        self.assertEqual(rb_d["rollback_owner"]["host"], "vps-hub")
+
+        # Case E: non-definitive status=FAIL exit 1 after real pre-activate consume commit.
+        _reset_state(snap)
+        run_e = self.tmp / "r13-h1-e"
+        run_e.mkdir(mode=0o700)
+        calls_e: list[str] = []
+        base_e = self._hybrid_runner(host="vps-hub", calls=calls_e)
+
+        def runner_e(argv, *, label, **kw):
+            res = base_e(argv, label=label, **kw)
+            if label == "authoritative controller-consume (pre-activate)":
+                raise lp.CommandFailedError(
+                    "controller-consume exited 1",
+                    returncode=1,
+                    stdout="",
+                    stderr=json.dumps({
+                        "ok": False,
+                        "status": "FAIL",
+                        "error": "after_commit mirror write error",
+                    }),
+                )
+            return res
+
+        with self.assertRaises(lp.UncertainConsumeError) as cm_e:
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_e, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=runner_e,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        self.assertNotIsInstance(cm_e.exception, lp.ControllerRefusedError)
+        self.assertNotIn("pinned nixos-rebuild switch activation", calls_e)
+        auth_e = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_e["status"], "REVOKED")
+        self.assertEqual(auth_e["in_flight"], {})
+        self.assertEqual(
+            [(op["phase"], op["outcome"]) for op in auth_e["completed_operations"]],
+            [("pre-promote", "succeeded"), ("pre-activate", "failed")],
+        )
+        rb_e = mcr.claim_controller_rollback(
+            control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+            approval_sha256="c" * 64, reason="rollback after non-definitive consume fail", now=self.now,
+        )
+        self.assertTrue(rb_e["ok"])
+        self.assertEqual(rb_e["status"], "REVOKED")
+        self.assertEqual(rb_e["rollback_owner"]["host"], "vps-hub")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -55,6 +55,10 @@ DEFAULT_CONTROL_MAX_AGE_MINUTES = 15.0
 MAX_RUN_SPAN_HOURS = 12.0
 DEFAULT_MAX_EVIDENCE_AGE_HOURS = 12.0
 
+
+class DefinitivePreCommitRefusal(ValueError):
+    """Definitive controller refusal raised strictly before any state commit."""
+
 PIN_KEYS = (
     "rollout_id",
     "source_sha",
@@ -3867,92 +3871,99 @@ def issue_controller_grant(
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
-    if phase not in ("pre-promote", "pre-activate"):
-        raise ValueError(f"grant phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
-    if not SHA1_HEX40_RE.fullmatch(target_sha):
-        raise ValueError(f"target_sha must be 40-char lowercase hex, got {target_sha!r}")
-    _validate_positive_finite(ttl_seconds, "ttl_seconds")
-    if isinstance(ttl_seconds, bool) or ttl_seconds > 600:
-        raise ValueError("ttl_seconds must be in 1..600")
-    _validate_positive_finite(control_max_age_minutes, "control_max_age_minutes")
-    if expect_pins_sha256 is not None and not SHA256_RE.fullmatch(expect_pins_sha256):
-        raise ValueError(f"expect_pins_sha256 must be 64-char lowercase hex, got {expect_pins_sha256!r}")
-    if expect_scope is not None and expect_scope not in ("linux-only", "full"):
-        raise ValueError(f"expect_scope must be 'linux-only' or 'full', got {expect_scope!r}")
-    cs_path = control_dir / "control_state.json"
-    with _control_lock(control_dir):
-        pins_file = control_dir / "pins.json"
-        pins, _ = load_pins(pins_file)
-        actual_scope = "linux-only" if pins.get("rollout_scope") == "linux-only" else "full"
-        if expect_scope is not None and actual_scope != expect_scope:
-            raise ValueError(f"controller rollout_scope {actual_scope!r} != expected {expect_scope!r}")
-        if actual_scope == "linux-only":
-            verdict = verify_linux_admission(
-                host=host,
-                pins_file=pins_file,
-                control_state_path=cs_path,
-                kit_manifest_path=control_dir / "kit-manifest.json",
-                repo_root=repo_root,
-                control_max_age_minutes=control_max_age_minutes,
-                now=now,
-                clock=clock,
-            )
-        else:
-            verdict = verify_downstream_admission(
-                host=host,
-                receipt_path=control_dir / "mac-canary-pass.json",
-                pins_file=pins_file,
-                control_state_path=cs_path,
-                kit_manifest_path=control_dir / "kit-manifest.json",
-                repo_root=repo_root,
-                control_max_age_minutes=control_max_age_minutes,
-                now=now,
-                clock=clock,
-            )
-        if expect_pins_sha256 is not None and verdict["pins_sha256"] != expect_pins_sha256:
-            raise ValueError(
-                f"controller pins_sha256 {verdict['pins_sha256']!r} != expected {expect_pins_sha256!r}"
-            )
-        targets = pins.get("linux_deploy_targets")
-        if isinstance(targets, dict) and host in targets:
-            if target_sha != targets[host]["target_sha"]:
-                raise ValueError(
-                    f"target_sha {target_sha!r} != pinned linux_deploy_targets[{host!r}].target_sha {targets[host]['target_sha']!r}"
+    commit_started = False
+    try:
+        if phase not in ("pre-promote", "pre-activate"):
+            raise ValueError(f"grant phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
+        if not SHA1_HEX40_RE.fullmatch(target_sha):
+            raise ValueError(f"target_sha must be 40-char lowercase hex, got {target_sha!r}")
+        _validate_positive_finite(ttl_seconds, "ttl_seconds")
+        if isinstance(ttl_seconds, bool) or ttl_seconds > 600:
+            raise ValueError("ttl_seconds must be in 1..600")
+        _validate_positive_finite(control_max_age_minutes, "control_max_age_minutes")
+        if expect_pins_sha256 is not None and not SHA256_RE.fullmatch(expect_pins_sha256):
+            raise ValueError(f"expect_pins_sha256 must be 64-char lowercase hex, got {expect_pins_sha256!r}")
+        if expect_scope is not None and expect_scope not in ("linux-only", "full"):
+            raise ValueError(f"expect_scope must be 'linux-only' or 'full', got {expect_scope!r}")
+        cs_path = control_dir / "control_state.json"
+        with _control_lock(control_dir):
+            pins_file = control_dir / "pins.json"
+            pins, _ = load_pins(pins_file)
+            actual_scope = "linux-only" if pins.get("rollout_scope") == "linux-only" else "full"
+            if expect_scope is not None and actual_scope != expect_scope:
+                raise ValueError(f"controller rollout_scope {actual_scope!r} != expected {expect_scope!r}")
+            if actual_scope == "linux-only":
+                verdict = verify_linux_admission(
+                    host=host,
+                    pins_file=pins_file,
+                    control_state_path=cs_path,
+                    kit_manifest_path=control_dir / "kit-manifest.json",
+                    repo_root=repo_root,
+                    control_max_age_minutes=control_max_age_minutes,
+                    now=now,
+                    clock=clock,
                 )
-        state, _ = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
-        _require_determinate_controller_state(state, "controller-grant")
-        in_flight = _validate_dict_map(state.get("in_flight"), "controller state in_flight")
-        if host in in_flight:
-            raise ValueError(
-                f"host {host!r} already has an unresolved in_flight operation "
-                f"(grant_id={in_flight[host].get('grant_id')!r}, phase={in_flight[host].get('phase')!r}); "
-                "reconcile via controller-complete before issuing a new grant"
-            )
-        generation = state.get("generation", 1)
-        current = _now_utc(clock, now)
-        grant_id = f"grt_{secrets.token_hex(8)}"
-        grant = {
-            "schema": SCHEMA,
-            "ok": True,
-            "grant_id": grant_id,
-            "host": host,
-            "rollout_id": verdict["rollout_id"],
-            "rollout_scope": actual_scope,
-            "pins_sha256": verdict["pins_sha256"],
-            "target_sha": target_sha,
-            "phase": phase,
-            "generation": generation,
-            "control_state_sha256": verdict["control_state_sha256"],
-            "kit_manifest_sha256": verdict["kit_manifest_sha256"],
-            "issued_at": _format_utc(current),
-            "expires_at": _format_utc(current + dt.timedelta(seconds=ttl_seconds)),
-            "consumed": False,
-            "consumed_at": None,
-        }
-        grants = _validate_dict_map(state.get("grants"), "controller state grants")
-        grants[grant_id] = grant
-        state["grants"] = grants
-        _write_control_state_atomic(cs_path, state)
+            else:
+                verdict = verify_downstream_admission(
+                    host=host,
+                    receipt_path=control_dir / "mac-canary-pass.json",
+                    pins_file=pins_file,
+                    control_state_path=cs_path,
+                    kit_manifest_path=control_dir / "kit-manifest.json",
+                    repo_root=repo_root,
+                    control_max_age_minutes=control_max_age_minutes,
+                    now=now,
+                    clock=clock,
+                )
+            if expect_pins_sha256 is not None and verdict["pins_sha256"] != expect_pins_sha256:
+                raise ValueError(
+                    f"controller pins_sha256 {verdict['pins_sha256']!r} != expected {expect_pins_sha256!r}"
+                )
+            targets = pins.get("linux_deploy_targets")
+            if isinstance(targets, dict) and host in targets:
+                if target_sha != targets[host]["target_sha"]:
+                    raise ValueError(
+                        f"target_sha {target_sha!r} != pinned linux_deploy_targets[{host!r}].target_sha {targets[host]['target_sha']!r}"
+                    )
+            state, _ = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
+            _require_determinate_controller_state(state, "controller-grant")
+            in_flight = _validate_dict_map(state.get("in_flight"), "controller state in_flight")
+            if host in in_flight:
+                raise ValueError(
+                    f"host {host!r} already has an unresolved in_flight operation "
+                    f"(grant_id={in_flight[host].get('grant_id')!r}, phase={in_flight[host].get('phase')!r}); "
+                    "reconcile via controller-complete before issuing a new grant"
+                )
+            generation = state.get("generation", 1)
+            current = _now_utc(clock, now)
+            grant_id = f"grt_{secrets.token_hex(8)}"
+            grant = {
+                "schema": SCHEMA,
+                "ok": True,
+                "grant_id": grant_id,
+                "host": host,
+                "rollout_id": verdict["rollout_id"],
+                "rollout_scope": actual_scope,
+                "pins_sha256": verdict["pins_sha256"],
+                "target_sha": target_sha,
+                "phase": phase,
+                "generation": generation,
+                "control_state_sha256": verdict["control_state_sha256"],
+                "kit_manifest_sha256": verdict["kit_manifest_sha256"],
+                "issued_at": _format_utc(current),
+                "expires_at": _format_utc(current + dt.timedelta(seconds=ttl_seconds)),
+                "consumed": False,
+                "consumed_at": None,
+            }
+            grants = _validate_dict_map(state.get("grants"), "controller state grants")
+            grants[grant_id] = grant
+            state["grants"] = grants
+            commit_started = True
+            _write_control_state_atomic(cs_path, state)
+    except ValueError as exc:
+        if not commit_started:
+            raise DefinitivePreCommitRefusal(str(exc)) from exc
+        raise
     if out_path is not None:
         _write_json_with_sidecar(out_path, grant)
     return grant
@@ -3978,143 +3989,150 @@ def consume_controller_grant(
     manifest/state/receipt validation, immediately before checking grant expiry and
     recording the atomic `in_flight` transition.
     """
-    if phase not in ("pre-promote", "pre-activate"):
-        raise ValueError(f"consume phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
-    if not SHA1_HEX40_RE.fullmatch(target_sha):
-        raise ValueError(f"target_sha must be 40-char lowercase hex, got {target_sha!r}")
-    _validate_positive_finite(control_max_age_minutes, "control_max_age_minutes")
-    if expect_pins_sha256 is not None and not SHA256_RE.fullmatch(expect_pins_sha256):
-        raise ValueError(f"expect_pins_sha256 must be 64-char lowercase hex, got {expect_pins_sha256!r}")
-    if expect_scope is not None and expect_scope not in ("linux-only", "full"):
-        raise ValueError(f"expect_scope must be 'linux-only' or 'full', got {expect_scope!r}")
-    cs_path = control_dir / "control_state.json"
-    with _control_lock(control_dir):
-        pins_file = control_dir / "pins.json"
-        pins, _ = load_pins(pins_file)
-        actual_scope = "linux-only" if pins.get("rollout_scope") == "linux-only" else "full"
-        if expect_scope is not None and actual_scope != expect_scope:
-            raise ValueError(f"controller rollout_scope {actual_scope!r} != expected {expect_scope!r}")
-        if actual_scope == "linux-only":
-            verdict = verify_linux_admission(
-                host=host,
-                pins_file=pins_file,
-                control_state_path=cs_path,
-                kit_manifest_path=control_dir / "kit-manifest.json",
-                repo_root=repo_root,
-                control_max_age_minutes=control_max_age_minutes,
-                now=now,
-                clock=clock,
-            )
-        else:
-            verdict = verify_downstream_admission(
-                host=host,
-                receipt_path=control_dir / "mac-canary-pass.json",
-                pins_file=pins_file,
-                control_state_path=cs_path,
-                kit_manifest_path=control_dir / "kit-manifest.json",
-                repo_root=repo_root,
-                control_max_age_minutes=control_max_age_minutes,
-                now=now,
-                clock=clock,
-            )
-        if expect_pins_sha256 is not None and verdict["pins_sha256"] != expect_pins_sha256:
-            raise ValueError(
-                f"controller pins_sha256 {verdict['pins_sha256']!r} != expected {expect_pins_sha256!r}"
-            )
-        targets = pins.get("linux_deploy_targets")
-        if isinstance(targets, dict) and host in targets:
-            if target_sha != targets[host]["target_sha"]:
-                raise ValueError(
-                    f"target_sha {target_sha!r} != pinned linux_deploy_targets[{host!r}].target_sha {targets[host]['target_sha']!r}"
+    commit_started = False
+    try:
+        if phase not in ("pre-promote", "pre-activate"):
+            raise ValueError(f"consume phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
+        if not SHA1_HEX40_RE.fullmatch(target_sha):
+            raise ValueError(f"target_sha must be 40-char lowercase hex, got {target_sha!r}")
+        _validate_positive_finite(control_max_age_minutes, "control_max_age_minutes")
+        if expect_pins_sha256 is not None and not SHA256_RE.fullmatch(expect_pins_sha256):
+            raise ValueError(f"expect_pins_sha256 must be 64-char lowercase hex, got {expect_pins_sha256!r}")
+        if expect_scope is not None and expect_scope not in ("linux-only", "full"):
+            raise ValueError(f"expect_scope must be 'linux-only' or 'full', got {expect_scope!r}")
+        cs_path = control_dir / "control_state.json"
+        with _control_lock(control_dir):
+            pins_file = control_dir / "pins.json"
+            pins, _ = load_pins(pins_file)
+            actual_scope = "linux-only" if pins.get("rollout_scope") == "linux-only" else "full"
+            if expect_scope is not None and actual_scope != expect_scope:
+                raise ValueError(f"controller rollout_scope {actual_scope!r} != expected {expect_scope!r}")
+            if actual_scope == "linux-only":
+                verdict = verify_linux_admission(
+                    host=host,
+                    pins_file=pins_file,
+                    control_state_path=cs_path,
+                    kit_manifest_path=control_dir / "kit-manifest.json",
+                    repo_root=repo_root,
+                    control_max_age_minutes=control_max_age_minutes,
+                    now=now,
+                    clock=clock,
                 )
-        state, cs_digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
-        _require_determinate_controller_state(state, "controller-consume")
-        grants = _validate_dict_map(state.get("grants"), "controller state grants")
-        if grant_id not in grants:
-            raise ValueError(f"grant {grant_id!r} not found or invalidated in authoritative controller state")
-        grant = grants[grant_id]
-        if grant.get("generation") != state.get("generation"):
-            raise ValueError(
-                f"grant generation {grant.get('generation')!r} != current controller generation {state.get('generation')!r}"
-            )
-        if grant.get("host") != host or grant.get("target_sha") != target_sha or grant.get("phase") != phase:
-            raise ValueError(f"grant {grant_id!r} binding mismatch")
-        if grant.get("rollout_id") != verdict["rollout_id"]:
-            raise ValueError("grant rollout_id mismatch")
-        if grant.get("pins_sha256") != verdict["pins_sha256"]:
-            raise ValueError(
-                f"grant pins_sha256 {grant.get('pins_sha256')!r} != current {verdict['pins_sha256']!r}"
-            )
-        if grant.get("rollout_scope") != actual_scope:
-            raise ValueError(
-                f"grant rollout_scope {grant.get('rollout_scope')!r} != current {actual_scope!r}"
-            )
+            else:
+                verdict = verify_downstream_admission(
+                    host=host,
+                    receipt_path=control_dir / "mac-canary-pass.json",
+                    pins_file=pins_file,
+                    control_state_path=cs_path,
+                    kit_manifest_path=control_dir / "kit-manifest.json",
+                    repo_root=repo_root,
+                    control_max_age_minutes=control_max_age_minutes,
+                    now=now,
+                    clock=clock,
+                )
+            if expect_pins_sha256 is not None and verdict["pins_sha256"] != expect_pins_sha256:
+                raise ValueError(
+                    f"controller pins_sha256 {verdict['pins_sha256']!r} != expected {expect_pins_sha256!r}"
+                )
+            targets = pins.get("linux_deploy_targets")
+            if isinstance(targets, dict) and host in targets:
+                if target_sha != targets[host]["target_sha"]:
+                    raise ValueError(
+                        f"target_sha {target_sha!r} != pinned linux_deploy_targets[{host!r}].target_sha {targets[host]['target_sha']!r}"
+                    )
+            state, cs_digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
+            _require_determinate_controller_state(state, "controller-consume")
+            grants = _validate_dict_map(state.get("grants"), "controller state grants")
+            if grant_id not in grants:
+                raise ValueError(f"grant {grant_id!r} not found or invalidated in authoritative controller state")
+            grant = grants[grant_id]
+            if grant.get("generation") != state.get("generation"):
+                raise ValueError(
+                    f"grant generation {grant.get('generation')!r} != current controller generation {state.get('generation')!r}"
+                )
+            if grant.get("host") != host or grant.get("target_sha") != target_sha or grant.get("phase") != phase:
+                raise ValueError(f"grant {grant_id!r} binding mismatch")
+            if grant.get("rollout_id") != verdict["rollout_id"]:
+                raise ValueError("grant rollout_id mismatch")
+            if grant.get("pins_sha256") != verdict["pins_sha256"]:
+                raise ValueError(
+                    f"grant pins_sha256 {grant.get('pins_sha256')!r} != current {verdict['pins_sha256']!r}"
+                )
+            if grant.get("rollout_scope") != actual_scope:
+                raise ValueError(
+                    f"grant rollout_scope {grant.get('rollout_scope')!r} != current {actual_scope!r}"
+                )
 
-        # Sample clock AFTER lock acquisition AND AFTER all validation!
-        current = _now_utc(clock, now)
-        updated_at = _parse_utc(state.get("updated_at"), "controller updated_at")
-        if (current - updated_at).total_seconds() > control_max_age_minutes * 60.0:
-            raise ValueError(
-                f"controller state became stale before grant consume: age "
-                f"{(current - updated_at).total_seconds() / 60.0:.2f}m exceeds {control_max_age_minutes:g}m"
-            )
+            # Sample clock AFTER lock acquisition AND AFTER all validation!
+            current = _now_utc(clock, now)
+            updated_at = _parse_utc(state.get("updated_at"), "controller updated_at")
+            if (current - updated_at).total_seconds() > control_max_age_minutes * 60.0:
+                raise ValueError(
+                    f"controller state became stale before grant consume: age "
+                    f"{(current - updated_at).total_seconds() / 60.0:.2f}m exceeds {control_max_age_minutes:g}m"
+                )
 
-        # Check existing in_flight[host] BEFORE consumed check:
-        # - Exact same grant_id/phase/target_sha/generation already in_flight -> safe idempotent retry
-        # - Any other unresolved slot for this host -> FAIL CLOSED (never overwrite in_flight[host]!)
-        in_flight = _validate_dict_map(state.get("in_flight"), "controller state in_flight")
-        if host in in_flight:
-            existing = in_flight[host]
-            if (
-                existing.get("grant_id") == grant_id
-                and existing.get("phase") == phase
-                and existing.get("generation") == state.get("generation")
-                and existing.get("target_sha") == target_sha
-            ):
-                return {
-                    "schema": SCHEMA,
-                    "ok": True,
-                    "status": "CONSUMED",
-                    "idempotent_retry": True,
-                    "grant_id": grant_id,
-                    "host": host,
-                    "phase": phase,
-                    "target_sha": target_sha,
-                    "generation": state.get("generation"),
-                    "rollout_id": verdict["rollout_id"],
-                    "rollout_scope": actual_scope,
-                    "pins_sha256": verdict["pins_sha256"],
-                    "entered_at": existing["entered_at"],
-                    "control_state_sha256": cs_digest,
-                }
-            raise ValueError(
-                f"host {host!r} already has an unresolved in_flight operation "
-                f"(grant_id={existing.get('grant_id')!r}, phase={existing.get('phase')!r}); "
-                f"refusing to overwrite with grant {grant_id!r}"
-            )
+            # Check existing in_flight[host] BEFORE consumed check:
+            # - Exact same grant_id/phase/target_sha/generation already in_flight -> safe idempotent retry
+            # - Any other unresolved slot for this host -> FAIL CLOSED (never overwrite in_flight[host]!)
+            in_flight = _validate_dict_map(state.get("in_flight"), "controller state in_flight")
+            if host in in_flight:
+                existing = in_flight[host]
+                if (
+                    existing.get("grant_id") == grant_id
+                    and existing.get("phase") == phase
+                    and existing.get("generation") == state.get("generation")
+                    and existing.get("target_sha") == target_sha
+                ):
+                    return {
+                        "schema": SCHEMA,
+                        "ok": True,
+                        "status": "CONSUMED",
+                        "idempotent_retry": True,
+                        "grant_id": grant_id,
+                        "host": host,
+                        "phase": phase,
+                        "target_sha": target_sha,
+                        "generation": state.get("generation"),
+                        "rollout_id": verdict["rollout_id"],
+                        "rollout_scope": actual_scope,
+                        "pins_sha256": verdict["pins_sha256"],
+                        "entered_at": existing["entered_at"],
+                        "control_state_sha256": cs_digest,
+                    }
+                raise ValueError(
+                    f"host {host!r} already has an unresolved in_flight operation "
+                    f"(grant_id={existing.get('grant_id')!r}, phase={existing.get('phase')!r}); "
+                    f"refusing to overwrite with grant {grant_id!r}"
+                )
 
-        if grant.get("consumed") is True:
-            raise ValueError(f"grant {grant_id!r} was already consumed at {grant.get('consumed_at')}")
+            if grant.get("consumed") is True:
+                raise ValueError(f"grant {grant_id!r} was already consumed at {grant.get('consumed_at')}")
 
-        expires = _parse_utc(grant.get("expires_at"), "grant.expires_at")
-        if current > expires:
-            raise ValueError(f"grant {grant_id!r} expired at {grant.get('expires_at')} before mutation")
+            expires = _parse_utc(grant.get("expires_at"), "grant.expires_at")
+            if current > expires:
+                raise ValueError(f"grant {grant_id!r} expired at {grant.get('expires_at')} before mutation")
 
-        now_str = _format_utc(current)
-        grant["consumed"] = True
-        grant["consumed_at"] = now_str
-        in_flight[host] = {
-            "phase": phase,
-            "grant_id": grant_id,
-            "rollout_id": verdict["rollout_id"],
-            "generation": state.get("generation"),
-            "target_sha": target_sha,
-            "pins_sha256": verdict["pins_sha256"],
-            "rollout_scope": actual_scope,
-            "entered_at": now_str,
-        }
-        state["in_flight"] = in_flight
-        new_digest = _write_control_state_atomic(cs_path, state)
+            now_str = _format_utc(current)
+            grant["consumed"] = True
+            grant["consumed_at"] = now_str
+            in_flight[host] = {
+                "phase": phase,
+                "grant_id": grant_id,
+                "rollout_id": verdict["rollout_id"],
+                "generation": state.get("generation"),
+                "target_sha": target_sha,
+                "pins_sha256": verdict["pins_sha256"],
+                "rollout_scope": actual_scope,
+                "entered_at": now_str,
+            }
+            state["in_flight"] = in_flight
+            commit_started = True
+            new_digest = _write_control_state_atomic(cs_path, state)
+    except ValueError as exc:
+        if not commit_started:
+            raise DefinitivePreCommitRefusal(str(exc)) from exc
+        raise
     return {
         "schema": SCHEMA,
         "ok": True,
@@ -4595,6 +4613,18 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
+    except DefinitivePreCommitRefusal as exc:
+        print(
+            json.dumps({
+                "ok": False,
+                "status": "REFUSED",
+                "definitive_refusal": True,
+                "committed": False,
+                "error": str(exc),
+            }),
+            file=sys.stderr,
+        )
+        return 1
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print(json.dumps({"ok": False, "status": "FAIL", "error": str(exc)}), file=sys.stderr)
         return 1

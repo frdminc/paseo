@@ -2384,6 +2384,207 @@ class MacCanaryReceiptTests(unittest.TestCase):
         self.assertIn("dann", rev_ok["in_flight"])
         self.assertEqual(len(rev_ok["completed_operations"]), 2)
 
+    def test_r13_h1_definitive_pre_commit_refusal_vs_uncertain_failure(self) -> None:
+        import base64
+        import io
+        import shutil
+        from contextlib import redirect_stderr, redirect_stdout
+
+        r13_repo = self.tmp / "r13-repo"
+        shutil.copytree(self.repo, r13_repo)
+        sha_a, sha_b, sha_c, sha_rev = _hex("a", 40), _hex("b", 40), _hex("c", 40), _hex("d", 40)
+        nar_hash = "sha256-" + ("A" * 43) + "="
+        tb_hex = _hex("e", 64)
+        tb_sri = "sha256-" + base64.b64encode(bytes.fromhex(tb_hex)).decode("ascii")
+        (r13_repo / "docs" / "rollout" / "fork15-release-record.json").write_text(json.dumps({
+            "schema": 1,
+            "source_sha": sha_a,
+            "tree_sha": sha_b,
+            "new_version": "0.21.1",
+            "new_fork_build": "djbclark fork 15",
+            "paseo_nix_rev": sha_c,
+            "paseo_nix_nar_hash": nar_hash,
+            "paseo_nix_release_tag": "paseo-0.21.1-fork15-r5",
+            "paseo_nix_tarball_url": "https://example.invalid/paseo.tar.gz",
+            "paseo_nix_tarball_sri": tb_sri,
+            "paseo_nix_tarball_sha256": tb_hex,
+        }), encoding="utf-8")
+
+        cdir = self.tmp / "r13-ctrl"
+        cdir.mkdir(mode=0o700)
+        km = mcr.build_kit_manifest(repo_root=r13_repo, out_path=cdir / "kit-manifest.json")
+        pf = cdir / "pins.json"
+        mcr._write_json_with_sidecar(pf, {
+            "rollout_scope": "linux-only",
+            "rollout_id": "r13-rollout",
+            "source_sha": sha_a,
+            "tree_sha": sha_b,
+            "new_version": "0.21.1",
+            "new_fork_build": "djbclark fork 15",
+            "paseo_nix_rev": sha_c,
+            "paseo_nix_tarball_sha256": tb_hex,
+            "kit_manifest_sha256": km["kit_manifest_sha256"],
+            "linux_deploy_remotes": {
+                "vps-hub": "https://github.com/frdminc/site-djbclark.git",
+                "dann": "https://github.com/djbclark/site-dann.git",
+            },
+            "linux_deploy_targets": {
+                "vps-hub": {
+                    "deploy_remote_url": "https://github.com/frdminc/site-djbclark.git",
+                    "deploy_branch": "deploy-vps-hub",
+                    "target_sha": sha_rev,
+                    "flake_lock_path": "nixos/flake.lock",
+                    "paseo_nix_rev": sha_c,
+                    "paseo_nix_nar_hash": nar_hash,
+                    "paseo_nix_tarball_sha256": tb_hex,
+                    "evaluated_paseo_package_out_path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15",
+                    "evaluated_paseo_package_drv": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv",
+                    "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                    "evaluated_paseo_src_sri": tb_sri,
+                    "evaluated_toplevel_ci_run": "https://github.com/frdminc/site-djbclark/actions/runs/1",
+                },
+                "dann": {
+                    "deploy_remote_url": "https://github.com/djbclark/site-dann.git",
+                    "deploy_branch": "deploy-dann",
+                    "target_sha": sha_rev,
+                    "flake_lock_path": "nixos/flake.lock",
+                    "paseo_nix_rev": sha_c,
+                    "paseo_nix_nar_hash": nar_hash,
+                    "paseo_nix_tarball_sha256": tb_hex,
+                    "evaluated_paseo_package_out_path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15",
+                    "evaluated_paseo_package_drv": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv",
+                    "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                    "evaluated_paseo_src_sri": tb_sri,
+                    "evaluated_toplevel_ci_run": "https://github.com/djbclark/site-dann/actions/runs/2",
+                },
+            },
+        })
+        cs = cdir / "control_state.json"
+        mcr.write_control_state(
+            control_state_path=cs, pins_file=pf,
+            admitted_hosts=["vps-hub", "dann"], repo_root=r13_repo,
+        )
+
+        def _invoke(argv: list[str]) -> tuple[int, str, str]:
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc = mcr.main(argv)
+            return rc, out_buf.getvalue(), err_buf.getvalue()
+
+        # Unknown grant consume -> definitive pre-commit REFUSED
+        rc, out, err = _invoke([
+            "controller-consume", "--control-dir", str(cdir), "--host", "vps-hub",
+            "--grant-id", "grt_missing", "--target-sha", sha_rev, "--phase", "pre-promote",
+            "--repo-root", str(r13_repo),
+        ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        payload = json.loads(err)
+        self.assertEqual(payload["status"], "REFUSED")
+        self.assertIs(payload["definitive_refusal"], True)
+        self.assertIs(payload["committed"], False)
+
+        # Wrong target_sha on consume -> definitive pre-commit REFUSED
+        rc, out, err = _invoke([
+            "controller-consume", "--control-dir", str(cdir), "--host", "vps-hub",
+            "--grant-id", "grt_missing", "--target-sha", sha_a, "--phase", "pre-promote",
+            "--repo-root", str(r13_repo),
+        ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(json.loads(err)["status"], "REFUSED")
+        self.assertIs(json.loads(err)["definitive_refusal"], True)
+
+        # Unresolved in_flight slot on controller-grant -> definitive pre-commit REFUSED
+        g1 = mcr.issue_controller_grant(
+            control_dir=cdir, host="vps-hub", target_sha=sha_rev,
+            phase="pre-promote", repo_root=r13_repo,
+        )
+        mcr.consume_controller_grant(
+            control_dir=cdir, host="vps-hub", grant_id=g1["grant_id"],
+            target_sha=sha_rev, phase="pre-promote", repo_root=r13_repo,
+        )
+        rc, out, err = _invoke([
+            "controller-grant", "--control-dir", str(cdir), "--host", "vps-hub",
+            "--target-sha", sha_rev, "--phase", "pre-activate", "--repo-root", str(r13_repo),
+        ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        payload = json.loads(err)
+        self.assertEqual(payload["status"], "REFUSED")
+        self.assertIs(payload["definitive_refusal"], True)
+        self.assertIs(payload["committed"], False)
+
+        # Post-commit after_commit failure on controller-consume -> non-definitive FAIL (slot committed!)
+        g2 = mcr.issue_controller_grant(
+            control_dir=cdir, host="dann", target_sha=sha_rev,
+            phase="pre-promote", repo_root=r13_repo,
+        )
+
+        def _crash_after_commit(stage: str, _p: Path) -> None:
+            if stage == "after_commit":
+                raise RuntimeError("post-commit mirror write crash")
+
+        mcr._CONTROL_STATE_WRITE_HOOK = _crash_after_commit
+        try:
+            rc, out, err = _invoke([
+                "controller-consume", "--control-dir", str(cdir), "--host", "dann",
+                "--grant-id", g2["grant_id"], "--target-sha", sha_rev, "--phase", "pre-promote",
+                "--repo-root", str(r13_repo),
+            ])
+        finally:
+            mcr._CONTROL_STATE_WRITE_HOOK = None
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        payload = json.loads(err)
+        self.assertEqual(payload["status"], "FAIL")
+        self.assertNotIn("definitive_refusal", payload)
+        self.assertNotIn("committed", payload)
+        st_after = mcr._read_control_state_atomic(cs, "ctrl", repair_mirror=True)[0]
+        self.assertIn("dann", st_after["in_flight"])
+        self.assertEqual(st_after["in_flight"]["dann"]["grant_id"], g2["grant_id"])
+
+        # Complete both slots (dann failed -> REVOKED gen 2); grant on REVOKED -> REFUSED.
+        mcr.complete_controller_operation(
+            control_dir=cdir, host="vps-hub", grant_id=g1["grant_id"],
+            phase="pre-promote", outcome="succeeded", observed_revision=sha_rev,
+        )
+        mcr.complete_controller_operation(
+            control_dir=cdir, host="dann", grant_id=g2["grant_id"],
+            phase="pre-promote", outcome="failed", observed_revision="failed",
+        )
+        rc, out, err = _invoke([
+            "controller-grant", "--control-dir", str(cdir), "--host", "vps-hub",
+            "--target-sha", sha_rev, "--phase", "pre-promote", "--repo-root", str(r13_repo),
+        ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        payload = json.loads(err)
+        self.assertEqual(payload["status"], "REFUSED")
+        self.assertIs(payload["definitive_refusal"], True)
+        self.assertIs(payload["committed"], False)
+
+        # Readmit to gen 3, then post-commit after_commit failure on controller-grant -> non-definitive FAIL.
+        mcr.readmit_control_state(
+            control_state_path=cs, pins_file=pf, from_revoked_generation=2,
+            recovery_reason="r13 post-commit grant test", admitted_hosts=["vps-hub", "dann"],
+            repo_root=r13_repo,
+        )
+        mcr._CONTROL_STATE_WRITE_HOOK = _crash_after_commit
+        try:
+            rc, out, err = _invoke([
+                "controller-grant", "--control-dir", str(cdir), "--host", "vps-hub",
+                "--target-sha", sha_rev, "--phase", "pre-promote", "--repo-root", str(r13_repo),
+            ])
+        finally:
+            mcr._CONTROL_STATE_WRITE_HOOK = None
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        payload = json.loads(err)
+        self.assertEqual(payload["status"], "FAIL")
+        self.assertNotIn("definitive_refusal", payload)
+        self.assertNotIn("committed", payload)
+
 
 if __name__ == "__main__":
     unittest.main()
