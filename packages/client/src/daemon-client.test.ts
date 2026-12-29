@@ -2842,6 +2842,27 @@ test("gates structured generation on the daemon capability and parses responses"
   ).rejects.toThrow("Update the host to use structured generation.");
   expect(oldMock.sent).toEqual([]);
 
+  const pendingOldMock = createMockTransport();
+  const pendingOldClient = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_sg_pending_old",
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => pendingOldMock.transport,
+  });
+  clients.push(pendingOldClient);
+  const pendingOldConnect = pendingOldClient.connect();
+  const pendingOldCall = pendingOldClient.generateStructuredAgentResponse({
+    cwd: "/repo",
+    prompt: "Summarize",
+    outputSchema: { type: "object" },
+    requestId: "sg-pending-old",
+  });
+  pendingOldMock.triggerOpen();
+  await pendingOldConnect;
+  await expect(pendingOldCall).rejects.toThrow("Update the host to use structured generation.");
+  expect(pendingOldMock.sent).toEqual([]);
+
   const mock = createMockTransport();
   const client = new DaemonClient({
     url: "ws://test",
@@ -2858,16 +2879,25 @@ test("gates structured generation on the daemon capability and parses responses"
   const response = client.generateStructuredAgentResponse({
     cwd: "/repo",
     prompt: "Summarize",
-    outputSchema: { type: "object", properties: { speech: { type: "string" } }, required: ["speech"] },
+    outputSchema: {
+      type: "object",
+      properties: { speech: { type: "string" } },
+      required: ["speech"],
+    },
     providers: [{ provider: "codex", model: "gpt-6-luna" }],
     requestId: "sg-new",
   });
+  await vi.waitFor(() => expect(mock.sent).toHaveLength(1));
   expect(parseSentFrame(mock.sent[0])).toEqual({
     type: "agent.generate_structured.request",
     requestId: "sg-new",
     cwd: "/repo",
     prompt: "Summarize",
-    outputSchema: { type: "object", properties: { speech: { type: "string" } }, required: ["speech"] },
+    outputSchema: {
+      type: "object",
+      properties: { speech: { type: "string" } },
+      required: ["speech"],
+    },
     providers: [{ provider: "codex", model: "gpt-6-luna" }],
   });
   mock.triggerMessage(

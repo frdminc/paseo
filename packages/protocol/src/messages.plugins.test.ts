@@ -106,7 +106,11 @@ describe("plugin protocol compatibility", () => {
       requestId: "sg-1",
       cwd: "/repo",
       prompt: "Summarize",
-      outputSchema: { type: "object", properties: { speech: { type: "string" } }, required: ["speech"] },
+      outputSchema: {
+        type: "object",
+        properties: { speech: { type: "string" } },
+        required: ["speech"],
+      },
       providers: [{ provider: "codex", model: "gpt-6-luna" }],
       fallbackToDaemonProviders: true,
       maxRetries: 1,
@@ -119,7 +123,9 @@ describe("plugin protocol compatibility", () => {
         data: { speech: "Done." },
         provider: "codex",
         model: "gpt-6-luna",
-        attempts: [{ provider: "claude", model: "claude-haiku-4-5", available: false, error: "expired" }],
+        attempts: [
+          { provider: "claude", model: "claude-haiku-4-5", available: false, error: "expired" },
+        ],
         error: null,
       },
     };

@@ -9823,7 +9823,7 @@ export class Session {
           internal: true,
           title: msg.title ?? "Structured generation",
         },
-        logger: this.logger,
+        logger: this.sessionLogger,
       });
       this.emit({
         type: "agent.generate_structured.response",

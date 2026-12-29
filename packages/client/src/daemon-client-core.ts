@@ -4743,11 +4743,12 @@ export class DaemonClientCore {
       skipped?: boolean;
     }>;
   }> {
+    await this.whenConnected();
     this.requireStructuredGeneration();
     const requestId = options.requestId ?? this.createRequestId();
     const payload = await this.sendCorrelatedSessionRequest({
       requestId,
-      timeout: Math.max((options.timeoutMs ?? 300_000) + 15_000, 60_000),
+      timeout: 0,
       message: {
         type: "agent.generate_structured.request",
         requestId,
