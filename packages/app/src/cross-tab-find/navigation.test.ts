@@ -304,4 +304,112 @@ describe("openSelectedMatch", () => {
     useWorkspaceLayoutStore.getState().focusTab("srv-1:ws-a", otherTabId);
     expect(useCrossTabFindStore.getState().pendingJump).toBeNull();
   });
+
+  it("clears pendingJump on direct selectTabInPane/focusPane destination changes while preserving same-destination and sheet jumps", () => {
+    const workspaceKey = "srv-1:ws-a";
+    const layoutStore = useWorkspaceLayoutStore.getState();
+    const tabAId = layoutStore.openTab({
+      workspaceKey,
+      target: { kind: "agent", agentId: "agent-a" },
+      intent: "reveal",
+    })!;
+    const tabBId = layoutStore.openTab({
+      workspaceKey,
+      target: { kind: "agent", agentId: "agent-b" },
+      intent: "reveal",
+    })!;
+    const tabCId = layoutStore.openTab({
+      workspaceKey,
+      target: { kind: "agent", agentId: "agent-c" },
+      intent: "reveal",
+    })!;
+    const pane1Id =
+      useWorkspaceLayoutStore.getState().layoutByWorkspace[workspaceKey]!.focusedPaneId!;
+    const pane2Id = layoutStore.splitPane(workspaceKey, {
+      tabId: tabCId,
+      targetPaneId: pane1Id,
+      position: "right",
+    })!;
+    layoutStore.selectTabInPane(workspaceKey, pane1Id, tabAId);
+    layoutStore.focusPane(workspaceKey, pane1Id);
+
+    // Same-destination selectTabInPane and focusWorkspace preserve the pending jump.
+    useCrossTabFindStore.getState().requestJump({
+      serverId: "srv-1",
+      agentId: "agent-a",
+      workspaceKey,
+      tabId: tabAId,
+      query: "needle",
+      seq: 5,
+      epoch: "epoch-1",
+    });
+    layoutStore.selectTabInPane(workspaceKey, pane1Id, tabAId);
+    expect(useCrossTabFindStore.getState().pendingJump).not.toBeNull();
+    layoutStore.focusWorkspace(workspaceKey);
+    expect(useCrossTabFindStore.getState().pendingJump).not.toBeNull();
+
+    // Switching to tab B via selectTabInPane clears the pending jump.
+    layoutStore.selectTabInPane(workspaceKey, pane1Id, tabBId);
+    expect(useCrossTabFindStore.getState().pendingJump).toBeNull();
+
+    // Focusing pane 2 (showing agent-c) via focusPane clears a pending jump to tab A.
+    layoutStore.selectTabInPane(workspaceKey, pane1Id, tabAId);
+    useCrossTabFindStore.getState().requestJump({
+      serverId: "srv-1",
+      agentId: "agent-a",
+      workspaceKey,
+      tabId: tabAId,
+      query: "needle",
+      seq: 5,
+      epoch: "epoch-1",
+    });
+    layoutStore.focusPane(workspaceKey, pane2Id);
+    expect(useCrossTabFindStore.getState().pendingJump).toBeNull();
+
+    // Compact sheet jump stays preserved when focusWorkspace internally focuses the pane underneath.
+    const sheetWsKey = "srv-1:ws-sheet";
+    const rootAgent = makeAgent("root-s", { workspaceId: "ws-sheet" });
+    const subAgent = makeAgent("sub-s", { workspaceId: "ws-sheet", parentAgentId: "root-s" });
+    useSessionStore.setState((prev) => ({
+      ...prev,
+      sessions: {
+        ...prev.sessions,
+        "srv-1": {
+          ...prev.sessions["srv-1"]!,
+          workspaces: new Map([
+            ["ws-sheet", { id: "ws-sheet", name: "Sheet" } as WorkspaceDescriptor],
+          ]),
+          agents: new Map([
+            ["root-s", rootAgent],
+            ["sub-s", subAgent],
+          ]),
+        },
+      },
+    }));
+    layoutStore.setLayoutMode("compact");
+    layoutStore.openTab({
+      workspaceKey: sheetWsKey,
+      target: { kind: "agent", agentId: "root-s" },
+      intent: "reveal",
+    });
+    const sheetTabId = layoutStore.openTab({
+      workspaceKey: sheetWsKey,
+      target: { kind: "agent", agentId: "sub-s" },
+      intent: "reveal",
+    })!;
+    useCrossTabFindStore.getState().requestJump({
+      serverId: "srv-1",
+      agentId: "sub-s",
+      workspaceKey: sheetWsKey,
+      tabId: sheetTabId,
+      query: "needle",
+      seq: 9,
+      epoch: "epoch-1",
+    });
+    layoutStore.focusWorkspace(sheetWsKey);
+    expect(useCrossTabFindStore.getState().pendingJump).toMatchObject({
+      workspaceKey: sheetWsKey,
+      tabId: sheetTabId,
+    });
+  });
 });

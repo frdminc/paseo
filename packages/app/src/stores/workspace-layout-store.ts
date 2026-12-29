@@ -1644,6 +1644,7 @@ export function createWorkspaceLayoutStore(
           if (!normalizedWorkspaceKey || !normalizedPaneId || !normalizedTabId) {
             return;
           }
+          let selected = false;
           set((state) => {
             const layout = getWorkspaceLayout(state.layoutByWorkspace, normalizedWorkspaceKey);
             const nextLayout = selectTabInPaneInLayout({
@@ -1652,19 +1653,23 @@ export function createWorkspaceLayoutStore(
               tabId: normalizedTabId,
             });
             const pane = findPaneById(layout.root, normalizedPaneId);
-            return pane?.tabIds.includes(normalizedTabId)
-              ? {
-                  focusRequest: { workspaceKey: normalizedWorkspaceKey, tabId: normalizedTabId },
-                  // Choosing a tab dismisses the sheets that cover it.
-                  ...dismissSheets(state, normalizedWorkspaceKey),
-                  ...withUpdatedWorkspaceLayout(
-                    state,
-                    normalizedWorkspaceKey,
-                    nextLayout ?? layout,
-                  ),
-                }
-              : state;
+            if (!pane?.tabIds.includes(normalizedTabId)) {
+              return state;
+            }
+            selected = true;
+            return {
+              focusRequest: { workspaceKey: normalizedWorkspaceKey, tabId: normalizedTabId },
+              // Choosing a tab dismisses the sheets that cover it.
+              ...dismissSheets(state, normalizedWorkspaceKey),
+              ...withUpdatedWorkspaceLayout(state, normalizedWorkspaceKey, nextLayout ?? layout),
+            };
           });
+          if (selected) {
+            useCrossTabFindStore.getState().clearJumpIfDestinationDiffers({
+              workspaceKey: normalizedWorkspaceKey,
+              tabId: normalizedTabId,
+            });
+          }
         },
         replaceTab: (workspaceKey, tabId, target, tabState) => {
           const normalizedWorkspaceKey = trimNonEmpty(workspaceKey);
@@ -2115,6 +2120,8 @@ export function createWorkspaceLayoutStore(
             return;
           }
 
+          let focused = false;
+          let effectiveTabId: string | null = null;
           set((state) => {
             const layout = getWorkspaceLayout(state.layoutByWorkspace, normalizedWorkspaceKey);
             const explorerSidebarPaneId = resolveExplorerSidebarPaneId(
@@ -2131,6 +2138,11 @@ export function createWorkspaceLayoutStore(
             const pane = findPaneById(layout.root, normalizedPaneId);
             if (!pane) return state;
 
+            focused = true;
+            const topSheetTabId =
+              state.sheetsByWorkspace[normalizedWorkspaceKey]?.at(-1)?.tab.tabId ?? null;
+            effectiveTabId = topSheetTabId ?? pane.focusedTabId ?? null;
+
             return {
               focusRequest: pane.focusedTabId
                 ? { workspaceKey: normalizedWorkspaceKey, tabId: pane.focusedTabId }
@@ -2141,6 +2153,16 @@ export function createWorkspaceLayoutStore(
                 : {}),
             };
           });
+          if (focused) {
+            if (effectiveTabId !== null) {
+              useCrossTabFindStore.getState().clearJumpIfDestinationDiffers({
+                workspaceKey: normalizedWorkspaceKey,
+                tabId: effectiveTabId,
+              });
+            } else {
+              useCrossTabFindStore.getState().clearJump();
+            }
+          }
         },
         unfocusPane: (workspaceKey) => {
           const normalizedWorkspaceKey = trimNonEmpty(workspaceKey);
