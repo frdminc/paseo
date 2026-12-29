@@ -8676,15 +8676,31 @@ describe("session agent_update and agent_stream ordering", () => {
     }
   });
 
-  test("agent.timeline.search.request returns empty without loading history for archived agents or archived workspaces", async () => {
+  test("agent.timeline.search.request skips archived agents/workspaces only when excludeArchived is true", async () => {
     const messages: SessionOutboundMessage[] = [];
-    const getTimelineRows = vi.fn();
+    const getTimelineRows = vi.fn(async () => [
+      {
+        seq: 1,
+        timestamp: "2026-12-01T00:00:00.000Z",
+        item: { type: "user_message" as const, text: "secret token" },
+      },
+    ]);
+    const fetchTimeline = vi.fn(async () => ({
+      epoch: "epoch-arch",
+      retirementCount: 0,
+    }));
     const resumeAgentFromPersistence = vi.fn();
     const session = createSessionForTest({
       messages,
       agentManager: {
         getAgent: vi.fn(() => null),
+        reconcilePendingProviderSwitch: vi.fn(async () => undefined),
+        hasStoredHistory: vi.fn(async () => true),
+        effectiveOptionsFor: vi.fn(() => ({})),
+        getAgentBackgroundWorkSummary: vi.fn(() => undefined),
+        getAgentWaitingOn: vi.fn(() => undefined),
         getTimelineRows,
+        fetchTimeline,
         resumeAgentFromPersistence,
       },
       agentStorage: {
@@ -8692,6 +8708,14 @@ describe("session agent_update and agent_stream ordering", () => {
           if (id === "agent-archived") {
             return {
               id,
+              provider: "codex",
+              cwd: "/tmp/repo",
+              createdAt: "2026-12-01T00:00:00.000Z",
+              updatedAt: "2026-12-01T00:00:00.000Z",
+              lastStatus: "closed",
+              labels: {},
+              metadata: {},
+              config: {},
               archivedAt: "2026-12-01T00:00:00.000Z",
               workspaceId: "ws-live",
             } as never;
@@ -8699,6 +8723,14 @@ describe("session agent_update and agent_stream ordering", () => {
           if (id === "agent-in-archived-ws") {
             return {
               id,
+              provider: "codex",
+              cwd: "/tmp/repo",
+              createdAt: "2026-12-01T00:00:00.000Z",
+              updatedAt: "2026-12-01T00:00:00.000Z",
+              lastStatus: "closed",
+              labels: {},
+              metadata: {},
+              config: {},
               archivedAt: null,
               workspaceId: "ws-archived",
             } as never;
@@ -8721,16 +8753,17 @@ describe("session agent_update and agent_stream ordering", () => {
         requestId: "req-arch-1",
         agentId: "agent-archived",
         query: "secret",
+        excludeArchived: true,
       });
       await session.handleMessage({
         type: "agent.timeline.search.request",
         requestId: "req-arch-2",
         agentId: "agent-in-archived-ws",
         query: "secret",
+        excludeArchived: true,
       });
 
-      const responses = messages.filter((m) => m.type === "agent.timeline.search.response");
-      expect(responses).toEqual([
+      expect(messages.filter((m) => m.type === "agent.timeline.search.response")).toEqual([
         {
           type: "agent.timeline.search.response",
           payload: {
@@ -8756,6 +8789,27 @@ describe("session agent_update and agent_stream ordering", () => {
       ]);
       expect(getTimelineRows).not.toHaveBeenCalled();
       expect(resumeAgentFromPersistence).not.toHaveBeenCalled();
+
+      messages.length = 0;
+      await session.handleMessage({
+        type: "agent.timeline.search.request",
+        requestId: "req-arch-default",
+        agentId: "agent-archived",
+        query: "secret",
+      });
+      expect(messages.filter((m) => m.type === "agent.timeline.search.response")).toMatchObject([
+        {
+          type: "agent.timeline.search.response",
+          payload: {
+            requestId: "req-arch-default",
+            agentId: "agent-archived",
+            locations: [{ seq: 1, role: "user", count: 1, snippet: "secret token" }],
+            nextCursor: null,
+            error: null,
+          },
+        },
+      ]);
+      expect(getTimelineRows).toHaveBeenCalledWith("agent-archived");
     } finally {
       await session.cleanup();
     }

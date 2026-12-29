@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NavigationContainerRefWithCurrent } from "expo-router/react-navigation";
+import * as revealSidebar from "@/hooks/use-reveal-workspace-in-sidebar";
 import { registerWorkspaceRouteNavigationRef } from "@/navigation/workspace-route-navigation";
 import { useCrossTabFindStore } from "@/stores/cross-tab-find-store";
 import * as workspaceNavigationStore from "@/stores/navigation-active-workspace-store";
@@ -144,6 +145,7 @@ describe("openSelectedMatch", () => {
     const navigateSpy = vi
       .spyOn(workspaceNavigationStore, "navigateToWorkspace")
       .mockReturnValue("/h/srv-1/workspace/ws-b");
+    const revealSpy = vi.spyOn(revealSidebar, "revealWorkspaceInVisibleSidebar").mockReturnValue(1);
 
     // Current route is /settings (no focused workspace), even though target.isCurrentWorkspace was true when captured:
     unregisterNav = registerWorkspaceRouteNavigationRef(makeNavigationRef({ name: "settings" }));
@@ -180,12 +182,22 @@ describe("openSelectedMatch", () => {
       isCurrentTab: false,
     };
 
-    openSelectedMatch(target, { seq: 7, role: "user", count: 1, snippet: "error needle" });
+    openSelectedMatch(
+      target,
+      { seq: 7, role: "user", count: 1, snippet: "error needle" },
+      { isCompact: false },
+    );
 
     expect(navigateSpy).toHaveBeenCalledTimes(1);
     expect(navigateSpy).toHaveBeenCalledWith({
       serverId: "srv-1",
       workspaceId: "ws-b",
+    });
+    expect(revealSpy).toHaveBeenCalledTimes(1);
+    expect(revealSpy).toHaveBeenCalledWith({
+      serverId: "srv-1",
+      workspaceId: "ws-b",
+      isCompact: false,
     });
   });
 });

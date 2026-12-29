@@ -160,3 +160,22 @@ it("returns empty immediately when signal is already aborted", async () => {
   });
   expect(result).toEqual({ locations: [], nextCursor: null });
 });
+
+it("safely handles whitespace-only and oversized single-token queries", async () => {
+  const sample = rows([{ type: "user_message", text: "a".repeat(600) }]);
+  expect(await searchTimeline({ rows: sample, query: "   " })).toEqual({
+    locations: [],
+    nextCursor: null,
+  });
+  expect(await searchTimeline({ rows: sample, query: "a".repeat(612) })).toEqual({
+    locations: [
+      {
+        seq: 1,
+        role: "user",
+        count: 1,
+        snippet: `${"a".repeat(512)}…`,
+      },
+    ],
+    nextCursor: null,
+  });
+});

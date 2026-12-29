@@ -20,6 +20,7 @@ import { PressHighlight } from "@/components/ui/press-highlight";
 import { SearchField } from "@/components/ui/search-field";
 import { SegmentedControl, type SegmentedControlOption } from "@/components/ui/segmented-control";
 import type { EditingTextInputHandle } from "@/components/ui/text-input";
+import { useIsCompactFormFactor } from "@/constants/layout";
 import { useOverlayRegistration, type KeyboardInputEvent } from "@/keyboard";
 import { OverlayLayerProvider, useGlobalOverlayLayer } from "@/lib/overlay-root";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
@@ -452,6 +453,7 @@ function CrossTabFindResults({
 
 export function CrossTabFindHost() {
   const { t } = useTranslation();
+  const isCompact = useIsCompactFormFactor();
   const open = useCrossTabFindStore((state) => state.open);
   const scope = useCrossTabFindStore((state) => state.scope);
   const query = useCrossTabFindStore((state) => state.query);
@@ -473,6 +475,7 @@ export function CrossTabFindHost() {
             agentId: target.agentId,
             query: searchQuery,
             cursor,
+            excludeArchived: true,
           });
         },
         fallbackSnippet: readFallbackSnippet,
@@ -572,9 +575,9 @@ export function CrossTabFindHost() {
   const handleOpenMatch = useCallback(
     (target: CrossTabSearchTarget, match: CrossTabMatchItem) => {
       handleClose();
-      openSelectedMatch(target, match);
+      openSelectedMatch(target, match, { isCompact });
     },
-    [handleClose],
+    [handleClose, isCompact],
   );
 
   const handleOverlayKeyDown = useCallback(

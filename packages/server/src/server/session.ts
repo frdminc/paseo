@@ -9775,27 +9775,29 @@ export class Session {
     const signal = this.delivery.requestSignal;
     try {
       if (signal.aborted) return;
-      const storedRecord = await this.agentStorage.get(msg.agentId);
-      const isArchivedWorkspace = storedRecord?.workspaceId
-        ? Boolean((await this.workspaceRegistry.get(storedRecord.workspaceId))?.archivedAt)
-        : false;
-      if (storedRecord?.archivedAt || isArchivedWorkspace) {
-        if (signal.aborted) return;
-        this.emitForSource(
-          {
-            type: "agent.timeline.search.response",
-            payload: {
-              requestId: msg.requestId,
-              agentId: msg.agentId,
-              epoch: "",
-              locations: [],
-              nextCursor: null,
-              error: null,
+      if (msg.excludeArchived) {
+        const storedRecord = await this.agentStorage.get(msg.agentId);
+        const isArchivedWorkspace = storedRecord?.workspaceId
+          ? Boolean((await this.workspaceRegistry.get(storedRecord.workspaceId))?.archivedAt)
+          : false;
+        if (storedRecord?.archivedAt || isArchivedWorkspace) {
+          if (signal.aborted) return;
+          this.emitForSource(
+            {
+              type: "agent.timeline.search.response",
+              payload: {
+                requestId: msg.requestId,
+                agentId: msg.agentId,
+                epoch: "",
+                locations: [],
+                nextCursor: null,
+                error: null,
+              },
             },
-          },
-          source,
-        );
-        return;
+            source,
+          );
+          return;
+        }
       }
       await this.loadAgentHistoryPayload(msg.agentId);
       if (signal.aborted) return;

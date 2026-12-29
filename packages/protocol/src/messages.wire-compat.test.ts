@@ -996,32 +996,43 @@ describe("daemon tools config wire compatibility", () => {
     ).toBe("…match preview…");
   });
 
-  test("timeline search requests enforce trimmed non-empty bounded queries", () => {
+  test("timeline search requests keep legacy query string shape and optional excludeArchived", () => {
     expect(
       AgentTimelineSearchRequestMessageSchema.parse({
         type: "agent.timeline.search.request",
         agentId: "agent-1",
-        requestId: "req-1",
-        query: `  ${"a".repeat(MAX_CHAT_SEARCH_QUERY_LENGTH)}  `,
-      }).query,
-    ).toBe("a".repeat(MAX_CHAT_SEARCH_QUERY_LENGTH));
-
-    expect(
-      AgentTimelineSearchRequestMessageSchema.safeParse({
-        type: "agent.timeline.search.request",
-        agentId: "agent-1",
         requestId: "req-empty",
-        query: "   ",
-      }).success,
-    ).toBe(false);
+        query: "",
+      }),
+    ).toMatchObject({ query: "" });
 
     expect(
-      AgentTimelineSearchRequestMessageSchema.safeParse({
+      AgentTimelineSearchRequestMessageSchema.parse({
         type: "agent.timeline.search.request",
         agentId: "agent-1",
-        requestId: "req-too-long",
-        query: "a".repeat(MAX_CHAT_SEARCH_QUERY_LENGTH + 1),
-      }).success,
-    ).toBe(false);
+        requestId: "req-ws",
+        query: "   ",
+      }).query,
+    ).toBe("   ");
+
+    const oversized = `  ${"a".repeat(MAX_CHAT_SEARCH_QUERY_LENGTH + 10)}  `;
+    expect(
+      AgentTimelineSearchRequestMessageSchema.parse({
+        type: "agent.timeline.search.request",
+        agentId: "agent-1",
+        requestId: "req-long",
+        query: oversized,
+      }).query,
+    ).toBe(oversized);
+
+    expect(
+      AgentTimelineSearchRequestMessageSchema.parse({
+        type: "agent.timeline.search.request",
+        agentId: "agent-1",
+        requestId: "req-exclude",
+        query: "needle",
+        excludeArchived: true,
+      }).excludeArchived,
+    ).toBe(true);
   });
 });

@@ -2449,8 +2449,10 @@ export const AgentTimelineSearchRequestMessageSchema = z.object({
   type: z.literal("agent.timeline.search.request"),
   agentId: z.string(),
   requestId: z.string(),
-  query: z.string().trim().min(1).max(MAX_CHAT_SEARCH_QUERY_LENGTH),
+  query: z.string(),
   cursor: z.number().int().nonnegative().optional(),
+  // When true, skip archived agents and archived workspaces (used by cross-tab open-agent search).
+  excludeArchived: z.boolean().optional(),
 });
 
 export const AgentTimelineListPromptsRequestMessageSchema = z.object({
@@ -5928,7 +5930,7 @@ export const AgentTimelineSearchResponseMessageSchema = z.object({
         // COMPAT(timelineSearchCount): added in v0.9.0, remove optional after 2027-09-22.
         count: z.number().int().positive().optional(),
         // Plain-text excerpt around the first match in the message for cross-tab result previews.
-        // COMPAT(timelineSearchSnippet): optional for hosts that do not emit snippets.
+        // COMPAT(timelineSearchSnippet): added in v0.21.1-fork16, remove optional after 2027-06-29.
         snippet: z.string().optional(),
       }),
     ),
