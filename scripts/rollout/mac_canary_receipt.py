@@ -2393,9 +2393,26 @@ def _revoke_admission_locked(
     host: str,
     reason: str,
     rollout_id: str | None = None,
+    expect_rollout_id: str | None = None,
+    expect_generation: int | None = None,
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
+    clean_expect_rollout: str | None = None
+    if expect_rollout_id is not None:
+        if not isinstance(expect_rollout_id, str) or not expect_rollout_id.strip():
+            raise ValueError("expect_rollout_id must be a non-empty string")
+        clean_expect_rollout = expect_rollout_id.strip()
+        if rollout_id is not None and rollout_id.strip() and rollout_id.strip() != clean_expect_rollout:
+            raise ValueError(
+                f"rollout_id {rollout_id.strip()!r} disagrees with expect_rollout_id {clean_expect_rollout!r}"
+            )
+    if expect_generation is not None:
+        if isinstance(expect_generation, bool) or type(expect_generation) is not int or expect_generation < 1:
+            raise ValueError(f"expect_generation must be an int >= 1, got {expect_generation!r}")
+        if clean_expect_rollout is None:
+            raise ValueError("expect_generation requires expect_rollout_id")
+
     sha_path = control_state_path.with_name(control_state_path.name + ".sha256")
     gen_dir = control_state_path.parent / f".{control_state_path.name}.generations"
     ptr_path = gen_dir / "CURRENT.json"
@@ -2419,6 +2436,7 @@ def _revoke_admission_locked(
         or gen_exists
     )
     existing: dict[str, Any] | None = None
+    existing_digest: str | None = None
     indeterminate_err: str | None = None
 
     if not has_any_artifact:
@@ -2431,6 +2449,7 @@ def _revoke_admission_locked(
                 control_state_path, "controller state"
             )
             existing = gen_data
+            existing_digest = gen_digest
             if ptr_body.get("mirror_pending") is True or not _mirror_pair_matches_digest(control_state_path, gen_digest):
                 _repair_mirror_to_committed_generation(control_state_path, ptr_body, gen_data, gen_digest)
         except Exception as exc:
@@ -2445,6 +2464,7 @@ def _revoke_admission_locked(
             parsed, digest = _read_regular_json(control_state_path, "controller state")
             _verify_mandatory_sidecar(control_state_path, digest, "controller state")
             existing = parsed
+            existing_digest = digest
         except Exception as exc:
             indeterminate_err = f"unrecoverable controller mirror: {exc}"
 
@@ -2460,6 +2480,46 @@ def _revoke_admission_locked(
         ):
             indeterminate_err = (
                 "existing controller state has malformed in_flight/rollback_owner/completed_operations"
+            )
+
+    if clean_expect_rollout is not None:
+        if not has_any_artifact:
+            raise ValueError(
+                f"guarded revoke refused: controller state does not exist "
+                f"(expected rollout_id={clean_expect_rollout!r})"
+            )
+        if indeterminate_err is not None:
+            raise ValueError(
+                f"guarded revoke refused on indeterminate controller state "
+                f"(expected rollout_id={clean_expect_rollout!r}): {indeterminate_err}"
+            )
+        assert isinstance(existing, dict)
+        actual_rollout_id = existing.get("rollout_id")
+        if actual_rollout_id != clean_expect_rollout:
+            raise ValueError(
+                f"guarded revoke refused: controller rollout_id={actual_rollout_id!r} "
+                f"!= expected {clean_expect_rollout!r}"
+            )
+        actual_status = existing.get("status")
+        actual_gen = existing.get("generation")
+        if actual_status == "REVOKED" and existing.get("revoked") is True:
+            if expect_generation is not None and (
+                type(actual_gen) is not int or actual_gen < expect_generation
+            ):
+                raise ValueError(
+                    f"guarded revoke refused: revoked controller generation={actual_gen!r} "
+                    f"< expected {expect_generation!r}"
+                )
+            return {
+                **existing,
+                "control_state_sha256": existing_digest,
+                "already_revoked": True,
+            }
+        if expect_generation is not None and actual_gen != expect_generation:
+            raise ValueError(
+                f"guarded revoke refused: controller generation={actual_gen!r} "
+                f"!= expected {expect_generation!r} "
+                f"(rollout_id={actual_rollout_id!r}, status={actual_status!r})"
             )
 
     if isinstance(existing, dict) and type(existing.get("generation")) is int:
@@ -2545,6 +2605,8 @@ def revoke_admission(
     host: str,
     reason: str,
     rollout_id: str | None = None,
+    expect_rollout_id: str | None = None,
+    expect_generation: int | None = None,
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
@@ -2552,12 +2614,26 @@ def revoke_admission(
         raise ValueError("host must be a non-empty string")
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("reason must be a non-empty string")
+    if expect_rollout_id is not None:
+        if not isinstance(expect_rollout_id, str) or not expect_rollout_id.strip():
+            raise ValueError("expect_rollout_id must be a non-empty string")
+        if rollout_id is not None and rollout_id.strip() and rollout_id.strip() != expect_rollout_id.strip():
+            raise ValueError(
+                f"rollout_id {rollout_id.strip()!r} disagrees with expect_rollout_id {expect_rollout_id.strip()!r}"
+            )
+    if expect_generation is not None:
+        if isinstance(expect_generation, bool) or type(expect_generation) is not int or expect_generation < 1:
+            raise ValueError(f"expect_generation must be an int >= 1, got {expect_generation!r}")
+        if expect_rollout_id is None:
+            raise ValueError("expect_generation requires expect_rollout_id")
     with _control_lock(control_state_path.parent):
         return _revoke_admission_locked(
             control_state_path=control_state_path,
             host=host,
             reason=reason,
             rollout_id=rollout_id,
+            expect_rollout_id=expect_rollout_id,
+            expect_generation=expect_generation,
             now=now,
             clock=clock,
         )
@@ -3489,6 +3565,26 @@ def abort_controller_rollback_owner(
     }
 
 
+def _find_completed_operation_record(
+    completed: list[dict[str, Any]],
+    *,
+    host: str,
+    phase: str,
+    grant_id: str,
+    rollout_id: str | None = None,
+) -> dict[str, Any] | None:
+    for rec in completed:
+        if (
+            rec.get("host") == host
+            and rec.get("phase") == phase
+            and rec.get("grant_id") == grant_id
+        ):
+            if rollout_id is not None and rec.get("rollout_id") != rollout_id:
+                continue
+            return rec
+    return None
+
+
 def complete_controller_operation(
     *,
     control_dir: Path,
@@ -3498,14 +3594,17 @@ def complete_controller_operation(
     outcome: str,
     observed_revision: str,
     reason: str | None = None,
+    rollout_id: str | None = None,
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
     """Terminal transition for an in_flight operation with observed outcome.
 
     Runnable even when state is already REVOKED so an in-flight sibling can reconcile
-    its slot before operator recovery or bigmac offline handoff. If outcome != 'succeeded',
-    atomically transitions the controller to REVOKED and increments generation.
+    its slot before operator recovery or bigmac offline handoff. Reconciles uncertain
+    retries against `completed_operations` by exact `(rollout_id, host, phase, grant_id)`
+    without overwriting committed outcomes. If outcome != 'succeeded', atomically
+    transitions the controller to REVOKED and increments generation.
     """
     if host not in DOWNSTREAM_HOSTS:
         raise ValueError(f"host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
@@ -3513,65 +3612,135 @@ def complete_controller_operation(
         raise ValueError(f"phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
     if outcome not in ("succeeded", "failed"):
         raise ValueError(f"outcome must be 'succeeded' or 'failed', got {outcome!r}")
+    if not isinstance(grant_id, str) or not grant_id.strip():
+        raise ValueError("grant_id must be a non-empty string")
+    clean_grant = grant_id.strip()
     if not isinstance(observed_revision, str) or not observed_revision.strip():
         raise ValueError("observed_revision must be a non-empty string")
+    clean_rev = observed_revision.strip()
+    clean_rollout: str | None = None
+    if rollout_id is not None:
+        if not isinstance(rollout_id, str) or not rollout_id.strip():
+            raise ValueError("rollout_id must be a non-empty string")
+        clean_rollout = rollout_id.strip()
 
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
         state, digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
         _require_determinate_controller_state(state, "controller-complete")
         in_flight = _validate_dict_map(state.get("in_flight"), "controller state in_flight")
-        if host not in in_flight:
-            raise ValueError(f"no active in_flight operation for host {host!r}")
-        entry = in_flight[host]
-        if entry.get("grant_id") != grant_id or entry.get("phase") != phase:
+        completed = list(
+            _validate_completed_list(state.get("completed_operations"), "controller state completed_operations")
+        )
+        # Path 1: active matching in_flight slot
+        if (
+            host in in_flight
+            and in_flight[host].get("grant_id") == clean_grant
+            and in_flight[host].get("phase") == phase
+        ):
+            entry = in_flight[host]
+            entry_rollout_id = entry.get("rollout_id") or state.get("rollout_id")
+            if clean_rollout is not None:
+                if entry_rollout_id != clean_rollout:
+                    raise ValueError(
+                        f"in_flight entry for {host!r} belongs to rollout_id={entry_rollout_id!r}, "
+                        f"requested {clean_rollout!r}"
+                    )
+                if state.get("rollout_id") != clean_rollout:
+                    raise ValueError(
+                        f"controller state rollout_id={state.get('rollout_id')!r} != requested {clean_rollout!r}"
+                    )
+            current = _now_utc(clock, now)
+            now_str = _format_utc(current)
+            in_flight.pop(host)
+            state["in_flight"] = in_flight
+            record = {
+                "host": host,
+                "rollout_id": entry_rollout_id,
+                "phase": phase,
+                "grant_id": clean_grant,
+                "generation": entry.get("generation"),
+                "target_sha": entry.get("target_sha"),
+                "outcome": outcome,
+                "observed_revision": clean_rev,
+                "reason": reason.strip() if isinstance(reason, str) and reason.strip() else None,
+                "entered_at": entry.get("entered_at"),
+                "completed_at": now_str,
+            }
+            completed.append(record)
+            state["completed_operations"] = completed
+
+            if outcome != "succeeded":
+                prev_gen = state.get("generation") if type(state.get("generation")) is int else 0
+                state["generation"] = prev_gen + 1
+                if state.get("status") != "REVOKED":
+                    state["revoked_by_host"] = host
+                    state["revoked_reason"] = record["reason"] or f"{phase} failed on {host}"
+                state["status"] = "REVOKED"
+                state["revoked"] = True
+                state["admitted_hosts"] = []
+                state["offline_handoff_approved_hosts"] = []
+                state["grants"] = {}
+                state["updated_at"] = now_str
+
+            new_digest = _write_control_state_atomic(cs_path, state)
+            return {
+                "schema": SCHEMA,
+                "ok": True,
+                "status": "COMPLETED",
+                "idempotent_retry": False,
+                "already_completed": False,
+                "controller_status": state["status"],
+                "generation": state.get("generation"),
+                "rollout_id": state.get("rollout_id"),
+                "in_flight_remaining": sorted(state["in_flight"].keys()),
+                "record": record,
+                "control_state_sha256": new_digest,
+            }
+
+        # Path 2: reconcile uncertain retry against completed_operations without overwriting outcome
+        existing_rec = _find_completed_operation_record(
+            completed,
+            host=host,
+            phase=phase,
+            grant_id=clean_grant,
+            rollout_id=clean_rollout,
+        )
+        if existing_rec is not None:
+            if existing_rec.get("outcome") == outcome and existing_rec.get("observed_revision") == clean_rev:
+                return {
+                    "schema": SCHEMA,
+                    "ok": True,
+                    "status": "COMPLETED",
+                    "idempotent_retry": True,
+                    "already_completed": True,
+                    "controller_status": state["status"],
+                    "generation": state.get("generation"),
+                    "rollout_id": state.get("rollout_id"),
+                    "in_flight_remaining": sorted(in_flight.keys()),
+                    "record": existing_rec,
+                    "control_state_sha256": digest,
+                }
             raise ValueError(
-                f"in_flight entry for {host!r} ({entry!r}) does not match grant_id={grant_id!r}, phase={phase!r}"
+                f"operation (rollout_id={existing_rec.get('rollout_id')!r}, host={host!r}, "
+                f"phase={phase!r}, grant_id={clean_grant!r}) already completed with "
+                f"outcome={existing_rec.get('outcome')!r} "
+                f"(observed_revision={existing_rec.get('observed_revision')!r}, "
+                f"controller_status={state.get('status')!r}); "
+                f"preserving committed outcome and refusing conflicting outcome={outcome!r}"
             )
-        current = _now_utc(clock, now)
-        now_str = _format_utc(current)
-        in_flight.pop(host)
-        state["in_flight"] = in_flight
-        completed = list(_validate_completed_list(state.get("completed_operations"), "controller state completed_operations"))
-        record = {
-            "host": host,
-            "phase": phase,
-            "grant_id": grant_id,
-            "generation": entry.get("generation"),
-            "target_sha": entry.get("target_sha"),
-            "outcome": outcome,
-            "observed_revision": observed_revision.strip(),
-            "reason": reason.strip() if isinstance(reason, str) and reason.strip() else None,
-            "entered_at": entry.get("entered_at"),
-            "completed_at": now_str,
-        }
-        completed.append(record)
-        state["completed_operations"] = completed
 
-        if outcome != "succeeded":
-            prev_gen = state.get("generation") if type(state.get("generation")) is int else 0
-            state["generation"] = prev_gen + 1
-            if state.get("status") != "REVOKED":
-                state["revoked_by_host"] = host
-                state["revoked_reason"] = record["reason"] or f"{phase} failed on {host}"
-            state["status"] = "REVOKED"
-            state["revoked"] = True
-            state["admitted_hosts"] = []
-            state["offline_handoff_approved_hosts"] = []
-            state["grants"] = {}
-            state["updated_at"] = now_str
-
-        new_digest = _write_control_state_atomic(cs_path, state)
-    return {
-        "schema": SCHEMA,
-        "ok": True,
-        "status": "COMPLETED",
-        "controller_status": state["status"],
-        "generation": state.get("generation"),
-        "in_flight_remaining": sorted(state["in_flight"].keys()),
-        "record": record,
-        "control_state_sha256": new_digest,
-    }
+        # Path 3: neither active matching slot nor matching completed record
+        if host in in_flight:
+            raise ValueError(
+                f"in_flight entry for {host!r} ({in_flight[host]!r}) does not match "
+                f"grant_id={clean_grant!r}, phase={phase!r}"
+            )
+        raise ValueError(
+            f"no active in_flight operation for host {host!r} "
+            f"(no completed operation matching grant_id={clean_grant!r}, "
+            f"phase={phase!r}, rollout_id={clean_rollout!r})"
+        )
 
 
 def issue_approval_receipt(
@@ -3937,6 +4106,7 @@ def consume_controller_grant(
         in_flight[host] = {
             "phase": phase,
             "grant_id": grant_id,
+            "rollout_id": verdict["rollout_id"],
             "generation": state.get("generation"),
             "target_sha": target_sha,
             "pins_sha256": verdict["pins_sha256"],
@@ -4086,6 +4256,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--host", required=True)
     p_rev.add_argument("--reason", required=True)
     p_rev.add_argument("--rollout-id", default=None)
+    p_rev.add_argument("--expect-rollout-id", default=None)
+    p_rev.add_argument("--expect-generation", type=int, default=None)
 
     p_cg = sub.add_parser("controller-grant", help="Authoritative controller check issuing a short-lived single-use grant.")
     p_cg.add_argument("--control-dir", required=True, type=Path)
@@ -4118,12 +4290,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--outcome", required=True, choices=("succeeded", "failed"))
     p_comp.add_argument("--observed-revision", required=True)
     p_comp.add_argument("--reason", default=None)
+    p_comp.add_argument("--rollout-id", default=None)
 
     p_cr = sub.add_parser("controller-revoke", help="Synchronously revoke the single authoritative controller directory.")
     p_cr.add_argument("--control-dir", required=True, type=Path)
     p_cr.add_argument("--host", required=True)
     p_cr.add_argument("--reason", required=True)
     p_cr.add_argument("--rollout-id", default=None)
+    p_cr.add_argument("--expect-rollout-id", default=None)
+    p_cr.add_argument("--expect-generation", type=int, default=None)
 
     p_rbc = sub.add_parser("controller-rollback-claim", help="Revoke admission and acquire exclusive fenced rollback_owner claim after in_flight drains.")
     p_rbc.add_argument("--control-dir", required=True, type=Path)
@@ -4311,6 +4486,8 @@ def main(argv: list[str] | None = None) -> int:
                 host=args.host,
                 reason=args.reason,
                 rollout_id=args.rollout_id,
+                expect_rollout_id=args.expect_rollout_id,
+                expect_generation=args.expect_generation,
             )
         elif args.cmd == "controller-grant":
             result = issue_controller_grant(
@@ -4346,6 +4523,7 @@ def main(argv: list[str] | None = None) -> int:
                 outcome=args.outcome,
                 observed_revision=args.observed_revision,
                 reason=args.reason,
+                rollout_id=args.rollout_id,
             )
         elif args.cmd == "controller-revoke":
             result = revoke_admission(
@@ -4353,6 +4531,8 @@ def main(argv: list[str] | None = None) -> int:
                 host=args.host,
                 reason=args.reason,
                 rollout_id=args.rollout_id,
+                expect_rollout_id=args.expect_rollout_id,
+                expect_generation=args.expect_generation,
             )
         elif args.cmd == "controller-rollback-claim":
             result = claim_controller_rollback(

@@ -2852,6 +2852,228 @@ class LinuxPromoteTests(unittest.TestCase):
         )
         self.assertFalse((self.vps_ctrl / ".control_state.json.generations").exists())
 
+    def test_r12_h1_lost_completion_reply_preserves_outcome_and_revokes_authoritative(self) -> None:
+        def _snap_auth(name: str) -> Path:
+            dest = self.tmp / f"r12-snap-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(self.auth_ctrl / "control_state.json", dest / "control_state.json")
+            shutil.copy2(self.auth_ctrl / "control_state.json.sha256", dest / "control_state.json.sha256")
+            if (self.auth_ctrl / ".control_state.json.generations").exists():
+                shutil.copytree(
+                    self.auth_ctrl / ".control_state.json.generations",
+                    dest / ".control_state.json.generations",
+                )
+            return dest
+
+        def _reset_state(snap: Path) -> None:
+            shutil.copy2(snap / "control_state.json", self.auth_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.auth_ctrl / "control_state.json.sha256")
+            gen_dst = self.auth_ctrl / ".control_state.json.generations"
+            if gen_dst.exists():
+                shutil.rmtree(gen_dst)
+            if (snap / ".control_state.json.generations").exists():
+                shutil.copytree(snap / ".control_state.json.generations", gen_dst)
+            shutil.copy2(snap / "control_state.json", self.vps_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.vps_ctrl / "control_state.json.sha256")
+            vps_gen = self.vps_ctrl / ".control_state.json.generations"
+            if vps_gen.exists():
+                shutil.rmtree(vps_gen)
+            subprocess.run(
+                ["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+                check=True,
+            )
+
+        snap = _snap_auth("base")
+
+        # Case A (exact R11 H1): pre-promote:succeeded committed, reply lost before active_in_flight cleared.
+        _reset_state(snap)
+        run_a = self.tmp / "r12-h1-a"
+        run_a.mkdir(mode=0o700)
+        calls_a: list[str] = []
+        base_a = self._hybrid_runner(host="vps-hub", calls=calls_a)
+
+        def runner_a(argv, *, label, **kw):
+            res = base_a(argv, label=label, **kw)
+            if label == "authoritative controller-complete (pre-promote:succeeded)":
+                raise RuntimeError("lost pre-promote completion reply")
+            return res
+
+        with self.assertRaisesRegex(RuntimeError, "lost pre-promote completion reply"):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_a, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=runner_a,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        self.assertNotIn("pinned nixos-rebuild switch activation", calls_a)
+        remote_a = subprocess.run(
+            ["git", "--git-dir", str(self.bare_vps), "rev-parse", "refs/heads/deploy-vps-hub"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(remote_a, self.target_sha)
+        auth_a = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_a["status"], "REVOKED")
+        self.assertTrue(auth_a["revoked"])
+        self.assertEqual(auth_a["in_flight"], {})
+        self.assertEqual(len(auth_a["completed_operations"]), 1)
+        rec_a = auth_a["completed_operations"][0]
+        self.assertEqual(rec_a["phase"], "pre-promote")
+        self.assertEqual(rec_a["outcome"], "succeeded")
+        self.assertEqual(rec_a["rollout_id"], self.rollout_id)
+        self.assertEqual(rec_a["observed_revision"], self.target_sha)
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            mcr.issue_controller_grant(
+                control_dir=self.auth_ctrl, host="dann", target_sha=self.target_sha,
+                phase="pre-promote", repo_root=self.repo, now=self.now,
+            )
+        self.assertEqual(
+            json.loads((self.vps_ctrl / "control_state.json").read_text(encoding="utf-8"))["status"],
+            "REVOKED",
+        )
+        self.assertFalse((self.vps_ctrl / ".control_state.json.generations").exists())
+
+        # Case B: pre-activate:succeeded committed, reply lost before active_in_flight cleared.
+        _reset_state(snap)
+        run_b = self.tmp / "r12-h1-b"
+        run_b.mkdir(mode=0o700)
+        base_b = self._hybrid_runner(host="vps-hub")
+
+        def runner_b(argv, *, label, **kw):
+            res = base_b(argv, label=label, **kw)
+            if label == "authoritative controller-complete (pre-activate:succeeded)":
+                raise RuntimeError("lost pre-activate completion reply")
+            return res
+
+        with self.assertRaisesRegex(RuntimeError, "lost pre-activate completion reply"):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_b, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=runner_b,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        auth_b = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_b["status"], "REVOKED")
+        self.assertEqual(auth_b["in_flight"], {})
+        self.assertEqual(
+            [(op["phase"], op["outcome"], op["rollout_id"]) for op in auth_b["completed_operations"]],
+            [
+                ("pre-promote", "succeeded", self.rollout_id),
+                ("pre-activate", "succeeded", self.rollout_id),
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            mcr.issue_controller_grant(
+                control_dir=self.auth_ctrl, host="dann", target_sha=self.target_sha,
+                phase="pre-promote", repo_root=self.repo, now=self.now,
+            )
+        self.assertEqual(
+            json.loads((self.vps_ctrl / "control_state.json").read_text(encoding="utf-8"))["status"],
+            "REVOKED",
+        )
+        self.assertFalse((self.vps_ctrl / ".control_state.json.generations").exists())
+
+        # Case C: sibling dann revoked gen 1 -> gen 2 before pre-promote:succeeded committed + reply lost.
+        _reset_state(snap)
+        run_c = self.tmp / "r12-h1-c"
+        run_c.mkdir(mode=0o700)
+        base_c = self._hybrid_runner(host="vps-hub")
+
+        def runner_c(argv, *, label, **kw):
+            if label == "authoritative controller-complete (pre-promote:succeeded)":
+                mcr.revoke_admission(
+                    control_state_path=self.auth_ctrl / "control_state.json",
+                    host="dann", reason="sibling dann revoked first",
+                    rollout_id=self.rollout_id, now=self.now,
+                )
+                base_c(argv, label=label, **kw)
+                raise RuntimeError("lost pre-promote reply after sibling revoke")
+            return base_c(argv, label=label, **kw)
+
+        with self.assertRaises(RuntimeError) as cm_c:
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_c, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=runner_c,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        self.assertEqual(str(cm_c.exception), "lost pre-promote reply after sibling revoke")
+        auth_c = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_c["status"], "REVOKED")
+        self.assertEqual(auth_c["generation"], 2)
+        self.assertEqual(auth_c["revoked_by_host"], "dann")
+        self.assertEqual(auth_c["in_flight"], {})
+        self.assertEqual(len(auth_c["completed_operations"]), 1)
+        self.assertEqual(auth_c["completed_operations"][0]["outcome"], "succeeded")
+
+        # Case D: controller already readmitted to gen 3 before failure handler's guarded revoke runs.
+        _reset_state(snap)
+        run_d = self.tmp / "r12-h1-d"
+        run_d.mkdir(mode=0o700)
+        base_d = self._hybrid_runner(host="vps-hub")
+
+        def runner_d(argv, *, label, **kw):
+            if label == "authoritative controller-complete (pre-promote:succeeded)":
+                base_d(argv, label=label, **kw)
+                raise RuntimeError("lost pre-promote reply before readmit")
+            if label == "authoritative controller-revoke":
+                mcr.revoke_admission(
+                    control_state_path=self.auth_ctrl / "control_state.json",
+                    host="dann", reason="operator cycle revoke",
+                    rollout_id=self.rollout_id, now=self.now,
+                )
+                mcr.readmit_control_state(
+                    control_state_path=self.auth_ctrl / "control_state.json",
+                    pins_file=self.auth_ctrl / "pins.json",
+                    from_revoked_generation=2,
+                    recovery_reason="readmitted to gen 3",
+                    admitted_hosts=["vps-hub", "dann"],
+                    expected_canary_run_dir=self.pins["expected_canary_run_dir"],
+                    now=self.now,
+                )
+            return base_d(argv, label=label, **kw)
+
+        with self.assertRaises(RuntimeError) as cm_d:
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_d, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=runner_d,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        self.assertIn("lost pre-promote reply before readmit", str(cm_d.exception))
+        self.assertIn("generation=3 != expected 1", str(cm_d.exception))
+        self.assertIsInstance(cm_d.exception.__cause__, RuntimeError)
+        auth_d = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_d["status"], "ADMITTED")
+        self.assertEqual(auth_d["generation"], 3)
+        self.assertEqual(len(auth_d["completed_operations"]), 1)
+        self.assertEqual(auth_d["completed_operations"][0]["outcome"], "succeeded")
+
 
 if __name__ == "__main__":
     unittest.main()

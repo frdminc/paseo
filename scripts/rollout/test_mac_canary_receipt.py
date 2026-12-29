@@ -2114,6 +2114,276 @@ class MacCanaryReceiptTests(unittest.TestCase):
                 kit_manifest_path=m1i_km, repo_root=r10_repo, now=self.t0,
             )
 
+    def test_r12_h1_completion_reconciliation_and_guarded_revoke(self) -> None:
+        import base64
+        import io
+        import shutil
+        from contextlib import redirect_stdout
+
+        r12_repo = self.tmp / "r12-repo"
+        shutil.copytree(self.repo, r12_repo)
+        sha_a, sha_b, sha_c, sha_rev = _hex("a", 40), _hex("b", 40), _hex("c", 40), _hex("d", 40)
+        nar_hash = "sha256-" + ("A" * 43) + "="
+        tb_hex = _hex("e", 64)
+        tb_sri = "sha256-" + base64.b64encode(bytes.fromhex(tb_hex)).decode("ascii")
+        (r12_repo / "docs" / "rollout" / "fork15-release-record.json").write_text(json.dumps({
+            "schema": 1,
+            "source_sha": sha_a,
+            "tree_sha": sha_b,
+            "new_version": "0.21.1",
+            "new_fork_build": "djbclark fork 15",
+            "paseo_nix_rev": sha_c,
+            "paseo_nix_nar_hash": nar_hash,
+            "paseo_nix_release_tag": "paseo-0.21.1-fork15-r5",
+            "paseo_nix_tarball_url": "https://example.invalid/paseo.tar.gz",
+            "paseo_nix_tarball_sri": tb_sri,
+            "paseo_nix_tarball_sha256": tb_hex,
+        }), encoding="utf-8")
+
+        cdir = self.tmp / "r12-ctrl"
+        cdir.mkdir(mode=0o700)
+        km = mcr.build_kit_manifest(repo_root=r12_repo, out_path=cdir / "kit-manifest.json")
+        pf = cdir / "pins.json"
+        mcr._write_json_with_sidecar(pf, {
+            "rollout_scope": "linux-only",
+            "rollout_id": "r12-rollout",
+            "source_sha": sha_a,
+            "tree_sha": sha_b,
+            "new_version": "0.21.1",
+            "new_fork_build": "djbclark fork 15",
+            "paseo_nix_rev": sha_c,
+            "paseo_nix_tarball_sha256": tb_hex,
+            "kit_manifest_sha256": km["kit_manifest_sha256"],
+            "linux_deploy_remotes": {
+                "vps-hub": "https://github.com/frdminc/site-djbclark.git",
+                "dann": "https://github.com/djbclark/site-dann.git",
+            },
+            "linux_deploy_targets": {
+                "vps-hub": {
+                    "deploy_remote_url": "https://github.com/frdminc/site-djbclark.git",
+                    "deploy_branch": "deploy-vps-hub",
+                    "target_sha": sha_rev,
+                    "flake_lock_path": "nixos/flake.lock",
+                    "paseo_nix_rev": sha_c,
+                    "paseo_nix_nar_hash": nar_hash,
+                    "paseo_nix_tarball_sha256": tb_hex,
+                    "evaluated_paseo_package_out_path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15",
+                    "evaluated_paseo_package_drv": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv",
+                    "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                    "evaluated_paseo_src_sri": tb_sri,
+                    "evaluated_toplevel_ci_run": "https://github.com/frdminc/site-djbclark/actions/runs/1",
+                },
+                "dann": {
+                    "deploy_remote_url": "https://github.com/djbclark/site-dann.git",
+                    "deploy_branch": "deploy-dann",
+                    "target_sha": sha_rev,
+                    "flake_lock_path": "nixos/flake.lock",
+                    "paseo_nix_rev": sha_c,
+                    "paseo_nix_nar_hash": nar_hash,
+                    "paseo_nix_tarball_sha256": tb_hex,
+                    "evaluated_paseo_package_out_path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15",
+                    "evaluated_paseo_package_drv": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv",
+                    "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                    "evaluated_paseo_src_sri": tb_sri,
+                    "evaluated_toplevel_ci_run": "https://github.com/djbclark/site-dann/actions/runs/2",
+                },
+            },
+        })
+        cs = cdir / "control_state.json"
+        mcr.write_control_state(
+            control_state_path=cs, pins_file=pf,
+            admitted_hosts=["vps-hub", "dann"], repo_root=r12_repo, now=self.t0,
+        )
+
+        # Grant + consume vps-hub and sibling dann; verify rollout_id stored in in_flight.
+        g_vps = mcr.issue_controller_grant(
+            control_dir=cdir, host="vps-hub", target_sha=sha_rev,
+            phase="pre-promote", repo_root=r12_repo, now=self.t0,
+        )
+        mcr.consume_controller_grant(
+            control_dir=cdir, host="vps-hub", grant_id=g_vps["grant_id"],
+            target_sha=sha_rev, phase="pre-promote", repo_root=r12_repo, now=self.t0,
+        )
+        g_sib = mcr.issue_controller_grant(
+            control_dir=cdir, host="dann", target_sha=sha_rev,
+            phase="pre-promote", repo_root=r12_repo, now=self.t0,
+        )
+        mcr.consume_controller_grant(
+            control_dir=cdir, host="dann", grant_id=g_sib["grant_id"],
+            target_sha=sha_rev, phase="pre-promote", repo_root=r12_repo, now=self.t0,
+        )
+        cur_state = json.loads(cs.read_text(encoding="utf-8"))
+        self.assertEqual(cur_state["in_flight"]["vps-hub"]["rollout_id"], "r12-rollout")
+        self.assertEqual(cur_state["in_flight"]["dann"]["rollout_id"], "r12-rollout")
+
+        # Complete vps-hub via CLI --rollout-id, then idempotently retry matching succeeded completion.
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = mcr.main([
+                "controller-complete",
+                "--control-dir", str(cdir), "--host", "vps-hub",
+                "--grant-id", g_vps["grant_id"], "--phase", "pre-promote",
+                "--outcome", "succeeded", "--observed-revision", sha_rev,
+                "--rollout-id", "r12-rollout",
+            ])
+        self.assertEqual(rc, 0)
+        comp1 = json.loads(buf.getvalue())
+        self.assertFalse(comp1["idempotent_retry"])
+        self.assertFalse(comp1["already_completed"])
+        self.assertEqual(comp1["record"]["rollout_id"], "r12-rollout")
+
+        buf_retry = io.StringIO()
+        with redirect_stdout(buf_retry):
+            rc = mcr.main([
+                "controller-complete",
+                "--control-dir", str(cdir), "--host", "vps-hub",
+                "--grant-id", g_vps["grant_id"], "--phase", "pre-promote",
+                "--outcome", "succeeded", "--observed-revision", sha_rev,
+                "--rollout-id", "r12-rollout",
+            ])
+        self.assertEqual(rc, 0)
+        comp_retry = json.loads(buf_retry.getvalue())
+        self.assertTrue(comp_retry["idempotent_retry"])
+        self.assertTrue(comp_retry["already_completed"])
+        self.assertEqual(comp_retry["generation"], 1)
+        self.assertEqual(len(json.loads(cs.read_text(encoding="utf-8"))["completed_operations"]), 1)
+
+        # Conflicting outcome or revision on committed succeeded record is refused without mutation.
+        with self.assertRaisesRegex(ValueError, "already completed with outcome='succeeded'"):
+            mcr.complete_controller_operation(
+                control_dir=cdir, host="vps-hub", grant_id=g_vps["grant_id"],
+                phase="pre-promote", outcome="failed", observed_revision="failed",
+                rollout_id="r12-rollout", now=self.t0,
+            )
+        with self.assertRaisesRegex(ValueError, "already completed with outcome='succeeded'"):
+            mcr.complete_controller_operation(
+                control_dir=cdir, host="vps-hub", grant_id=g_vps["grant_id"],
+                phase="pre-promote", outcome="succeeded", observed_revision=sha_a,
+                rollout_id="r12-rollout", now=self.t0,
+            )
+        # Wrong rollout_id refused on both completed record and active sibling slot.
+        with self.assertRaisesRegex(ValueError, "no active in_flight operation"):
+            mcr.complete_controller_operation(
+                control_dir=cdir, host="vps-hub", grant_id=g_vps["grant_id"],
+                phase="pre-promote", outcome="succeeded", observed_revision=sha_rev,
+                rollout_id="other-rollout", now=self.t0,
+            )
+        with self.assertRaisesRegex(ValueError, "belongs to rollout_id='r12-rollout'"):
+            mcr.complete_controller_operation(
+                control_dir=cdir, host="dann", grant_id=g_sib["grant_id"],
+                phase="pre-promote", outcome="failed", observed_revision="failed",
+                rollout_id="other-rollout", now=self.t0,
+            )
+        st_mid = json.loads(cs.read_text(encoding="utf-8"))
+        self.assertEqual(st_mid["status"], "ADMITTED")
+        self.assertIn("dann", st_mid["in_flight"])
+        self.assertEqual(st_mid["completed_operations"][0]["outcome"], "succeeded")
+
+        # Complete sibling dann as failed -> transitions to REVOKED at generation 2; retry is idempotent.
+        comp_sib = mcr.complete_controller_operation(
+            control_dir=cdir, host="dann", grant_id=g_sib["grant_id"],
+            phase="pre-promote", outcome="failed", observed_revision="failed",
+            reason="dann failed", rollout_id="r12-rollout", now=self.t0,
+        )
+        self.assertEqual(comp_sib["controller_status"], "REVOKED")
+        self.assertEqual(comp_sib["generation"], 2)
+        comp_sib_retry = mcr.complete_controller_operation(
+            control_dir=cdir, host="dann", grant_id=g_sib["grant_id"],
+            phase="pre-promote", outcome="failed", observed_revision="failed",
+            reason="dann failed", rollout_id="r12-rollout", now=self.t0,
+        )
+        self.assertTrue(comp_sib_retry["idempotent_retry"])
+        self.assertEqual(comp_sib_retry["generation"], 2)
+        with self.assertRaisesRegex(ValueError, "already completed with outcome='failed'"):
+            mcr.complete_controller_operation(
+                control_dir=cdir, host="dann", grant_id=g_sib["grant_id"],
+                phase="pre-promote", outcome="succeeded", observed_revision=sha_rev,
+                rollout_id="r12-rollout", now=self.t0,
+            )
+        self.assertEqual(len(json.loads(cs.read_text(encoding="utf-8"))["completed_operations"]), 2)
+
+        # Guarded revoke validations: parameter checks, missing dir, indeterminate dir.
+        with self.assertRaisesRegex(ValueError, "requires expect_rollout_id"):
+            mcr.revoke_admission(
+                control_state_path=cs, host="vps-hub", reason="bad",
+                expect_generation=1, now=self.t0,
+            )
+        with self.assertRaisesRegex(ValueError, "disagrees with expect_rollout_id"):
+            mcr.revoke_admission(
+                control_state_path=cs, host="vps-hub", reason="bad",
+                rollout_id="r12-rollout", expect_rollout_id="other-rollout", now=self.t0,
+            )
+        missing_cs = self.tmp / "r12-missing" / "control_state.json"
+        missing_cs.parent.mkdir(mode=0o700)
+        with self.assertRaisesRegex(ValueError, "does not exist"):
+            mcr.revoke_admission(
+                control_state_path=missing_cs, host="vps-hub", reason="missing",
+                expect_rollout_id="r12-rollout", now=self.t0,
+            )
+        ind_dir = self.tmp / "r12-ind"
+        ind_dir.mkdir(mode=0o700)
+        (ind_dir / ".control_state.json.generations").mkdir(mode=0o700)
+        with self.assertRaisesRegex(ValueError, "indeterminate"):
+            mcr.revoke_admission(
+                control_state_path=ind_dir / "control_state.json", host="vps-hub",
+                reason="ind", expect_rollout_id="r12-rollout", now=self.t0,
+            )
+
+        # Already-REVOKED same rollout_id: idempotent (already_revoked=True), no gen bump, no clobber.
+        buf_rev = io.StringIO()
+        with redirect_stdout(buf_rev):
+            rc = mcr.main([
+                "controller-revoke",
+                "--control-dir", str(cdir), "--host", "vps-hub",
+                "--reason", "late failure handler", "--rollout-id", "r12-rollout",
+                "--expect-rollout-id", "r12-rollout", "--expect-generation", "1",
+            ])
+        self.assertEqual(rc, 0)
+        rev_idem = json.loads(buf_rev.getvalue())
+        self.assertTrue(rev_idem["already_revoked"])
+        self.assertEqual(rev_idem["generation"], 2)
+        self.assertEqual(rev_idem["revoked_by_host"], "dann")
+        with self.assertRaisesRegex(ValueError, "generation=2 < expected 3"):
+            mcr.revoke_admission(
+                control_state_path=cs, host="vps-hub", reason="future gen",
+                expect_rollout_id="r12-rollout", expect_generation=3, now=self.t0,
+            )
+        with self.assertRaisesRegex(ValueError, "rollout_id='r12-rollout' != expected 'other-rollout'"):
+            mcr.revoke_admission(
+                control_state_path=cs, host="vps-hub", reason="wrong rollout",
+                expect_rollout_id="other-rollout", expect_generation=2, now=self.t0,
+            )
+
+        # Readmit gen 2 -> gen 3; stale expect_generation=1 refused; matching gen=3 preserves sibling + history.
+        mcr.readmit_control_state(
+            control_state_path=cs, pins_file=pf, from_revoked_generation=2,
+            recovery_reason="retry r12", admitted_hosts=["vps-hub", "dann"],
+            repo_root=r12_repo, now=self.t0,
+        )
+        with self.assertRaisesRegex(ValueError, "generation=3 != expected 1"):
+            mcr.revoke_admission(
+                control_state_path=cs, host="vps-hub", reason="stale revoke",
+                expect_rollout_id="r12-rollout", expect_generation=1, now=self.t0,
+            )
+        self.assertEqual(json.loads(cs.read_text(encoding="utf-8"))["status"], "ADMITTED")
+        g_sib2 = mcr.issue_controller_grant(
+            control_dir=cdir, host="dann", target_sha=sha_rev,
+            phase="pre-promote", repo_root=r12_repo, now=self.t0,
+        )
+        mcr.consume_controller_grant(
+            control_dir=cdir, host="dann", grant_id=g_sib2["grant_id"],
+            target_sha=sha_rev, phase="pre-promote", repo_root=r12_repo, now=self.t0,
+        )
+        rev_ok = mcr.revoke_admission(
+            control_state_path=cs, host="vps-hub", reason="guarded revoke gen 3",
+            expect_rollout_id="r12-rollout", expect_generation=3, now=self.t0,
+        )
+        self.assertEqual(rev_ok["status"], "REVOKED")
+        self.assertEqual(rev_ok["generation"], 4)
+        self.assertEqual(rev_ok["revoked_by_host"], "vps-hub")
+        self.assertIn("dann", rev_ok["in_flight"])
+        self.assertEqual(len(rev_ok["completed_operations"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

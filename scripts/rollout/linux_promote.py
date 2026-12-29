@@ -1956,6 +1956,7 @@ def _complete_authoritative_operation(
     observed_revision: str,
     reason: str | None,
     runner,
+    rollout_id: str | None = None,
 ) -> dict[str, Any]:
     argv = [
         *shlex.split(controller_cmd),
@@ -1969,8 +1970,27 @@ def _complete_authoritative_operation(
     ]
     if reason:
         argv.extend(["--reason", reason])
+    if rollout_id is not None:
+        argv.extend(["--rollout-id", rollout_id])
     proc = runner(argv, label=f"authoritative controller-complete ({phase}:{outcome})")
-    return json.loads(proc.stdout)
+    try:
+        res = json.loads(proc.stdout or "")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"authoritative controller-complete returned invalid JSON: {exc}") from exc
+    if not isinstance(res, dict) or res.get("ok") is not True or res.get("status") != "COMPLETED":
+        raise RuntimeError(f"authoritative controller-complete returned unexpected response: {res!r}")
+    rec = res.get("record")
+    if (
+        not isinstance(rec, dict)
+        or rec.get("host") != host
+        or rec.get("phase") != phase
+        or rec.get("grant_id") != grant_id
+        or rec.get("outcome") != outcome
+        or rec.get("observed_revision") != observed_revision
+        or (rollout_id is not None and rec.get("rollout_id") != rollout_id)
+    ):
+        raise RuntimeError(f"authoritative controller-complete record binding mismatch: {res!r}")
+    return res
 
 
 def _revoke_authoritative_controller(
@@ -1981,7 +2001,9 @@ def _revoke_authoritative_controller(
     reason: str,
     rollout_id: str,
     runner,
-) -> None:
+    expect_rollout_id: str | None = None,
+    expect_generation: int | None = None,
+) -> dict[str, Any]:
     argv = [
         *shlex.split(controller_cmd),
         "controller-revoke",
@@ -1990,7 +2012,23 @@ def _revoke_authoritative_controller(
         "--reason", reason,
         "--rollout-id", rollout_id,
     ]
-    runner(argv, label="authoritative controller-revoke")
+    if expect_rollout_id is not None:
+        argv.extend(["--expect-rollout-id", expect_rollout_id])
+    if expect_generation is not None:
+        argv.extend(["--expect-generation", str(expect_generation)])
+    proc = runner(argv, label="authoritative controller-revoke")
+    try:
+        res = json.loads(proc.stdout or "")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"authoritative controller-revoke returned invalid JSON: {exc}") from exc
+    if (
+        not isinstance(res, dict)
+        or res.get("status") != "REVOKED"
+        or res.get("revoked") is not True
+        or (expect_rollout_id is not None and res.get("rollout_id") != expect_rollout_id)
+    ):
+        raise RuntimeError(f"authoritative controller-revoke returned unexpected response: {res!r}")
+    return res
 
 
 @contextlib.contextmanager
@@ -2643,7 +2681,8 @@ def run_linux_promote(
     verified_sha: str | None = None
     activated_rev: str | None = None
     post_svc_info: dict[str, Any] | None = None
-    active_in_flight: tuple[str, str] | None = None
+    active_in_flight: tuple[str, str, int] | None = None
+    authoritative_generation: int = admission["control_generation"]
     race_acc = approval["mutable_branch_race_acceptance"]
 
     def _write_promote_intent(phase: str, **extra: Any) -> None:
@@ -2747,7 +2786,8 @@ def run_linux_promote(
                 pre_held_grants=pre_held_grants,
                 now=now,
             )
-            active_in_flight = ("pre-promote", pre_promote_consumed["grant_id"])
+            authoritative_generation = pre_promote_consumed["generation"]
+            active_in_flight = ("pre-promote", pre_promote_consumed["grant_id"], pre_promote_consumed["generation"])
             if (time.monotonic() - t_ctrl) > DEFAULT_MAX_CONTROLLER_ROUNDTRIP_SECONDS:
                 raise RuntimeError("controller round-trip exceeded 60s before deploy push")
             # Fresh live target re-probe right before push (never trust cached timer timestamp alone).
@@ -2903,6 +2943,7 @@ def run_linux_promote(
                 outcome="succeeded",
                 observed_revision=verified_sha,
                 reason=None,
+                rollout_id=admission["rollout_id"],
                 runner=runner,
             )
             active_in_flight = None
@@ -3048,7 +3089,8 @@ def run_linux_promote(
             pre_held_grants=pre_held_grants,
             now=now,
         )
-        active_in_flight = ("pre-activate", pre_activate_consumed["grant_id"])
+        authoritative_generation = pre_activate_consumed["generation"]
+        active_in_flight = ("pre-activate", pre_activate_consumed["grant_id"], pre_activate_consumed["generation"])
         if (time.monotonic() - t_ctrl) > DEFAULT_MAX_CONTROLLER_ROUNDTRIP_SECONDS:
             raise RuntimeError("controller round-trip exceeded 60s before activation")
         # Immediately before start: verify deploy branch STILL at target_sha + fresh live target probe.
@@ -3166,6 +3208,7 @@ def run_linux_promote(
             outcome="succeeded",
             observed_revision=activated_rev,
             reason=None,
+            rollout_id=admission["rollout_id"],
             runner=runner,
         )
         active_in_flight = None
@@ -3184,14 +3227,23 @@ def run_linux_promote(
             ) from exc
         raise
     except Exception as exc:
+        rollout_id = admission["rollout_id"]
         reason = f"linux_promote failed on {host}: {exc}"
-        auth_err: Exception | None = None
+        revoke_gen = active_in_flight[2] if active_in_flight is not None else authoritative_generation
+        need_guarded_revoke = True
+        completed_failure_err: Exception | None = None
+        auth_errors: list[str] = []
         local_err: Exception | None = None
-        # R11 H2: attempt the authoritative transition independently of the local detached write.
-        try:
-            if active_in_flight is not None:
-                phase_name, gid = active_in_flight
-                _complete_authoritative_operation(
+        phase_name = ""
+        gid = ""
+        # R12 H1: reconcile an uncertain completion by exact (rollout_id, host, phase, grant_id),
+        # preserving any committed outcome, and fall back to a rollout/generation-guarded revoke
+        # independently of the local detached snapshot write whenever failure completion cannot
+        # establish REVOKED.
+        if active_in_flight is not None:
+            phase_name, gid, _slot_gen = active_in_flight
+            try:
+                comp_res = _complete_authoritative_operation(
                     controller_cmd=controller_cmd,
                     controller_dir=controller_dir,
                     host=host,
@@ -3200,34 +3252,62 @@ def run_linux_promote(
                     outcome="failed",
                     observed_revision="failed",
                     reason=reason,
+                    rollout_id=rollout_id,
                     runner=runner,
                 )
-            else:
-                _revoke_authoritative_controller(
+                if comp_res.get("controller_status") == "REVOKED":
+                    need_guarded_revoke = False
+            except Exception as err:
+                completed_failure_err = err
+        if need_guarded_revoke:
+            try:
+                rev_res = _revoke_authoritative_controller(
                     controller_cmd=controller_cmd,
                     controller_dir=controller_dir,
                     host=host,
                     reason=reason,
-                    rollout_id=admission["rollout_id"],
+                    rollout_id=rollout_id,
+                    expect_rollout_id=rollout_id,
+                    expect_generation=revoke_gen,
                     runner=runner,
                 )
-        except Exception as err:
-            auth_err = err
+                if completed_failure_err is not None and active_in_flight is not None:
+                    rev_in_flight = rev_res.get("in_flight")
+                    rev_completed = rev_res.get("completed_operations")
+                    host_still_in_flight = isinstance(rev_in_flight, dict) and host in rev_in_flight
+                    matched_completed = (
+                        mcr._find_completed_operation_record(
+                            rev_completed,
+                            host=host,
+                            phase=phase_name,
+                            grant_id=gid,
+                            rollout_id=rollout_id,
+                        )
+                        if isinstance(rev_completed, list)
+                        else None
+                    )
+                    if host_still_in_flight or matched_completed is None:
+                        auth_errors.append(
+                            f"authoritative failure completion failed "
+                            f"(rollout revoked, slot reconciliation incomplete): {completed_failure_err}"
+                        )
+            except Exception as err:
+                if completed_failure_err is not None:
+                    auth_errors.append(f"authoritative failure completion failed: {completed_failure_err}")
+                auth_errors.append(f"authoritative guarded revoke failed: {err}")
         try:
             mcr.revoke_detached_control_state_snapshot(
                 control_state_path=control_state_path,
                 host=host,
                 reason=reason,
-                rollout_id=admission["rollout_id"],
+                rollout_id=rollout_id,
                 now=now,
             )
         except Exception as err:
             local_err = err
-        if auth_err is None and local_err is None:
+        if not auth_errors and local_err is None:
             raise
-        secondary: list[str] = []
-        if auth_err is not None:
-            secondary.append(f"authoritative failure transition failed: {auth_err}")
+        secondary: list[str] = list(auth_errors)
         if local_err is not None:
             secondary.append(f"local detached snapshot revoke failed: {local_err}")
         raise RuntimeError(f"{exc}; " + "; ".join(secondary)) from exc

@@ -121,7 +121,7 @@ Canonical remote-first order (`vps-hub` -> `dann` -> `bigmac` -> `mac` last), sc
       --expected-canary-run-dir "$MAC_CANARY_RUN" \
       --admit-host "$HOST_NAME"
     ```
-- **Immediate cross-host revocation on failure or rollback:** On any failure or rollback, `linux_promote.py` (and manual recovery steps) synchronously call `controller-revoke` (or `controller-complete --outcome failed` when an `in_flight` slot is active) on the single authoritative controller directory independently of the local detached snapshot revoke, reporting any secondary failure without losing the original error:
+- **Immediate cross-host revocation on failure or rollback:** On any failure or rollback, `linux_promote.py` reconciles uncertain completions by exact `(rollout_id, host, phase, grant_id)` without overwriting an already-committed outcome (passing `--rollout-id` to `controller-complete`), and whenever failure completion cannot establish `REVOKED` (for example after a lost `succeeded` reply), synchronously invokes a rollout- and generation-guarded `controller-revoke --expect-rollout-id ... --expect-generation ...` on the single authoritative controller directory independently of the local detached snapshot revoke, reporting any secondary failure without losing the original error. Manual emergency revocation remains available without generation guards:
   ```sh
   python3 -I -B "$KIT"/mac_canary_receipt.py controller-revoke \
     --control-dir "$CONTROLLER_DIR" \
