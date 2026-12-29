@@ -1034,6 +1034,122 @@ class MacCanaryReceiptTests(unittest.TestCase):
                 now=self.t0 + dt.timedelta(minutes=4, seconds=10),
             )
 
+    def test_r7_atomic_journal_status_attempt_end_conflict_and_multi_renewal(self) -> None:
+        # H4: generation-atomic journal preserves previous generation on pre-commit abort and detects tampering
+        jpath = self.tmp / "r7-journal.json"
+        env1 = mcr._write_atomic_journal(jpath, {"schema": 1, "phase": "claimed", "claim_state": "active"})
+        self.assertEqual(env1["generation"], 1)
+        with self.assertRaisesRegex(RuntimeError, "pre-commit abort"):
+            mcr._write_atomic_journal(
+                jpath,
+                {"schema": 1, "phase": "release_pending", "claim_state": "release_pending"},
+                on_before_commit=lambda _g, _p: (_ for _ in ()).throw(RuntimeError("pre-commit abort")),
+            )
+        rec = mcr._read_atomic_journal(jpath, "r7 journal")
+        self.assertEqual(rec["generation"], 1)
+        self.assertEqual(rec["phase"], "claimed")
+        gen1 = jpath.parent / ".r7-journal.json.generations" / "gen-000001.json"
+        gen1.write_text('{"schema": 1, "phase": "tampered"}\n', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "sha256 mismatch"):
+            mcr._read_atomic_journal(jpath, "r7 journal")
+
+        # M1/M3/H2: multi-renewal A -> B -> C with handoff digest binding, conflicting attempt-end, and read-only status
+        ctrl = self.tmp / "r7-ctrl"
+        ctrl.mkdir(mode=0o700)
+        cs = ctrl / "control_state.json"
+        mcr._write_json_with_sidecar(cs, {
+            "schema": 1, "generation": 1, "rollout_id": "r7-rollout",
+            "status": "ADMITTED", "revoked": False, "updated_at": mcr._format_utc(self.t0),
+            "admitted_hosts": ["vps-hub"], "offline_handoff_approved_hosts": [],
+            "expected_canary_run_dir": None, "grants": {}, "in_flight": {}, "completed_operations": [],
+        })
+        apr_a, apr_b, apr_c, apr_foreign = _hex("a", 64), _hex("b", 64), _hex("c", 64), _hex("f", 64)
+        hr_sha = _hex("9", 64)
+        c1 = mcr.claim_controller_rollback(
+            control_dir=ctrl, host="vps-hub", rollout_id="r7-rollout",
+            approval_sha256=apr_a, reason="r7 revert",
+            request_id="rbr_r7", phase="revert", attempt_id="rba_1", now=self.t0,
+        )
+        cid = c1["rollback_owner"]["claim_id"]
+        st_act = mcr.inspect_controller_rollback_status(control_dir=ctrl, host="vps-hub", claim_id=cid)
+        self.assertEqual(st_act["status"], "ACTIVE")
+        self.assertFalse(st_act["already_released"])
+
+        mcr.end_controller_rollback_attempt(
+            control_dir=ctrl, host="vps-hub", claim_id=cid, attempt_id="rba_1",
+            outcome="handed_off", handoff_receipt_sha256=hr_sha, now=self.t0,
+        )
+        # Idempotent retry with matching outcome passes; conflicting outcome fails closed
+        idem = mcr.end_controller_rollback_attempt(
+            control_dir=ctrl, host="vps-hub", claim_id=cid, attempt_id="rba_1",
+            outcome="handed_off", handoff_receipt_sha256=hr_sha, now=self.t0,
+        )
+        self.assertTrue(idem["idempotent_retry"])
+        with self.assertRaisesRegex(ValueError, "conflicting outcome"):
+            mcr.end_controller_rollback_attempt(
+                control_dir=ctrl, host="vps-hub", claim_id=cid, attempt_id="rba_1",
+                outcome="failed", now=self.t0,
+            )
+
+        # Renewal B superseding A with original handoff approval A and receipt digest succeeds
+        mcr.claim_controller_rollback(
+            control_dir=ctrl, host="vps-hub", rollout_id="r7-rollout",
+            approval_sha256=apr_b, reason="renew B",
+            resume_claim_id=cid, supersedes_approval_sha256=apr_a,
+            handoff_approval_sha256=apr_a, handoff_receipt_sha256=hr_sha,
+            phase="activate", attempt_id="rba_2", now=self.t0,
+        )
+        mcr.end_controller_rollback_attempt(
+            control_dir=ctrl, host="vps-hub", claim_id=cid, attempt_id="rba_2",
+            outcome="failed", now=self.t0,
+        )
+        # Negative cases BEFORE valid renewal C: validate-before-mutate leaves approval_sha256 at B
+        with self.assertRaisesRegex(ValueError, "handoff_receipt_sha256 mismatch"):
+            mcr.claim_controller_rollback(
+                control_dir=ctrl, host="vps-hub", rollout_id="r7-rollout",
+                approval_sha256=apr_c, reason="bad receipt",
+                resume_claim_id=cid, supersedes_approval_sha256=apr_b,
+                handoff_approval_sha256=apr_a, handoff_receipt_sha256=_hex("0", 64),
+                phase="activate", attempt_id="rba_3", now=self.t0,
+            )
+        with self.assertRaisesRegex(ValueError, "handoff_approval_sha256 mismatch"):
+            mcr.claim_controller_rollback(
+                control_dir=ctrl, host="vps-hub", rollout_id="r7-rollout",
+                approval_sha256=apr_c, reason="foreign handoff",
+                resume_claim_id=cid, supersedes_approval_sha256=apr_b,
+                handoff_approval_sha256=apr_foreign, handoff_receipt_sha256=hr_sha,
+                phase="activate", attempt_id="rba_3", now=self.t0,
+            )
+        with self.assertRaisesRegex(ValueError, "cyclic approval renewal"):
+            mcr.claim_controller_rollback(
+                control_dir=ctrl, host="vps-hub", rollout_id="r7-rollout",
+                approval_sha256=apr_a, reason="cycle back to A",
+                resume_claim_id=cid, supersedes_approval_sha256=apr_b,
+                handoff_approval_sha256=apr_a, handoff_receipt_sha256=hr_sha,
+                phase="activate", attempt_id="rba_3", now=self.t0,
+            )
+        # Valid renewal C superseding B still carries original handoff approval A + digest
+        c3 = mcr.claim_controller_rollback(
+            control_dir=ctrl, host="vps-hub", rollout_id="r7-rollout",
+            approval_sha256=apr_c, reason="renew C",
+            resume_claim_id=cid, supersedes_approval_sha256=apr_b,
+            handoff_approval_sha256=apr_a, handoff_receipt_sha256=hr_sha,
+            phase="activate", attempt_id="rba_3", now=self.t0,
+        )
+        self.assertEqual(c3["rollback_owner"]["approval_sha256"], apr_c)
+        self.assertEqual(c3["rollback_owner"]["superseded_approval_sha256s"], [apr_a, apr_b])
+        rev = _hex("d", 40)
+        mcr.release_controller_rollback(
+            control_dir=ctrl, host="vps-hub", claim_id=cid, attempt_id="rba_3",
+            outcome="succeeded", observed_revision=rev, now=self.t0,
+        )
+        st_rel = mcr.inspect_controller_rollback_status(
+            control_dir=ctrl, host="vps-hub", claim_id=cid, attempt_id="rba_3",
+            outcome="succeeded", observed_revision=rev,
+        )
+        self.assertEqual(st_rel["status"], "ALREADY_RELEASED")
+        self.assertTrue(st_rel["already_released"])
+
 
 if __name__ == "__main__":
     unittest.main()

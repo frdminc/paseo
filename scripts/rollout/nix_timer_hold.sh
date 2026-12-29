@@ -261,38 +261,81 @@ acquire_kernel_locks() {
   fi
 }
 
+write_quiesce_meta() {
+  lp_path="$1"
+  owner_id="$2"
+  meta_path="${lp_path}.meta.json"
+  python3 -I -B -c '
+import errno, json, os, pathlib, stat, sys, tempfile
+
+lock_path = pathlib.Path(sys.argv[1])
+meta_path = pathlib.Path(sys.argv[2])
+owner_id = sys.argv[3]
+
+if meta_path.is_symlink():
+    sys.stderr.write(f"nix_timer_hold: refusing quiesce; metadata path is a symlink: {meta_path}\n")
+    sys.exit(4)
+if meta_path.exists() and not meta_path.is_file():
+    sys.stderr.write(f"nix_timer_hold: refusing quiesce; metadata path is not a regular file: {meta_path}\n")
+    sys.exit(4)
+
+payload = {
+    "schema": 1,
+    "owner": owner_id,
+    "switch_state": "quiesced",
+    "switch_active": False,
+    "switch_pid": None,
+    "switch_pgid": None,
+    "switch_starttime": None,
+}
+raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+parent = meta_path.parent
+fd, tmp_name = tempfile.mkstemp(prefix=f".{meta_path.name}.", suffix=".tmp", dir=str(parent))
+tmp_path = pathlib.Path(tmp_name)
+try:
+    os.fchmod(fd, 0o600)
+    if os.geteuid() == 0:
+        try:
+            lst = os.lstat(lock_path)
+            if stat.S_ISREG(lst.st_mode):
+                os.fchown(fd, lst.st_uid, lst.st_gid)
+        except OSError:
+            pass
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(raw)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, meta_path)
+    try:
+        dfd = os.open(str(parent), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+            raise
+except BaseException:
+    try:
+        tmp_path.unlink()
+    except OSError:
+        pass
+    raise
+' "$lp_path" "$meta_path" "$owner_id"
+}
+
 check_no_live_activation_process() {
   lp_path="$1"
-  if [ -z "$lp_path" ] || [ ! -e "$lp_path" ]; then
+  hold_present="${2:-0}"
+  if [ -z "$lp_path" ]; then
     return 0
   fi
   python3 -I -B -c '
-import errno, json, os, pathlib, sys
+import json, os, pathlib, stat, sys
 
-path = pathlib.Path(sys.argv[1])
-try:
-    raw = path.read_text(encoding="utf-8")
-except OSError as exc:
-    sys.stderr.write(f"nix_timer_hold: refusing restore; cannot read lock metadata {path}: {exc}\n")
-    sys.exit(4)
-
-if not raw.strip():
-    sys.exit(0)
-
-try:
-    data = json.loads(raw)
-except Exception as exc:
-    sys.stderr.write(f"nix_timer_hold: refusing restore; corrupt lock metadata in {path}: {exc}\n")
-    sys.exit(4)
-
-if not isinstance(data, dict):
-    sys.stderr.write(f"nix_timer_hold: refusing restore; lock metadata in {path} is not a JSON object\n")
-    sys.exit(4)
-
-sw_active = data.get("switch_active")
-if sw_active not in (None, True, False):
-    sys.stderr.write(f"nix_timer_hold: refusing restore; invalid switch_active={sw_active!r} in {path}\n")
-    sys.exit(4)
+lock_path = pathlib.Path(sys.argv[1])
+hold_present = sys.argv[2] == "1"
+meta_path = pathlib.Path(f"{lock_path}.meta.json")
 
 def read_proc_starttime(pid):
     stat_path = pathlib.Path(f"/proc/{pid}/stat")
@@ -322,7 +365,7 @@ def pid_alive(pid, expected_start):
 def pgid_has_live_members(pgid):
     proc_root = pathlib.Path("/proc")
     if proc_root.is_dir():
-        found_any = False
+        target = str(pgid)
         for entry in proc_root.iterdir():
             if not entry.name.isdigit():
                 continue
@@ -334,10 +377,10 @@ def pgid_has_live_members(pgid):
             if pos == -1:
                 continue
             fields = txt[pos + 2:].split()
-            if len(fields) >= 3 and fields[0] != "Z" and fields[2] == str(pgid):
-                found_any = True
-                break
-        return found_any
+            if len(fields) >= 3 and fields[0] != "Z":
+                if fields[2] == target or (len(fields) >= 4 and fields[3] == target):
+                    return True
+        return False
     try:
         os.kill(-pgid, 0)
         return True
@@ -346,29 +389,107 @@ def pgid_has_live_members(pgid):
     except PermissionError:
         return True
 
-sw_pid = data.get("switch_pid")
-sw_pgid = data.get("switch_pgid")
-sw_start = data.get("switch_starttime")
-has_pid = type(sw_pid) is int and sw_pid > 0
-has_pgid = type(sw_pgid) is int and sw_pgid > 0
+def validate_meta_obj(raw, source_path):
+    if not raw.strip():
+        sys.stderr.write(f"nix_timer_hold: refusing restore; empty indeterminate lock metadata in {source_path}\n")
+        sys.exit(4)
+    try:
+        data = json.loads(raw)
+    except Exception as exc:
+        sys.stderr.write(f"nix_timer_hold: refusing restore; corrupt lock metadata in {source_path}: {exc}\n")
+        sys.exit(4)
+    if not isinstance(data, dict):
+        sys.stderr.write(f"nix_timer_hold: refusing restore; lock metadata in {source_path} is not a JSON object\n")
+        sys.exit(4)
 
-if sw_pid is not None and not has_pid:
-    sys.stderr.write(f"nix_timer_hold: refusing restore; invalid switch_pid={sw_pid!r} in {path}\n")
+    sw_state = data.get("switch_state")
+    if sw_state == "launch_pending":
+        sys.stderr.write(f"nix_timer_hold: refusing restore; indeterminate launch_pending metadata in {source_path}\n")
+        sys.exit(4)
+    if sw_state not in ("quiesced", "idle", "running", "descendants_survived"):
+        sys.stderr.write(
+            f"nix_timer_hold: refusing restore; missing or invalid switch_state={sw_state!r} in {source_path}\n"
+        )
+        sys.exit(4)
+
+    sw_active = data.get("switch_active")
+    if type(sw_active) is not bool:
+        sys.stderr.write(
+            f"nix_timer_hold: refusing restore; invalid switch_active={sw_active!r} in {source_path}\n"
+        )
+        sys.exit(4)
+
+    sw_pid = data.get("switch_pid")
+    sw_pgid = data.get("switch_pgid")
+    sw_start = data.get("switch_starttime")
+    has_pid = type(sw_pid) is int and sw_pid > 0
+    has_pgid = type(sw_pgid) is int and sw_pgid > 0
+
+    if sw_pid is not None and not has_pid:
+        sys.stderr.write(f"nix_timer_hold: refusing restore; invalid switch_pid={sw_pid!r} in {source_path}\n")
+        sys.exit(4)
+    if sw_pgid is not None and not has_pgid:
+        sys.stderr.write(f"nix_timer_hold: refusing restore; invalid switch_pgid={sw_pgid!r} in {source_path}\n")
+        sys.exit(4)
+
+    if sw_state in ("running", "descendants_survived") or sw_active is True:
+        if not (has_pid and has_pgid):
+            sys.stderr.write(
+                f"nix_timer_hold: refusing restore; switch_state={sw_state!r}/switch_active={sw_active!r} "
+                f"without verifiable switch_pid and switch_pgid in {source_path}\n"
+            )
+            sys.exit(4)
+        if pid_alive(sw_pid, sw_start):
+            sys.stderr.write(f"nix_timer_hold: refusing restore; switch_pid={sw_pid} is still alive\n")
+            sys.exit(4)
+        if pgid_has_live_members(sw_pgid):
+            sys.stderr.write(
+                f"nix_timer_hold: refusing restore; switch process group/session pgid={sw_pgid} still has live members\n"
+            )
+            sys.exit(4)
+    else:
+        if sw_active is True:
+            sys.stderr.write(
+                f"nix_timer_hold: refusing restore; inconsistent switch_state={sw_state!r} with switch_active=true\n"
+            )
+            sys.exit(4)
+        if has_pid and pid_alive(sw_pid, sw_start):
+            sys.stderr.write(f"nix_timer_hold: refusing restore; switch_pid={sw_pid} is still alive\n")
+            sys.exit(4)
+        if has_pgid and pgid_has_live_members(sw_pgid):
+            sys.stderr.write(
+                f"nix_timer_hold: refusing restore; switch process group/session pgid={sw_pgid} still has live members\n"
+            )
+            sys.exit(4)
+
+if meta_path.is_symlink():
+    sys.stderr.write(f"nix_timer_hold: refusing restore; metadata path is a symlink: {meta_path}\n")
     sys.exit(4)
-if sw_pgid is not None and not has_pgid:
-    sys.stderr.write(f"nix_timer_hold: refusing restore; invalid switch_pgid={sw_pgid!r} in {path}\n")
+if meta_path.exists():
+    if not meta_path.is_file():
+        sys.stderr.write(f"nix_timer_hold: refusing restore; metadata path is not a regular file: {meta_path}\n")
+        sys.exit(4)
+    try:
+        meta_raw = meta_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        sys.stderr.write(f"nix_timer_hold: refusing restore; cannot read lock metadata {meta_path}: {exc}\n")
+        sys.exit(4)
+    validate_meta_obj(meta_raw, meta_path)
+elif hold_present:
+    sys.stderr.write(
+        f"nix_timer_hold: refusing restore; indeterminate: hold exists without activation metadata {meta_path}\n"
+    )
     sys.exit(4)
 
-if has_pid and pid_alive(sw_pid, sw_start):
-    sys.stderr.write(f"nix_timer_hold: refusing restore; switch_pid={sw_pid} is still alive\n")
-    sys.exit(4)
-if has_pgid and pgid_has_live_members(sw_pgid):
-    sys.stderr.write(f"nix_timer_hold: refusing restore; switch process group pgid={sw_pgid} still has live members\n")
-    sys.exit(4)
-if sw_active is True and not (has_pid or has_pgid):
-    sys.stderr.write(f"nix_timer_hold: refusing restore; switch_active=true without verifiable switch_pid/switch_pgid in {path}\n")
-    sys.exit(4)
-' "$lp_path"
+if lock_path.exists() and not lock_path.is_symlink() and lock_path.is_file():
+    try:
+        lock_raw = lock_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        sys.stderr.write(f"nix_timer_hold: refusing restore; cannot read lock file {lock_path}: {exc}\n")
+        sys.exit(4)
+    if lock_raw.strip():
+        validate_meta_obj(lock_raw, lock_path)
+' "$lp_path" "$hold_present"
 }
 
 check_service_idle_or_settled_failed() {
@@ -481,6 +602,12 @@ for line in jobs_out.splitlines():
 
 restore_timer() {
   rm -f "$DROPIN_FILE" "$OWNER_FILE" "$LOCK_PTR_FILE"
+  if [ -n "$TARGET_LOCK" ]; then
+    rm -f "${TARGET_LOCK}.meta.json"
+  fi
+  if [ -n "$EXTRA_LOCK" ]; then
+    rm -f "${EXTRA_LOCK}.meta.json"
+  fi
   systemctl daemon-reload
   systemctl start nixos-upgrade.timer
   [ ! -e "$DROPIN_FILE" ] && [ ! -L "$DROPIN_FILE" ] || {
@@ -495,6 +622,18 @@ restore_timer() {
     echo "nix_timer_hold: restore failed; $LOCK_PTR_FILE still present" >&2
     return 1
   }
+  if [ -n "$TARGET_LOCK" ]; then
+    [ ! -e "${TARGET_LOCK}.meta.json" ] && [ ! -L "${TARGET_LOCK}.meta.json" ] || {
+      echo "nix_timer_hold: restore failed; ${TARGET_LOCK}.meta.json still present" >&2
+      return 1
+    }
+  fi
+  if [ -n "$EXTRA_LOCK" ]; then
+    [ ! -e "${EXTRA_LOCK}.meta.json" ] && [ ! -L "${EXTRA_LOCK}.meta.json" ] || {
+      echo "nix_timer_hold: restore failed; ${EXTRA_LOCK}.meta.json still present" >&2
+      return 1
+    }
+  fi
   r_load="$(systemctl show -p LoadState --value nixos-upgrade.timer)"
   r_active="$(systemctl show -p ActiveState --value nixos-upgrade.timer)"
   r_sub="$(systemctl show -p SubState --value nixos-upgrade.timer)"
@@ -640,6 +779,8 @@ case "${1:-}" in
     TMP_OWNER=""
     WROTE_DROPIN=1
 
+    write_quiesce_meta "$TARGET_LOCK" "$OWNER_ID"
+
     TMP_PTR="$LOCK_PTR_FILE.tmp.$$"
     printf '%s\n' "$TARGET_LOCK" > "$TMP_PTR"
     chmod 0644 "$TMP_PTR"
@@ -699,9 +840,13 @@ case "${1:-}" in
     trap 'close_locks' EXIT
     trap 'trap - INT TERM HUP EXIT; close_locks; exit 143' INT TERM HUP
 
-    check_no_live_activation_process "$TARGET_LOCK"
+    HOLD_PRESENT=0
+    if [ -e "$DROPIN_FILE" ] || [ -L "$DROPIN_FILE" ] || [ -e "$OWNER_FILE" ] || [ -L "$OWNER_FILE" ] || [ -e "$LOCK_PTR_FILE" ] || [ -L "$LOCK_PTR_FILE" ]; then
+      HOLD_PRESENT=1
+    fi
+    check_no_live_activation_process "$TARGET_LOCK" "$HOLD_PRESENT"
     if [ -n "$EXTRA_LOCK" ] && [ "$EXTRA_LOCK" != "$TARGET_LOCK" ]; then
-      check_no_live_activation_process "$EXTRA_LOCK"
+      check_no_live_activation_process "$EXTRA_LOCK" "0"
     fi
     check_service_idle_or_settled_failed
 

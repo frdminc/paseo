@@ -730,9 +730,12 @@ class LinuxRollbackTests(unittest.TestCase):
             os.close(fd)
 
         # After lock release, live switch_active child PID/PGID STILL blocks BOTH restore modes (exit 4)
+        meta_path = lock_path.with_name(lock_path.name + ".meta.json")
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
         try:
-            lock_path.write_text(json.dumps({
+            meta_path.write_text(json.dumps({
+                "schema": 1,
+                "switch_state": "running",
                 "switch_active": True,
                 "switch_pid": sleeper.pid,
                 "switch_pgid": sleeper.pid,
@@ -744,12 +747,22 @@ class LinuxRollbackTests(unittest.TestCase):
             sleeper.terminate()
             sleeper.wait(timeout=5)
         # Missing PID/PGID while switch_active=true also refuses restore (exit 4)
-        lock_path.write_text(json.dumps({"switch_active": True, "switch_pid": None, "switch_pgid": None}) + "\n", encoding="utf-8")
+        meta_path.write_text(json.dumps({
+            "schema": 1,
+            "switch_state": "running",
+            "switch_active": True,
+            "switch_pid": None,
+            "switch_pgid": None,
+        }) + "\n", encoding="utf-8")
         r_unk = subprocess.run(["/bin/sh", str(helper_copy), "restore", "--force-recover"], capture_output=True, text=True, env=env)
         self.assertEqual(r_unk.returncode, 4, msg=r_unk.stderr)
         # Once switch process has exited (dead PID/PGID), restore succeeds (exit 0)
-        lock_path.write_text(json.dumps({
-            "switch_active": True, "switch_pid": sleeper.pid, "switch_pgid": sleeper.pid,
+        meta_path.write_text(json.dumps({
+            "schema": 1,
+            "switch_state": "running",
+            "switch_active": True,
+            "switch_pid": sleeper.pid,
+            "switch_pgid": sleeper.pid,
         }) + "\n", encoding="utf-8")
         r_dead = subprocess.run(["/bin/sh", str(helper_copy), "restore", "--owner", "rbc_1.rba_1"], capture_output=True, text=True, env=env)
         self.assertEqual(r_dead.returncode, 0, msg=r_dead.stderr)
@@ -842,10 +855,16 @@ class LinuxRollbackTests(unittest.TestCase):
         )
         seen_attempts: list[str] = []
         drop_flag = {"claim": True, "release": True}
+        activated_flag = {"done": False}
         real_ctrl_cmd = f"{shlex.quote(sys.executable)} -I -B {shlex.quote(str(lp.HERE / 'mac_canary_receipt.py'))}"
         h2_base = self._runner(calls=[])
 
         def h2_runner(argv, *, label, capture=True, timeout=360, env=None):
+            if label == "check pre-rollback configuration-revision" and activated_flag["done"]:
+                return subprocess.CompletedProcess(argv, 0, self.prev_sha + "\n", "")
+            if label == "rollback pinned nixos-rebuild switch activation":
+                activated_flag["done"] = True
+                return h2_base(argv, label=label, capture=capture, timeout=timeout, env=env)
             if label == "authoritative controller-rollback-claim":
                 idx = argv.index("--attempt-id")
                 seen_attempts.append(argv[idx + 1])
@@ -950,18 +969,440 @@ class LinuxRollbackTests(unittest.TestCase):
 
         # H3: _run_switch_supervised terminates child process group on timeout cleanly
         lf = self.tmp / "sup.lock"
-        fd = os.open(str(lf), os.O_CREAT | os.O_RDWR, 0o600)
+        sup_meta = lr._lock_meta_path(lf)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            lr._run_switch_supervised(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                priv_prefix=(), meta_path=sup_meta, claim_id="rbc_s", attempt_id="rba_s",
+                runner=lp._run_cmd, label="test switch timeout", now=self.now, timeout=1,
+            )
+        meta = json.loads(sup_meta.read_text(encoding="utf-8"))
+        self.assertFalse(meta["switch_active"])
+        self.assertEqual(meta["switch_state"], "idle")
+
+    def _make_timer_hold_sandbox(self, name: str):
+        helper_src = Path(__file__).resolve().parent / "nix_timer_hold.sh"
+        helper_copy = self.tmp / f"nix_timer_hold_{name}.sh"
+        dropin_dir = self.tmp / f"dropin-{name}"
+        cg_root = self.tmp / f"cg-{name}"
+        (cg_root / "system.slice").mkdir(parents=True)
+        txt = (
+            helper_src.read_text(encoding="utf-8")
+            .replace('DROPIN_DIR="/run/systemd/system/nixos-upgrade.timer.d"', f'DROPIN_DIR="{dropin_dir}"')
+            .replace('CGROUP_ROOT="/sys/fs/cgroup"', f'CGROUP_ROOT="{cg_root}"')
+        )
+        helper_copy.write_text(txt, encoding="utf-8")
+        helper_copy.chmod(0o755)
+        fake_bin = self.tmp / f"fake-bin-{name}"
+        fake_bin.mkdir()
+        fake_sc = fake_bin / "systemctl"
+        fake_sc.write_text(
+            "#!/bin/sh\n"
+            "args=\"$*\"\n"
+            "case \"$args\" in\n"
+            "  *\"-p LoadState -p ActiveState -p SubState -p MainPID -p ControlPID -p ControlGroup nixos-upgrade.service\"*)\n"
+            "    printf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\nControlPID=0\\nControlGroup=\\n' ;;\n"
+            "  *\"ActiveState\"*\"nixos-upgrade.timer\"*) if [ -e \"" + str(dropin_dir) + "/99-paseo-rollout-hold.conf\" ]; then echo inactive; else echo active; fi ;;\n"
+            "  *\"SubState\"*\"nixos-upgrade.timer\"*) echo waiting ;;\n"
+            "  *\"LoadState\"*\"nixos-upgrade.timer\"*) echo loaded ;;\n"
+            "  *\"DropInPaths\"*\"nixos-upgrade.timer\"*) if [ -e \"" + str(dropin_dir) + "/99-paseo-rollout-hold.conf\" ]; then echo \"" + str(dropin_dir) + "/99-paseo-rollout-hold.conf\"; else echo ''; fi ;;\n"
+            "  *\"TimersCalendar\"*\"nixos-upgrade.timer\"*) if [ -e \"" + str(dropin_dir) + "/99-paseo-rollout-hold.conf\" ]; then echo ''; else echo 'OnCalendar=04:00'; fi ;;\n"
+            "  *\"NextElapseUSecRealtime\"*\"nixos-upgrade.timer\"*) if [ -e \"" + str(dropin_dir) + "/99-paseo-rollout-hold.conf\" ]; then echo n/a; else echo 'Wed 2026-12-30 04:00:00 UTC'; fi ;;\n"
+            "  *\"NextElapseUSecMonotonic\"*\"nixos-upgrade.timer\"*) echo n/a ;;\n"
+            "  *list-jobs*) true ;;\n"
+            "esac\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_sc.chmod(0o755)
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        return helper_copy, dropin_dir, env
+
+    def _new_ctrl(self, name: str):
+        ctrl = self.tmp / f"ctrl-{name}"
+        ctrl.mkdir(mode=0o700)
+        cs = ctrl / "control_state.json"
+        mcr._write_json_with_sidecar(cs, {
+            "schema": 1, "generation": 1, "rollout_id": self.rollout_id,
+            "status": "ADMITTED", "revoked": False, "updated_at": mcr._format_utc(self.now),
+            "admitted_hosts": ["vps-hub"], "offline_handoff_approved_hosts": [],
+            "expected_canary_run_dir": None, "grants": {}, "in_flight": {}, "completed_operations": [],
+        })
+        ctrl_cmd = f"{shlex.quote(sys.executable)} -I -B {shlex.quote(str(lp.HERE / 'mac_canary_receipt.py'))}"
+        return ctrl, cs, ctrl_cmd
+
+    def test_r7_h1_h2_h3_h4_m1_m3_regressions(self) -> None:
+        import fcntl
+
+        # ---- H1: pipe-gated launch_pending blocks restore & prevents command execution on pre-publish abort ----
+        helper_h1, _dropin_h1, env_h1 = self._make_timer_hold_sandbox("r7-h1")
+        h1_lock = self.tmp / "r7-h1.lock"
+        h1_meta = lr._lock_meta_path(h1_lock)
+        q_res = subprocess.run(
+            ["/bin/sh", str(helper_h1), "quiesce", "--owner", "rbc_h1.rba_h1", "--lock-file", str(h1_lock)],
+            capture_output=True, text=True, env=env_h1,
+        )
+        self.assertEqual(q_res.returncode, 0, msg=q_res.stderr)
+        self.assertEqual(json.loads(h1_meta.read_text(encoding="utf-8"))["switch_state"], "quiesced")
+
+        # (a) Interrupt inside on_after_spawn: marker never created, launch_pending blocks both restore modes (exit 4)
+        marker_a = self.tmp / "r7-h1-marker-a"
+        cmd_a = [sys.executable, "-c", f"import pathlib; pathlib.Path({str(marker_a)!r}).write_text('ran')"]
+
+        def abort_after_spawn(_pid: int) -> None:
+            m = json.loads(h1_meta.read_text(encoding="utf-8"))
+            self.assertEqual(m["switch_state"], "launch_pending")
+            self.assertTrue(m["switch_active"])
+            for r_args in (["restore", "--owner", "rbc_h1.rba_h1"], ["restore", "--force-recover"]):
+                rr = subprocess.run(["/bin/sh", str(helper_h1), *r_args], capture_output=True, text=True, env=env_h1)
+                self.assertEqual(rr.returncode, 4, msg=rr.stderr)
+            raise RuntimeError("simulated interrupt after spawn before identity publish")
+
+        with self.assertRaisesRegex(RuntimeError, "simulated interrupt after spawn"):
+            lr._run_switch_supervised(
+                cmd_a, priv_prefix=(), meta_path=h1_meta, claim_id="rbc_h1", attempt_id="rba_h1",
+                runner=lp._run_cmd, label="r7 h1 abort", now=self.now, on_after_spawn=abort_after_spawn,
+            )
+        self.assertFalse(marker_a.exists(), "gated child must NEVER exec before GO\\n")
+
+        # (b) Simulated SIGKILL leaving gate closed without GO\n and launch_pending on disk
+        marker_b = self.tmp / "r7-h1-marker-b"
+        cmd_b = [sys.executable, "-c", f"import pathlib; pathlib.Path({str(marker_b)!r}).write_text('ran')"]
+        lr._write_lock_metadata(h1_meta, {
+            "schema": 1, "switch_state": "launch_pending", "switch_active": True,
+            "switch_pid": None, "switch_pgid": None, "switch_starttime": None,
+        })
+        gate_r, gate_w = os.pipe()
+        gated = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", lr._SWITCH_LAUNCH_GATE, str(gate_r), *cmd_b],
+            start_new_session=True, pass_fds=(gate_r,),
+        )
+        os.close(gate_r)
+        os.close(gate_w)  # parent died without writing GO\n
+        self.assertEqual(gated.wait(timeout=5), 97)
+        self.assertFalse(marker_b.exists())
+        rr_lp = subprocess.run(["/bin/sh", str(helper_h1), "restore", "--force-recover"], capture_output=True, text=True, env=env_h1)
+        self.assertEqual(rr_lp.returncode, 4, msg=rr_lp.stderr)
+
+        # (c) Empty (0-byte) or missing .meta.json while hold exists refuses restore (exit 4)
+        h1_meta.write_text("", encoding="utf-8")
+        rr_empty = subprocess.run(["/bin/sh", str(helper_h1), "restore", "--force-recover"], capture_output=True, text=True, env=env_h1)
+        self.assertEqual(rr_empty.returncode, 4, msg=rr_empty.stderr)
+        h1_meta.unlink()
+        rr_miss = subprocess.run(["/bin/sh", str(helper_h1), "restore", "--owner", "rbc_h1.rba_h1"], capture_output=True, text=True, env=env_h1)
+        self.assertEqual(rr_miss.returncode, 4, msg=rr_miss.stderr)
+
+        # (d) Normal execution sends GO\n, observes running + PID/PGID during run, and settles to idle
+        marker_d = self.tmp / "r7-h1-marker-d"
+        obs_meta_d: dict[str, object] = {}
+        cmd_d = [
+            sys.executable, "-c",
+            f"import json, pathlib, time; p = pathlib.Path({str(h1_meta)!r}); "
+            f"m = json.loads(p.read_text()); pathlib.Path({str(marker_d)!r}).write_text(json.dumps(m))",
+        ]
+        lr._run_switch_supervised(
+            cmd_d, priv_prefix=(), meta_path=h1_meta, claim_id="rbc_h1", attempt_id="rba_h1",
+            runner=lp._run_cmd, label="r7 h1 normal", now=self.now,
+        )
+        obs_meta_d = json.loads(marker_d.read_text(encoding="utf-8"))
+        self.assertEqual(obs_meta_d["switch_state"], "running")
+        self.assertIsInstance(obs_meta_d["switch_pid"], int)
+        self.assertEqual(obs_meta_d["switch_pgid"], obs_meta_d["switch_pid"])
+        end_meta_d = json.loads(h1_meta.read_text(encoding="utf-8"))
+        self.assertEqual(end_meta_d["switch_state"], "idle")
+        self.assertFalse(end_meta_d["switch_active"])
+        rr_ok = subprocess.run(["/bin/sh", str(helper_h1), "restore", "--owner", "rbc_h1.rba_h1"], capture_output=True, text=True, env=env_h1)
+        self.assertEqual(rr_ok.returncode, 0, msg=rr_ok.stderr)
+        self.assertFalse(h1_meta.exists())
+
+        # ---- H2: release_pending retry requires fresh branch, revision & timer; preserves historical release on drift ----
+        h2_ctrl, h2_cs, h2_ctrl_cmd = self._new_ctrl("r7-h2")
+        h2_ap = self._make_approval(self.prev_sha)
+        h2_ap_sha = h2_ap.with_name(h2_ap.name + ".sha256").read_text(encoding="utf-8").split()[0]
+        c_h2 = mcr.claim_controller_rollback(
+            control_dir=h2_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+            approval_sha256=h2_ap_sha, reason="h2 test",
+            request_id="rbr_r7h2", phase="full", attempt_id="rba_r7h2", now=self.now,
+        )
+        cid_h2 = c_h2["rollback_owner"]["claim_id"]
+        h2_run = self.tmp / "r7-h2-run"
+        h2_run.mkdir(mode=0o700)
+        lr._write_rollback_state(
+            h2_run / "rollback-state.json",
+            phase="release_pending", branch_state="restored", claim_state="release_pending",
+            host="vps-hub", rollout_id=self.rollout_id, promoted_sha=self.promoted_sha,
+            previous_deploy_sha=self.prev_sha, restored_sha=self.prev_sha, revert_strategy="cas",
+            approval_sha256=h2_ap_sha, claim_request_id="rbr_r7h2", claim_attempt_id="rba_r7h2",
+            rollback_claim_id=cid_h2, activated_revision=self.prev_sha, pending_release_outcome="succeeded",
+            now=self.now,
+        )
+        h2_real_base = self._runner(calls=[])
+
+        def _h2_dispatch_runner(rev: str, timer_out: str | None = None, calls_log: list[str] | None = None):
+            def _r(argv, *, label, capture=True, timeout=360, env=None):
+                if calls_log is not None:
+                    calls_log.append(label)
+                if label.startswith("authoritative controller-rollback-"):
+                    return lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+                if label == "check pre-rollback configuration-revision":
+                    return subprocess.CompletedProcess(argv, 0, rev + "\n", "")
+                if label == "verify nixos-upgrade.timer restored" and timer_out is not None:
+                    return subprocess.CompletedProcess(argv, 0, timer_out, "")
+                return h2_real_base(argv, label=label, capture=capture, timeout=timeout, env=env)
+            return _r
+
+        # (a1) Remote ref drifted before release committed -> refused, controller still holds rollback_owner
+        subprocess.run(["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"], check=True)
+        calls_h2a: list[str] = []
+        with self.assertRaisesRegex(RuntimeError, "release_retry_drift.*deploy_ref_drift"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=[], run_dir=h2_run, approval_file=h2_ap,
+                controller_cmd=h2_ctrl_cmd, controller_dir=str(h2_ctrl), control_state_path=h2_cs,
+                runner=_h2_dispatch_runner(self.prev_sha, calls_log=calls_h2a),
+            ))
+        self.assertNotIn("authoritative controller-rollback-release (succeeded)", calls_h2a)
+        self.assertIsNotNone(json.loads(h2_cs.read_text(encoding="utf-8"))["rollback_owner"])
+
+        # (a2) Local revision drifted -> refused
+        subprocess.run(["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.prev_sha}:refs/heads/deploy-vps-hub"], check=True)
+        with self.assertRaisesRegex(RuntimeError, "release_retry_drift.*local_revision_drift"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=[], run_dir=h2_run, approval_file=h2_ap,
+                controller_cmd=h2_ctrl_cmd, controller_dir=str(h2_ctrl), control_state_path=h2_cs,
+                runner=_h2_dispatch_runner(self.promoted_sha),
+            ))
+
+        # (a3) Timer still inactive -> refused
+        bad_timer = (
+            "LoadState=loaded\nActiveState=inactive\nSubState=dead\nUnitFileState=enabled\n"
+            "DropInPaths=\nTimersCalendar=\nNextElapseUSecRealtime=n/a\nNextElapseUSecMonotonic=0\n"
+        )
+        with self.assertRaisesRegex(RuntimeError, "release_retry_drift.*timer_state_drift"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=[], run_dir=h2_run, approval_file=h2_ap,
+                controller_cmd=h2_ctrl_cmd, controller_dir=str(h2_ctrl), control_state_path=h2_cs,
+                runner=_h2_dispatch_runner(self.prev_sha, timer_out=bad_timer),
+            ))
+
+        # (b) Already released in controller (lost ACK) + subsequent remote ref drift -> preserve historical release & raise
+        mcr.release_controller_rollback(
+            control_dir=h2_ctrl, host="vps-hub", claim_id=cid_h2, attempt_id="rba_r7h2",
+            outcome="succeeded", observed_revision=self.prev_sha, now=self.now,
+        )
+        subprocess.run(["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"], check=True)
+        with self.assertRaisesRegex(RuntimeError, "reconciliation_failure.*already committed and preserved"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=[], run_dir=h2_run, approval_file=h2_ap,
+                controller_cmd=h2_ctrl_cmd, controller_dir=str(h2_ctrl), control_state_path=h2_cs,
+                runner=_h2_dispatch_runner(self.prev_sha),
+            ))
+        h2_final_state = mcr._read_atomic_journal(h2_run / "rollback-state.json", "h2 final")
+        self.assertEqual(h2_final_state["claim_state"], "released")
+        self.assertTrue(h2_final_state["historical_release_preserved"])
+        self.assertIn("deploy_ref_drift", h2_final_state["reconciliation_drift"])
+
+        # ---- H3: per-run flock blocks competing process before controller; quiesce exit 4 leaves active_attempt intact ----
+        h3_run = self.tmp / "r7-h3-run"
+        h3_run.mkdir(mode=0o700)
+        h3_lock_fd = os.open(str(h3_run / ".rollback-run.lock"), os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            with self.assertRaises(subprocess.TimeoutExpired):
-                lr._run_switch_supervised(
-                    [sys.executable, "-c", "import time; time.sleep(30)"],
-                    priv_prefix=(), lock_fd=fd, claim_id="rbc_s", attempt_id="rba_s",
-                    runner=lp._run_cmd, label="test switch timeout", now=self.now, timeout=1,
-                )
-            meta = json.loads(lf.read_text(encoding="utf-8"))
-            self.assertFalse(meta["switch_active"])
+            fcntl.flock(h3_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            calls_h3: list[str] = []
+            with self.assertRaisesRegex(RuntimeError, "already active in run_dir"):
+                lr.run_linux_rollback(**self._common_kwargs(calls=calls_h3, run_dir=h3_run))
+            self.assertEqual(calls_h3, [])
         finally:
-            os.close(fd)
+            fcntl.flock(h3_lock_fd, fcntl.LOCK_UN)
+            os.close(h3_lock_fd)
+
+        h3_ctrl, h3_cs, h3_ctrl_cmd = self._new_ctrl("r7-h3")
+        h3_ap = self._make_approval(self.prev_sha)
+        subprocess.run(["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"], check=True)
+        h3_calls: list[str] = []
+        h3_base = self._runner(calls=h3_calls)
+
+        def h3_exit4_runner(argv, *, label, capture=True, timeout=360, env=None):
+            if label.startswith("authoritative controller-rollback-"):
+                h3_calls.append(label)
+                return lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+            if label == "rollback nix_timer_hold quiesce":
+                h3_calls.append(label)
+                return subprocess.CompletedProcess(argv, 4, "", "locked by active owner")
+            return h3_base(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+        with self.assertRaisesRegex(RuntimeError, "refused \\(exit 4\\)"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=h3_calls, run_dir=h3_run, approval_file=h3_ap,
+                controller_cmd=h3_ctrl_cmd, controller_dir=str(h3_ctrl), control_state_path=h3_cs,
+                runner=h3_exit4_runner,
+            ))
+        self.assertNotIn("rollback nix_timer_hold restore", h3_calls)
+        self.assertFalse(any("controller-rollback-attempt-end" in c for c in h3_calls))
+        h3_owner = json.loads(h3_cs.read_text(encoding="utf-8"))["rollback_owner"]
+        self.assertIsInstance(h3_owner["active_attempt"], dict)
+
+        # ---- H4: generation-atomic journal survives pre-commit interruption & detects tampering ----
+        h4_journal = self.tmp / "r7-h4-journal.json"
+        mcr._write_atomic_journal(h4_journal, {"schema": 1, "phase": "claimed", "claim_state": "active"})
+
+        def _abort_commit(_gen: int, _gen_file: Path) -> None:
+            raise RuntimeError("simulated SIGKILL before journal commit rename")
+
+        with self.assertRaisesRegex(RuntimeError, "simulated SIGKILL"):
+            mcr._write_atomic_journal(
+                h4_journal,
+                {"schema": 1, "phase": "release_pending", "claim_state": "release_pending"},
+                on_before_commit=_abort_commit,
+            )
+        recovered = mcr._read_atomic_journal(h4_journal, "r7-h4")
+        self.assertEqual(recovered["phase"], "claimed")
+        self.assertEqual(recovered["generation"], 1)
+        # Tamper envelope -> fails closed
+        tampered = json.loads(h4_journal.read_text(encoding="utf-8"))
+        tampered["phase"] = "verified"
+        h4_journal.write_text(json.dumps(tampered) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "record_sha256 mismatch"):
+            mcr._read_atomic_journal(h4_journal, "r7-h4")
+
+        # ---- M1: lost response on attempt-end replays matching outcome (revert-only & failed activation) ----
+        m1_ctrl, m1_cs, m1_ctrl_cmd = self._new_ctrl("r7-m1-rv")
+        m1_run = self.tmp / "r7-m1-rv-run"
+        m1_run.mkdir(mode=0o700)
+        m1_rcpt = m1_run / "revert-receipt.json"
+        m1_ap = self._make_approval(self.prev_sha)
+        subprocess.run(["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"], check=True)
+        m1_drop = {"end": True}
+
+        def m1_ssh_runner(argv, *, label, capture=True, timeout=360, env=None):
+            if label == "verify remote hostname":
+                return subprocess.CompletedProcess(argv, 0, "vps-hub\n", "")
+            if label in ("inspect paseo.service User/MainPID", "verify remote paseo.service"):
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    f"User=djbclark\nMainPID=1111\nActiveState=active\nSubState=running\nEnvironment=PASEO_HOME={self.home.resolve()}\n",
+                    "",
+                )
+            if label == "read remote paseo.pid":
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"pid": 1111, "serverId": "srv_N-kMZYxz7uv1"}), "")
+            if label == "verify remote daemon server_id":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"localDaemon": "running", "connectedDaemon": "reachable", "serverId": "srv_N-kMZYxz7uv1", "pid": 1111}),
+                    "",
+                )
+            if label.startswith("authoritative controller-rollback-"):
+                proc = lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+                if label == "authoritative controller-rollback-attempt-end (handed_off)" and m1_drop["end"]:
+                    m1_drop["end"] = False
+                    raise RuntimeError("simulated lost response after handed_off attempt-end commit")
+                return proc
+            return self._runner(calls=[])(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+        with self.assertRaisesRegex(RuntimeError, "lost response after handed_off"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=[], run_dir=m1_run, mode="revert-only", target_ssh="vps-hub",
+                paseo_home=self.home.resolve(), approval_file=m1_ap, revert_receipt_path=m1_rcpt,
+                controller_cmd=m1_ctrl_cmd, controller_dir=str(m1_ctrl), control_state_path=m1_cs,
+                runner=m1_ssh_runner,
+            ))
+        self.assertEqual(mcr._read_atomic_journal(m1_run / "rollback-state.json", "m1 rv")["claim_state"], "attempt_end_pending")
+        m1_rv_res = lr.run_linux_rollback(**self._common_kwargs(
+            calls=[], run_dir=m1_run, mode="revert-only", target_ssh="vps-hub",
+            paseo_home=self.home.resolve(), approval_file=m1_ap, revert_receipt_path=m1_rcpt,
+            controller_cmd=m1_ctrl_cmd, controller_dir=str(m1_ctrl), control_state_path=m1_cs,
+            runner=m1_ssh_runner,
+        ))
+        self.assertTrue(m1_rv_res["resumed_attempt_end"])
+        self.assertEqual(mcr._read_atomic_journal(m1_run / "rollback-state.json", "m1 rv")["claim_state"], "attempt_ended")
+
+        # (b) M1 failed activation lost response -> retry replays failed & completes with fresh attempt_id
+        # Also exercises M3: two successive renewals A -> B -> C validating the SAME original revert-receipt.json (A)!
+        m3_cid = m1_rv_res["rollback_claim_id"]
+        m1_ap_sha = m1_ap.with_name(m1_ap.name + ".sha256").read_text(encoding="utf-8").split()[0]
+        ap_b = self.run_dir / "rb-approval-B.json"
+        meta_b = mcr.issue_approval_receipt(
+            out_path=ap_b, question_card_id="qc-rb-B", issued_by="mac-lead",
+            host="vps-hub", deploy_remote_url=self.vps_url, deploy_branch="deploy-vps-hub",
+            target_sha=self.prev_sha, previous_deploy_sha=self.prev_sha,
+            rollout_id=self.rollout_id, action="rollback",
+            renew_claim_id=m3_cid, supersedes_approval_sha256=m1_ap_sha, now=self.now,
+        )
+        m3_drop = {"fail_end": True}
+        m3_base = self._runner(calls=[])
+        m3_fail_switch = {"on": True}
+        m3_activated = {"done": False}
+        seen_m3_attempts: list[str] = []
+
+        def m3_runner(argv, *, label, capture=True, timeout=360, env=None):
+            if label == "authoritative controller-rollback-claim":
+                seen_m3_attempts.append(argv[argv.index("--attempt-id") + 1])
+                return lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+            if label.startswith("authoritative controller-rollback-"):
+                proc = lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+                if label == "authoritative controller-rollback-attempt-end (failed)" and m3_drop["fail_end"]:
+                    m3_drop["fail_end"] = False
+                    raise RuntimeError("simulated lost response after failed attempt-end commit")
+                return proc
+            if label == "rollback pinned nixos-rebuild switch activation":
+                if m3_fail_switch["on"]:
+                    m3_fail_switch["on"] = False
+                    raise RuntimeError("simulated switch failure on renewal B")
+                m3_activated["done"] = True
+            if label == "check pre-rollback configuration-revision" and m3_activated["done"]:
+                return subprocess.CompletedProcess(argv, 0, self.prev_sha + "\n", "")
+            return m3_base(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+        with self.assertRaisesRegex(RuntimeError, "simulated switch failure on renewal B"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=[], run_dir=m1_run, mode="activate-only",
+                approval_file=ap_b, revert_receipt_path=m1_rcpt,
+                controller_cmd=m1_ctrl_cmd, controller_dir=str(m1_ctrl), control_state_path=m1_cs,
+                runner=m3_runner,
+            ))
+        self.assertEqual(mcr._read_atomic_journal(m1_run / "rollback-state.json", "m3")["claim_state"], "attempt_end_pending")
+
+        # Negative M3: skipped renewal C claiming to supersede A while B is active is rejected
+        ap_c_bad = self.run_dir / "rb-approval-C-bad.json"
+        mcr.issue_approval_receipt(
+            out_path=ap_c_bad, question_card_id="qc-rb-C-bad", issued_by="mac-lead",
+            host="vps-hub", deploy_remote_url=self.vps_url, deploy_branch="deploy-vps-hub",
+            target_sha=self.prev_sha, previous_deploy_sha=self.prev_sha,
+            rollout_id=self.rollout_id, action="rollback",
+            renew_claim_id=m3_cid, supersedes_approval_sha256=m1_ap_sha, now=self.now,
+        )
+        with self.assertRaisesRegex(RuntimeError, "approval_sha256 mismatch"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=[], run_dir=m1_run, mode="activate-only",
+                approval_file=ap_c_bad, revert_receipt_path=m1_rcpt,
+                controller_cmd=m1_ctrl_cmd, controller_dir=str(m1_ctrl), control_state_path=m1_cs,
+                runner=m3_runner,
+            ))
+        # After the attempt_end_pending replay succeeded, claim_pending persisted the new attempt_id
+        # before the controller rejected ap_c_bad; active_attempt remains ended (None) in the controller.
+        self.assertEqual(mcr._read_atomic_journal(m1_run / "rollback-state.json", "m3")["claim_state"], "claim_pending")
+        self.assertIsNone(json.loads(m1_cs.read_text(encoding="utf-8"))["rollback_owner"]["active_attempt"])
+
+        # Valid second renewal C superseding B while using the SAME original revert-receipt.json (naming A)!
+        ap_c = self.run_dir / "rb-approval-C.json"
+        mcr.issue_approval_receipt(
+            out_path=ap_c, question_card_id="qc-rb-C", issued_by="mac-lead",
+            host="vps-hub", deploy_remote_url=self.vps_url, deploy_branch="deploy-vps-hub",
+            target_sha=self.prev_sha, previous_deploy_sha=self.prev_sha,
+            rollout_id=self.rollout_id, action="rollback",
+            renew_claim_id=m3_cid, supersedes_approval_sha256=meta_b["approval_sha256"], now=self.now,
+        )
+        m3_ok = lr.run_linux_rollback(**self._common_kwargs(
+            calls=[], run_dir=m1_run, mode="activate-only",
+            approval_file=ap_c, revert_receipt_path=m1_rcpt,
+            controller_cmd=m1_ctrl_cmd, controller_dir=str(m1_ctrl), control_state_path=m1_cs,
+            runner=m3_runner,
+        ))
+        self.assertTrue(m3_ok["ok"])
+        self.assertEqual(len(seen_m3_attempts), 3)
+        self.assertNotEqual(seen_m3_attempts[0], seen_m3_attempts[2])
+        self.assertEqual(seen_m3_attempts[1], seen_m3_attempts[2])
+        self.assertEqual(mcr._read_atomic_journal(m1_run / "rollback-state.json", "m3 done")["claim_state"], "released")
 
 
 if __name__ == "__main__":

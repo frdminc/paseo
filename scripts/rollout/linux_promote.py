@@ -2375,17 +2375,17 @@ def run_linux_promote(
     admitted_scope = admission["rollout_scope"]
     admitted_manifest_sha = admission["kit_manifest_sha256"]
     admitted_manifest_files = admission["kit_manifest_files"]
-    # Stage canonical verified pins snapshot + sidecar in run_dir for post-switch verification (M4).
-    pins_snapshot_path = run_dir / pins_file.name
-    pins_snapshot_sidecar = pins_snapshot_path.with_name(pins_snapshot_path.name + ".sha256")
-    pins_bytes_admitted = pins_file.read_bytes()
+    # Stage canonical verified pins snapshot + sidecar in run_dir for target mirror & post-switch verification (M2/M4).
+    pins_snapshot_path = run_dir / "pins.json"
+    pins_snapshot_sidecar = run_dir / "pins.json.sha256"
+    pins_bytes_admitted = mcr._read_regular_bytes(pins_file, "pins file")
     if hashlib.sha256(pins_bytes_admitted).hexdigest() != admitted_pins_sha:
         raise RuntimeError("pins_file changed after admission; refusing to snapshot stale pins")
     if pins_snapshot_path.resolve() != pins_file.resolve():
         mcr._atomic_write_0600(pins_snapshot_path, pins_bytes_admitted)
     mcr._atomic_write_0600(
         pins_snapshot_sidecar,
-        f"{admitted_pins_sha}  {pins_snapshot_path.name}\n".encode("utf-8"),
+        f"{admitted_pins_sha}  pins.json\n".encode("utf-8"),
     )
     expected_remote_url = _expected_remote_url_from_pins_obj(admitted_pins, host)
     eff_read_remote_url = expected_remote_url
@@ -2635,6 +2635,7 @@ def run_linux_promote(
     intent_path = run_dir / "promote-intent.json"
     pre_promote_sha_path: Path | None = None
     target_pre_promote_sha_path: str | None = None
+    target_pins_snapshot_path: str | None = None
     target_readiness_before_path: str | None = None
     target_readiness_after_path: str | None = None
     pre_promote_consumed: dict[str, Any] | None = None
@@ -2872,20 +2873,23 @@ def run_linux_promote(
                 post_push_target_utc=mcr._format_utc(post_push_utc),
             )
             if eff_target_ssh:
-                pins_bytes = pins_file.read_bytes()
-                if hashlib.sha256(pins_bytes).hexdigest() != admitted_pins_sha:
-                    raise RuntimeError("pins_file changed after admission; refusing to mirror stale pins to target")
-                pins_sidecar_bytes = f"{admitted_pins_sha}  {pins_file.name}\n".encode("utf-8")
+                pins_bytes = mcr._read_regular_bytes(pins_snapshot_path, "canonical pins snapshot")
+                pins_snap_sha = hashlib.sha256(pins_bytes).hexdigest()
+                mcr._verify_mandatory_sidecar(pins_snapshot_path, pins_snap_sha, "canonical pins snapshot")
+                if pins_snap_sha != admitted_pins_sha:
+                    raise RuntimeError("canonical pins snapshot changed after admission; refusing to mirror stale pins to target")
+                pins_sidecar_bytes = f"{admitted_pins_sha}  pins.json\n".encode("utf-8")
+                target_pins_snapshot_path = str(eff_target_run / "pins.json")
                 _write_remote_file_0600(
                     eff_target_ssh,
-                    str(eff_target_run / pins_file.name),
+                    target_pins_snapshot_path,
                     pins_bytes,
                     runner,
                     label="mirror remote pins.json",
                 )
                 _write_remote_file_0600(
                     eff_target_ssh,
-                    str(eff_target_run / (pins_file.name + ".sha256")),
+                    target_pins_snapshot_path + ".sha256",
                     pins_sidecar_bytes,
                     runner,
                     label="mirror remote pins.json.sha256",
@@ -3225,6 +3229,7 @@ def run_linux_promote(
         "rollout_scope": admitted_scope,
         "pins_sha256": admitted_pins_sha,
         "pins_snapshot_file": str(pins_snapshot_path),
+        "target_pins_snapshot_file": target_pins_snapshot_path,
         "approval_id": approval["approval_id"],
         "question_card_id": approval["question_card_id"],
         "pre_promote_grant_id": pre_promote_consumed["grant_id"] if pre_promote_consumed else None,

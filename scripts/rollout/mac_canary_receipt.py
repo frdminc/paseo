@@ -24,6 +24,7 @@ import argparse
 import base64
 import contextlib
 import datetime as dt
+import errno
 import fcntl
 import hashlib
 import json
@@ -260,6 +261,22 @@ def _verify_mandatory_sidecar(path: Path, digest: str, label: str) -> None:
         raise ValueError(f"{label} sha256 mismatch: file={digest}, sidecar={recorded}")
 
 
+def _fsync_dir(directory: Path) -> None:
+    try:
+        dfd = os.open(str(directory), os.O_RDONLY)
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.EBADF, errno.EROFS):
+            return
+        raise
+    try:
+        os.fsync(dfd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+            raise
+    finally:
+        os.close(dfd)
+
+
 def _atomic_write_0600(path: Path, payload: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -271,6 +288,7 @@ def _atomic_write_0600(path: Path, payload: bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)
+        _fsync_dir(path.parent)
     except BaseException:
         try:
             tmp_path.unlink()
@@ -286,6 +304,124 @@ def _write_json_with_sidecar(path: Path, data: dict[str, Any]) -> str:
     sha_path = path.with_name(path.name + ".sha256")
     _atomic_write_0600(sha_path, f"{digest}  {path.name}\n".encode("utf-8"))
     return digest
+
+
+_JOURNAL_ENVELOPE_KEYS = ("journal_record_file", "journal_record_sha256", "record_sha256")
+_JOURNAL_GEN_RE = re.compile(r"^gen-(\d{6})\.json$")
+
+
+def _write_atomic_journal(
+    path: Path,
+    data: dict[str, Any],
+    *,
+    on_before_commit: Callable[[int, Path], None] | None = None,
+) -> dict[str, Any]:
+    if path.is_symlink():
+        raise ValueError(f"journal path must not be a symlink: {path}")
+    gen_dir = path.parent / f".{path.name}.generations"
+    if gen_dir.is_symlink():
+        raise ValueError(f"journal generations directory must not be a symlink: {gen_dir}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not gen_dir.exists():
+        gen_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _fsync_dir(path.parent)
+    elif not gen_dir.is_dir():
+        raise ValueError(f"journal generations path is not a directory: {gen_dir}")
+
+    max_gen = 0
+    for entry in gen_dir.iterdir():
+        m = _JOURNAL_GEN_RE.fullmatch(entry.name)
+        if m:
+            max_gen = max(max_gen, int(m.group(1)))
+    if path.exists():
+        try:
+            cur_data, _cur_digest = _read_regular_json(path, "existing journal")
+        except ValueError:
+            cur_data = {}
+        cur_gen = cur_data.get("generation")
+        if type(cur_gen) is int and cur_gen > max_gen:
+            max_gen = cur_gen
+    next_gen = max_gen + 1
+
+    record_payload = {
+        k: v for k, v in data.items() if k not in ("generation", *_JOURNAL_ENVELOPE_KEYS)
+    }
+    record_payload["generation"] = next_gen
+    record_raw = (json.dumps(record_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    record_digest = _sha256_bytes(record_raw)
+
+    gen_file = gen_dir / f"gen-{next_gen:06d}.json"
+    gen_sha = gen_dir / f"gen-{next_gen:06d}.json.sha256"
+    _atomic_write_0600(gen_file, record_raw)
+    _atomic_write_0600(gen_sha, f"{record_digest}  {gen_file.name}\n".encode("utf-8"))
+
+    if on_before_commit is not None:
+        on_before_commit(next_gen, gen_file)
+
+    rel_gen = f"{gen_dir.name}/{gen_file.name}"
+    commit_body = {
+        **record_payload,
+        "journal_record_file": rel_gen,
+        "journal_record_sha256": record_digest,
+    }
+    commit_body_raw = (json.dumps(commit_body, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    commit_envelope = {
+        **commit_body,
+        "record_sha256": _sha256_bytes(commit_body_raw),
+    }
+    envelope_raw = (json.dumps(commit_envelope, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _atomic_write_0600(path, envelope_raw)
+
+    legacy_sidecar = path.with_name(path.name + ".sha256")
+    try:
+        if legacy_sidecar.exists() or legacy_sidecar.is_symlink():
+            legacy_sidecar.unlink()
+            _fsync_dir(path.parent)
+    except OSError:
+        pass
+    return commit_envelope
+
+
+def _read_atomic_journal(path: Path, label: str) -> dict[str, Any]:
+    data, raw_digest = _read_regular_json(path, label)
+    if any(k in data for k in _JOURNAL_ENVELOPE_KEYS):
+        for k in _JOURNAL_ENVELOPE_KEYS:
+            if not isinstance(data.get(k), str) or not data[k].strip():
+                raise ValueError(f"{label} missing or invalid journal envelope field {k!r}")
+        gen = data.get("generation")
+        if type(gen) is not int or gen < 1:
+            raise ValueError(f"{label} has invalid journal generation {gen!r}")
+        rec_sha = data["record_sha256"]
+        gen_sha = data["journal_record_sha256"]
+        if not SHA256_RE.fullmatch(rec_sha) or not SHA256_RE.fullmatch(gen_sha):
+            raise ValueError(f"{label} has invalid journal digest format")
+        body = {k: v for k, v in data.items() if k != "record_sha256"}
+        body_raw = (json.dumps(body, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        if _sha256_bytes(body_raw) != rec_sha:
+            raise ValueError(f"{label} journal record_sha256 mismatch")
+        expected_rel = f".{path.name}.generations/gen-{gen:06d}.json"
+        if data["journal_record_file"] != expected_rel:
+            raise ValueError(
+                f"{label} journal_record_file {data['journal_record_file']!r} != expected {expected_rel!r}"
+            )
+        gen_dir = path.parent / f".{path.name}.generations"
+        if gen_dir.is_symlink():
+            raise ValueError(f"{label} generations directory must not be a symlink: {gen_dir}")
+        gen_file = path.parent / expected_rel
+        gen_data, gen_digest = _read_regular_json(gen_file, f"{label} generation {gen}")
+        _verify_mandatory_sidecar(gen_file, gen_digest, f"{label} generation {gen}")
+        if gen_digest != gen_sha:
+            raise ValueError(
+                f"{label} generation {gen} sha256 mismatch: file={gen_digest}, envelope={gen_sha}"
+            )
+        expected_gen_data = {
+            k: v for k, v in body.items() if k not in ("journal_record_file", "journal_record_sha256")
+        }
+        if gen_data != expected_gen_data:
+            raise ValueError(f"{label} generation {gen} payload does not match commit envelope")
+        return gen_data
+    _verify_mandatory_sidecar(path, raw_digest, label)
+    return data
 
 
 @contextlib.contextmanager
@@ -1965,6 +2101,8 @@ def claim_controller_rollback(
     resume_claim_id: str | None = None,
     request_id: str | None = None,
     supersedes_approval_sha256: str | None = None,
+    handoff_approval_sha256: str | None = None,
+    handoff_receipt_sha256: str | None = None,
     phase: str = "full",
     attempt_id: str | None = None,
     supersede_attempt_id: str | None = None,
@@ -1976,8 +2114,10 @@ def claim_controller_rollback(
     Refuses while any forward operation remains in `in_flight` (must reconcile via
     `controller-complete` first). Supports idempotent post-commit response-loss recovery
     via persistent caller `request_id`, approved renewal of an expired split handoff via
-    `supersedes_approval_sha256`, and single-attempt execution fencing via `attempt_id`
-    (refusing concurrent resumes unless explicitly superseding a dead attempt).
+    `supersedes_approval_sha256`, multi-renewal handoff-chain validation via
+    `handoff_approval_sha256` / `handoff_receipt_sha256`, and single-attempt execution
+    fencing via `attempt_id` (refusing concurrent resumes unless explicitly superseding
+    a dead attempt).
     """
     if host not in DOWNSTREAM_HOSTS:
         raise ValueError(f"host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
@@ -1991,12 +2131,18 @@ def claim_controller_rollback(
         raise ValueError("reason must be a non-empty string")
     if supersedes_approval_sha256 is not None and not SHA256_RE.fullmatch(supersedes_approval_sha256):
         raise ValueError(f"supersedes_approval_sha256 must be 64-char lowercase hex, got {supersedes_approval_sha256!r}")
+    if handoff_approval_sha256 is not None and not SHA256_RE.fullmatch(handoff_approval_sha256):
+        raise ValueError(f"handoff_approval_sha256 must be 64-char lowercase hex, got {handoff_approval_sha256!r}")
+    if handoff_receipt_sha256 is not None and not SHA256_RE.fullmatch(handoff_receipt_sha256):
+        raise ValueError(f"handoff_receipt_sha256 must be 64-char lowercase hex, got {handoff_receipt_sha256!r}")
     rid = rollout_id.strip()
     clean_resume = _validate_rollback_token(resume_claim_id, "resume_claim_id")
     clean_request = _validate_rollback_token(request_id, "request_id")
     clean_attempt = _validate_rollback_token(attempt_id, "attempt_id")
     clean_supersede_att = _validate_rollback_token(supersede_attempt_id, "supersede_attempt_id")
     clean_supersedes = supersedes_approval_sha256.strip() if isinstance(supersedes_approval_sha256, str) and supersedes_approval_sha256.strip() else None
+    clean_handoff_approval = handoff_approval_sha256.strip() if isinstance(handoff_approval_sha256, str) and handoff_approval_sha256.strip() else None
+    clean_handoff_receipt = handoff_receipt_sha256.strip() if isinstance(handoff_receipt_sha256, str) and handoff_receipt_sha256.strip() else None
 
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
@@ -2067,48 +2213,75 @@ def claim_controller_rollback(
                     f"on host {existing_owner.get('host')!r}"
                 )
 
-            mutated = False
+            # Validate ALL renewal, handoff, and attempt-fencing invariants on locals BEFORE mutating existing_owner.
             superseded_list = list(existing_owner.get("superseded_approval_sha256s") or [])
-            approval_ok = existing_owner.get("approval_sha256") == approval_sha256
-            if not approval_ok and clean_supersedes is not None and clean_resume == owner_id:
-                if existing_owner.get("approval_sha256") == clean_supersedes:
-                    superseded_list.append(clean_supersedes)
-                    existing_owner["approval_sha256"] = approval_sha256
-                    existing_owner["superseded_approval_sha256s"] = superseded_list
-                    existing_owner["renewed_at"] = now_str
-                    approval_ok = True
-                    mutated = True
-            elif approval_ok and clean_supersedes is not None and clean_supersedes in superseded_list:
-                approval_ok = True
-            if not approval_ok:
+            initial_sha = existing_owner.get("initial_approval_sha256") or (
+                superseded_list[0] if superseded_list else existing_owner.get("approval_sha256")
+            )
+            will_renew = False
+            if existing_owner.get("approval_sha256") == approval_sha256:
+                if clean_supersedes is not None and not (superseded_list and superseded_list[-1] == clean_supersedes):
+                    raise ValueError(
+                        f"rollback claim {owner_id!r} supersedes_approval_sha256 {clean_supersedes!r} "
+                        f"does not match prior superseded approval {superseded_list[-1] if superseded_list else None!r}"
+                    )
+            elif (
+                clean_supersedes is not None
+                and clean_resume == owner_id
+                and existing_owner.get("approval_sha256") == clean_supersedes
+            ):
+                if approval_sha256 in superseded_list:
+                    raise ValueError(
+                        f"rollback claim {owner_id!r} cyclic approval renewal refused for {approval_sha256!r}"
+                    )
+                will_renew = True
+            else:
                 raise ValueError(
                     f"rollback claim {owner_id!r} approval_sha256 mismatch "
                     f"(active={existing_owner.get('approval_sha256')!r}, requested={approval_sha256!r})"
                 )
 
+            recorded_hr = existing_owner.get("handoff_receipt_sha256")
+            recorded_ha = existing_owner.get("handoff_approval_sha256")
+            if recorded_hr is not None:
+                if phase == "activate" and clean_handoff_receipt is None:
+                    raise ValueError(
+                        f"rollback claim {owner_id!r} requires --handoff-receipt-sha256 for activate"
+                    )
+                if clean_handoff_receipt is not None and clean_handoff_receipt != recorded_hr:
+                    raise ValueError(
+                        f"rollback claim {owner_id!r} handoff_receipt_sha256 mismatch "
+                        f"(recorded={recorded_hr!r}, requested={clean_handoff_receipt!r})"
+                    )
+            if clean_handoff_approval is not None:
+                if recorded_ha is not None:
+                    if clean_handoff_approval != recorded_ha:
+                        raise ValueError(
+                            f"rollback claim {owner_id!r} handoff_approval_sha256 mismatch "
+                            f"(recorded={recorded_ha!r}, requested={clean_handoff_approval!r})"
+                        )
+                else:
+                    known_approvals = {
+                        s
+                        for s in (initial_sha, *superseded_list, existing_owner.get("approval_sha256"))
+                        if isinstance(s, str)
+                    }
+                    if clean_handoff_approval not in known_approvals:
+                        raise ValueError(
+                            f"rollback claim {owner_id!r} handoff_approval_sha256 {clean_handoff_approval!r} "
+                            "is not part of this claim's approval chain"
+                        )
+
             ended_list = list(existing_owner.get("ended_attempts") or [])
             cur_att = existing_owner.get("active_attempt")
             cur_seq = existing_owner.get("fence_seq") if type(existing_owner.get("fence_seq")) is int else 1
+            att_action: str | None = None
             if clean_attempt is not None:
                 if isinstance(cur_att, dict):
                     if cur_att.get("attempt_id") == clean_attempt and cur_att.get("phase") == phase:
-                        pass
+                        att_action = "noop"
                     elif clean_supersede_att is not None and cur_att.get("attempt_id") == clean_supersede_att:
-                        ended_list.append({
-                            **cur_att,
-                            "outcome": "superseded",
-                            "ended_at": now_str,
-                        })
-                        cur_seq += 1
-                        existing_owner["fence_seq"] = cur_seq
-                        existing_owner["active_attempt"] = {
-                            "attempt_id": clean_attempt,
-                            "phase": phase,
-                            "fence_seq": cur_seq,
-                            "started_at": now_str,
-                        }
-                        existing_owner["ended_attempts"] = ended_list
-                        mutated = True
+                        att_action = "supersede"
                     else:
                         raise ValueError(
                             f"rollback claim {owner_id!r} already has active attempt "
@@ -2120,17 +2293,43 @@ def claim_controller_rollback(
                         raise ValueError(
                             f"rollback attempt {clean_attempt!r} already ended; refusing replay"
                         )
-                    cur_seq += 1
-                    existing_owner["fence_seq"] = cur_seq
-                    existing_owner["active_attempt"] = {
-                        "attempt_id": clean_attempt,
-                        "phase": phase,
-                        "fence_seq": cur_seq,
-                        "started_at": now_str,
-                    }
-                    mutated = True
+                    att_action = "start"
                 else:
                     raise ValueError("controller state rollback_owner.active_attempt must be an object or null")
+
+            mutated = False
+            if will_renew:
+                superseded_list.append(clean_supersedes)
+                existing_owner["approval_sha256"] = approval_sha256
+                existing_owner["superseded_approval_sha256s"] = superseded_list
+                existing_owner["renewed_at"] = now_str
+                mutated = True
+            if att_action == "supersede":
+                ended_list.append({
+                    **cur_att,
+                    "outcome": "superseded",
+                    "ended_at": now_str,
+                })
+                cur_seq += 1
+                existing_owner["fence_seq"] = cur_seq
+                existing_owner["active_attempt"] = {
+                    "attempt_id": clean_attempt,
+                    "phase": phase,
+                    "fence_seq": cur_seq,
+                    "started_at": now_str,
+                }
+                existing_owner["ended_attempts"] = ended_list
+                mutated = True
+            elif att_action == "start":
+                cur_seq += 1
+                existing_owner["fence_seq"] = cur_seq
+                existing_owner["active_attempt"] = {
+                    "attempt_id": clean_attempt,
+                    "phase": phase,
+                    "fence_seq": cur_seq,
+                    "started_at": now_str,
+                }
+                mutated = True
 
             if mutated:
                 state["rollback_owner"] = existing_owner
@@ -2163,7 +2362,10 @@ def claim_controller_rollback(
             "host": host,
             "rollout_id": rid,
             "generation": state.get("generation"),
+            "initial_approval_sha256": approval_sha256,
             "approval_sha256": approval_sha256,
+            "handoff_approval_sha256": None,
+            "handoff_receipt_sha256": None,
             "request_id": clean_request,
             "fence_seq": 1,
             "active_attempt": active_att,
@@ -2194,6 +2396,7 @@ def end_controller_rollback_attempt(
     attempt_id: str,
     outcome: str,
     reason: str | None = None,
+    handoff_receipt_sha256: str | None = None,
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
@@ -2202,10 +2405,18 @@ def end_controller_rollback_attempt(
         raise ValueError(f"host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
     if outcome not in ("handed_off", "failed", "aborted"):
         raise ValueError(f"outcome must be 'handed_off', 'failed', or 'aborted', got {outcome!r}")
+    if handoff_receipt_sha256 is not None:
+        if outcome != "handed_off":
+            raise ValueError("handoff_receipt_sha256 is only valid when outcome == 'handed_off'")
+        if not SHA256_RE.fullmatch(handoff_receipt_sha256):
+            raise ValueError(
+                f"handoff_receipt_sha256 must be 64-char lowercase hex, got {handoff_receipt_sha256!r}"
+            )
     clean_claim = _validate_rollback_token(claim_id, "claim_id")
     clean_attempt = _validate_rollback_token(attempt_id, "attempt_id")
     if not clean_claim or not clean_attempt:
         raise ValueError("claim_id and attempt_id must be non-empty strings")
+    clean_handoff_receipt = handoff_receipt_sha256.strip() if handoff_receipt_sha256 else None
 
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
@@ -2223,6 +2434,20 @@ def end_controller_rollback_attempt(
         cur_att = owner.get("active_attempt")
         if cur_att is None:
             if ended and ended[-1].get("attempt_id") == clean_attempt:
+                recorded_outcome = ended[-1].get("outcome")
+                if recorded_outcome != outcome:
+                    raise ValueError(
+                        f"rollback attempt {clean_attempt!r} already ended with conflicting outcome "
+                        f"{recorded_outcome!r} != {outcome!r}"
+                    )
+                if (
+                    clean_handoff_receipt is not None
+                    and owner.get("handoff_receipt_sha256") is not None
+                    and owner.get("handoff_receipt_sha256") != clean_handoff_receipt
+                ):
+                    raise ValueError(
+                        f"rollback attempt {clean_attempt!r} handoff_receipt_sha256 mismatch on idempotent retry"
+                    )
                 return {
                     "schema": SCHEMA,
                     "ok": True,
@@ -2231,6 +2456,10 @@ def end_controller_rollback_attempt(
                     "rollback_owner": owner,
                     "control_state_sha256": digest,
                 }
+            if any(isinstance(e, dict) and e.get("attempt_id") == clean_attempt for e in ended[:-1]):
+                raise ValueError(
+                    f"rollback attempt {clean_attempt!r} already ended earlier on rollback claim {clean_claim!r}"
+                )
             raise ValueError(f"no active attempt {clean_attempt!r} on rollback claim {clean_claim!r}")
         if not isinstance(cur_att, dict) or cur_att.get("attempt_id") != clean_attempt:
             raise ValueError(
@@ -2244,6 +2473,9 @@ def end_controller_rollback_attempt(
             "reason": reason.strip() if isinstance(reason, str) and reason.strip() else None,
             "ended_at": now_str,
         })
+        if outcome == "handed_off" and clean_handoff_receipt is not None:
+            owner["handoff_receipt_sha256"] = clean_handoff_receipt
+            owner["handoff_approval_sha256"] = owner.get("approval_sha256")
         owner["active_attempt"] = None
         owner["ended_attempts"] = ended
         state["rollback_owner"] = owner
@@ -2257,6 +2489,83 @@ def end_controller_rollback_attempt(
         "rollback_owner": owner,
         "control_state_sha256": new_digest,
     }
+
+
+def inspect_controller_rollback_status(
+    *,
+    control_dir: Path,
+    host: str,
+    claim_id: str,
+    attempt_id: str | None = None,
+    outcome: str = "succeeded",
+    observed_revision: str | None = None,
+) -> dict[str, Any]:
+    """Read-only inspection of whether a rollback claim is active, already released, or absent."""
+    if host not in DOWNSTREAM_HOSTS:
+        raise ValueError(f"host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
+    if outcome not in ("succeeded", "aborted"):
+        raise ValueError(f"outcome must be 'succeeded' or 'aborted', got {outcome!r}")
+    clean_claim = _validate_rollback_token(claim_id, "claim_id")
+    if not clean_claim:
+        raise ValueError("claim_id must be a non-empty string")
+    clean_attempt = _validate_rollback_token(attempt_id, "attempt_id")
+    clean_rev = observed_revision.strip() if isinstance(observed_revision, str) and observed_revision.strip() else None
+
+    cs_path = control_dir / "control_state.json"
+    with _control_lock(control_dir):
+        state, digest = _read_regular_json(cs_path, "controller state")
+        _verify_mandatory_sidecar(cs_path, digest, "controller state")
+        owner = state.get("rollback_owner")
+        completed = list(
+            _validate_completed_list(state.get("completed_operations"), "controller state completed_operations")
+        )
+        if isinstance(owner, dict):
+            if owner.get("claim_id") == clean_claim and owner.get("host") == host:
+                return {
+                    "schema": SCHEMA,
+                    "ok": True,
+                    "status": "ACTIVE",
+                    "already_released": False,
+                    "rollback_owner": owner,
+                    "control_state_sha256": digest,
+                }
+            raise ValueError(
+                f"rollback_owner mismatch: active={owner.get('claim_id')!r}/{owner.get('host')!r}, "
+                f"requested={clean_claim!r}/{host!r}"
+            )
+        if owner is not None:
+            raise ValueError("controller state rollback_owner must be an object or null")
+        for rec in completed:
+            if (
+                rec.get("phase") == "rollback"
+                and rec.get("host") == host
+                and rec.get("claim_id") == clean_claim
+            ):
+                if (
+                    rec.get("outcome") == outcome
+                    and (clean_attempt is None or rec.get("attempt_id") == clean_attempt)
+                    and (clean_rev is None or rec.get("observed_revision") == clean_rev)
+                ):
+                    return {
+                        "schema": SCHEMA,
+                        "ok": True,
+                        "status": "ALREADY_RELEASED",
+                        "already_released": True,
+                        "record": rec,
+                        "control_state_sha256": digest,
+                    }
+                raise ValueError(
+                    f"rollback claim {clean_claim!r} already completed with different "
+                    f"outcome/attempt/revision (recorded={rec.get('outcome')!r}/"
+                    f"{rec.get('attempt_id')!r}/{rec.get('observed_revision')!r})"
+                )
+        return {
+            "schema": SCHEMA,
+            "ok": True,
+            "status": "NOT_FOUND",
+            "already_released": False,
+            "control_state_sha256": digest,
+        }
 
 
 def release_controller_rollback(
@@ -3007,6 +3316,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rbc.add_argument("--resume-claim-id", default=None)
     p_rbc.add_argument("--request-id", default=None)
     p_rbc.add_argument("--supersedes-approval-sha256", default=None)
+    p_rbc.add_argument("--handoff-approval-sha256", default=None)
+    p_rbc.add_argument("--handoff-receipt-sha256", default=None)
     p_rbc.add_argument("--phase", default="full", choices=("full", "revert", "activate"))
     p_rbc.add_argument("--attempt-id", default=None)
     p_rbc.add_argument("--supersede-attempt-id", default=None)
@@ -3018,6 +3329,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_rba.add_argument("--attempt-id", required=True)
     p_rba.add_argument("--outcome", required=True, choices=("handed_off", "failed", "aborted"))
     p_rba.add_argument("--reason", default=None)
+    p_rba.add_argument("--handoff-receipt-sha256", default=None)
+
+    p_rbs = sub.add_parser("controller-rollback-status", help="Read-only inspection of rollback claim status.")
+    p_rbs.add_argument("--control-dir", required=True, type=Path)
+    p_rbs.add_argument("--host", required=True, choices=DOWNSTREAM_HOSTS)
+    p_rbs.add_argument("--claim-id", required=True)
+    p_rbs.add_argument("--attempt-id", default=None)
+    p_rbs.add_argument("--outcome", default="succeeded", choices=("succeeded", "aborted"))
+    p_rbs.add_argument("--observed-revision", default=None)
 
     p_rbr = sub.add_parser("controller-rollback-release", help="Release an active rollback_owner claim with terminal outcome.")
     p_rbr.add_argument("--control-dir", required=True, type=Path)
@@ -3215,6 +3535,8 @@ def main(argv: list[str] | None = None) -> int:
                 resume_claim_id=args.resume_claim_id,
                 request_id=args.request_id,
                 supersedes_approval_sha256=args.supersedes_approval_sha256,
+                handoff_approval_sha256=args.handoff_approval_sha256,
+                handoff_receipt_sha256=args.handoff_receipt_sha256,
                 phase=args.phase,
                 attempt_id=args.attempt_id,
                 supersede_attempt_id=args.supersede_attempt_id,
@@ -3227,6 +3549,16 @@ def main(argv: list[str] | None = None) -> int:
                 attempt_id=args.attempt_id,
                 outcome=args.outcome,
                 reason=args.reason,
+                handoff_receipt_sha256=args.handoff_receipt_sha256,
+            )
+        elif args.cmd == "controller-rollback-status":
+            result = inspect_controller_rollback_status(
+                control_dir=args.control_dir,
+                host=args.host,
+                claim_id=args.claim_id,
+                attempt_id=args.attempt_id,
+                outcome=args.outcome,
+                observed_revision=args.observed_revision,
             )
         elif args.cmd == "controller-rollback-release":
             result = release_controller_rollback(

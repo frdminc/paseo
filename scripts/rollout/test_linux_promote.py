@@ -2577,6 +2577,87 @@ class LinuxPromoteTests(unittest.TestCase):
         finally:
             lp.PRE_PUSH_RECOVERY_RESERVE_SECONDS = orig_reserve
 
+    def test_r7_m2_canonical_pins_snapshot_mirrored_even_with_non_canonical_basename(self) -> None:
+        ext_pins = self.tmp / "fork15-linux.json"
+        ext_pins.write_bytes((self.dann_ctrl / "pins.json").read_bytes())
+        ext_sha = hashlib.sha256(ext_pins.read_bytes()).hexdigest()
+        ext_pins.with_name(ext_pins.name + ".sha256").write_text(
+            f"{ext_sha}  {ext_pins.name}\n", encoding="utf-8",
+        )
+        remote_target_home = Path("/nonexistent-remote-dann/paseo-home")
+        remote_target_run = Path("/nonexistent-remote-dann/run")
+        remote_target_kit = Path("/nonexistent-remote-dann/kit/scripts/rollout")
+        km_data = json.loads((self.dann_ctrl / "kit-manifest.json").read_text(encoding="utf-8"))
+        base_runner = self._hybrid_runner(host="dann")
+        mirrored_writes: list[tuple[str, str]] = []
+
+        def m2_ssh_runner(argv, *, label, capture=True, timeout=360, env=None):
+            if label == "deploy branch promotion push":
+                # Delete/mutate the external source file mid-run; snapshot must keep promotion intact.
+                ext_pins.write_text('{"mutated": true}\n', encoding="utf-8")
+                return base_runner(argv, label=label, capture=capture, timeout=timeout, env=env)
+            if argv[0] == "ssh":
+                if label == "verify remote hostname":
+                    return subprocess.CompletedProcess(argv, 0, "dann\n", "")
+                if label == "verify remote target kit manifest":
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"files": km_data["files"]}), "")
+                if label == "verify remote paseo.service":
+                    return subprocess.CompletedProcess(
+                        argv, 0,
+                        f"User=dann\nMainPID=5001\nActiveState=active\nSubState=running\nEnvironment=PASEO_HOME={remote_target_home}\n",
+                        "",
+                    )
+                if label == "read remote paseo.pid":
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"pid": 5001, "serverId": "srv_DIviLykMZPIM"}), "")
+                if label == "verify remote daemon server_id":
+                    return subprocess.CompletedProcess(
+                        argv, 0,
+                        json.dumps({"localDaemon": "running", "connectedDaemon": "reachable", "serverId": "srv_DIviLykMZPIM", "pid": 5001}),
+                        "",
+                    )
+                if label == "read remote nixos-upgrade script":
+                    return subprocess.CompletedProcess(
+                        argv, 0,
+                        "#!/bin/sh\nnixos-rebuild switch --flake 'github:djbclark/site-dann/deploy-dann?dir=nixos#dann'\n",
+                        "",
+                    )
+                if label.startswith("remote lstat "):
+                    return subprocess.CompletedProcess(argv, 0, "ENOENT\n", "")
+                if label.startswith("mirror remote pins.json"):
+                    mirrored_writes.append((label, " ".join(argv)))
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if label == "write remote readiness-before.json" or label.startswith("mirror remote "):
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                return base_runner(argv, label=label, capture=capture, timeout=timeout, env=env)
+            return base_runner(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+        m2_run = self.tmp / "r7-m2-coord-run"
+        m2_run.mkdir(mode=0o700)
+        res = lp.run_linux_promote(
+            host="dann", run_dir=m2_run, paseo_home=remote_target_home,
+            paseo_cli=Path("/nonexistent-on-mac/paseo"),
+            deploy_repo=self.dann_deploy_repo, deploy_branch="deploy-dann", deploy_remote="origin",
+            target_sha=self.target_sha, approval_file=self.dann_approval,
+            receipt_path=self.dann_ctrl / "mac-canary-pass.json",
+            pins_file=ext_pins, control_state_path=self.dann_ctrl / "control_state.json",
+            kit_manifest_path=self.dann_ctrl / "kit-manifest.json",
+            controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+            repo_root=self.repo, mode="coordinated",
+            target_ssh="dann", target_run_dir=remote_target_run, target_kit_dir=remote_target_kit,
+            apply=True, runner=m2_ssh_runner, local_clock=self.safe_local_clock, now=self.now,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["pins_snapshot_file"], str(m2_run / "pins.json"))
+        self.assertEqual(res["target_pins_snapshot_file"], str(remote_target_run / "pins.json"))
+        self.assertTrue((m2_run / "pins.json").is_file())
+        self.assertEqual(
+            (m2_run / "pins.json.sha256").read_text(encoding="utf-8").strip(),
+            f"{ext_sha}  pins.json",
+        )
+        self.assertEqual(len(mirrored_writes), 2)
+        self.assertIn(str(remote_target_run / "pins.json"), mirrored_writes[0][1])
+        self.assertIn(str(remote_target_run / "pins.json.sha256"), mirrored_writes[1][1])
+
 
 if __name__ == "__main__":
     unittest.main()
