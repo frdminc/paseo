@@ -17,7 +17,7 @@ READY_HELPER_SHA256 = 'a1311799a10d4ee75a27ef8de87b1efdd4a729adf123e327bf351c59a
 OFFLINE_HELPER = HERE / 'mac_offline.py'
 OFFLINE_HELPER_SHA256 = '527222630269876fd38eab1b277391216287d2c659332a159423fdb9184c2d49'
 
-RUNBOOK_SHA256 = 'd46de317b5e3e67c88075a309345732207e9ddec5704f271b18cd002e88b82c8'  # refresh after artifact pin changes
+RUNBOOK_SHA256 = '970e7993aa0a31e3678b31385bda7a6c0a6b6cb0356d086a75d94162979187bc'  # refresh after artifact pin changes
 ZIP_REAL = pathlib.Path(
     '/Users/djbclark/.local/state/paseo-staging/20261229-fork15-0.21.1-r8/paseo-fork-v0.21.1-r8-macos-arm64.zip'
 )

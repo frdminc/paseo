@@ -204,12 +204,18 @@ def _extract_item_revision(obj: dict[str, Any] | None) -> str | None:
     if not isinstance(obj, dict):
         return None
     cur = obj.get("current")
-    if isinstance(cur, dict) and isinstance(cur.get("currentRevision"), str) and cur["currentRevision"].strip():
-        return cur["currentRevision"].strip()
+    if isinstance(cur, dict):
+        for key in ("currentRevision", "currentCommit", "commit", "revision"):
+            val = cur.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
     inst = obj.get("installation")
-    if isinstance(inst, dict) and isinstance(inst.get("currentRevision"), str) and inst["currentRevision"].strip():
-        return inst["currentRevision"].strip()
-    for key in ("commit", "currentRevision"):
+    if isinstance(inst, dict):
+        for key in ("currentRevision", "currentCommit", "commit", "revision"):
+            val = inst.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    for key in ("commit", "currentRevision", "currentCommit", "revision"):
         val = obj.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -931,14 +937,47 @@ def verify_plugins(
             src_rec = sources_records.get(pid)
             if not isinstance(src_rec, dict):
                 pin_failures.append(
-                    f"required plugin {pid!r} missing from plugins/sources.json (expected commit {expected_sha!r})"
+                    f"required plugin {pid!r} missing from plugins/sources.json (expected git record for {expected_sha!r})"
                 )
             else:
-                src_rev = src_rec.get("commit") or src_rec.get("currentRevision") or src_rec.get("revision")
-                if src_rev != expected_sha:
+                src_kind = src_rec.get("kind", "git")
+                if src_kind != "git":
                     pin_failures.append(
-                        f"required plugin {pid!r} sources.json revision {src_rev!r} != required commit {expected_sha!r}"
+                        f"required plugin {pid!r} sources.json kind {src_kind!r} != 'git'"
                     )
+                src_remote = src_rec.get("remote")
+                if not isinstance(src_remote, str) or not src_remote.strip():
+                    pin_failures.append(
+                        f"required plugin {pid!r} sources.json missing non-empty remote"
+                    )
+                if "ref" in src_rec and src_rec["ref"] is not None:
+                    src_ref = src_rec["ref"]
+                    if not isinstance(src_ref, str) or not src_ref.strip() or src_ref.strip().startswith("-"):
+                        pin_failures.append(
+                            f"required plugin {pid!r} sources.json has invalid ref {src_ref!r}"
+                        )
+                    elif HEX40_RE.match(src_ref.strip().lower()) and src_ref.strip().lower() != expected_sha:
+                        pin_failures.append(
+                            f"required plugin {pid!r} sources.json ref {src_ref!r} != required commit {expected_sha!r}"
+                        )
+                if "pinned" in src_rec and src_rec["pinned"] is not None:
+                    if type(src_rec["pinned"]) is not bool:
+                        pin_failures.append(
+                            f"required plugin {pid!r} sources.json pinned must be boolean, got {src_rec['pinned']!r}"
+                        )
+                    elif src_rec["pinned"] is True and src_rec.get("registry") is not None:
+                        pin_failures.append(
+                            f"required plugin {pid!r} sources.json cannot be both pinned=true and bound to a registry"
+                        )
+                # managed-source.ts omits commit/currentRevision/revision in persisted sources.json;
+                # only reject those legacy fields when present and conflicting.
+                for legacy_key in ("commit", "currentRevision", "revision"):
+                    if legacy_key in src_rec and src_rec[legacy_key] is not None:
+                        legacy_val = str(src_rec[legacy_key]).strip().lower()
+                        if legacy_val != expected_sha:
+                            pin_failures.append(
+                                f"required plugin {pid!r} sources.json {legacy_key} {src_rec[legacy_key]!r} != required commit {expected_sha!r}"
+                            )
             if fleet_proof is not None:
                 frow = fleet_rows_by_id.get(pid)
                 actual_commit = (
@@ -962,9 +1001,13 @@ def verify_plugins(
                     f"required plugin {pid!r} live remote {live_remote!r} != required {expected_url!r}"
                 )
             src_rec = sources_records.get(pid)
-            if isinstance(src_rec, dict):
+            if not isinstance(src_rec, dict):
+                pin_failures.append(
+                    f"required plugin {pid!r} missing from plugins/sources.json (expected remote {expected_url!r})"
+                )
+            else:
                 src_remote = _extract_remote_url(src_rec)
-                if src_remote is not None and _normalize_remote_url(src_remote) != norm_exp:
+                if not src_remote or _normalize_remote_url(src_remote) != norm_exp:
                     pin_failures.append(
                         f"required plugin {pid!r} sources.json remote {src_remote!r} != required {expected_url!r}"
                     )

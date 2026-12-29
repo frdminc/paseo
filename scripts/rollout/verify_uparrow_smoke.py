@@ -200,14 +200,27 @@ def verify_uparrow_smoke(
             paseo_cli=paseo_cli, hargs=["--host", peer_clean], env=env, label=f"peer-host ({peer_clean})"
         )
         obs_peer_sid = peer_status.get("serverId") or peer_status.get("server_id")
+        if not isinstance(expected_peer_server_id, str) or not expected_peer_server_id.strip():
+            raise ValueError("--expected-peer-server-id is required whenever --peer-host and --self-url are set")
+        exp_peer_sid = expected_peer_server_id.strip()
+        if exp_peer_sid == target_sid:
+            raise ValueError(
+                f"--expected-peer-server-id {exp_peer_sid!r} must differ from target serverId {target_sid!r}"
+            )
+        self_feats = self_status.get("features") if isinstance(self_status.get("features"), dict) else {}
+        if self_feats.get("queueReadinessApi") is not True:
+            raise ValueError("pre-mutation --self-url daemon missing features.queueReadinessApi=true")
         if obs_peer_sid == target_sid:
             raise ValueError(
                 f"pre-mutation --peer-host {peer_clean!r} points to target serverId {target_sid!r}"
             )
-        if expected_peer_server_id is not None and obs_peer_sid != expected_peer_server_id:
+        if obs_peer_sid != exp_peer_sid:
             raise ValueError(
-                f"pre-mutation --peer-host serverId {obs_peer_sid!r} != expected {expected_peer_server_id!r}"
+                f"pre-mutation --peer-host serverId {obs_peer_sid!r} != expected {exp_peer_sid!r}"
             )
+        peer_feats = peer_status.get("features") if isinstance(peer_status.get("features"), dict) else {}
+        if peer_feats.get("queueReadinessApi") is not True:
+            raise ValueError("pre-mutation --peer-host daemon missing features.queueReadinessApi=true")
 
     argv = [str(ade_uparrow_smoke), "run", "--host", host, "--paseo", str(paseo_cli)]
     if peer_clean and self_clean:
@@ -335,6 +348,7 @@ def verify_uparrow_smoke(
         "quick": quick,
         "peer_host": peer_clean,
         "self_url": self_clean,
+        "expected_peer_server_id": expected_peer_server_id.strip() if peer_clean and expected_peer_server_id else None,
         "smoke_receipt": receipt,
     }
     _atomic_write_0600(out_path, (json.dumps(wrapped, indent=2, sort_keys=True) + "\n").encode("utf-8"))
@@ -356,7 +370,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--peer-host", default=None, help="Optional paired peer host WSS URL for cross-host case (f); requires --self-url")
     parser.add_argument("--self-url", default=None, help="This host's WSS URL as reachable from --peer-host (required with --peer-host)")
     parser.add_argument("--expected-server-id", default=None, help="Expected target daemon serverId")
-    parser.add_argument("--expected-peer-server-id", default=None, help="Optional expected peer daemon serverId for case (f)")
+    parser.add_argument("--expected-peer-server-id", default=None, help="Expected peer daemon serverId (required whenever --peer-host and --self-url are set)")
     parser.add_argument("--quick", action="store_true", default=False, help="Skip Class 3 600s case (e)")
     parser.add_argument("--timeout", type=int, default=900, help="Subprocess timeout in seconds (default 900)")
     return parser

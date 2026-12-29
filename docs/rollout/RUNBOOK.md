@@ -484,9 +484,9 @@ Run `vps-hub` first, verify completely (including PR #1988 recovery confirmation
 
 ### 6.2 Collision Guard, Promotion, and Activation (`nix-promote`, No Timer Stop per `#1935`)
 
-Both `vps-hub` (`github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub`) and `dann` (`github:djbclark/site-dann/deploy-dann?dir=nixos#dann`) enable persistent `system.autoUpgrade`. Per the **2026-12-25 operator ruling (`frdminc/djbclark-ade#1935`)**, **never** stop `nixos-upgrade.timer` or place `/var/lib/hermes-migration/upgrade.hold` outside a live rollback; per `site-djbclark` and `site-dann` `AGENTS.md`, **never** invoke `nixos-rebuild` by hand on the host. Consequently, forward deploys read the mutable deploy branch through stock `nixos-upgrade.service`: OS-level mutual exclusion between publication and activation requires a future site-repo NixOS interlock. Within that boundary, `linux_promote.py` binds the reviewed `docs/rollout/fork15-release-record.json`, the unit's effective `?dir=` and `root.inputs.paseo-nix` lock node, `flake.nix` module/package wiring, target UTC clock (`date -u +%s`) with RTT (<=30s) and skew (<=300s) bounds, strict required systemd properties (`LoadState`/`ActiveState`/`SubState`/`UnitFileState`/`DropInPaths`/`TimersCalendar`/`NextElapseUSecRealtime`/`NextElapseUSecMonotonic` and `InvocationID`), `NextElapseUSecRealtime` >= `3600s` away, host-TZ `02:30–05:30` excluded across the full margin, a fresh live target and deploy-branch re-probe immediately after `controller-consume`, and post-activation `InvocationID` advance, `Result=success`, and `ExecMainStartTimestamp` check (detecting a joined pre-existing job). If a scheduled upgrade fires before activation, `linux_promote.py` aborts with `unexpected_activation:` so you must inspect the unit journal and revision and reconcile via `linux_verify.py` before proceeding. Prefer `--mode coordinated` for pushless hosts (`dann`) so promotion and activation complete in one run; if split `--mode promote-only` is abandoned or its receipt exceeds the 10-minute TTL, revert the promoted branch before retrying.
+Both `vps-hub` (`github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub`) and `dann` (`github:djbclark/site-dann/deploy-dann?dir=nixos#dann`) enable persistent `system.autoUpgrade`. Per the **2026-12-25 operator ruling (`frdminc/djbclark-ade#1935`)**, **never** stop `nixos-upgrade.timer` or place `/var/lib/hermes-migration/upgrade.hold` outside a live rollback; per `site-djbclark` and `site-dann` `AGENTS.md`, **never** invoke `nixos-rebuild` by hand on the host. Consequently, forward deploys read the mutable deploy branch through stock `nixos-upgrade.service`: OS-level mutual exclusion between publication and activation requires a future site-repo NixOS interlock. Pending that interlock, `linux_promote.py` requires explicit operator acceptance of the bounded residual mutable-branch race in `$APPROVAL_FILE` (`--accept-mutable-branch-race --race-recovery-owner "$RACE_RECOVERY_OWNER" --race-recovery-deadline-utc "$RACE_RECOVERY_DEADLINE_UTC"`), enforces `recovery_deadline_utc` strictly after the target clock and at least `0.5 * min_timer_margin_seconds` (`1800s` default) before `NextElapseUSecRealtime`, binds the reviewed `docs/rollout/fork15-release-record.json`, the unit's effective `?dir=` and `root.inputs.paseo-nix` lock node, real `nix eval` verification of `services.paseo.package` (`outPath`, `drvPath`, `srcUrl`, `srcHash`) plus post-activation `paseo.service` `ExecStart` prefix check, fast-forward ancestry plus CAS `--force-with-lease` push against `previous_deploy_sha`, remote target kit manifest verification on SSH modes, target UTC clock (`date -u +%s`) with RTT (<=30s) and skew (<=300s) bounds, strict required systemd properties, `NextElapseUSecRealtime` >= `3600s` away, host-TZ `02:30–05:30` excluded across the full margin, a fresh live target and deploy-branch re-probe immediately after `controller-consume`, and post-activation `InvocationID` advance, `loaded/inactive/dead`, `Result=success`, and mandatory `ExecMainStartTimestamp` bounded between pre-start and post-activation target clocks. If a scheduled upgrade fires before activation, `linux_promote.py` aborts with `unexpected_activation:` so you must inspect the unit journal and revision and reconcile via `linux_verify.py` before proceeding. Prefer `--mode coordinated` for pushless hosts (`dann`) so promotion, target kit verification, activation, and mirrored evidence (`$RUN` and `$TARGET_RUN`: `pre-promote-deploy-sha.json` + `.sha256`, `readiness-before.json`, `readiness-after.json`) complete in one run; if split `--mode promote-only` is abandoned or its receipt exceeds the 10-minute TTL, revert the promoted branch before retrying.
 
-1. Issue the controller-signed `question-card` approval receipt (`$APPROVAL_FILE` + mandatory `.sha256`) on the live `mac` controller (`01e043c2-daa2-4bcf-b66f-3cad14f88df5`) after djbclark answers the live question card (binding `$PINS_SHA256`):
+1. Issue the controller-signed `question-card` approval receipt (`$APPROVAL_FILE` + mandatory `.sha256`) on the live `mac` controller (`01e043c2-daa2-4bcf-b66f-3cad14f88df5`) after djbclark answers the live question card (binding `$PINS_SHA256` and explicit mutable-branch residual-race acceptance):
    ```sh
    python3 -I -B "$KIT"/mac_canary_receipt.py issue-approval \
      --out "$APPROVAL_FILE" \
@@ -498,6 +498,9 @@ Both `vps-hub` (`github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub`
      --target-sha "$TARGET_SHA" \
      --rollout-id "$ROLLOUT_ID" \
      --pins-sha256 "$PINS_SHA256" \
+     --accept-mutable-branch-race \
+     --race-recovery-owner "$RACE_RECOVERY_OWNER" \
+     --race-recovery-deadline-utc "$RACE_RECOVERY_DEADLINE_UTC" \
      --action promote
    ```
 2. Record the current `deploy-vps-hub` (`site-djbclark`) or `deploy-dann` (`site-dann`) SHA as `rollback_copy` (`linux_promote.py` also writes immutable `$RUN/pre-promote-deploy-sha.json` before pushing).
@@ -538,7 +541,7 @@ Both `vps-hub` (`github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub`
      --controller-dir "$CONTROLLER_DIR" \
      --apply
    ```
-5. **Coordinated mode (recommended for pushless `dann`):** runs push/git/controller operations on the push origin (`mac`) while executing all target probes (hostname, `paseo.service`, `paseo.pid`, daemon status, store-script read, hold-path `lstat`, target UTC clock, quiet gate, readiness capture/wait, activation, and revision check) over SSH on `$TARGET_SSH` in one run:
+5. **Coordinated mode (recommended for pushless `dann`):** runs push/git/controller operations on the push origin (`mac`), verifies `$TARGET_KIT` against `$KIT_MANIFEST` before executing target helpers, executes all target probes (hostname, `paseo.service`, `paseo.pid`, daemon status, store-script read, hold-path `lstat`, `nix eval`, target UTC clock, quiet gate, readiness capture/wait, activation, `ExecStart` check, and revision check) over SSH on `$TARGET_SSH` in one run, and atomically mirrors `pre-promote-deploy-sha.json` (+ `.sha256`), `readiness-before.json`, and `readiness-after.json` from origin `$RUN` into target `$TARGET_RUN` (for host-local verify/rollback):
    ```sh
    python3 -I -B "$KIT"/linux_promote.py \
      --mode coordinated --target-ssh "$TARGET_SSH" --target-run-dir "$TARGET_RUN" --target-kit-dir "$TARGET_KIT" \
@@ -589,11 +592,13 @@ Both `vps-hub` (`github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub`
 
 Separately runnable even when `$CONTROL_STATE` is `REVOKED`. Repeat the PR #1988 preservation checkpoint before starting rollback. A pre-mutation refusal (remote branch and host revision already at `$PREV_DEPLOY_SHA`) holds without starting rollback. During a **live rollback only** (per 2026-12-25 ruling `frdminc/djbclark-ade#1935`), `linux_rollback.py`:
 - Verifies `$KIT_MANIFEST` (+ `.sha256`) and a dedicated rollback approval receipt (`--action rollback --previous-deploy-sha "$PREV_DEPLOY_SHA"`).
-- Synchronously revokes the authoritative controller.
-- Restores `$DEPLOY_BRANCH` via compare-and-swap (`--revert-strategy cas`, using `--force-with-lease`) or a tree-verified fast-forward revert commit (`--revert-strategy revert-commit --revert-commit-sha "$REVERT_COMMIT_SHA"`). Supports split `--mode revert-only` + `--mode activate-only` for pushless hosts (`dann`).
-- Refuses to install the rollback hold drop-in while `nixos-upgrade.service` is active or queued.
+- Synchronously revokes forward admission and acquires an exclusive authoritative controller `rollback_owner` claim (`controller-rollback-claim`, refusing while any forward `in_flight` slot remains unresolved), releasing it only after verified rollback (`controller-rollback-release`).
+- Writes a write-ahead checkpoint (`$RUN/rollback-state.json` `phase: "branch_restore_pending"`) **before** `git push` so a retry after lost push ACK or missing `revert-receipt.json` safely reconciles an already-restored branch instead of stranding recovery.
+- Restores `$DEPLOY_BRANCH` via compare-and-swap (`--revert-strategy cas`, using `--force-with-lease`) or a tree-verified fast-forward revert commit (`--revert-strategy revert-commit --revert-commit-sha "$REVERT_COMMIT_SHA"`). Supports split `--mode revert-only` (verifying target baseline/identity/unit/idle state over `--target-ssh` before mutating) + `--mode activate-only` for pushless hosts (`dann`).
+- Validates the complete pre-upgrade baseline (`identity_file_hashes` with `config.json` and `server-id`, `relay` object with boolean `present`, non-empty `daemon_version` and `fork_build`, `sqlite_quick_check` with `paseo.db: "ok"`, `agent_ids`) before any mutation.
+- Acquires and cleans up the owner-token-locked rollback hold drop-in via `nix_timer_hold.sh quiesce --owner "$ROLLBACK_OWNER_ID"` / `restore --owner "$ROLLBACK_OWNER_ID"` (refusing exit `3` if active/queued and exit `4` if held by another owner; never runs `restore` on a pre-write exit `3`/`4` refusal).
 - Verifies the restored daemon against the pre-upgrade baseline's old `daemonVersion` and `forkBuild` via `linux_verify.py --verify --rollback` (NOT Fork 15 features).
-- Unconditionally executes `nix_timer_hold.sh restore` inside `finally:` on success, failure, or interrupt, verifying the timer is `active` and the drop-in is absent before returning.
+- Unconditionally executes owner-bound `nix_timer_hold.sh restore` inside `finally:` whenever the hold may have been acquired, verifying the timer is `active` and the drop-in is absent before returning.
 
 1. Issue the dedicated rollback approval receipt on the live `mac` controller (**use the matching command for your strategy** — `cas` approves `$PREV_DEPLOY_SHA`, whereas `revert-commit` must approve `$REVERT_COMMIT_SHA` while preserving `--previous-deploy-sha "$PREV_DEPLOY_SHA"`):
    CAS rollback approval:
@@ -648,9 +653,12 @@ Separately runnable even when `$CONTROL_STATE` is `REVOKED`. Repeat the PR #1988
    Split rollback for pushless hosts (`dann`):
    ```sh
    python3 -I -B "$KIT"/linux_rollback.py \
-     --mode revert-only --revert-receipt "$REVERT_RECEIPT" \
+     --mode revert-only --target-ssh "$TARGET_SSH" --target-run-dir "$TARGET_RUN" --target-kit-dir "$TARGET_KIT" \
+     --revert-receipt "$REVERT_RECEIPT" \
      --host "$HOST_NAME" --run-dir "$RUN" --kit-manifest "$KIT_MANIFEST" \
      --approval-file "$APPROVAL_FILE" --pre-promote-file "$RUN/pre-promote-deploy-sha.json" \
+     --baseline "$RUN/linux-baseline.json" --paseo-home "$SERVICE_HOME" \
+     --paseo-cli /run/current-system/sw/bin/paseo \
      --deploy-repo "$DEPLOY_REPO" --deploy-branch "$DEPLOY_BRANCH" --deploy-remote "$DEPLOY_REMOTE" \
      --revert-strategy cas --controller-cmd "$CONTROLLER_CMD" --controller-dir "$CONTROLLER_DIR" \
      --control-state "$CONTROL_STATE"
@@ -663,9 +671,10 @@ Separately runnable even when `$CONTROL_STATE` is `REVOKED`. Repeat the PR #1988
      --revert-strategy cas --controller-cmd "$CONTROLLER_CMD" --controller-dir "$CONTROLLER_DIR" \
      --control-state "$CONTROL_STATE"
    ```
-3. Inspect timer status afterwards if any failure occurred (`restore` runs automatically in `finally:`, and `status` confirms state):
+3. Inspect timer status afterwards if any failure occurred (owner-bound `restore` runs automatically in `finally:`, `status` confirms state, and `--force-recover` clears an interrupted holder's drop-in after manual reconciliation):
    ```sh
    sudo /bin/sh "$KIT"/nix_timer_hold.sh status
+   sudo /bin/sh "$KIT"/nix_timer_hold.sh restore --owner "$ROLLBACK_OWNER_ID"
    ```
 
 ## 7. Fleet Plugin Convergence & Currency Gate (`paseo-plugin-updates` and `verify-plugin-inventory`)
@@ -716,6 +725,7 @@ Run after daemon readiness on every active host (mac, bigmac, vps-hub, dann):
      --paseo-cli "$PASEO_CLI" \
      --peer-host "$PEER_HOST" \
      --self-url "$SELF_URL" \
+     --expected-peer-server-id "$PEER_SERVER_ID" \
      --out "$RUN/uparrow-smoke-after.json"
    ```
    Fails closed unless exit is `0`, `result == "pass"`, `exit == 0`, `error == null`, `daemon.serverId` matches the target host (also pre-probed before launching scratch agents, alongside `--self-url` and `--peer-host`), every required case (`a`–`e`, plus `f` with `--peer-host` + `--self-url`) is delivered (`promoted == true` and `mechanism in ("soft_steer", "doorbell")` on `b`/`e`/`f`), `queue_age.held_idle == 0`, `queue_age.stuck_idle == 0`, and all scratch agents/workspaces are archived.

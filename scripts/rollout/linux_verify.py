@@ -38,7 +38,7 @@ if str(HERE) not in sys.path:
 import mac_canary_receipt as mcr  # noqa: E402
 
 SCHEMA = 1
-DEFAULT_SERVICE_INFO_CMD = "systemctl show -p User -p MainPID -p ActiveState -p SubState -p Environment paseo.service"
+DEFAULT_SERVICE_INFO_CMD = "systemctl show -p User -p MainPID -p ActiveState -p SubState -p Environment -p ExecStart paseo.service"
 REV_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 SHA1_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 IDENTITY_SUBDIRS = ("keys", "auth", "pairing")
@@ -46,6 +46,7 @@ IDENTITY_EXACT_NAMES = frozenset({"config.json", "server-id", "identity.json"})
 IDENTITY_SUFFIXES = (".key", ".pem", ".pub")
 IDENTITY_SUBSTRS = ("keypair", "pairing", "identity")
 SAFE_RELAY_KEYS = ("enabled", "status", "state", "connected", "mode", "requireProtectedSecurity")
+MANDATORY_IDENTITY_FILES = ("config.json", "server-id")
 
 
 def _scrubbed_env(paseo_home: Path) -> dict[str, str]:
@@ -205,6 +206,17 @@ def _parse_agent_ids(raw_json: str) -> list[str]:
     return sorted(ids)
 
 
+def _extract_exec_start_path(raw: str) -> str | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    m = re.search(r"\bpath=([^\s;{}]+)", text)
+    if m:
+        return m.group(1).strip()
+    first = text.split(None, 1)[0].lstrip("@-:!+")
+    return first or None
+
+
 def _parse_service_info(stdout: str) -> dict[str, Any]:
     lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
     info: dict[str, Any] = {
@@ -213,6 +225,7 @@ def _parse_service_info(stdout: str) -> dict[str, Any]:
         "active_state": None,
         "sub_state": None,
         "paseo_home": None,
+        "exec_start_path": None,
     }
     if any("=" in ln for ln in lines):
         seen: set[str] = set()
@@ -232,6 +245,8 @@ def _parse_service_info(stdout: str) -> dict[str, Any]:
                 info["active_state"] = v
             elif k == "SubState" and v:
                 info["sub_state"] = v
+            elif k == "ExecStart" and v:
+                info["exec_start_path"] = _extract_exec_start_path(v)
             elif k == "Environment" and v:
                 try:
                     env_tokens = shlex.split(v)
@@ -348,6 +363,13 @@ def capture_linux_state(
         svc_info=svc_info, paseo_home=paseo_home, supervisor_pid=supervisor_pid
     )
 
+    daemon_version = status.get("daemonVersion")
+    if not isinstance(daemon_version, str) or not daemon_version.strip():
+        raise ValueError(f"daemon status --json missing non-empty daemonVersion, got {daemon_version!r}")
+    fork_build = status.get("forkBuild")
+    if not isinstance(fork_build, str) or not fork_build.strip():
+        raise ValueError(f"daemon status --json missing non-empty forkBuild, got {fork_build!r}")
+
     ls_proc = runner(
         [str(paseo_cli), "ls", "-a", "-g", "--background", "--json"],
         label="paseo ls -a -g --background --json",
@@ -355,6 +377,9 @@ def capture_linux_state(
     )
     agent_ids = _parse_agent_ids(ls_proc.stdout or "")
     identity_hashes = _hash_identity_files(paseo_home)
+    missing_id_files = [name for name in MANDATORY_IDENTITY_FILES if name not in identity_hashes]
+    if missing_id_files:
+        raise ValueError(f"required identity file(s) missing under PASEO_HOME: {missing_id_files}")
     sqlite_checks = _check_sqlite_databases(paseo_home)
 
     # Post-collection supervisor stability check: the same supervisor stayed active throughout.
@@ -376,7 +401,7 @@ def capture_linux_state(
         )
 
     features = status.get("features") if isinstance(status.get("features"), dict) else {}
-    return {
+    captured: dict[str, Any] = {
         "schema": SCHEMA,
         "observed_at": mcr._format_utc(mcr._utc_now()),
         "host": host.strip(),
@@ -384,8 +409,8 @@ def capture_linux_state(
         "configuration_revision": rev,
         "server_id": server_id,
         "supervisor_pid": supervisor_pid,
-        "daemon_version": status.get("daemonVersion"),
-        "fork_build": status.get("forkBuild"),
+        "daemon_version": daemon_version.strip(),
+        "fork_build": fork_build.strip(),
         "features": features,
         "service_user": service_user,
         "service_main_pid": main_pid,
@@ -395,6 +420,79 @@ def capture_linux_state(
         "agent_count": len(agent_ids),
         "agent_ids": agent_ids,
     }
+    if svc_info.get("exec_start_path"):
+        captured["service_exec_start_path"] = svc_info["exec_start_path"]
+    return captured
+
+
+def validate_linux_baseline(
+    baseline: dict[str, Any],
+    *,
+    host: str,
+    paseo_home: Path,
+    expected_revision: str | None = None,
+    expected_server_id: str | None = None,
+    remote_path: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed validation of all mandatory continuity fields in a Linux baseline."""
+    if baseline.get("schema") != SCHEMA:
+        raise ValueError(f"unsupported linux baseline schema: {baseline.get('schema')!r}")
+    if baseline.get("host") != host:
+        raise ValueError(f"linux baseline host {baseline.get('host')!r} != target host {host!r}")
+    before_home = baseline.get("paseo_home")
+    if not isinstance(before_home, str) or not before_home.strip():
+        raise ValueError("linux baseline missing non-empty paseo_home")
+    if remote_path:
+        if os.path.normpath(before_home.strip()) != os.path.normpath(str(paseo_home)):
+            raise ValueError(
+                f"linux baseline paseo_home {before_home.strip()!r} != supplied {str(paseo_home)!r}"
+            )
+    elif Path(before_home).resolve() != paseo_home.resolve():
+        raise ValueError(
+            f"linux baseline paseo_home {Path(before_home).resolve()!r} != supplied {paseo_home.resolve()!r}"
+        )
+    before_user = baseline.get("service_user")
+    if not isinstance(before_user, str) or not before_user.strip():
+        raise ValueError("linux baseline missing non-empty service_user")
+    before_sid = baseline.get("server_id")
+    if not isinstance(before_sid, str) or not before_sid.strip():
+        raise ValueError("linux baseline missing non-empty server_id")
+    if expected_server_id is not None and before_sid.strip() != expected_server_id:
+        raise ValueError(
+            f"linux baseline server_id {before_sid!r} != expected {expected_server_id!r}"
+        )
+    base_rev = baseline.get("configuration_revision")
+    if not isinstance(base_rev, str) or not REV_HEX_RE.fullmatch(base_rev.strip()):
+        raise ValueError(f"linux baseline missing valid configuration_revision: {base_rev!r}")
+    if expected_revision is not None and not _revisions_match(base_rev, expected_revision):
+        raise ValueError(
+            f"linux baseline configuration_revision {base_rev!r} != expected {expected_revision!r}"
+        )
+    if not isinstance(baseline.get("daemon_version"), str) or not baseline["daemon_version"].strip():
+        raise ValueError("linux baseline missing non-empty daemon_version")
+    if not isinstance(baseline.get("fork_build"), str) or not baseline["fork_build"].strip():
+        raise ValueError("linux baseline missing non-empty fork_build")
+    before_hashes = baseline.get("identity_file_hashes")
+    if not isinstance(before_hashes, dict) or not before_hashes or any(
+        not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
+        for k, v in before_hashes.items()
+    ):
+        raise ValueError("linux baseline identity_file_hashes must be a non-empty map of string paths to non-empty hashes")
+    missing_id_files = [name for name in MANDATORY_IDENTITY_FILES if name not in before_hashes]
+    if missing_id_files:
+        raise ValueError(f"linux baseline identity_file_hashes missing mandatory file(s): {missing_id_files}")
+    before_sqlite = baseline.get("sqlite_quick_check")
+    if not isinstance(before_sqlite, dict) or not before_sqlite or "paseo.db" not in before_sqlite or any(
+        not isinstance(k, str) or v != "ok" for k, v in before_sqlite.items()
+    ):
+        raise ValueError("linux baseline sqlite_quick_check must be a non-empty ok map containing 'paseo.db'")
+    before_relay = baseline.get("relay")
+    if not isinstance(before_relay, dict) or type(before_relay.get("present")) is not bool:
+        raise ValueError("linux baseline relay must be an object with boolean 'present'")
+    before_agents = baseline.get("agent_ids")
+    if not isinstance(before_agents, list) or any(not isinstance(aid, str) or not aid.strip() for aid in before_agents):
+        raise ValueError("linux baseline agent_ids must be a list of non-empty strings")
+    return baseline
 
 
 def _revisions_match(observed: str, expected: str) -> bool:
@@ -416,6 +514,7 @@ def verify_linux_state(
     expect_version: str | None = None,
     expect_fork_build: str | None = None,
     expect_features: dict[str, bool] | None = None,
+    expect_package_path: str | None = None,
     rollback: bool = False,
     revision_cmd: str = "nixos-version --configuration-revision",
     service_info_cmd: str = DEFAULT_SERVICE_INFO_CMD,
@@ -425,20 +524,12 @@ def verify_linux_state(
         raise ValueError(f"--expect-revision must be a hex commit SHA/prefix, got {expect_revision!r}")
     before, before_sha = mcr._read_regular_json(before_path, "linux baseline")
     mcr._verify_mandatory_sidecar(before_path, before_sha, "linux baseline")
-    if before.get("schema") != SCHEMA:
-        raise ValueError(f"unsupported linux baseline schema: {before.get('schema')!r}")
-    if before.get("host") != host:
-        raise ValueError(f"linux baseline host {before.get('host')!r} != target host {host!r}")
-    before_home = before.get("paseo_home")
-    if not isinstance(before_home, str) or not before_home.strip():
-        raise ValueError("linux baseline missing non-empty paseo_home")
-    if Path(before_home).resolve() != paseo_home.resolve():
-        raise ValueError(
-            f"linux baseline paseo_home {Path(before_home).resolve()!r} != supplied {paseo_home.resolve()!r}"
-        )
-    before_user = before.get("service_user")
-    if not isinstance(before_user, str) or not before_user.strip():
-        raise ValueError("linux baseline missing non-empty service_user")
+    validate_linux_baseline(before, host=host, paseo_home=paseo_home)
+    before_user = before["service_user"]
+    before_hashes = before["identity_file_hashes"]
+    before_sqlite = before["sqlite_quick_check"]
+    before_relay = before["relay"]
+    before_agents = before["agent_ids"]
 
     after = capture_linux_state(
         host=host,
@@ -454,57 +545,40 @@ def verify_linux_state(
         failures.append(
             f"configuration_revision {after['configuration_revision']!r} != expected {expect_revision!r}"
         )
-    if after["server_id"] != before.get("server_id"):
-        failures.append(f"server_id changed: before={before.get('server_id')!r}, after={after['server_id']!r}")
+    if after["server_id"] != before["server_id"]:
+        failures.append(f"server_id changed: before={before['server_id']!r}, after={after['server_id']!r}")
     if after["service_user"] != before_user.strip():
         failures.append(
             f"paseo.service User changed: before={before_user!r}, after={after['service_user']!r}"
         )
 
-    before_hashes = before.get("identity_file_hashes")
-    if not isinstance(before_hashes, dict) or any(
-        not isinstance(k, str) or not isinstance(v, str) for k, v in before_hashes.items()
-    ):
-        failures.append("linux baseline identity_file_hashes must be a map of string paths to string hashes")
-    else:
-        for rel, exp_hash in sorted(before_hashes.items()):
-            act_hash = after["identity_file_hashes"].get(rel)
-            if act_hash != exp_hash:
-                failures.append(f"persisted identity file changed: {rel} (before={exp_hash!r}, after={act_hash!r})")
+    for rel, exp_hash in sorted(before_hashes.items()):
+        act_hash = after["identity_file_hashes"].get(rel)
+        if act_hash != exp_hash:
+            failures.append(f"persisted identity file changed: {rel} (before={exp_hash!r}, after={act_hash!r})")
 
-    before_sqlite = before.get("sqlite_quick_check")
-    if not isinstance(before_sqlite, dict) or not before_sqlite or "paseo.db" not in before_sqlite or any(
-        not isinstance(k, str) or v != "ok" for k, v in before_sqlite.items()
-    ):
-        failures.append("linux baseline sqlite_quick_check must be a non-empty ok map containing 'paseo.db'")
-    else:
-        for db_rel in sorted(before_sqlite.keys()):
-            if after["sqlite_quick_check"].get(db_rel) != "ok":
-                failures.append(
-                    f"SQLite database {db_rel!r} missing or not ok after activation "
-                    f"(observed={after['sqlite_quick_check'].get(db_rel)!r})"
-                )
+    for db_rel in sorted(before_sqlite.keys()):
+        if after["sqlite_quick_check"].get(db_rel) != "ok":
+            failures.append(
+                f"SQLite database {db_rel!r} missing or not ok after activation "
+                f"(observed={after['sqlite_quick_check'].get(db_rel)!r})"
+            )
 
-    before_relay = before.get("relay")
-    if isinstance(before_relay, dict) and before_relay != after["relay"]:
+    if before_relay != after["relay"]:
         failures.append(f"relay continuity changed: before={before_relay!r}, after={after['relay']!r}")
 
-    before_agents = before.get("agent_ids")
-    if not isinstance(before_agents, list) or any(not isinstance(aid, str) or not aid.strip() for aid in before_agents):
-        failures.append("linux baseline agent_ids must be a list of non-empty strings")
-    else:
-        missing_agents = sorted(set(before_agents) - set(after["agent_ids"]))
-        if missing_agents:
-            failures.append(f"missing {len(missing_agents)} pre-upgrade agent ID(s): {missing_agents[:10]}")
+    missing_agents = sorted(set(before_agents) - set(after["agent_ids"]))
+    if missing_agents:
+        failures.append(f"missing {len(missing_agents)} pre-upgrade agent ID(s): {missing_agents[:10]}")
 
     if rollback:
-        if before.get("daemon_version") is not None and after["daemon_version"] != before.get("daemon_version"):
+        if after["daemon_version"] != before["daemon_version"].strip():
             failures.append(
-                f"rollback daemonVersion {after['daemon_version']!r} != baseline {before.get('daemon_version')!r}"
+                f"rollback daemonVersion {after['daemon_version']!r} != baseline {before['daemon_version']!r}"
             )
-        if before.get("fork_build") is not None and after["fork_build"] != before.get("fork_build"):
+        if after["fork_build"] != before["fork_build"].strip():
             failures.append(
-                f"rollback forkBuild {after['fork_build']!r} != baseline {before.get('fork_build')!r}"
+                f"rollback forkBuild {after['fork_build']!r} != baseline {before['fork_build']!r}"
             )
     else:
         if expect_version is not None and after["daemon_version"] != expect_version:
@@ -515,6 +589,13 @@ def verify_linux_state(
             actual_val = after["features"].get(key)
             if actual_val is not expected_bool:
                 failures.append(f"feature {key!r} is {actual_val!r}, expected {expected_bool!r}")
+        if expect_package_path is not None:
+            exp_prefix = expect_package_path.rstrip("/") + "/bin/"
+            obs_exec = after.get("service_exec_start_path") or ""
+            if not obs_exec.startswith(exp_prefix):
+                failures.append(
+                    f"paseo.service ExecStart path {obs_exec!r} does not start with expected package prefix {exp_prefix!r}"
+                )
 
     if failures:
         raise ValueError("; ".join(failures))
@@ -558,6 +639,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--expect-version", default=None)
     parser.add_argument("--expect-fork-build", default=None)
     parser.add_argument("--expect-feature", action="append", default=[], metavar="KEY=true|false")
+    parser.add_argument("--expect-package-path", default=None, help="Optional expected /nix/store/...-paseo-bin-... package prefix for paseo.service ExecStart")
     parser.add_argument("--rollback", action="store_true", default=False)
     parser.add_argument("--revision-cmd", default="nixos-version --configuration-revision")
     parser.add_argument("--service-info-cmd", default=DEFAULT_SERVICE_INFO_CMD)
@@ -594,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
             expect_version=args.expect_version,
             expect_fork_build=args.expect_fork_build,
             expect_features=feats,
+            expect_package_path=args.expect_package_path,
             rollback=args.rollback,
             revision_cmd=args.revision_cmd,
             service_info_cmd=args.service_info_cmd,

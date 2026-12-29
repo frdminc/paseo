@@ -3459,6 +3459,8 @@ class T(unittest.TestCase):
         km = ctrl / 'kit-manifest.json'
         km_res = mcr.build_kit_manifest(repo_root=HERE.parents[1], out_path=km)
         nar_hash = 'sha256-' + ('A' * 43) + '='
+        import base64
+        tarball_sri = 'sha256-' + base64.b64encode(bytes.fromhex('d' * 64)).decode('ascii')
         pins = ctrl / 'pins.json'
         pins.write_text(json.dumps({
             'rollout_scope': 'linux-only',
@@ -3483,6 +3485,11 @@ class T(unittest.TestCase):
                     'paseo_nix_rev': 'c' * 40,
                     'paseo_nix_nar_hash': nar_hash,
                     'paseo_nix_tarball_sha256': 'd' * 64,
+                    'evaluated_paseo_package_out_path': '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15',
+                    'evaluated_paseo_package_drv': '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv',
+                    'evaluated_paseo_src_url': 'https://example.invalid/paseo.tar.gz',
+                    'evaluated_paseo_src_sri': tarball_sri,
+                    'evaluated_toplevel_ci_run': 'https://github.com/frdminc/site-djbclark/actions/runs/1',
                 },
                 'dann': {
                     'deploy_remote_url': 'https://github.com/djbclark/site-dann.git',
@@ -3492,6 +3499,11 @@ class T(unittest.TestCase):
                     'paseo_nix_rev': 'c' * 40,
                     'paseo_nix_nar_hash': nar_hash,
                     'paseo_nix_tarball_sha256': 'd' * 64,
+                    'evaluated_paseo_package_out_path': '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15',
+                    'evaluated_paseo_package_drv': '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv',
+                    'evaluated_paseo_src_url': 'https://example.invalid/paseo.tar.gz',
+                    'evaluated_paseo_src_sri': tarball_sri,
+                    'evaluated_toplevel_ci_run': 'https://github.com/djbclark/site-dann/actions/runs/2',
                 },
             },
         }))

@@ -93,6 +93,9 @@ HOST_DEPLOY_BRANCHES = {
     "vps-hub": "deploy-vps-hub",
     "dann": "deploy-dann",
 }
+NIX_STORE_PKG_RE = re.compile(r"^/nix/store/[0-9a-df-np-sv-z]{32}-paseo-bin-[A-Za-z0-9.+_-]+$")
+NIX_STORE_DRV_RE = re.compile(r"^/nix/store/[0-9a-df-np-sv-z]{32}-paseo-bin-[A-Za-z0-9.+_-]+\.drv$")
+HTTPS_URL_RE = re.compile(r"^https://[^\s\x00-\x1f\x7f]+$")
 LINUX_DEPLOY_TARGET_KEYS = (
     "deploy_remote_url",
     "deploy_branch",
@@ -101,6 +104,11 @@ LINUX_DEPLOY_TARGET_KEYS = (
     "paseo_nix_rev",
     "paseo_nix_nar_hash",
     "paseo_nix_tarball_sha256",
+    "evaluated_paseo_package_out_path",
+    "evaluated_paseo_package_drv",
+    "evaluated_paseo_src_url",
+    "evaluated_paseo_src_sri",
+    "evaluated_toplevel_ci_run",
 )
 LINUX_ALLOWED_PIN_KEYS = frozenset(LINUX_PIN_KEYS) | frozenset(
     {"rollout_scope", "linux_deploy_remotes", "linux_deploy_targets"}
@@ -383,6 +391,25 @@ def verify_pins_against_release_record(pins: dict[str, Any], repo_root: Path) ->
                         f"pins linux_deploy_targets[{host!r}].{key} ({entry.get(key)!r}) != "
                         f"reviewed release record ({record[key]!r})"
                     )
+            if entry.get("evaluated_paseo_src_url") != record["paseo_nix_tarball_url"]:
+                raise ValueError(
+                    f"pins linux_deploy_targets[{host!r}].evaluated_paseo_src_url "
+                    f"({entry.get('evaluated_paseo_src_url')!r}) != reviewed release record ({record['paseo_nix_tarball_url']!r})"
+                )
+            if entry.get("evaluated_paseo_src_sri") != record["paseo_nix_tarball_sri"]:
+                raise ValueError(
+                    f"pins linux_deploy_targets[{host!r}].evaluated_paseo_src_sri "
+                    f"({entry.get('evaluated_paseo_src_sri')!r}) != reviewed release record ({record['paseo_nix_tarball_sri']!r})"
+                )
+            ver_marker = f"-paseo-bin-{record['new_version']}"
+            if ver_marker not in str(entry.get("evaluated_paseo_package_out_path") or ""):
+                raise ValueError(
+                    f"pins linux_deploy_targets[{host!r}].evaluated_paseo_package_out_path missing {ver_marker!r}"
+                )
+            if ver_marker not in str(entry.get("evaluated_paseo_package_drv") or ""):
+                raise ValueError(
+                    f"pins linux_deploy_targets[{host!r}].evaluated_paseo_package_drv missing {ver_marker!r}"
+                )
     return record
 
 
@@ -579,6 +606,42 @@ def _validate_linux_deploy_targets(
             raise ValueError(
                 f"{label} linux_deploy_targets[{host!r}].paseo_nix_tarball_sha256 disagrees with pins"
             )
+        eval_out = entry["evaluated_paseo_package_out_path"]
+        if not isinstance(eval_out, str) or not NIX_STORE_PKG_RE.fullmatch(eval_out):
+            raise ValueError(
+                f"{label} linux_deploy_targets[{host!r}].evaluated_paseo_package_out_path must match /nix/store/<hash>-paseo-bin-..."
+            )
+        eval_drv = entry["evaluated_paseo_package_drv"]
+        if not isinstance(eval_drv, str) or not NIX_STORE_DRV_RE.fullmatch(eval_drv):
+            raise ValueError(
+                f"{label} linux_deploy_targets[{host!r}].evaluated_paseo_package_drv must match /nix/store/<hash>-paseo-bin-....drv"
+            )
+        eval_src_url = entry["evaluated_paseo_src_url"]
+        if not isinstance(eval_src_url, str) or not HTTPS_URL_RE.fullmatch(eval_src_url):
+            raise ValueError(
+                f"{label} linux_deploy_targets[{host!r}].evaluated_paseo_src_url must be an https:// URL"
+            )
+        eval_src_sri = entry["evaluated_paseo_src_sri"]
+        if not isinstance(eval_src_sri, str) or not SRI_SHA256_RE.fullmatch(eval_src_sri):
+            raise ValueError(
+                f"{label} linux_deploy_targets[{host!r}].evaluated_paseo_src_sri must be SRI sha256-<43 b64 chars>="
+            )
+        try:
+            decoded_src_hex = base64.b64decode(eval_src_sri[len("sha256-"):], validate=True).hex()
+        except (ValueError, Exception) as exc:
+            raise ValueError(
+                f"{label} linux_deploy_targets[{host!r}].evaluated_paseo_src_sri is invalid base64: {exc}"
+            ) from exc
+        if decoded_src_hex != tarball_sha:
+            raise ValueError(
+                f"{label} linux_deploy_targets[{host!r}].evaluated_paseo_src_sri decodes to {decoded_src_hex!r} "
+                f"!= paseo_nix_tarball_sha256 {tarball_sha!r}"
+            )
+        eval_ci = entry["evaluated_toplevel_ci_run"]
+        if not isinstance(eval_ci, str) or not HTTPS_URL_RE.fullmatch(eval_ci):
+            raise ValueError(
+                f"{label} linux_deploy_targets[{host!r}].evaluated_toplevel_ci_run must be an https:// URL"
+            )
         validated[host] = {
             "deploy_remote_url": remote_url,
             "deploy_branch": branch,
@@ -587,6 +650,11 @@ def _validate_linux_deploy_targets(
             "paseo_nix_rev": nix_rev,
             "paseo_nix_nar_hash": nar_hash,
             "paseo_nix_tarball_sha256": tarball_sha,
+            "evaluated_paseo_package_out_path": eval_out,
+            "evaluated_paseo_package_drv": eval_drv,
+            "evaluated_paseo_src_url": eval_src_url,
+            "evaluated_paseo_src_sri": eval_src_sri,
+            "evaluated_toplevel_ci_run": eval_ci,
         }
     return validated
 
@@ -1781,6 +1849,11 @@ def readmit_control_state(
                 f"cannot readmit rollout while hosts remain in_flight (reconcile via controller-complete first): "
                 f"{sorted(in_flight.keys())}"
             )
+        if old.get("rollback_owner") is not None:
+            raise ValueError(
+                f"cannot readmit rollout while rollback_owner is active: {old.get('rollback_owner')!r}; "
+                "release via controller-rollback-release first"
+            )
         current = _now_utc(clock, now)
         state: dict[str, Any] = {
             "schema": SCHEMA,
@@ -1800,6 +1873,7 @@ def readmit_control_state(
             "expected_canary_run_dir": expected_run,
             "grants": {},
             "in_flight": {},
+            "rollback_owner": None,
             "completed_operations": list(old.get("completed_operations") or []),
         }
         if is_linux_only:
@@ -1848,10 +1922,183 @@ def revoke_admission(
             "expected_canary_run_dir": existing.get("expected_canary_run_dir"),
             "grants": {},
             "in_flight": existing.get("in_flight") if isinstance(existing.get("in_flight"), dict) else {},
+            "rollback_owner": existing.get("rollback_owner") if isinstance(existing.get("rollback_owner"), dict) else None,
             "completed_operations": list(existing.get("completed_operations") or []),
         }
         digest = _write_json_with_sidecar(control_state_path, state)
     return {**state, "control_state_sha256": digest}
+
+
+def claim_controller_rollback(
+    *,
+    control_dir: Path,
+    host: str,
+    rollout_id: str,
+    approval_sha256: str,
+    reason: str,
+    resume_claim_id: str | None = None,
+    now: dt.datetime | None = None,
+    clock: Callable[[], dt.datetime] | None = None,
+) -> dict[str, Any]:
+    """Revoke forward admission and acquire the single exclusive rollback_owner claim.
+
+    Refuses while any forward operation remains in `in_flight` (must reconcile via
+    `controller-complete` first). If another rollback claim is active, refuses unless
+    `resume_claim_id` matches the exact owner `(claim_id, host, rollout_id, approval_sha256)`.
+    """
+    if host not in DOWNSTREAM_HOSTS:
+        raise ValueError(f"host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
+    if not isinstance(rollout_id, str) or not rollout_id.strip():
+        raise ValueError("rollout_id must be a non-empty string")
+    if not isinstance(approval_sha256, str) or not SHA256_RE.fullmatch(approval_sha256):
+        raise ValueError(f"approval_sha256 must be 64-char lowercase hex, got {approval_sha256!r}")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("reason must be a non-empty string")
+    rid = rollout_id.strip()
+    clean_resume = resume_claim_id.strip() if isinstance(resume_claim_id, str) and resume_claim_id.strip() else None
+
+    cs_path = control_dir / "control_state.json"
+    with _control_lock(control_dir):
+        state, current_digest = _read_regular_json(cs_path, "controller state")
+        _verify_mandatory_sidecar(cs_path, current_digest, "controller state")
+        existing_rid = state.get("rollout_id")
+        if existing_rid and existing_rid != "unknown" and existing_rid != rid:
+            raise ValueError(
+                f"controller rollout_id {existing_rid!r} != rollback rollout_id {rid!r}"
+            )
+        current = _now_utc(clock, now)
+        now_str = _format_utc(current)
+        if state.get("status") != "REVOKED" or state.get("revoked") is not True:
+            prev_gen = state.get("generation") if type(state.get("generation")) is int else 0
+            state["generation"] = prev_gen + 1
+            state["status"] = "REVOKED"
+            state["revoked"] = True
+            state["revoked_by_host"] = host
+            state["revoked_reason"] = reason.strip()
+            state["admitted_hosts"] = []
+            state["offline_handoff_approved_hosts"] = []
+            state["grants"] = {}
+            state["updated_at"] = now_str
+            # Persist REVOKED immediately so no new forward grant can slip in while in_flight drains.
+            current_digest = _write_json_with_sidecar(cs_path, state)
+
+        in_flight = _validate_dict_map(state.get("in_flight"), "controller state in_flight")
+        if in_flight:
+            raise ValueError(
+                f"cannot claim rollback while forward operations remain in_flight: "
+                f"{sorted(in_flight.keys())}; reconcile via controller-complete first"
+            )
+        existing_owner = state.get("rollback_owner")
+        if existing_owner is not None:
+            if not isinstance(existing_owner, dict):
+                raise ValueError("controller state rollback_owner must be an object or null")
+            if (
+                clean_resume is not None
+                and existing_owner.get("claim_id") == clean_resume
+                and existing_owner.get("host") == host
+                and existing_owner.get("rollout_id") == rid
+                and existing_owner.get("approval_sha256") == approval_sha256
+            ):
+                return {
+                    "schema": SCHEMA,
+                    "ok": True,
+                    "status": "REVOKED",
+                    "revoked": True,
+                    "resumed": True,
+                    "generation": state.get("generation"),
+                    "rollback_owner": existing_owner,
+                    "control_state_sha256": current_digest,
+                }
+            raise ValueError(
+                f"rollback already owned by claim {existing_owner.get('claim_id')!r} "
+                f"on host {existing_owner.get('host')!r}"
+            )
+
+        claim_id = f"rbc_{secrets.token_hex(8)}"
+        owner_obj = {
+            "claim_id": claim_id,
+            "host": host,
+            "rollout_id": rid,
+            "generation": state.get("generation"),
+            "approval_sha256": approval_sha256,
+            "claimed_at": now_str,
+        }
+        state["rollback_owner"] = owner_obj
+        state["updated_at"] = now_str
+        new_digest = _write_json_with_sidecar(cs_path, state)
+    return {
+        "schema": SCHEMA,
+        "ok": True,
+        "status": "REVOKED",
+        "revoked": True,
+        "resumed": False,
+        "generation": state.get("generation"),
+        "rollback_owner": owner_obj,
+        "control_state_sha256": new_digest,
+    }
+
+
+def release_controller_rollback(
+    *,
+    control_dir: Path,
+    host: str,
+    claim_id: str,
+    outcome: str,
+    observed_revision: str,
+    reason: str | None = None,
+    now: dt.datetime | None = None,
+    clock: Callable[[], dt.datetime] | None = None,
+) -> dict[str, Any]:
+    """Release an active rollback_owner claim and record its terminal outcome."""
+    if host not in DOWNSTREAM_HOSTS:
+        raise ValueError(f"host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
+    if outcome not in ("succeeded", "aborted"):
+        raise ValueError(f"outcome must be 'succeeded' or 'aborted', got {outcome!r}")
+    if not isinstance(claim_id, str) or not claim_id.strip():
+        raise ValueError("claim_id must be a non-empty string")
+    if not isinstance(observed_revision, str) or not observed_revision.strip():
+        raise ValueError("observed_revision must be a non-empty string")
+
+    cs_path = control_dir / "control_state.json"
+    with _control_lock(control_dir):
+        state, digest = _read_regular_json(cs_path, "controller state")
+        _verify_mandatory_sidecar(cs_path, digest, "controller state")
+        owner = state.get("rollback_owner")
+        if not isinstance(owner, dict):
+            raise ValueError("no active rollback_owner claim to release")
+        if owner.get("claim_id") != claim_id.strip() or owner.get("host") != host:
+            raise ValueError(
+                f"rollback_owner mismatch: active={owner.get('claim_id')!r}/{owner.get('host')!r}, "
+                f"requested={claim_id.strip()!r}/{host!r}"
+            )
+        current = _now_utc(clock, now)
+        now_str = _format_utc(current)
+        completed = list(_validate_completed_list(state.get("completed_operations"), "controller state completed_operations"))
+        record = {
+            "host": host,
+            "phase": "rollback",
+            "claim_id": claim_id.strip(),
+            "generation": owner.get("generation"),
+            "outcome": outcome,
+            "observed_revision": observed_revision.strip(),
+            "reason": reason.strip() if isinstance(reason, str) and reason.strip() else None,
+            "claimed_at": owner.get("claimed_at"),
+            "completed_at": now_str,
+        }
+        completed.append(record)
+        state["completed_operations"] = completed
+        state["rollback_owner"] = None
+        state["updated_at"] = now_str
+        new_digest = _write_json_with_sidecar(cs_path, state)
+    return {
+        "schema": SCHEMA,
+        "ok": True,
+        "status": "RELEASED",
+        "controller_status": state.get("status"),
+        "generation": state.get("generation"),
+        "record": record,
+        "control_state_sha256": new_digest,
+    }
 
 
 def complete_controller_operation(
@@ -1952,6 +2199,10 @@ def issue_approval_receipt(
     pins_sha256: str | None = None,
     action: str = "promote",
     previous_deploy_sha: str | None = None,
+    accept_mutable_branch_race: bool = False,
+    race_recovery_owner: str | None = None,
+    race_recovery_deadline_utc: str | None = None,
+    race_acceptance_reason: str | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     if host not in DOWNSTREAM_HOSTS:
@@ -1965,8 +2216,30 @@ def issue_approval_receipt(
     if action == "rollback":
         if not previous_deploy_sha or not SHA1_HEX40_RE.fullmatch(previous_deploy_sha):
             raise ValueError("rollback approval requires 40-char lowercase hex previous_deploy_sha")
+        if accept_mutable_branch_race or race_recovery_owner or race_recovery_deadline_utc or race_acceptance_reason:
+            raise ValueError("mutable-branch race acceptance flags are only valid for action='promote'")
     elif previous_deploy_sha is not None and not SHA1_HEX40_RE.fullmatch(previous_deploy_sha):
         raise ValueError("previous_deploy_sha must be 40-char lowercase hex")
+    race_obj: dict[str, Any] | None = None
+    any_race_flag = bool(accept_mutable_branch_race or race_recovery_owner or race_recovery_deadline_utc or race_acceptance_reason)
+    if action == "promote" and any_race_flag:
+        if not accept_mutable_branch_race:
+            raise ValueError("--accept-mutable-branch-race is required when specifying race recovery fields")
+        if not isinstance(race_recovery_owner, str) or not race_recovery_owner.strip():
+            raise ValueError("--race-recovery-owner must be a non-empty string")
+        parsed_deadline = _parse_utc(race_recovery_deadline_utc, "race_recovery_deadline_utc")
+        eff_reason = (
+            race_acceptance_reason.strip()
+            if isinstance(race_acceptance_reason, str) and race_acceptance_reason.strip()
+            else "Bounded mutable-branch residual race accepted pending site-repo NixOS interlock (#1935)"
+        )
+        race_obj = {
+            "accepted": True,
+            "accepted_by": "djbclark",
+            "recovery_owner": race_recovery_owner.strip(),
+            "recovery_deadline_utc": _format_utc(parsed_deadline),
+            "reason": eff_reason,
+        }
     for name, val in (
         ("question_card_id", question_card_id),
         ("issued_by", issued_by),
@@ -1998,6 +2271,8 @@ def issue_approval_receipt(
         receipt["pins_sha256"] = pins_sha256
     if previous_deploy_sha is not None:
         receipt["previous_deploy_sha"] = previous_deploy_sha
+    if race_obj is not None:
+        receipt["mutable_branch_race_acceptance"] = race_obj
     digest = _write_json_with_sidecar(out_path, receipt)
     return {**receipt, "approval_sha256": digest}
 
@@ -2323,6 +2598,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_apr.add_argument("--pins-sha256", default=None)
     p_apr.add_argument("--action", default="promote", choices=("promote", "rollback"))
     p_apr.add_argument("--previous-deploy-sha", default=None)
+    p_apr.add_argument("--accept-mutable-branch-race", action="store_true", default=False)
+    p_apr.add_argument("--race-recovery-owner", default=None)
+    p_apr.add_argument("--race-recovery-deadline-utc", default=None)
+    p_apr.add_argument("--race-acceptance-reason", default=None)
 
     p_iub = sub.add_parser("inspect-updater-bundle", help="Host-common macOS Step 9b real bundle & updater-inert inspection.")
     p_iub.add_argument("--host", required=True, choices=MAC_HOSTS)
@@ -2436,6 +2715,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--reason", required=True)
     p_cr.add_argument("--rollout-id", default=None)
 
+    p_rbc = sub.add_parser("controller-rollback-claim", help="Revoke admission and acquire exclusive rollback_owner claim after in_flight drains.")
+    p_rbc.add_argument("--control-dir", required=True, type=Path)
+    p_rbc.add_argument("--host", required=True, choices=DOWNSTREAM_HOSTS)
+    p_rbc.add_argument("--rollout-id", required=True)
+    p_rbc.add_argument("--approval-sha256", required=True)
+    p_rbc.add_argument("--reason", required=True)
+    p_rbc.add_argument("--resume-claim-id", default=None)
+
+    p_rbr = sub.add_parser("controller-rollback-release", help="Release an active rollback_owner claim with terminal outcome.")
+    p_rbr.add_argument("--control-dir", required=True, type=Path)
+    p_rbr.add_argument("--host", required=True, choices=DOWNSTREAM_HOSTS)
+    p_rbr.add_argument("--claim-id", required=True)
+    p_rbr.add_argument("--outcome", required=True, choices=("succeeded", "aborted"))
+    p_rbr.add_argument("--observed-revision", required=True)
+    p_rbr.add_argument("--reason", default=None)
+
     return parser
 
 
@@ -2483,6 +2778,10 @@ def main(argv: list[str] | None = None) -> int:
                 pins_sha256=args.pins_sha256,
                 action=args.action,
                 previous_deploy_sha=args.previous_deploy_sha,
+                accept_mutable_branch_race=args.accept_mutable_branch_race,
+                race_recovery_owner=args.race_recovery_owner,
+                race_recovery_deadline_utc=args.race_recovery_deadline_utc,
+                race_acceptance_reason=args.race_acceptance_reason,
             )
         elif args.cmd == "inspect-updater-bundle":
             result = inspect_updater_bundle(
@@ -2606,6 +2905,24 @@ def main(argv: list[str] | None = None) -> int:
                 host=args.host,
                 reason=args.reason,
                 rollout_id=args.rollout_id,
+            )
+        elif args.cmd == "controller-rollback-claim":
+            result = claim_controller_rollback(
+                control_dir=args.control_dir,
+                host=args.host,
+                rollout_id=args.rollout_id,
+                approval_sha256=args.approval_sha256,
+                reason=args.reason,
+                resume_claim_id=args.resume_claim_id,
+            )
+        elif args.cmd == "controller-rollback-release":
+            result = release_controller_rollback(
+                control_dir=args.control_dir,
+                host=args.host,
+                claim_id=args.claim_id,
+                outcome=args.outcome,
+                observed_revision=args.observed_revision,
+                reason=args.reason,
             )
         else:
             return 2

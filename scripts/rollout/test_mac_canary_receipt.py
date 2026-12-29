@@ -723,6 +723,11 @@ class MacCanaryReceiptTests(unittest.TestCase):
                     "paseo_nix_rev": _hex("c", 40),
                     "paseo_nix_nar_hash": nar_hash,
                     "paseo_nix_tarball_sha256": tb_hex,
+                    "evaluated_paseo_package_out_path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15",
+                    "evaluated_paseo_package_drv": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv",
+                    "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                    "evaluated_paseo_src_sri": tb_sri,
+                    "evaluated_toplevel_ci_run": "https://github.com/frdminc/site-djbclark/actions/runs/1",
                 },
                 "dann": {
                     "deploy_remote_url": "https://github.com/djbclark/site-dann.git",
@@ -732,6 +737,11 @@ class MacCanaryReceiptTests(unittest.TestCase):
                     "paseo_nix_rev": _hex("c", 40),
                     "paseo_nix_nar_hash": nar_hash,
                     "paseo_nix_tarball_sha256": tb_hex,
+                    "evaluated_paseo_package_out_path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15",
+                    "evaluated_paseo_package_drv": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv",
+                    "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                    "evaluated_paseo_src_sri": tb_sri,
+                    "evaluated_toplevel_ci_run": "https://github.com/djbclark/site-dann/actions/runs/2",
                 },
             },
         }
@@ -918,6 +928,49 @@ class MacCanaryReceiptTests(unittest.TestCase):
         bad_rr_pins.write_text(json.dumps({**linux_pins, "source_sha": _hex("1", 40)}), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "reviewed release record"):
             mcr.verify_pins_against_release_record(json.loads(bad_rr_pins.read_text(encoding="utf-8")), self.repo)
+
+        # R3-H6: rollback claim refuses while in_flight is non-empty, admits one owner once settled, and blocks concurrent caller
+        apr_sha = _hex("7", 64)
+        with self.assertRaisesRegex(ValueError, "in_flight"):
+            mcr.claim_controller_rollback(
+                control_dir=linux_ctrl, host="vps-hub",
+                rollout_id="paseo-v0.21.1-fork15-linux",
+                approval_sha256=apr_sha, reason="test rollback while in_flight",
+                now=self.t0 + dt.timedelta(minutes=3, seconds=10),
+            )
+        # Reconcile forward in_flight slot first
+        mcr.complete_controller_operation(
+            control_dir=linux_ctrl, host="vps-hub", grant_id=g["grant_id"],
+            phase="pre-promote", outcome="failed", observed_revision="failed",
+            reason="simulated failure", now=self.t0 + dt.timedelta(minutes=3, seconds=15),
+        )
+        claim1 = mcr.claim_controller_rollback(
+            control_dir=linux_ctrl, host="vps-hub",
+            rollout_id="paseo-v0.21.1-fork15-linux",
+            approval_sha256=apr_sha, reason="test rollback claim",
+            now=self.t0 + dt.timedelta(minutes=3, seconds=20),
+        )
+        cid = claim1["rollback_owner"]["claim_id"]
+        with self.assertRaisesRegex(ValueError, "already owned"):
+            mcr.claim_controller_rollback(
+                control_dir=linux_ctrl, host="dann",
+                rollout_id="paseo-v0.21.1-fork15-linux",
+                approval_sha256=apr_sha, reason="second caller",
+                now=self.t0 + dt.timedelta(minutes=3, seconds=25),
+            )
+        claim_resume = mcr.claim_controller_rollback(
+            control_dir=linux_ctrl, host="vps-hub",
+            rollout_id="paseo-v0.21.1-fork15-linux",
+            approval_sha256=apr_sha, reason="resume caller",
+            resume_claim_id=cid, now=self.t0 + dt.timedelta(minutes=3, seconds=26),
+        )
+        self.assertTrue(claim_resume["resumed"])
+        rel = mcr.release_controller_rollback(
+            control_dir=linux_ctrl, host="vps-hub", claim_id=cid,
+            outcome="succeeded", observed_revision=sha,
+            now=self.t0 + dt.timedelta(minutes=3, seconds=30),
+        )
+        self.assertEqual(rel["status"], "RELEASED")
 
         # Revoked state fails closed
         mcr.revoke_admission(

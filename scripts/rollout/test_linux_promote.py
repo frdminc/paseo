@@ -242,6 +242,8 @@ class LinuxPromoteTests(unittest.TestCase):
             json.dumps({"pid": 5001, "serverId": "srv_DIviLykMZPIM"}), encoding="utf-8"
         )
 
+        self.eval_out = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15"
+        self.eval_drv = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv"
         self.vps_approval = self.vps_run / "approval.json"
         mcr.issue_approval_receipt(
             out_path=self.vps_approval,
@@ -252,6 +254,9 @@ class LinuxPromoteTests(unittest.TestCase):
             deploy_branch="deploy-vps-hub",
             target_sha=self.target_sha,
             rollout_id=self.rollout_id,
+            accept_mutable_branch_race=True,
+            race_recovery_owner="01e043c2-daa2-4bcf-b66f-3cad14f88df5",
+            race_recovery_deadline_utc="2026-12-11T19:00:00Z",
             now=self.now,
         )
         self.dann_approval = self.dann_run / "approval.json"
@@ -264,6 +269,9 @@ class LinuxPromoteTests(unittest.TestCase):
             deploy_branch="deploy-dann",
             target_sha=self.target_sha,
             rollout_id=self.rollout_id,
+            accept_mutable_branch_race=True,
+            race_recovery_owner="01e043c2-daa2-4bcf-b66f-3cad14f88df5",
+            race_recovery_deadline_utc="2026-12-11T19:00:00Z",
             now=self.now,
         )
         self.controller_cmd = (
@@ -368,6 +376,8 @@ class LinuxPromoteTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, host_tz + "\n", "")
             if label == "read target UTC clock":
                 return subprocess.CompletedProcess(argv, 0, default_target_epoch + "\n", "")
+            if label == "read target UTC clock (post-activation)":
+                return subprocess.CompletedProcess(argv, 0, str(int(default_target_epoch) + 10) + "\n", "")
             if label == "check nixos-upgrade.service inactive":
                 return subprocess.CompletedProcess(argv, 0, effective_service, "")
             if label == "verify nixos-upgrade.service post-activation":
@@ -378,6 +388,24 @@ class LinuxPromoteTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, effective_pre_rev + "\n", "")
             if label == "verify activated configuration-revision":
                 return subprocess.CompletedProcess(argv, 0, effective_rev + "\n", "")
+            if label == "verify post-activation paseo.service ExecStart":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    f"{{ path={self.eval_out}/bin/paseo-server ; argv[]={self.eval_out}/bin/paseo-server ; }}\n",
+                    "",
+                )
+            if label == "evaluate NixOS services.paseo.package":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({
+                        "outPath": self.eval_out,
+                        "drvPath": self.eval_drv,
+                        "name": "paseo-bin-0.21.1-fork15",
+                        "srcUrl": "https://example.invalid/paseo.tar.gz",
+                        "srcHash": "sha256-3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d0=",
+                    }),
+                    "",
+                )
             return subprocess.CompletedProcess(argv, 0, '{"status":"ready"}', "")
 
         return runner
@@ -733,6 +761,11 @@ class LinuxPromoteTests(unittest.TestCase):
                     "paseo_nix_rev": nix_rev,
                     "paseo_nix_nar_hash": nar_hash,
                     "paseo_nix_tarball_sha256": tarball_hex,
+                    "evaluated_paseo_package_out_path": self.eval_out,
+                    "evaluated_paseo_package_drv": self.eval_drv,
+                    "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                    "evaluated_paseo_src_sri": tarball_sri,
+                    "evaluated_toplevel_ci_run": "https://github.com/frdminc/site-djbclark/actions/runs/1",
                 },
                 "dann": {
                     "deploy_remote_url": str(self.bare_dann),
@@ -742,6 +775,11 @@ class LinuxPromoteTests(unittest.TestCase):
                     "paseo_nix_rev": nix_rev,
                     "paseo_nix_nar_hash": nar_hash,
                     "paseo_nix_tarball_sha256": tarball_hex,
+                    "evaluated_paseo_package_out_path": self.eval_out,
+                    "evaluated_paseo_package_drv": self.eval_drv,
+                    "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                    "evaluated_paseo_src_sri": tarball_sri,
+                    "evaluated_toplevel_ci_run": "https://github.com/djbclark/site-dann/actions/runs/2",
                 },
             },
         }
@@ -765,6 +803,9 @@ class LinuxPromoteTests(unittest.TestCase):
             target_sha=lin_sha,
             rollout_id=self.rollout_id,
             pins_sha256=linux_pins_sha,
+            accept_mutable_branch_race=True,
+            race_recovery_owner="01e043c2-daa2-4bcf-b66f-3cad14f88df5",
+            race_recovery_deadline_utc="2026-12-11T19:00:00Z",
             now=self.now,
         )
         # Supplying --receipt with linux-only pins MUST fail closed
@@ -838,6 +879,9 @@ class LinuxPromoteTests(unittest.TestCase):
             target_sha=lin_sha,
             rollout_id=self.rollout_id,
             pins_sha256=linux_pins_sha,
+            accept_mutable_branch_race=True,
+            race_recovery_owner="01e043c2-daa2-4bcf-b66f-3cad14f88df5",
+            race_recovery_deadline_utc="2026-12-11T19:00:00Z",
             now=self.now,
         )
         prom_rec = self.dann_run / "promote-receipt.json"
@@ -1745,6 +1789,11 @@ class LinuxPromoteTests(unittest.TestCase):
                     "paseo_nix_rev": nix_rev,
                     "paseo_nix_nar_hash": nar_hash,
                     "paseo_nix_tarball_sha256": tb_hex,
+                    "evaluated_paseo_package_out_path": self.eval_out,
+                    "evaluated_paseo_package_drv": self.eval_drv,
+                    "evaluated_paseo_src_url": "https://example.invalid/t.tar.gz",
+                    "evaluated_paseo_src_sri": tb_sri,
+                    "evaluated_toplevel_ci_run": "https://github.com/frdminc/site-djbclark/actions/runs/1",
                 }
             },
         }
@@ -1780,11 +1829,7 @@ class LinuxPromoteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reviewed release record"):
             mcr.verify_pins_against_release_record({**pins, "source_sha": _hex("0", 40), "tree_sha": _hex("b", 40), "new_version": "0.21.1", "new_fork_build": "djbclark fork 15", "paseo_nix_tarball_sha256": tb_hex}, rr_root)
 
-        # services.paseo.package override away from paseo-nix.packages fails closed
-        (repo / "nixos" / "vps-hub").mkdir(parents=True, exist_ok=True)
-        (repo / "nixos" / "vps-hub" / "configuration.nix").write_text(
-            "{ services.paseo = { enable = true; package = pkgs.evil-paseo; }; }\n", encoding="utf-8"
-        )
+        # R3-H3: evaluated services.paseo.package mismatch fails closed even when flake.lock matches!
         (repo / "nixos" / "flake.lock").write_text(json.dumps({
             "root": "root", "version": 7,
             "nodes": {
@@ -1796,10 +1841,26 @@ class LinuxPromoteTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "override pkg"], check=True)
         sha2 = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
         pins["linux_deploy_targets"]["vps-hub"]["target_sha"] = sha2
-        with self.assertRaisesRegex(ValueError, "overrides services.paseo.package"):
+
+        def evil_eval_runner(argv, *, label, **kw):
+            if label == "evaluate NixOS services.paseo.package":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({
+                        "outPath": "/nix/store/cccccccccccccccccccccccccccccccc-evil-paseo",
+                        "drvPath": self.eval_drv,
+                        "name": "evil-paseo",
+                        "srcUrl": "https://example.invalid/t.tar.gz",
+                        "srcHash": tb_sri,
+                    }),
+                    "",
+                )
+            return lp._run_cmd(argv, label=label, **kw)
+
+        with self.assertRaisesRegex(ValueError, "evaluated services\\.paseo\\.package\\.outPath"):
             lp._verify_target_commit_binding(
                 deploy_repo=repo, target_sha=sha2, host="vps-hub", deploy_branch="deploy-vps-hub",
-                expected_remote_url=str(self.bare_vps), pins=pins, unit_info=unit_info, runner=lp._run_cmd,
+                expected_remote_url=str(self.bare_vps), pins=pins, unit_info=unit_info, runner=evil_eval_runner,
             )
 
     def test_r2_h2_h4_m1_m5_l1_coordinated_ssh_quiet_override_and_probes(self) -> None:
@@ -1846,6 +1907,24 @@ class LinuxPromoteTests(unittest.TestCase):
                 ),
             )
 
+        # 2b. R3-H2: empty ExecMainStartTimestamp fails closed; R3-L1: out-of-range epoch raises ValueError
+        with self.assertRaisesRegex(ValueError, "missing or empty systemd UTC timestamp"):
+            lp._verify_post_activation_service(
+                post_service_state_cmd=lp.DEFAULT_POST_SERVICE_STATE_CMD,
+                pre_start_invocation_id="inv-old",
+                pre_start_target_utc=dt.datetime(2026, 12, 11, 14, 0, 0, tzinfo=dt.timezone.utc),
+                runner=lambda argv, **kw: subprocess.CompletedProcess(
+                    argv, 0,
+                    "LoadState=loaded\nActiveState=inactive\nSubState=dead\n"
+                    "InvocationID=inv-new\nResult=success\nExecMainStartTimestamp=\n",
+                    "",
+                ),
+            )
+        with self.assertRaisesRegex(ValueError, "out of supported UTC range"):
+            lp._parse_target_clock_epoch("9" * 30)
+        with self.assertRaisesRegex(ValueError, "out of supported UTC range"):
+            lp._parse_systemd_utc_timestamp("@" + "9" * 30)
+
         # 3. R2-H2: Expired promote receipt fails closed
         exp_path = self.dann_run / "expired-promote.json"
         mcr._write_json_with_sidecar(exp_path, {
@@ -1868,14 +1947,18 @@ class LinuxPromoteTests(unittest.TestCase):
         ssh_seen: list[list[str]] = []
         base_runner = self._hybrid_runner(host="dann")
         remote_target_run = self.tmp / "disjoint-dann-run"
-        remote_target_kit = self.tmp / "disjoint-dann-kit"
+        remote_target_repo = self.tmp / "disjoint-dann-repo"
+        remote_target_kit = remote_target_repo / "scripts" / "rollout"
         remote_target_home = self.tmp / "disjoint-dann-home"
+        km_data = json.loads((self.dann_ctrl / "kit-manifest.json").read_text(encoding="utf-8"))
 
         def fake_ssh_runner(argv, *, label, capture=True, timeout=360, env=None):
             if argv[0] == "ssh":
                 ssh_seen.append(argv)
                 if label == "verify remote hostname":
                     return subprocess.CompletedProcess(argv, 0, "dann\n", "")
+                if label == "verify remote target kit manifest":
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"files": km_data["files"]}), "")
                 if label == "verify remote paseo.service":
                     return subprocess.CompletedProcess(
                         argv, 0,
@@ -1898,7 +1981,7 @@ class LinuxPromoteTests(unittest.TestCase):
                     )
                 if label.startswith("remote lstat "):
                     return subprocess.CompletedProcess(argv, 0, "ENOENT\n", "")
-                if label == "write remote readiness-before.json":
+                if label == "write remote readiness-before.json" or label.startswith("mirror remote "):
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 if label.startswith("fork10_quiet_gate --check"):
                     self.assertIn("--operator-message-id", " ".join(argv))
@@ -1925,7 +2008,30 @@ class LinuxPromoteTests(unittest.TestCase):
         )
         self.assertTrue(coord_res["ok"])
         self.assertEqual(coord_res["mode"], "coordinated")
-        self.assertGreater(len(ssh_seen), 10)
+        self.assertIsNotNone(coord_res["target_pre_promote_deploy_sha_file"])
+        self.assertIsNotNone(coord_res["target_readiness_after"])
+        self.assertGreater(len(ssh_seen), 12)
+
+        # R3-H5: remote kit digest mismatch fails closed BEFORE running target helpers
+        def bad_kit_ssh_runner(argv, *, label, **kw):
+            if label == "verify remote target kit manifest":
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"files": {**km_data["files"], ".ade/rollout.toml": "0" * 64}}), "")
+            return fake_ssh_runner(argv, label=label, **kw)
+
+        with self.assertRaisesRegex(ValueError, "remote target kit mismatch"):
+            lp.run_linux_promote(
+                host="dann", run_dir=coord_run, paseo_home=remote_target_home,
+                paseo_cli=Path("/nonexistent-on-mac/paseo"),
+                deploy_repo=self.dann_deploy_repo, deploy_branch="deploy-dann", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.dann_approval,
+                receipt_path=self.dann_ctrl / "mac-canary-pass.json",
+                pins_file=self.dann_ctrl / "pins.json", control_state_path=self.dann_ctrl / "control_state.json",
+                kit_manifest_path=self.dann_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, mode="coordinated",
+                target_ssh="dann", target_run_dir=remote_target_run, target_kit_dir=remote_target_kit,
+                apply=False, runner=bad_kit_ssh_runner, local_clock=self.safe_local_clock, now=self.now,
+            )
 
         # R2-L1: JSON array from SSH daemon status raises ValueError cleanly
         def array_status_runner(argv, *, label, **kw):
@@ -2014,6 +2120,129 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertEqual(lp._normalize_quiet_override_id(ov_uuid.upper()), ov_uuid)
         with self.assertRaisesRegex(ValueError, "valid UUID"):
             lp._normalize_quiet_override_id("not-a-uuid")
+
+    def test_r4_race_acceptance_cas_push_unit_drift_promote_receipt_and_overflow_cli(self) -> None:
+        import contextlib
+        import io
+
+        # (a) Missing mutable_branch_race_acceptance rejected
+        no_race = self.vps_run / "no-race-approval.json"
+        mcr.issue_approval_receipt(
+            out_path=no_race, question_card_id="qc-nr", issued_by="mac-lead",
+            host="vps-hub", deploy_remote_url=str(self.bare_vps), deploy_branch="deploy-vps-hub",
+            target_sha=self.target_sha, rollout_id=self.rollout_id, now=self.now,
+        )
+        with self.assertRaisesRegex(ValueError, "mutable_branch_race_acceptance"):
+            lp.verify_operator_approval(
+                approval_file=no_race, host="vps-hub", deploy_remote_url=str(self.bare_vps),
+                deploy_branch="deploy-vps-hub", target_sha=self.target_sha,
+                rollout_id=self.rollout_id, now=self.now,
+            )
+
+        # (b) recovery_deadline_utc too close to next_elapse_utc rejected
+        with self.assertRaisesRegex(ValueError, "must be at least"):
+            lp._verify_race_acceptance_window(
+                {"recovery_deadline_utc": "2026-12-11T19:45:00Z"},
+                {"target_utc": "2026-12-11T14:00:00Z", "next_elapse_utc": "2026-12-11T20:00:00Z"},
+                3600.0,
+            )
+
+        # (c) Intervening fast-forward commit on bare remote rejected by CAS --force-with-lease push
+        ff_repo = self.tmp / "ff-racer"
+        shutil.copytree(self.deploy_repo, ff_repo)
+        (ff_repo / "race.txt").write_text("intervening\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(ff_repo), "add", "race.txt"], check=True)
+        subprocess.run(["git", "-C", str(ff_repo), "commit", "-q", "-m", "intervening ff"], check=True)
+        subprocess.run(["git", "-C", str(ff_repo), "push", "-q", "origin", "HEAD:refs/heads/deploy-vps-hub"], check=True)
+        racer_sha = subprocess.run(["git", "-C", str(ff_repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        with self.assertRaises(RuntimeError):
+            lp._run_cmd(
+                [
+                    "git", "-C", str(self.deploy_repo), "push",
+                    f"--force-with-lease=refs/heads/deploy-vps-hub:{self.prev_sha}",
+                    str(self.bare_vps),
+                    f"{self.target_sha}:refs/heads/deploy-vps-hub",
+                ],
+                label="cas push vs intervening ff",
+            )
+        # Restore bare_vps back to prev_sha for remaining assertions
+        subprocess.run(["git", "-C", str(self.deploy_repo), "push", "--force", "-q", "origin", f"{self.prev_sha}:refs/heads/deploy-vps-hub"], check=True)
+        self.assertNotEqual(racer_sha, self.prev_sha)
+
+        # (d) Changed unit_info on second unit inspection rejected before activation
+        unit_calls = {"n": 0}
+        alt_script = self.tmp / "alt-unit-script"
+        alt_script.write_text(
+            f"#!/bin/sh\nnixos-rebuild switch --flake 'git+file://{self.bare_vps}?ref=deploy-vps-hub&dir=other#vps-hub'\n",
+            encoding="utf-8",
+        )
+        base_r = self._hybrid_runner(host="vps-hub")
+
+        def drift_unit_runner(argv, *, label, **kw):
+            if label == "inspect nixos-upgrade unit":
+                unit_calls["n"] += 1
+                if unit_calls["n"] >= 2:
+                    return subprocess.CompletedProcess(argv, 0, f"[Service]\nExecStart={alt_script}\n", "")
+            return base_r(argv, label=label, **kw)
+
+        with self.assertRaisesRegex(RuntimeError, "nixos-upgrade unit binding changed"):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=self.vps_run, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=drift_unit_runner,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+
+        # (e) activate-only with mismatched promote-receipt flake_dir rejected
+        bad_pr = self.dann_run / "bad-promote-receipt.json"
+        mcr._write_json_with_sidecar(bad_pr, {
+            "schema": 1, "ok": True, "host": "dann", "rollout_id": self.rollout_id,
+            "deploy_remote_url": str(self.bare_dann), "deploy_branch": "deploy-dann",
+            "promoted_sha": self.target_sha, "pins_sha256": _hex("1", 64),
+            "pre_promote_invocation_id": "inv-0",
+            "flake_uri": f"git+file://{self.bare_dann}?ref=deploy-dann#dann",
+            "flake_dir": "wrong-dir",
+            "expected_flake_lock_path": "flake.lock",
+            "exec_scripts": str(self.dann_unit_script),
+            "recorded_at": mcr._format_utc(self.now),
+        })
+        with self.assertRaisesRegex(ValueError, "promote receipt flake_dir"):
+            lp._verify_promote_receipt(
+                receipt_path=bad_pr, host="dann", rollout_id=self.rollout_id,
+                deploy_remote_url=str(self.bare_dann), deploy_branch="deploy-dann",
+                target_sha=self.target_sha, pins_sha256=_hex("1", 64),
+                unit_info={
+                    "flake_uri": f"git+file://{self.bare_dann}?ref=deploy-dann#dann",
+                    "flake_dir": "",
+                    "expected_flake_lock_path": "flake.lock",
+                    "exec_scripts": str(self.dann_unit_script),
+                },
+                now=self.now,
+            )
+
+        # (f) Out-of-range epoch through lp.main() emits structured JSON stderr + exit 1 (no traceback)
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_ov = lp.main([
+                "--host", "vps-hub", "--run-dir", str(self.vps_run),
+                "--paseo-home", str(self.vps_home), "--deploy-branch", "deploy-vps-hub",
+                "--target-sha", self.target_sha, "--approval-file", str(self.vps_approval),
+                "--pins-file", str(self.vps_ctrl / "pins.json"),
+                "--control-state", str(self.vps_ctrl / "control_state.json"),
+                "--kit-manifest", str(self.vps_ctrl / "kit-manifest.json"),
+                "--controller-cmd", self.controller_cmd, "--controller-dir", str(self.auth_ctrl),
+                "--receipt", str(self.vps_ctrl / "mac-canary-pass.json"),
+                "--deploy-repo", str(self.deploy_repo),
+                "--target-clock-cmd", f"echo {'9' * 30}",
+            ])
+        self.assertEqual(rc_ov, 1)
+        self.assertFalse(json.loads(err_buf.getvalue())["ok"])
 
 
 if __name__ == "__main__":

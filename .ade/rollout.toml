@@ -55,6 +55,10 @@
 #   $REVERT_COMMIT_SHA 40-char hex fast-forward revert commit SHA (when rollback uses `revert-commit`)
 #   $PROMOTE_RECEIPT atomic 0600 receipt written by `linux_promote.py --mode promote-only` (+ `.sha256`, TTL <=10m)
 #   $REVERT_RECEIPT  atomic 0600 receipt written by `linux_rollback.py --mode revert-only` (+ `.sha256`)
+#   $RACE_RECOVERY_OWNER owner ID responsible for bounded recovery under accepted mutable-branch residual race
+#   $RACE_RECOVERY_DEADLINE_UTC UTC ISO-8601 recovery deadline (>= 0.5 * min_timer_margin_seconds before NextElapseUSecRealtime)
+#   $PEER_SERVER_ID  expected serverId of the paired peer daemon for cross-host uparrow smoke case (f)
+#   $ROLLBACK_OWNER_ID exclusive rollback claim ID (`rbc_...`) passed to `nix_timer_hold.sh --owner`
 #   $QUIET_OVERRIDE_ID operator question-card message UUID when using a Linux quiet override (never bypasses PR #1988 preservation)
 #   $TARGET_SSH      SSH alias of target Linux host for `linux_promote.py --mode coordinated|promote-only` remote probes
 #   $PINS_SHA256     64-char hex SHA-256 of `$PINS_FILE` bound into approval receipts & controller grants
@@ -415,7 +419,7 @@ hosts = ["vps-hub"]
 mutates = true
 approval = "operator-message"
 run = 'python3 -I -B "$KIT"/linux_promote.py --host "$HOST_NAME" --run-dir "$RUN" --paseo-home "$SERVICE_HOME" --paseo-cli /run/current-system/sw/bin/paseo --deploy-repo "$DEPLOY_REPO" --deploy-branch "$DEPLOY_BRANCH" --deploy-remote "$DEPLOY_REMOTE" --target-sha "$TARGET_SHA" --approval-file "$APPROVAL_FILE" --pins-file "$PINS_FILE" --control-state "$CONTROL_STATE" --kit-manifest "$KIT_MANIFEST" --controller-cmd "$CONTROLLER_CMD" --controller-dir "$CONTROLLER_DIR" --mode full --apply'
-describe = "Executable NixOS forward promotion & activation entry point for hosts with push credentials (vps-hub, --mode full). NEVER stops nixos-upgrade.timer or writes /var/lib/hermes-migration/upgrade.hold per 2026-12-25 ruling #1935. Binds external $KIT_MANIFEST, reviewed docs/rollout/fork15-release-record.json, unit ?dir= + root.inputs.paseo-nix + flake.nix wiring, target UTC clock + RTT/skew bounds, strict required systemd properties, NextElapseUSecRealtime >= 3600s margin, host-TZ 02:30-05:30 guard, fresh post-consume live target & deploy-branch re-probe, InvocationID + ExecMainStartTimestamp verification, optional --quiet-operator-message-id, two-phase fork10_wait_ready, configuration-revision check, and terminal controller-complete."
+describe = "Executable NixOS forward promotion & activation entry point for hosts with push credentials (vps-hub, --mode full). NEVER stops nixos-upgrade.timer or writes /var/lib/hermes-migration/upgrade.hold per 2026-12-25 ruling #1935. Requires explicit mutable_branch_race_acceptance (recovery owner + deadline before NextElapseUSecRealtime) in approval receipt pending a site-repo NixOS interlock. Binds external $KIT_MANIFEST, reviewed docs/rollout/fork15-release-record.json, unit ?dir= + root.inputs.paseo-nix lock node, real `nix eval` of services.paseo.package (outPath/drvPath/srcUrl/srcHash), fast-forward ancestry + CAS `--force-with-lease` push against previous_deploy_sha, target UTC clock + RTT/skew bounds, strict required systemd properties, NextElapseUSecRealtime >= 3600s margin, host-TZ 02:30-05:30 guard, fresh post-consume live target & deploy-branch re-probe, InvocationID + mandatory ExecMainStartTimestamp window verification, post-activation paseo.service ExecStart package prefix check, optional --quiet-operator-message-id, two-phase fork10_wait_ready, configuration-revision check, and terminal controller-complete."
 on_fail = "rollback"
 
 [[checks]]
@@ -425,7 +429,7 @@ hosts = ["dann"]
 mutates = true
 approval = "operator-message"
 run = 'python3 -I -B "$KIT"/linux_promote.py --host "$HOST_NAME" --run-dir "$RUN" --paseo-home "$SERVICE_HOME" --paseo-cli /run/current-system/sw/bin/paseo --deploy-repo "$DEPLOY_REPO" --deploy-branch "$DEPLOY_BRANCH" --deploy-remote "$DEPLOY_REMOTE" --target-sha "$TARGET_SHA" --approval-file "$APPROVAL_FILE" --pins-file "$PINS_FILE" --control-state "$CONTROL_STATE" --kit-manifest "$KIT_MANIFEST" --controller-cmd "$CONTROLLER_CMD" --controller-dir "$CONTROLLER_DIR" --mode coordinated --target-ssh "$TARGET_SSH" --target-run-dir "$TARGET_RUN" --target-kit-dir "$TARGET_KIT" --upgrade-cmd "/run/wrappers/bin/sudo -n systemctl start nixos-upgrade.service" --apply'
-describe = "Coordinated single-run promotion & activation for pushless hosts (dann): runs push/git/controller operations on the push origin (mac) while executing ALL target probes (hostname, paseo.service, paseo.pid, daemon status, unit store-script read, hold-path lstat, target UTC clock, quiet gate, readiness capture/wait, activation, and revision check) over SSH on $TARGET_SSH in one run. Eliminates abandoned split-handoff delay windows; split --mode promote-only (with --target-ssh/--target-run-dir/--target-kit-dir) + --mode activate-only (with --promote-receipt <=10m TTL and --read-remote-url) remains available in docs/rollout/RUNBOOK.md."
+describe = "Coordinated single-run promotion & activation for pushless hosts (dann): runs push/git/controller operations on the push origin (mac) while verifying the remote target kit checkout against $KIT_MANIFEST before executing target helpers, executing ALL target probes (hostname, paseo.service, paseo.pid, daemon status, store-script read, hold-path lstat, nix eval, target UTC clock, quiet gate, readiness capture/wait, activation, ExecStart check, and revision check) over SSH on $TARGET_SSH in one run, and atomically mirroring pre-promote-deploy-sha.json (+ .sha256) and readiness-after.json to $TARGET_RUN."
 on_fail = "rollback"
 
 [[checks]]
@@ -518,11 +522,31 @@ on_fail = "stop"
 [[checks]]
 id = "nix-rollback"
 phase = "rollback"
-platforms = ["nixos"]
+hosts = ["vps-hub"]
 mutates = true
 approval = "operator-message"
 run = 'python3 -I -B "$KIT"/linux_rollback.py --host "$HOST_NAME" --run-dir "$RUN" --kit-manifest "$KIT_MANIFEST" --approval-file "$APPROVAL_FILE" --pre-promote-file "$RUN/pre-promote-deploy-sha.json" --baseline "$RUN/linux-baseline.json" --paseo-home "$SERVICE_HOME" --paseo-cli /run/current-system/sw/bin/paseo --deploy-repo "$DEPLOY_REPO" --deploy-branch "$DEPLOY_BRANCH" --deploy-remote "$DEPLOY_REMOTE" --mode full --revert-strategy cas --controller-cmd "$CONTROLLER_CMD" --controller-dir "$CONTROLLER_DIR" --control-state "$CONTROL_STATE"'
-describe = "Separately approved transactional NixOS rollback runnable even when $CONTROL_STATE is REVOKED (independently verifies $KIT_MANIFEST and rollback approval action='rollback'). Requires mandatory --controller-cmd/--controller-dir/--control-state revocation, proves baseline (.sha256 mandatory), executing hostname, paseo.service User/PASEO_HOME, live serverId (or --allow-stopped-daemon), stock unit --flake target, and idle nixos-upgrade.service BEFORE any branch mutation. Persists resumable $RUN/rollback-state.json (+ .sha256) and split $RUN/revert-receipt.json (+ .sha256; pair with --read-remote-url on pushless activate-only). Wraps nix_timer_hold.sh quiesce inside try/finally so restore always runs and verifies full effective schedule (LoadState=loaded, ActiveState=active, SubState=waiting, TimersCalendar non-empty, valid NextElapseUSecRealtime, hold drop-in absent on disk & DropInPaths), and verifies restored state via linux_verify.py --verify --rollback."
+describe = "Separately approved transactional NixOS rollback for push-capable hosts (vps-hub, --mode full), runnable even when $CONTROL_STATE is REVOKED. Claims exclusive authoritative controller rollback_owner (requires in_flight empty), validates full linux-baseline.json (.sha256 mandatory, non-empty identity/relay/version/fork/sqlite), writes write-ahead rollback-state.json phase=branch_restore_pending before git push for lost-ACK recovery, uses owner-token locked nix_timer_hold.sh quiesce/restore (never restores on pre-write exit 3/4 refusal), verifies restored state via linux_verify.py --verify --rollback, and releases rollback_owner."
+on_fail = "stop"
+
+[[checks]]
+id = "nix-rollback-revert"
+phase = "rollback"
+hosts = ["dann"]
+mutates = true
+approval = "operator-message"
+run = 'python3 -I -B "$KIT"/linux_rollback.py --mode revert-only --target-ssh "$TARGET_SSH" --target-run-dir "$TARGET_RUN" --target-kit-dir "$TARGET_KIT" --revert-receipt "$REVERT_RECEIPT" --host "$HOST_NAME" --run-dir "$RUN" --kit-manifest "$KIT_MANIFEST" --approval-file "$APPROVAL_FILE" --pre-promote-file "$RUN/pre-promote-deploy-sha.json" --baseline "$RUN/linux-baseline.json" --paseo-home "$SERVICE_HOME" --paseo-cli /run/current-system/sw/bin/paseo --deploy-repo "$DEPLOY_REPO" --deploy-branch "$DEPLOY_BRANCH" --deploy-remote "$DEPLOY_REMOTE" --revert-strategy cas --controller-cmd "$CONTROLLER_CMD" --controller-dir "$CONTROLLER_DIR" --control-state "$CONTROL_STATE"'
+describe = "Pushless host (dann) split rollback step 1 (runs on push origin mac): verifies remote target kit digest, full baseline, remote host identity, unit --flake target, and idle service over SSH before claiming exclusive controller rollback_owner, writing write-ahead rollback-state.json, reverting deploy-dann, and emitting/mirroring revert-receipt.json (+ .sha256) with rollback_claim_id and unit binding."
+on_fail = "stop"
+
+[[checks]]
+id = "nix-rollback-activate"
+phase = "rollback"
+hosts = ["dann"]
+mutates = true
+approval = "operator-message"
+run = 'python3 -I -B "$KIT"/linux_rollback.py --mode activate-only --revert-receipt "$REVERT_RECEIPT" --read-remote-url "$READ_REMOTE_URL" --host "$HOST_NAME" --run-dir "$RUN" --kit-manifest "$KIT_MANIFEST" --approval-file "$APPROVAL_FILE" --pre-promote-file "$RUN/pre-promote-deploy-sha.json" --baseline "$RUN/linux-baseline.json" --paseo-home "$SERVICE_HOME" --paseo-cli /run/current-system/sw/bin/paseo --deploy-branch "$DEPLOY_BRANCH" --revert-strategy cas --controller-cmd "$CONTROLLER_CMD" --controller-dir "$CONTROLLER_DIR" --control-state "$CONTROL_STATE"'
+describe = "Pushless host (dann) split rollback step 2 (runs on dann): verifies revert-receipt.json (+ .sha256), matching fresh unit binding, resumes the same rollback_owner claim ID, executes owner-locked nix_timer_hold.sh quiesce/restore (no restore on exit 3/4 refusal), activates restored deploy-dann, verifies linux_verify.py --verify --rollback, and releases rollback_owner."
 on_fail = "stop"
 
 [[checks]]

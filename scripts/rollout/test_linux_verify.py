@@ -30,6 +30,7 @@ class LinuxVerifyTests(unittest.TestCase):
             json.dumps({"pid": 1234, "serverId": "srv_N-kMZYxz7uv1"}), encoding="utf-8"
         )
         (self.home / "config.json").write_text('{"relay":{"enabled":true}}\n', encoding="utf-8")
+        (self.home / "server-id").write_text("srv_N-kMZYxz7uv1\n", encoding="utf-8")
         (self.home / "identity.key").write_text("secret-key-material-never-printed\n", encoding="utf-8")
         conn = sqlite3.connect(str(self.home / "paseo.db"))
         conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
@@ -247,6 +248,30 @@ class LinuxVerifyTests(unittest.TestCase):
             ])
         self.assertEqual(rc, 1)
         self.assertFalse(json.loads(err_buf.getvalue())["ok"])
+
+    def test_r3_m2_rejects_digest_valid_incomplete_baselines(self) -> None:
+        snap = lv.capture_linux_state(
+            host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
+            runner=self._runner(rev=self.old_rev),
+        )
+        cases = [
+            ("empty identity_file_hashes", {**snap, "identity_file_hashes": {}}, "non-empty map"),
+            ("missing server-id hash", {**snap, "identity_file_hashes": {"config.json": "a" * 64}}, "server-id"),
+            ("omitted relay", {k: v for k, v in snap.items() if k != "relay"}, "relay must be an object"),
+            ("malformed relay", {**snap, "relay": {}}, "boolean 'present'"),
+            ("missing daemon_version", {**snap, "daemon_version": None}, "daemon_version"),
+            ("empty fork_build", {**snap, "fork_build": ""}, "fork_build"),
+        ]
+        for label, payload, regex in cases:
+            with self.subTest(label=label):
+                p = self.tmp / f"incomplete-{label.replace(' ', '_')}.json"
+                mcr._write_json_with_sidecar(p, payload)
+                with self.assertRaisesRegex(ValueError, regex):
+                    lv.verify_linux_state(
+                        before_path=p, host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
+                        expect_revision=self.old_rev, out_path=self.tmp / "out-inc.json",
+                        rollback=True, runner=self._runner(rev=self.old_rev),
+                    )
 
 
 if __name__ == "__main__":

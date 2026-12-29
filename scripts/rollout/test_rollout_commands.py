@@ -76,6 +76,10 @@ def _dummy_vars() -> dict[str, str]:
         "REVERT_COMMIT_SHA": "b" * 40,
         "PROMOTE_RECEIPT": "/tmp/dummy-promote-receipt.json",
         "REVERT_RECEIPT": "/tmp/dummy-revert-receipt.json",
+        "RACE_RECOVERY_OWNER": "01e043c2-daa2-4bcf-b66f-3cad14f88df5",
+        "RACE_RECOVERY_DEADLINE_UTC": "2026-12-29T19:00:00Z",
+        "PEER_SERVER_ID": "srv_3QHQeiJniWBD",
+        "ROLLBACK_OWNER_ID": "rbc_0123456789abcdef",
         "QUIET_OVERRIDE_ID": "11111111-2222-3333-4444-555555555555",
         "TARGET_SSH": "dann",
         "PINS_SHA256": "c" * 64,
@@ -184,9 +188,13 @@ def _parse_with_real_script(script_path: Path, script_argv: list[str]) -> argpar
             raise AssertionError(f"Invalid mac-offline.sh invocation: {script_argv}")
         return argparse.Namespace(host=script_argv[0], run_dir=script_argv[1])
     if script_path.name == "nix_timer_hold.sh":
-        if len(script_argv) != 1 or script_argv[0] not in ("status", "quiesce", "restore"):
-            raise AssertionError(f"Invalid nix_timer_hold.sh invocation: {script_argv}")
-        return argparse.Namespace(action=script_argv[0])
+        if script_argv == ["status"]:
+            return argparse.Namespace(action="status")
+        if len(script_argv) == 3 and script_argv[0] in ("quiesce", "restore") and script_argv[1] == "--owner" and script_argv[2]:
+            return argparse.Namespace(action=script_argv[0], owner=script_argv[2])
+        if script_argv == ["restore", "--force-recover"]:
+            return argparse.Namespace(action="restore", force_recover=True)
+        raise AssertionError(f"Invalid nix_timer_hold.sh invocation: {script_argv}")
     mod = _load_module(script_path)
     if hasattr(mod, "build_parser"):
         parser = mod.build_parser()
@@ -446,6 +454,11 @@ class RolloutCommandsParserTests(unittest.TestCase):
                         "paseo_nix_rev": "c" * 40,
                         "paseo_nix_nar_hash": nar_hash,
                         "paseo_nix_tarball_sha256": tarball_hex,
+                        "evaluated_paseo_package_out_path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15",
+                        "evaluated_paseo_package_drv": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv",
+                        "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                        "evaluated_paseo_src_sri": tarball_sri,
+                        "evaluated_toplevel_ci_run": "https://github.com/frdminc/site-djbclark/actions/runs/1",
                     },
                     "dann": {
                         "deploy_remote_url": "https://github.com/djbclark/site-dann.git",
@@ -455,6 +468,11 @@ class RolloutCommandsParserTests(unittest.TestCase):
                         "paseo_nix_rev": "c" * 40,
                         "paseo_nix_nar_hash": nar_hash,
                         "paseo_nix_tarball_sha256": tarball_hex,
+                        "evaluated_paseo_package_out_path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15",
+                        "evaluated_paseo_package_drv": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv",
+                        "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                        "evaluated_paseo_src_sri": tarball_sri,
+                        "evaluated_toplevel_ci_run": "https://github.com/djbclark/site-dann/actions/runs/2",
                     },
                 },
             }), encoding="utf-8")

@@ -479,13 +479,36 @@ raise SystemExit({rc})
         self.assertNotEqual(rc, 0)
         self.assertIn("live revision mismatch", err)
 
-        # 1d. R2-M2: missing revision in sources.json fails closed when --require-commit is set
+        # 1d. R3-H1: production managed-source.ts schema omits commit/currentRevision/revision and PASSES;
+        # conflicting legacy commit, wrong kind, missing remote, wrong hex ref, pinned+registry, and missing entry FAIL.
         sources_file.write_text(
             json.dumps({
                 "better-paseo": {
                     "kind": "git",
                     "remote": "https://github.com/frdminc/better-paseo.git",
-                    "ref": "main",
+                    "pinned": True,
+                }
+            }),
+            encoding="utf-8",
+        )
+        rc, _, err = self._run_cli([
+            "--paseo-cli", str(paseo_shim), "--paseo-home", str(self.home), "--host", "vps-hub",
+            "--owner-pins", str(self.owner_pins_file),
+            "--ade-paseo-plugins", str(fleet_cli), "--fleet-manifest", str(manifest),
+            "--require-pinned-forks",
+            "--require-commit", f"better-paseo={'a' * 40}",
+            "--require-remote", "better-paseo=https://github.com/frdminc/better-paseo.git",
+            "--out", str(self.out),
+        ])
+        self.assertEqual(rc, 0, msg=f"production sources.json without commit must pass: {err}")
+
+        # 1d-ii. Conflicting legacy commit in sources.json fails closed
+        sources_file.write_text(
+            json.dumps({
+                "better-paseo": {
+                    "kind": "git",
+                    "remote": "https://github.com/frdminc/better-paseo.git",
+                    "commit": "f" * 40,
                     "pinned": True,
                 }
             }),
@@ -500,15 +523,84 @@ raise SystemExit({rc})
             "--out", str(self.out),
         ])
         self.assertNotEqual(rc, 0)
-        self.assertIn("sources.json revision", err)
-        # Restore commit for remaining checks
+        self.assertIn("sources.json commit", err)
+
+        # 1d-iii. Conflicting update --check currentCommit fails closed
+        chk_bad_commit = [
+            {"id": "better-paseo", "outcome": "current", "currentCommit": "c" * 40},
+            {"id": "ade-claim", "outcome": "local"},
+        ]
+        shim_bad_cc = self._make_shim(
+            ls_out=json.dumps(ls_ok),
+            check_out=json.dumps(chk_bad_commit),
+            server_id="srv_N-kMZYxz7uv1",
+            name="fake-paseo-bad-cc",
+        )
         sources_file.write_text(
             json.dumps({
                 "better-paseo": {
                     "kind": "git",
                     "remote": "https://github.com/frdminc/better-paseo.git",
                     "ref": "main",
-                    "commit": "a" * 40,
+                    "pinned": True,
+                }
+            }),
+            encoding="utf-8",
+        )
+        rc, _, err = self._run_cli([
+            "--paseo-cli", str(shim_bad_cc), "--paseo-home", str(self.home), "--host", "vps-hub",
+            "--owner-pins", str(self.owner_pins_file),
+            "--ade-paseo-plugins", str(fleet_cli), "--fleet-manifest", str(manifest),
+            "--require-pinned-forks",
+            "--require-commit", f"better-paseo={'a' * 40}",
+            "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("live revision mismatch", err)
+
+        # 1d-iv. Wrong 40-hex ref in sources.json fails closed
+        sources_file.write_text(
+            json.dumps({
+                "better-paseo": {
+                    "kind": "git",
+                    "remote": "https://github.com/frdminc/better-paseo.git",
+                    "ref": "9" * 40,
+                    "pinned": True,
+                }
+            }),
+            encoding="utf-8",
+        )
+        rc, _, err = self._run_cli([
+            "--paseo-cli", str(paseo_shim), "--paseo-home", str(self.home), "--host", "vps-hub",
+            "--owner-pins", str(self.owner_pins_file),
+            "--ade-paseo-plugins", str(fleet_cli), "--fleet-manifest", str(manifest),
+            "--require-pinned-forks",
+            "--require-commit", f"better-paseo={'a' * 40}",
+            "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("sources.json ref", err)
+
+        # 1d-v. Missing sources.json entry fails closed (both fleet pinned check & required commit check)
+        sources_file.write_text("{}", encoding="utf-8")
+        rc, _, err = self._run_cli([
+            "--paseo-cli", str(paseo_shim), "--paseo-home", str(self.home), "--host", "vps-hub",
+            "--owner-pins", str(self.owner_pins_file),
+            "--ade-paseo-plugins", str(fleet_cli), "--fleet-manifest", str(manifest),
+            "--require-pinned-forks",
+            "--require-commit", f"better-paseo={'a' * 40}",
+            "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("sources.json", err)
+
+        # Restore production schema (no commit field) for remaining checks
+        sources_file.write_text(
+            json.dumps({
+                "better-paseo": {
+                    "kind": "git",
+                    "remote": "https://github.com/frdminc/better-paseo.git",
+                    "ref": "a" * 40,
                     "pinned": True,
                 }
             }),

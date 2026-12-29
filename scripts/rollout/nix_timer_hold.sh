@@ -11,38 +11,70 @@
 # Persistent=false in /run/systemd/system/nixos-upgrade.timer.d/99-paseo-rollout-hold.conf
 # effectively prevents nixos-upgrade.timer from arming or firing during a live rollback.
 #
+# Ownership lock: quiesce and restore require --owner <claim_id> (except operator
+# recovery via `restore --force-recover`). Refuses exit 3 if nixos-upgrade.service
+# is active or queued; refuses exit 4 if held by another owner or unrecognized drop-in.
+#
 # Usage:
 #   sudo /bin/sh "$KIT/nix_timer_hold.sh" status
-#   sudo /bin/sh "$KIT/nix_timer_hold.sh" quiesce
-#   sudo /bin/sh "$KIT/nix_timer_hold.sh" restore
+#   sudo /bin/sh "$KIT/nix_timer_hold.sh" quiesce --owner <claim_id>
+#   sudo /bin/sh "$KIT/nix_timer_hold.sh" restore --owner <claim_id>
+#   sudo /bin/sh "$KIT/nix_timer_hold.sh" restore --force-recover
 set -eu
 
 DROPIN_DIR="/run/systemd/system/nixos-upgrade.timer.d"
 DROPIN_FILE="$DROPIN_DIR/99-paseo-rollout-hold.conf"
-EXPECTED_DROPIN='# Temporary Paseo rollback-only hold; overrides /etc/systemd/system/nixos-upgrade.timer.
-# Removed before leaving rollback via nix_timer_hold.sh restore.
-[Timer]
-OnCalendar=
-OnActiveSec=
-OnBootSec=
-OnStartupSec=
-OnUnitActiveSec=
-OnUnitInactiveSec=
-Persistent=false'
+OWNER_FILE="$DROPIN_DIR/.paseo-rollout-hold.owner"
+LOCK_DIR="$DROPIN_DIR/.paseo-rollout-hold.lock"
 
 usage() {
   cat <<'EOF'
-usage: nix_timer_hold.sh {status|quiesce|restore}
+usage:
+  nix_timer_hold.sh status
+  nix_timer_hold.sh quiesce --owner <claim_id>
+  nix_timer_hold.sh restore --owner <claim_id>
+  nix_timer_hold.sh restore --force-recover
 
 Commands:
-  status   Show hold drop-in presence, nixos-upgrade.timer/service state, and queued jobs.
+  status   Show hold drop-in presence, owner, nixos-upgrade.timer/service state, and queued jobs.
   quiesce  Rollback-only: refuse (exit 3) if nixos-upgrade.service is active or queued,
-           write /run/systemd/system/nixos-upgrade.timer.d/99-paseo-rollout-hold.conf,
+           refuse (exit 4) if held by another owner or unrecognized drop-in,
+           write owner file and /run/systemd/system/nixos-upgrade.timer.d/99-paseo-rollout-hold.conf,
            reload systemd, stop nixos-upgrade.timer, and verify exclusion (auto-restoring
            on failure so a broken quiesce never strands the hold).
-  restore  Remove the rollout hold drop-in, reload systemd, start nixos-upgrade.timer,
-           and verify the drop-in is absent and the timer is active.
+  restore  Verify matching --owner (exit 4 on mismatch; bypass only with --force-recover),
+           remove the rollout hold drop-in and owner file, reload systemd, start
+           nixos-upgrade.timer, and verify the drop-in is absent and the timer is active.
 EOF
+}
+
+validate_owner() {
+  case "${1:-}" in
+    "")
+      echo "nix_timer_hold: owner id must be non-empty" >&2
+      return 2
+      ;;
+    *[!A-Za-z0-9_.:-]*)
+      echo "nix_timer_hold: owner id contains invalid characters: $1" >&2
+      return 2
+      ;;
+  esac
+  return 0
+}
+
+expected_dropin_for() {
+  printf '%s\n' \
+    "# Temporary Paseo rollback-only hold; overrides /etc/systemd/system/nixos-upgrade.timer." \
+    "# Removed before leaving rollback via nix_timer_hold.sh restore." \
+    "# Owner: $1" \
+    "[Timer]" \
+    "OnCalendar=" \
+    "OnActiveSec=" \
+    "OnBootSec=" \
+    "OnStartupSec=" \
+    "OnUnitActiveSec=" \
+    "OnUnitInactiveSec=" \
+    "Persistent=false"
 }
 
 is_empty_elapse() {
@@ -69,13 +101,35 @@ verify_dropin_quiesced() {
   return 0
 }
 
+LOCK_HELD=0
+WROTE_DROPIN=0
+
+release_lock() {
+  if [ "$LOCK_HELD" -eq 1 ]; then
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+    LOCK_HELD=0
+  fi
+}
+
+acquire_lock() {
+  mkdir -p -m 0755 "$DROPIN_DIR"
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    echo "nix_timer_hold: another nix_timer_hold operation holds $LOCK_DIR" >&2
+    exit 4
+  fi
+  LOCK_HELD=1
+}
+
 restore_timer() {
-  rm -f "$DROPIN_FILE"
-  rmdir "$DROPIN_DIR" 2>/dev/null || true
+  rm -f "$DROPIN_FILE" "$OWNER_FILE"
   systemctl daemon-reload
   systemctl start nixos-upgrade.timer
   [ ! -e "$DROPIN_FILE" ] && [ ! -L "$DROPIN_FILE" ] || {
     echo "nix_timer_hold: restore failed; $DROPIN_FILE still present" >&2
+    return 1
+  }
+  [ ! -e "$OWNER_FILE" ] && [ ! -L "$OWNER_FILE" ] || {
+    echo "nix_timer_hold: restore failed; $OWNER_FILE still present" >&2
     return 1
   }
   r_load="$(systemctl show -p LoadState --value nixos-upgrade.timer)"
@@ -112,21 +166,26 @@ restore_timer() {
   fi
 }
 
-WROTE_DROPIN=0
 cleanup_on_exit() {
   rc="$?"
+  rm -f "${TMP_OWNER:-}" "${TMP_FILE:-}"
   if [ "$rc" -ne 0 ] && [ "$WROTE_DROPIN" -eq 1 ]; then
     echo "nix_timer_hold: quiesce failed (rc=$rc); restoring nixos-upgrade.timer" >&2
     restore_timer || echo "nix_timer_hold: CRITICAL: automatic timer restore failed" >&2
   fi
+  release_lock
+  rmdir "$DROPIN_DIR" 2>/dev/null || true
 }
 cleanup_on_signal() {
   sig="$1"
   trap - INT TERM HUP EXIT
+  rm -f "${TMP_OWNER:-}" "${TMP_FILE:-}"
   if [ "$WROTE_DROPIN" -eq 1 ]; then
     echo "nix_timer_hold: caught $sig during quiesce; restoring nixos-upgrade.timer" >&2
     restore_timer || echo "nix_timer_hold: CRITICAL: automatic timer restore failed" >&2
   fi
+  release_lock
+  rmdir "$DROPIN_DIR" 2>/dev/null || true
   exit 143
 }
 
@@ -145,6 +204,13 @@ case "${1:-}" in
     else
       echo "dropin=absent path=$DROPIN_FILE"
     fi
+    if [ -f "$OWNER_FILE" ] && [ ! -L "$OWNER_FILE" ]; then
+      echo "owner=$(cat "$OWNER_FILE")"
+    elif [ -e "$OWNER_FILE" ] || [ -L "$OWNER_FILE" ]; then
+      echo "owner=invalid"
+    else
+      echo "owner=absent"
+    fi
     systemctl show -p LoadState -p ActiveState -p SubState -p DropInPaths -p TimersCalendar -p NextElapseUSecRealtime -p NextElapseUSecMonotonic nixos-upgrade.timer
     echo "---"
     systemctl show -p LoadState -p ActiveState -p SubState nixos-upgrade.service
@@ -153,11 +219,14 @@ case "${1:-}" in
     printf '%s\n' "$jobs_out" | grep -E '(^|[[:space:]])nixos-upgrade\.(service|timer)([[:space:]]|$)' || true
     ;;
   quiesce)
-    if [ "$#" -ne 1 ]; then
+    if [ "$#" -ne 3 ] || [ "${2:-}" != "--owner" ]; then
       usage >&2
       exit 2
     fi
-    # Refuse before touching drop-in if an upgrade is already running or queued.
+    OWNER_ID="$3"
+    validate_owner "$OWNER_ID"
+
+    # Refuse before touching drop-in or lock if an upgrade is already running or queued.
     svc_active="$(systemctl show -p ActiveState --value nixos-upgrade.service)"
     svc_sub="$(systemctl show -p SubState --value nixos-upgrade.service)"
     if [ "$svc_active" != "inactive" ] || [ "$svc_sub" != "dead" ]; then
@@ -171,24 +240,53 @@ case "${1:-}" in
       exit 3
     fi
 
-    # Idempotent exit if exact drop-in is already installed and effectively quiesced.
-    if [ -f "$DROPIN_FILE" ] && [ ! -L "$DROPIN_FILE" ]; then
-      existing="$(cat "$DROPIN_FILE")"
-      if [ "$existing" = "$EXPECTED_DROPIN" ] && verify_dropin_quiesced; then
-        exit 0
-      fi
-    fi
-
+    acquire_lock
     trap cleanup_on_exit EXIT
     trap 'cleanup_on_signal INT' INT
     trap 'cleanup_on_signal TERM' TERM
     trap 'cleanup_on_signal HUP' HUP
-    mkdir -p -m 0755 "$DROPIN_DIR"
+
+    EXPECTED_DROPIN="$(expected_dropin_for "$OWNER_ID")"
+    if [ -e "$DROPIN_FILE" ] || [ -L "$DROPIN_FILE" ] || [ -e "$OWNER_FILE" ] || [ -L "$OWNER_FILE" ]; then
+      if [ -f "$OWNER_FILE" ] && [ ! -L "$OWNER_FILE" ] && [ -f "$DROPIN_FILE" ] && [ ! -L "$DROPIN_FILE" ]; then
+        existing_owner="$(cat "$OWNER_FILE")"
+        existing_dropin="$(cat "$DROPIN_FILE")"
+        if [ "$existing_owner" = "$OWNER_ID" ] && [ "$existing_dropin" = "$EXPECTED_DROPIN" ] && verify_dropin_quiesced; then
+          exit 0
+        fi
+        echo "nix_timer_hold: refusing quiesce; hold owned by '$existing_owner' (requested '$OWNER_ID')" >&2
+        exit 4
+      fi
+      echo "nix_timer_hold: refusing quiesce; unrecognized existing drop-in or owner file at $DROPIN_DIR" >&2
+      exit 4
+    fi
+
+    # Re-check service/jobs inside the lock before writing drop-in.
+    svc_active="$(systemctl show -p ActiveState --value nixos-upgrade.service)"
+    svc_sub="$(systemctl show -p SubState --value nixos-upgrade.service)"
+    if [ "$svc_active" != "inactive" ] || [ "$svc_sub" != "dead" ]; then
+      echo "nix_timer_hold: refusing quiesce; nixos-upgrade.service is ActiveState=$svc_active SubState=$svc_sub" >&2
+      exit 3
+    fi
+    jobs_out="$(systemctl list-jobs --no-legend)"
+    queued="$(printf '%s\n' "$jobs_out" | grep -E '(^|[[:space:]])nixos-upgrade\.(service|timer)([[:space:]]|$)' || true)"
+    if [ -n "$queued" ]; then
+      echo "nix_timer_hold: refusing quiesce; queued nixos-upgrade job: $queued" >&2
+      exit 3
+    fi
+
+    TMP_OWNER="$OWNER_FILE.tmp.$$"
+    printf '%s\n' "$OWNER_ID" > "$TMP_OWNER"
+    chmod 0644 "$TMP_OWNER"
+    mv -f "$TMP_OWNER" "$OWNER_FILE"
+    TMP_OWNER=""
+    WROTE_DROPIN=1
+
     TMP_FILE="$DROPIN_FILE.tmp.$$"
     printf '%s\n' "$EXPECTED_DROPIN" > "$TMP_FILE"
     chmod 0644 "$TMP_FILE"
     mv -f "$TMP_FILE" "$DROPIN_FILE"
-    WROTE_DROPIN=1
+    TMP_FILE=""
     systemctl daemon-reload
     systemctl stop nixos-upgrade.timer
     verify_dropin_quiesced || {
@@ -197,13 +295,45 @@ case "${1:-}" in
     }
     WROTE_DROPIN=0
     trap - INT TERM HUP EXIT
+    release_lock
     ;;
   restore)
-    if [ "$#" -ne 1 ]; then
+    FORCE_RECOVER=0
+    OWNER_ID=""
+    if [ "$#" -eq 2 ] && [ "${2:-}" = "--force-recover" ]; then
+      FORCE_RECOVER=1
+    elif [ "$#" -eq 3 ] && [ "${2:-}" = "--owner" ]; then
+      OWNER_ID="$3"
+      validate_owner "$OWNER_ID"
+    else
       usage >&2
       exit 2
     fi
+
+    acquire_lock
+    trap 'release_lock; rmdir "$DROPIN_DIR" 2>/dev/null || true' EXIT
+    trap 'trap - INT TERM HUP EXIT; release_lock; rmdir "$DROPIN_DIR" 2>/dev/null || true; exit 143' INT TERM HUP
+
+    if [ "$FORCE_RECOVER" -eq 0 ]; then
+      if [ -f "$OWNER_FILE" ] && [ ! -L "$OWNER_FILE" ]; then
+        existing_owner="$(cat "$OWNER_FILE")"
+        if [ "$existing_owner" != "$OWNER_ID" ]; then
+          echo "nix_timer_hold: refusing restore; hold owned by '$existing_owner' (requested '$OWNER_ID')" >&2
+          exit 4
+        fi
+      elif [ -e "$OWNER_FILE" ] || [ -L "$OWNER_FILE" ]; then
+        echo "nix_timer_hold: refusing restore; invalid owner file $OWNER_FILE (use --force-recover)" >&2
+        exit 4
+      elif [ -e "$DROPIN_FILE" ] || [ -L "$DROPIN_FILE" ]; then
+        echo "nix_timer_hold: refusing restore; $DROPIN_FILE exists without owner file (use --force-recover)" >&2
+        exit 4
+      fi
+    fi
+
     restore_timer
+    trap - INT TERM HUP EXIT
+    release_lock
+    rmdir "$DROPIN_DIR" 2>/dev/null || true
     ;;
   *)
     usage >&2

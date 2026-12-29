@@ -149,6 +149,7 @@ raise SystemExit({rc})
                 "--paseo-home", str(self.home), "--paseo-cli", str(fake_paseo),
                 "--peer-host", "wss://bigmac.ts.net:7263",
                 "--self-url", "wss://vps-hub.ts.net:6767",
+                "--expected-peer-server-id", "srv_3QHQeiJniWBD",
                 "--out", str(self.out),
             ])
         self.assertEqual(rc, 0, msg=err)
@@ -188,11 +189,24 @@ raise SystemExit({rc})
             "--paseo-cli", str(bad_self),
             "--peer-host", "wss://bigmac.ts.net:7263",
             "--self-url", "wss://vps-hub.ts.net:6767",
+            "--expected-peer-server-id", "srv_3QHQeiJniWBD",
             "--out", str(self.out),
         ])
         self.assertNotEqual(rc_self, 0)
         self.assertIn("--self-url", err_self)
         self.assertFalse(self.env_log.exists(), "child smoke CLI must NOT run on wrong --self-url")
+
+        # R3-M1: peer mode requires --expected-peer-server-id
+        rc_nops, _, err_nops = self._run_cli([
+            "--ade-uparrow-smoke", str(cli), "--host", "vps-hub",
+            "--paseo-cli", str(fake_paseo),
+            "--peer-host", "wss://bigmac.ts.net:7263",
+            "--self-url", "wss://vps-hub.ts.net:6767",
+            "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc_nops, 0)
+        self.assertIn("--expected-peer-server-id is required", err_nops)
+        self.assertFalse(self.env_log.exists())
 
         loop_peer = self._make_paseo_shim(peer_sid="srv_N-kMZYxz7uv1")
         rc_lp, _, err_lp = self._run_cli([
@@ -200,11 +214,39 @@ raise SystemExit({rc})
             "--paseo-cli", str(loop_peer),
             "--peer-host", "wss://bigmac.ts.net:7263",
             "--self-url", "wss://vps-hub.ts.net:6767",
+            "--expected-peer-server-id", "srv_3QHQeiJniWBD",
             "--out", str(self.out),
         ])
         self.assertNotEqual(rc_lp, 0)
         self.assertIn("--peer-host", err_lp)
         self.assertFalse(self.env_log.exists(), "child smoke CLI must NOT run when peer points to target")
+
+        # R3-M1: peer missing queueReadinessApi=true fails closed before child launches
+        no_q_peer = self.tmp / "fake-paseo-no-peer-qapi"
+        no_q_peer.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if '--host' in args:\n"
+            "    h = args[args.index('--host') + 1]\n"
+            "    if h == 'wss://bigmac.ts.net:7263':\n"
+            "        print(json.dumps({'connectedDaemon': 'reachable', 'serverId': 'srv_3QHQeiJniWBD', 'features': {}}))\n"
+            "        sys.exit(0)\n"
+            "print(json.dumps({'localDaemon': 'running', 'connectedDaemon': 'reachable', 'serverId': 'srv_N-kMZYxz7uv1', 'features': {'queueReadinessApi': True}}))\n",
+            encoding="utf-8",
+        )
+        no_q_peer.chmod(0o755)
+        rc_pq, _, err_pq = self._run_cli([
+            "--ade-uparrow-smoke", str(cli), "--host", "vps-hub",
+            "--paseo-cli", str(no_q_peer),
+            "--peer-host", "wss://bigmac.ts.net:7263",
+            "--self-url", "wss://vps-hub.ts.net:6767",
+            "--expected-peer-server-id", "srv_3QHQeiJniWBD",
+            "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc_pq, 0)
+        self.assertIn("queueReadinessApi", err_pq)
+        self.assertFalse(self.env_log.exists())
 
         # Real ade-uparrow-smoke receipt shape (result="pass", exit=0, cleanup, promoted, daemon.serverId)
         real_receipt = self._good_receipt()
@@ -242,6 +284,7 @@ raise SystemExit({rc})
             "--host", "vps-hub", "--paseo-cli", str(fake_paseo),
             "--peer-host", "wss://bigmac.ts.net:7263",
             "--self-url", "wss://vps-hub.ts.net:6767",
+            "--expected-peer-server-id", "srv_3QHQeiJniWBD",
             "--out", str(self.out),
         ])
         self.assertNotEqual(rc_fp, 0)

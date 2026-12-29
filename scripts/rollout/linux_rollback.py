@@ -182,34 +182,18 @@ def _verify_rollback_baseline(
     host: str,
     paseo_home: Path,
     prev_sha: str,
+    remote_path: bool = False,
 ) -> dict[str, Any]:
     baseline, _sha = mcr._read_regular_json(baseline_file, "linux baseline")
     mcr._verify_mandatory_sidecar(baseline_file, _sha, "linux baseline")
-    if baseline.get("schema") != 1:
-        raise ValueError(f"unsupported linux baseline schema: {baseline.get('schema')!r}")
-    if baseline.get("host") != host:
-        raise ValueError(f"linux baseline host {baseline.get('host')!r} != target host {host!r}")
-    base_rev = baseline.get("configuration_revision")
-    if not isinstance(base_rev, str) or not _revisions_match(base_rev, prev_sha):
-        raise ValueError(
-            f"linux baseline configuration_revision {base_rev!r} != previous_deploy_sha {prev_sha!r}"
-        )
-    base_home = baseline.get("paseo_home")
-    if not isinstance(base_home, str) or not base_home.strip():
-        raise ValueError("linux baseline missing non-empty paseo_home")
-    if Path(base_home).resolve() != paseo_home.resolve():
-        raise ValueError(
-            f"linux baseline paseo_home {Path(base_home).resolve()!r} != supplied {paseo_home.resolve()!r}"
-        )
-    base_user = baseline.get("service_user")
-    if not isinstance(base_user, str) or not base_user.strip():
-        raise ValueError("linux baseline missing non-empty service_user")
-    expected_sid = lp.HOST_DEPLOY_CONTRACTS[host]["expected_server_id"]
-    if baseline.get("server_id") != expected_sid:
-        raise ValueError(
-            f"linux baseline server_id {baseline.get('server_id')!r} != expected {expected_sid!r}"
-        )
-    return baseline
+    return lv.validate_linux_baseline(
+        baseline,
+        host=host,
+        paseo_home=paseo_home,
+        expected_revision=prev_sha,
+        expected_server_id=lp.HOST_DEPLOY_CONTRACTS[host]["expected_server_id"],
+        remote_path=remote_path,
+    )
 
 
 def _verify_rollback_host_identity(
@@ -222,33 +206,67 @@ def _verify_rollback_host_identity(
     allow_stopped_daemon: bool,
     runner,
     hostname_fn: Callable[[], str],
+    target_ssh: str | None = None,
 ) -> str:
     expected_sid = lp.HOST_DEPLOY_CONTRACTS[host]["expected_server_id"]
-    observed_hostname = (hostname_fn() or "").strip().split(".", 1)[0]
+    if target_ssh:
+        hn_proc = runner(shlex.split(lp._wrap_ssh_cmd(target_ssh, "hostname -s")), label="verify remote hostname")
+        observed_hostname = (hn_proc.stdout or "").strip().split(".", 1)[0]
+    else:
+        observed_hostname = (hostname_fn() or "").strip().split(".", 1)[0]
     if observed_hostname != host:
         raise ValueError(f"executing hostname {observed_hostname!r} != target host {host!r}")
 
-    svc_proc = runner(shlex.split(service_info_cmd), label="inspect paseo.service User/MainPID")
+    eff_svc_cmd = lp._wrap_ssh_cmd(target_ssh, service_info_cmd)
+    svc_proc = runner(shlex.split(eff_svc_cmd), label="inspect paseo.service User/MainPID")
     svc_info = lv._parse_service_info(svc_proc.stdout or "")
     if svc_info.get("user") != expected_user:
         raise ValueError(
             f"paseo.service User {svc_info.get('user')!r} != baseline service_user {expected_user!r}"
         )
     svc_home = svc_info.get("paseo_home")
-    if not isinstance(svc_home, str) or Path(svc_home).resolve() != paseo_home.resolve():
+    if not isinstance(svc_home, str) or not svc_home.strip():
+        raise ValueError(
+            f"paseo.service PASEO_HOME {svc_home!r} != supplied {str(paseo_home)!r}"
+        )
+    if target_ssh:
+        if os.path.normpath(svc_home.strip()) != os.path.normpath(str(paseo_home)):
+            raise ValueError(
+                f"paseo.service PASEO_HOME {svc_home!r} != supplied {str(paseo_home)!r}"
+            )
+    elif Path(svc_home).resolve() != paseo_home.resolve():
         raise ValueError(
             f"paseo.service PASEO_HOME {svc_home!r} != supplied {paseo_home.resolve()!r}"
         )
 
     if allow_stopped_daemon:
-        sid_file = paseo_home / "server-id"
-        if not sid_file.is_file() or sid_file.is_symlink():
-            raise ValueError(f"paseo_home/server-id missing or symlink: {sid_file}")
-        file_sid = sid_file.read_text(encoding="utf-8").strip()
+        if target_ssh:
+            sid_reader = (
+                "import pathlib, sys; "
+                "p = pathlib.Path(sys.argv[1]); "
+                "sys.exit(2) if (not p.is_file() or p.is_symlink()) else sys.stdout.write(p.read_text(encoding='utf-8'))"
+            )
+            sid_cmd = f"python3 -I -B -c {shlex.quote(sid_reader)} {shlex.quote(str(paseo_home / 'server-id'))}"
+            sid_proc = runner(shlex.split(lp._wrap_ssh_cmd(target_ssh, sid_cmd)), label="read remote server-id")
+            file_sid = (sid_proc.stdout or "").strip()
+        else:
+            sid_file = paseo_home / "server-id"
+            if not sid_file.is_file() or sid_file.is_symlink():
+                raise ValueError(f"paseo_home/server-id missing or symlink: {sid_file}")
+            file_sid = sid_file.read_text(encoding="utf-8").strip()
         if file_sid != expected_sid:
             raise ValueError(f"paseo_home/server-id {file_sid!r} != expected {expected_sid!r}")
         return file_sid
 
+    if target_ssh:
+        return lp._verify_remote_host_identity(
+            host=host,
+            target_ssh=target_ssh,
+            paseo_cli=paseo_cli,
+            paseo_home=paseo_home,
+            paseo_service_info_cmd=service_info_cmd,
+            runner=runner,
+        )
     return lp._verify_local_host_identity(
         host=host,
         paseo_cli=paseo_cli,
@@ -270,6 +288,7 @@ def _verify_revert_receipt(
     revert_strategy: str,
     approval_sha256: str,
     kit_manifest_sha256: str,
+    unit_info: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     data, digest = mcr._read_regular_json(revert_receipt_path, "rollback revert receipt")
     mcr._verify_mandatory_sidecar(revert_receipt_path, digest, "rollback revert receipt")
@@ -290,6 +309,16 @@ def _verify_revert_receipt(
             raise ValueError(f"revert receipt {k} {data.get(k)!r} != expected {exp!r}")
     if lp._normalize_git_url(str(data.get("deploy_remote_url") or "")) != lp._normalize_git_url(deploy_remote_url):
         raise ValueError("revert receipt deploy_remote_url mismatch")
+    if not isinstance(data.get("rollback_claim_id"), str) or not data["rollback_claim_id"].strip():
+        raise ValueError("revert receipt missing non-empty rollback_claim_id")
+    if unit_info is not None:
+        for rk, uk in (
+            ("unit_flake_uri", "flake_uri"),
+            ("unit_flake_dir", "flake_dir"),
+            ("unit_exec_scripts", "exec_scripts"),
+        ):
+            if data.get(rk) != unit_info[uk]:
+                raise ValueError(f"revert receipt {rk} {data.get(rk)!r} != fresh unit {unit_info[uk]!r}")
     return data
 
 
@@ -298,6 +327,7 @@ def _load_rollback_state(
     *,
     host: str,
     rollout_id: str,
+    promoted_sha: str,
     previous_deploy_sha: str,
     restored_sha: str,
     revert_strategy: str,
@@ -315,16 +345,57 @@ def _load_rollback_state(
         or data.get("revert_strategy") != revert_strategy
     ):
         raise ValueError("rollback state checkpoint does not match current rollback parameters")
+    if "promoted_sha" in data and data.get("promoted_sha") != promoted_sha:
+        raise ValueError("rollback state checkpoint promoted_sha mismatch")
+    if data.get("phase") not in ("branch_restore_pending", "branch_restored", "verified"):
+        raise ValueError(f"rollback state checkpoint has invalid phase {data.get('phase')!r}")
     return data
 
 
-def _verify_authoritative_revocation_result(proc: subprocess.CompletedProcess) -> None:
+def _verify_rollback_claim_result(proc: subprocess.CompletedProcess) -> str:
     try:
         data = json.loads(proc.stdout or "")
     except json.JSONDecodeError as exc:
-        raise RuntimeError(f"controller-revoke returned invalid JSON: {exc}") from exc
+        raise RuntimeError(f"controller-rollback-claim returned invalid JSON: {exc}") from exc
     if not isinstance(data, dict) or data.get("status") != "REVOKED" or data.get("revoked") is not True:
-        raise RuntimeError(f"controller-revoke did not confirm REVOKED state: {data!r}")
+        raise RuntimeError(f"controller-rollback-claim did not confirm REVOKED state: {data!r}")
+    owner = data.get("rollback_owner")
+    if not isinstance(owner, dict) or not isinstance(owner.get("claim_id"), str) or not owner["claim_id"].strip():
+        raise RuntimeError(f"controller-rollback-claim missing rollback_owner.claim_id: {data!r}")
+    return owner["claim_id"].strip()
+
+
+def _release_authoritative_rollback(
+    *,
+    controller_cmd: str,
+    controller_dir: str,
+    host: str,
+    claim_id: str,
+    outcome: str,
+    observed_revision: str,
+    reason: str | None,
+    runner,
+) -> dict[str, Any]:
+    argv = [
+        *shlex.split(controller_cmd),
+        "controller-rollback-release",
+        "--control-dir", controller_dir,
+        "--host", host,
+        "--claim-id", claim_id,
+        "--outcome", outcome,
+        "--observed-revision", observed_revision,
+    ]
+    if reason:
+        argv.extend(["--reason", reason])
+    proc = runner(argv, label=f"authoritative controller-rollback-release ({outcome})")
+    return json.loads(proc.stdout or "{}")
+
+
+def _append_owner_arg(cmd_str: str, claim_id: str) -> list[str]:
+    argv = shlex.split(cmd_str)
+    if "--owner" not in argv and "--force-recover" not in argv:
+        argv.extend(["--owner", claim_id])
+    return argv
 
 
 def run_linux_rollback(
@@ -349,6 +420,9 @@ def run_linux_rollback(
     controller_dir: str,
     control_state_path: Path,
     repo_root: Path | None = None,
+    target_ssh: str | None = None,
+    target_run_dir: Path | None = None,
+    target_kit_dir: Path | None = None,
     allow_stopped_daemon: bool = False,
     upgrade_cmd: str = "systemctl start nixos-upgrade.service",
     upgrade_unit_inspect_cmd: str = "systemctl cat nixos-upgrade.service",
@@ -363,7 +437,7 @@ def run_linux_rollback(
     python_bin: str = sys.executable,
     runner=lp._run_cmd,
     hostname_fn: Callable[[], str] = socket.gethostname,
-    script_reader: Callable[[str], str] = lp._default_script_reader,
+    script_reader: Callable[[str], str] | None = None,
     dropin_reader: Callable[[str], str] = lp._default_dropin_reader,
     stat_fn: Callable[[str], Any] = os.lstat,
     now: dt.datetime | None = None,
@@ -385,11 +459,22 @@ def run_linux_rollback(
         raise ValueError("--control-state is required for mandatory rollback revocation")
     if mode in ("full", "revert-only") and (deploy_repo is None or not deploy_repo.is_dir()):
         raise ValueError(f"--deploy-repo is required for rollback mode {mode!r}")
-    if mode in ("full", "activate-only"):
-        if baseline_file is None or not baseline_file.is_file():
-            raise ValueError(f"--baseline is required for rollback mode {mode!r}")
-        if paseo_home is None or not paseo_home.is_dir():
-            raise ValueError(f"--paseo-home is required for rollback mode {mode!r}")
+    if mode == "revert-only" and not (isinstance(target_ssh, str) and target_ssh.strip()):
+        raise ValueError("--target-ssh is required for rollback mode 'revert-only' to verify target preconditions")
+    if baseline_file is None or not baseline_file.is_file():
+        raise ValueError(f"--baseline is required for rollback mode {mode!r}")
+    if mode == "revert-only":
+        if paseo_home is None or not str(paseo_home).strip().startswith("/"):
+            raise ValueError(f"--paseo-home must be an absolute remote path for rollback mode 'revert-only', got {paseo_home!r}")
+    elif paseo_home is None or not paseo_home.is_dir():
+        raise ValueError(f"--paseo-home is required for rollback mode {mode!r}")
+    use_ssh = mode == "revert-only" and bool(target_ssh and target_ssh.strip())
+    eff_target_ssh = target_ssh.strip() if use_ssh and target_ssh else None
+    eff_script_reader = (
+        script_reader
+        if script_reader is not None
+        else (lp._make_remote_script_reader(eff_target_ssh, runner) if eff_target_ssh else lp._default_script_reader)
+    )
 
     effective_root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
     # Runnable even when REVOKED, but ALWAYS verifies external kit manifest independently.
@@ -442,8 +527,60 @@ def run_linux_rollback(
     eff_revert_receipt = revert_receipt_path or (run_dir / "revert-receipt.json")
     rollback_state_path = run_dir / "rollback-state.json"
 
+    if mode in ("full", "revert-only"):
+        assert deploy_repo is not None
+        lp._verify_deploy_remote_url(
+            deploy_repo=deploy_repo,
+            deploy_remote=deploy_remote,
+            expected_remote_url=push_url,
+            runner=runner,
+        )
+
+    if eff_target_ssh and target_kit_dir is not None:
+        lp._verify_remote_kit_manifest(
+            target_ssh=eff_target_ssh,
+            target_kit_dir=target_kit_dir,
+            kit_manifest_path=kit_manifest_path,
+            runner=runner,
+        )
+
+    # Prove baseline, target host identity, unit target, and idle service BEFORE ANY mutation (all 3 modes)!
+    assert baseline_file is not None and paseo_home is not None
+    baseline_obj = _verify_rollback_baseline(
+        baseline_file=baseline_file,
+        host=host,
+        paseo_home=paseo_home,
+        prev_sha=prev_sha,
+        remote_path=bool(eff_target_ssh),
+    )
+    _verify_rollback_host_identity(
+        host=host,
+        paseo_home=paseo_home,
+        paseo_cli=paseo_cli,
+        expected_user=baseline_obj["service_user"],
+        service_info_cmd=service_info_cmd,
+        allow_stopped_daemon=allow_stopped_daemon,
+        runner=runner,
+        hostname_fn=hostname_fn,
+        target_ssh=eff_target_ssh,
+    )
+    unit_info = lp._verify_upgrade_unit_target(
+        host=host,
+        deploy_remote_url=push_url,
+        deploy_branch=deploy_branch,
+        upgrade_unit_inspect_cmd=lp._wrap_ssh_cmd(eff_target_ssh, upgrade_unit_inspect_cmd),
+        runner=runner,
+        script_reader=eff_script_reader,
+    )
+    _verify_service_idle_before_hold(
+        service_state_cmd=lp._wrap_ssh_cmd(eff_target_ssh, service_state_cmd),
+        list_jobs_cmd=lp._wrap_ssh_cmd(eff_target_ssh, list_jobs_cmd),
+        runner=runner,
+    )
+
+    revert_rec: dict[str, Any] | None = None
     if mode == "activate-only":
-        _verify_revert_receipt(
+        revert_rec = _verify_revert_receipt(
             revert_receipt_path=eff_revert_receipt,
             host=host,
             rollout_id=rollout_id.strip(),
@@ -454,117 +591,42 @@ def run_linux_rollback(
             revert_strategy=revert_strategy,
             approval_sha256=approval["approval_sha256"],
             kit_manifest_sha256=kit_info["kit_manifest_sha256"],
-        )
-
-    if mode in ("full", "revert-only"):
-        assert deploy_repo is not None
-        lp._verify_deploy_remote_url(
-            deploy_repo=deploy_repo,
-            deploy_remote=deploy_remote,
-            expected_remote_url=push_url,
-            runner=runner,
-        )
-
-    # Prove baseline, executing host, service profile, unit target, and idle service BEFORE ANY mutation!
-    if mode in ("full", "activate-only"):
-        assert baseline_file is not None and paseo_home is not None
-        baseline_obj = _verify_rollback_baseline(
-            baseline_file=baseline_file,
-            host=host,
-            paseo_home=paseo_home,
-            prev_sha=prev_sha,
-        )
-        _verify_rollback_host_identity(
-            host=host,
-            paseo_home=paseo_home,
-            paseo_cli=paseo_cli,
-            expected_user=baseline_obj["service_user"],
-            service_info_cmd=service_info_cmd,
-            allow_stopped_daemon=allow_stopped_daemon,
-            runner=runner,
-            hostname_fn=hostname_fn,
-        )
-        lp._verify_upgrade_unit_target(
-            host=host,
-            deploy_remote_url=push_url,
-            deploy_branch=deploy_branch,
-            upgrade_unit_inspect_cmd=upgrade_unit_inspect_cmd,
-            runner=runner,
-            script_reader=script_reader,
-        )
-        _verify_service_idle_before_hold(
-            service_state_cmd=service_state_cmd,
-            list_jobs_cmd=list_jobs_cmd,
-            runner=runner,
+            unit_info=unit_info,
         )
 
     remote_head = _query_remote_head(deploy_repo, eff_read_url if mode == "activate-only" else push_url, deploy_branch, runner)
-    local_rev: str | None = None
-    if mode in ("full", "activate-only"):
-        rev_proc = runner(shlex.split(verify_revision_cmd), label="check pre-rollback configuration-revision")
-        local_rev = (rev_proc.stdout or "").strip().lower()
+    rev_proc = runner(shlex.split(lp._wrap_ssh_cmd(eff_target_ssh, verify_revision_cmd)), label="check pre-rollback configuration-revision")
+    local_rev = (rev_proc.stdout or "").strip().lower()
 
-    # Pre-mutation guard: do NOT start rollback if nothing was mutated!
-    if remote_head == prev_sha and (mode == "revert-only" or (local_rev is not None and _revisions_match(local_rev, prev_sha))):
+    # Load resumable write-ahead rollback checkpoint BEFORE pre-mutation hold check!
+    existing_state = _load_rollback_state(
+        rollback_state_path,
+        host=host,
+        rollout_id=rollout_id.strip(),
+        promoted_sha=promoted_sha,
+        previous_deploy_sha=prev_sha,
+        restored_sha=restore_sha,
+        revert_strategy=revert_strategy,
+    )
+
+    # Pre-mutation guard: do NOT start rollback if nothing was mutated and no pending/restored intent exists!
+    if existing_state is None and remote_head == prev_sha and _revisions_match(local_rev, prev_sha):
         raise ValueError(
             "pre-mutation hold: nothing mutated (remote deploy branch and host revision already at "
             f"previous_deploy_sha {prev_sha}); rollback not required"
         )
 
-    # Check resumable rollback checkpoint BEFORE branch mutation
-    existing_state = _load_rollback_state(
-        rollback_state_path,
-        host=host,
-        rollout_id=rollout_id.strip(),
-        previous_deploy_sha=prev_sha,
-        restored_sha=restore_sha,
-        revert_strategy=revert_strategy,
-    )
     branch_already_restored = (
-        mode == "full"
+        mode in ("full", "revert-only")
         and existing_state is not None
-        and existing_state.get("phase") == "branch_restored"
+        and existing_state.get("phase") in ("branch_restore_pending", "branch_restored")
         and remote_head == restore_sha
     )
 
-    # Mandatory synchronous revocation of BOTH authoritative controller and local control state before ANY mutation.
-    revoke_argv = [
-        *shlex.split(controller_cmd),
-        "controller-revoke",
-        "--control-dir", controller_dir,
-        "--host", host,
-        "--reason", f"live rollback started on {host} (approval {approval['approval_id']})",
-        "--rollout-id", rollout_id.strip(),
-    ]
-    revoke_proc = runner(revoke_argv, label="authoritative controller-revoke")
-    _verify_authoritative_revocation_result(revoke_proc)
-    mcr.revoke_admission(
-        control_state_path=control_state_path,
-        host=host,
-        reason=f"live rollback started on {host} (approval {approval['approval_id']})",
-        rollout_id=rollout_id.strip(),
-        now=now,
-    )
-
-    # Branch restoration step
-    restored_remote_sha = remote_head
-    if mode in ("full", "revert-only") and not branch_already_restored:
+    # Pre-claim git checks so invalid branch/tree/ancestry NEVER leaks a rollback_owner claim.
+    if mode in ("full", "revert-only"):
         assert deploy_repo is not None
-        if revert_strategy == "cas":
-            if remote_head != promoted_sha:
-                raise ValueError(
-                    f"CAS rollback refused: remote {deploy_branch} head {remote_head!r} != promoted {promoted_sha!r}"
-                )
-            runner(
-                [
-                    "git", "-C", str(deploy_repo), "push",
-                    f"--force-with-lease=refs/heads/{deploy_branch}:{promoted_sha}",
-                    push_url,
-                    f"{prev_sha}:refs/heads/{deploy_branch}",
-                ],
-                label="CAS rollback push",
-            )
-        else:
+        if revert_strategy == "revert-commit":
             prev_tree = runner(
                 ["git", "-C", str(deploy_repo), "rev-parse", f"{prev_sha}^{{tree}}"],
                 label="read previous tree",
@@ -577,39 +639,136 @@ def run_linux_rollback(
                 raise ValueError(
                     f"revert-commit tree {rev_tree!r} != previous_deploy_sha tree {prev_tree!r}"
                 )
-            if remote_head != promoted_sha:
-                raise ValueError(
-                    f"revert-commit rollback refused: remote head {remote_head!r} != promoted {promoted_sha!r}"
-                )
             runner(
                 ["git", "-C", str(deploy_repo), "merge-base", "--is-ancestor", promoted_sha, restore_sha],
                 label="verify revert-commit descends from promoted SHA",
             )
-            runner(
-                ["git", "-C", str(deploy_repo), "push", push_url, f"{restore_sha}:refs/heads/{deploy_branch}"],
-                label="fast-forward revert-commit push",
+        if not branch_already_restored and remote_head != promoted_sha:
+            label_prefix = "CAS" if revert_strategy == "cas" else "revert-commit"
+            raise ValueError(
+                f"{label_prefix} rollback refused: remote {deploy_branch} head {remote_head!r} != promoted {promoted_sha!r}"
             )
-        restored_remote_sha = lp._verify_remote_deploy_sha(
-            deploy_repo=deploy_repo,
-            push_url=push_url,
-            deploy_branch=deploy_branch,
-            expected_sha=restore_sha,
-            runner=runner,
-        )
-        mcr._write_json_with_sidecar(rollback_state_path, {
-            "schema": 1,
-            "phase": "branch_restored",
-            "host": host,
-            "rollout_id": rollout_id.strip(),
-            "previous_deploy_sha": prev_sha,
-            "restored_sha": restore_sha,
-            "revert_strategy": revert_strategy,
-            "updated_at": mcr._format_utc(now or mcr._utc_now()),
-        })
     elif mode == "activate-only" and remote_head != restore_sha:
         raise ValueError(
             f"activate-only rollback requires remote {deploy_branch} head {restore_sha!r}, observed {remote_head!r}"
         )
+
+    # Determine resume claim ID from checkpoint (full/revert-only) or revert receipt (activate-only).
+    resume_claim_id: str | None = None
+    if mode == "activate-only" and revert_rec is not None:
+        resume_claim_id = revert_rec["rollback_claim_id"]
+    elif existing_state is not None and isinstance(existing_state.get("rollback_claim_id"), str):
+        resume_claim_id = existing_state["rollback_claim_id"].strip() or None
+
+    # Mandatory authoritative revocation + exclusive rollback_owner claim (requires in_flight == {})!
+    claim_argv = [
+        *shlex.split(controller_cmd),
+        "controller-rollback-claim",
+        "--control-dir", controller_dir,
+        "--host", host,
+        "--rollout-id", rollout_id.strip(),
+        "--approval-sha256", approval["approval_sha256"],
+        "--reason", f"live rollback started on {host} (approval {approval['approval_id']})",
+    ]
+    if resume_claim_id:
+        claim_argv.extend(["--resume-claim-id", resume_claim_id])
+    claim_proc = runner(claim_argv, label="authoritative controller-rollback-claim")
+    claim_id = _verify_rollback_claim_result(claim_proc)
+    checkpoint_written = False
+    try:
+        mcr.revoke_admission(
+            control_state_path=control_state_path,
+            host=host,
+            reason=f"live rollback started on {host} (approval {approval['approval_id']})",
+            rollout_id=rollout_id.strip(),
+            now=now,
+        )
+
+        # Branch restoration step with write-ahead intent checkpoint for lost-ACK recovery.
+        restored_remote_sha = remote_head
+        if mode in ("full", "revert-only") and branch_already_restored:
+            assert deploy_repo is not None
+            mcr._write_json_with_sidecar(rollback_state_path, {
+                "schema": 1,
+                "phase": "branch_restored",
+                "host": host,
+                "rollout_id": rollout_id.strip(),
+                "promoted_sha": promoted_sha,
+                "previous_deploy_sha": prev_sha,
+                "restored_sha": restore_sha,
+                "revert_strategy": revert_strategy,
+                "approval_sha256": approval["approval_sha256"],
+                "rollback_claim_id": claim_id,
+                "updated_at": mcr._format_utc(now or mcr._utc_now()),
+            })
+            checkpoint_written = True
+        elif mode in ("full", "revert-only"):
+            assert deploy_repo is not None
+            mcr._write_json_with_sidecar(rollback_state_path, {
+                "schema": 1,
+                "phase": "branch_restore_pending",
+                "host": host,
+                "rollout_id": rollout_id.strip(),
+                "promoted_sha": promoted_sha,
+                "previous_deploy_sha": prev_sha,
+                "restored_sha": restore_sha,
+                "revert_strategy": revert_strategy,
+                "approval_sha256": approval["approval_sha256"],
+                "rollback_claim_id": claim_id,
+                "updated_at": mcr._format_utc(now or mcr._utc_now()),
+            })
+            checkpoint_written = True
+            if revert_strategy == "cas":
+                runner(
+                    [
+                        "git", "-C", str(deploy_repo), "push",
+                        f"--force-with-lease=refs/heads/{deploy_branch}:{promoted_sha}",
+                        push_url,
+                        f"{prev_sha}:refs/heads/{deploy_branch}",
+                    ],
+                    label="CAS rollback push",
+                )
+            else:
+                runner(
+                    ["git", "-C", str(deploy_repo), "push", push_url, f"{restore_sha}:refs/heads/{deploy_branch}"],
+                    label="fast-forward revert-commit push",
+                )
+            restored_remote_sha = lp._verify_remote_deploy_sha(
+                deploy_repo=deploy_repo,
+                push_url=push_url,
+                deploy_branch=deploy_branch,
+                expected_sha=restore_sha,
+                runner=runner,
+            )
+            mcr._write_json_with_sidecar(rollback_state_path, {
+                "schema": 1,
+                "phase": "branch_restored",
+                "host": host,
+                "rollout_id": rollout_id.strip(),
+                "promoted_sha": promoted_sha,
+                "previous_deploy_sha": prev_sha,
+                "restored_sha": restore_sha,
+                "revert_strategy": revert_strategy,
+                "approval_sha256": approval["approval_sha256"],
+                "rollback_claim_id": claim_id,
+                "updated_at": mcr._format_utc(now or mcr._utc_now()),
+            })
+    except BaseException as exc:
+        if resume_claim_id is None and not checkpoint_written:
+            try:
+                _release_authoritative_rollback(
+                    controller_cmd=controller_cmd,
+                    controller_dir=controller_dir,
+                    host=host,
+                    claim_id=claim_id,
+                    outcome="aborted",
+                    observed_revision="aborted",
+                    reason=str(exc),
+                    runner=runner,
+                )
+            except Exception:
+                pass
+        raise
 
     result: dict[str, Any] = {
         "ok": True,
@@ -622,11 +781,12 @@ def run_linux_rollback(
         "rollout_id": rollout_id.strip(),
         "approval_id": approval["approval_id"],
         "kit_manifest_sha256": kit_info["kit_manifest_sha256"],
+        "rollback_claim_id": claim_id,
         "branch_resumed_from_checkpoint": branch_already_restored,
     }
 
     if mode == "revert-only":
-        revert_rec = {
+        revert_rec_out = {
             "schema": 1,
             "ok": True,
             "host": host,
@@ -638,15 +798,40 @@ def run_linux_rollback(
             "revert_strategy": revert_strategy,
             "approval_sha256": approval["approval_sha256"],
             "kit_manifest_sha256": kit_info["kit_manifest_sha256"],
+            "rollback_claim_id": claim_id,
+            "unit_flake_uri": unit_info["flake_uri"],
+            "unit_flake_dir": unit_info["flake_dir"],
+            "unit_exec_scripts": unit_info["exec_scripts"],
             "recorded_at": mcr._format_utc(now or mcr._utc_now()),
         }
-        mcr._write_json_with_sidecar(eff_revert_receipt, revert_rec)
+        mcr._write_json_with_sidecar(eff_revert_receipt, revert_rec_out)
+        if eff_target_ssh and target_run_dir is not None:
+            rec_sidecar = eff_revert_receipt.with_name(eff_revert_receipt.name + ".sha256")
+            lp._write_remote_file_0600(
+                eff_target_ssh,
+                str(target_run_dir / eff_revert_receipt.name),
+                eff_revert_receipt.read_bytes(),
+                runner,
+                label="mirror remote revert-receipt.json",
+            )
+            lp._write_remote_file_0600(
+                eff_target_ssh,
+                str(target_run_dir / rec_sidecar.name),
+                rec_sidecar.read_bytes(),
+                runner,
+                label="mirror remote revert-receipt.json.sha256",
+            )
         return {**result, "revert_receipt": str(eff_revert_receipt)}
 
-    # Target activation with rollback-only timer hold and unconditional finally restore!
-    assert baseline_file is not None and paseo_home is not None
-    quiesce_cmd = timer_hold_quiesce_cmd or f"sudo /bin/sh {shlex.quote(str(HERE / 'nix_timer_hold.sh'))} quiesce"
-    restore_cmd = timer_hold_restore_cmd or f"sudo /bin/sh {shlex.quote(str(HERE / 'nix_timer_hold.sh'))} restore"
+    # Target activation with owner-bound rollback-only timer hold and unconditional finally restore!
+    quiesce_argv = _append_owner_arg(
+        timer_hold_quiesce_cmd or f"sudo /bin/sh {shlex.quote(str(HERE / 'nix_timer_hold.sh'))} quiesce",
+        claim_id,
+    )
+    restore_argv = _append_owner_arg(
+        timer_hold_restore_cmd or f"sudo /bin/sh {shlex.quote(str(HERE / 'nix_timer_hold.sh'))} restore",
+        claim_id,
+    )
 
     _verify_service_idle_before_hold(
         service_state_cmd=service_state_cmd,
@@ -656,13 +841,29 @@ def run_linux_rollback(
 
     primary_error: BaseException | None = None
     restore_error: Exception | None = None
-    quiesce_attempted = False
+    quiesce_acquired = False
     rb_before = run_dir / "readiness-rollback-before.json"
     rb_after = run_dir / "readiness-rollback-after.json"
     rb_verify = run_dir / "linux-verify-rollback-after.json"
     try:
-        quiesce_attempted = True
-        runner(shlex.split(quiesce_cmd), label="rollback nix_timer_hold quiesce")
+        try:
+            if lp._runner_accepts_allow_fail(runner):
+                q_proc = runner(quiesce_argv, label="rollback nix_timer_hold quiesce", allow_fail=True)
+            else:
+                q_proc = runner(quiesce_argv, label="rollback nix_timer_hold quiesce")
+        except BaseException:
+            # Ambiguous failure after invocation (timeout/signal/non-zero without exit code): assume hold may exist.
+            quiesce_acquired = True
+            raise
+        if q_proc.returncode in (3, 4):
+            # Explicit pre-write refusal (3=service active/queued, 4=held by another owner): NEVER steal/restore!
+            detail = ((q_proc.stderr or "") + "\n" + (q_proc.stdout or "")).strip()[:400]
+            raise RuntimeError(f"rollback nix_timer_hold quiesce refused (exit {q_proc.returncode}): {detail}")
+        if q_proc.returncode != 0:
+            quiesce_acquired = True
+            detail = ((q_proc.stderr or "") + "\n" + (q_proc.stdout or "")).strip()[:400]
+            raise RuntimeError(f"rollback nix_timer_hold quiesce exited {q_proc.returncode}: {detail}")
+        quiesce_acquired = True
         lp._verify_scheduled_activation_excluded(
             timer_state_cmd=timer_state_cmd,
             service_state_cmd=service_state_cmd,
@@ -709,9 +910,9 @@ def run_linux_rollback(
         primary_error = exc
         raise
     finally:
-        if quiesce_attempted:
+        if quiesce_acquired:
             try:
-                runner(shlex.split(restore_cmd), label="rollback nix_timer_hold restore")
+                runner(restore_argv, label="rollback nix_timer_hold restore")
                 _verify_timer_restored(
                     timer_state_cmd=timer_state_cmd,
                     hold_dropin_path=lp.HOLD_DROPIN_PATH,
@@ -725,17 +926,30 @@ def run_linux_rollback(
                     raise RuntimeError(f"rollback timer restore failed: {r_exc}") from r_exc
                 raise RuntimeError(
                     f"rollback failed ({primary_error}) AND timer restore failed ({restore_error}); "
-                    "manual nix_timer_hold.sh restore required"
+                    f"manual nix_timer_hold.sh restore --owner {claim_id} required"
                 ) from primary_error
 
+    _release_authoritative_rollback(
+        controller_cmd=controller_cmd,
+        controller_dir=controller_dir,
+        host=host,
+        claim_id=claim_id,
+        outcome="succeeded",
+        observed_revision=result["activated_revision"],
+        reason=None,
+        runner=runner,
+    )
     mcr._write_json_with_sidecar(rollback_state_path, {
         "schema": 1,
         "phase": "verified",
         "host": host,
         "rollout_id": rollout_id.strip(),
+        "promoted_sha": promoted_sha,
         "previous_deploy_sha": prev_sha,
         "restored_sha": restore_sha,
         "revert_strategy": revert_strategy,
+        "approval_sha256": approval["approval_sha256"],
+        "rollback_claim_id": claim_id,
         "updated_at": mcr._format_utc(now or mcr._utc_now()),
     })
     return result
@@ -763,6 +977,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--controller-dir", required=True)
     parser.add_argument("--control-state", required=True, type=Path)
     parser.add_argument("--repo-root", type=Path, default=None)
+    parser.add_argument("--target-ssh", default=None, help="SSH alias for remote target preflight in revert-only mode")
+    parser.add_argument("--target-run-dir", type=Path, default=None, help="Remote run directory for mirroring revert-receipt.json")
+    parser.add_argument("--target-kit-dir", type=Path, default=None, help="Remote scripts/rollout directory verified against kit manifest")
     parser.add_argument("--allow-stopped-daemon", action="store_true", default=False)
     parser.add_argument("--upgrade-cmd", default="systemctl start nixos-upgrade.service")
     parser.add_argument("--upgrade-unit-inspect-cmd", default="systemctl cat nixos-upgrade.service")
@@ -801,6 +1018,9 @@ def main(argv: list[str] | None = None) -> int:
             controller_dir=args.controller_dir,
             control_state_path=args.control_state,
             repo_root=args.repo_root,
+            target_ssh=args.target_ssh,
+            target_run_dir=args.target_run_dir,
+            target_kit_dir=args.target_kit_dir,
             allow_stopped_daemon=args.allow_stopped_daemon,
             upgrade_cmd=args.upgrade_cmd,
             upgrade_unit_inspect_cmd=args.upgrade_unit_inspect_cmd,

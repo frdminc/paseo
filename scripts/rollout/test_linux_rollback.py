@@ -83,7 +83,11 @@ class LinuxRollbackTests(unittest.TestCase):
         (self.home / "paseo.pid").write_text(
             json.dumps({"pid": 1111, "serverId": "srv_N-kMZYxz7uv1"}), encoding="utf-8"
         )
+        import hashlib
+        (self.home / "config.json").write_text('{"relay":{"enabled":true}}\n', encoding="utf-8")
         (self.home / "server-id").write_text("srv_N-kMZYxz7uv1\n", encoding="utf-8")
+        self.cfg_sha = hashlib.sha256((self.home / "config.json").read_bytes()).hexdigest()
+        self.sid_sha = hashlib.sha256((self.home / "server-id").read_bytes()).hexdigest()
         conn = sqlite3.connect(str(self.home / "paseo.db"))
         conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
         conn.commit()
@@ -120,7 +124,7 @@ class LinuxRollbackTests(unittest.TestCase):
             "service_user": "djbclark",
             "service_main_pid": 1111,
             "relay": {"present": False},
-            "identity_file_hashes": {},
+            "identity_file_hashes": {"config.json": self.cfg_sha, "server-id": self.sid_sha},
             "sqlite_quick_check": {"paseo.db": "ok"},
             "agent_count": 1,
             "agent_ids": ["agt_1"],
@@ -172,8 +176,17 @@ class LinuxRollbackTests(unittest.TestCase):
                 raise RuntimeError(f"injected failure at {label}")
             if argv[0] == "git":
                 return lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
-            if label == "authoritative controller-revoke":
-                return subprocess.CompletedProcess(argv, 0, json.dumps({"status": "REVOKED", "revoked": True}), "")
+            if label == "authoritative controller-rollback-claim":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({
+                        "status": "REVOKED", "revoked": True, "resumed": False,
+                        "rollback_owner": {"claim_id": "rbc_0123456789abcdef", "host": "vps-hub"},
+                    }),
+                    "",
+                )
+            if label == "authoritative controller-rollback-release (succeeded)":
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "status": "RELEASED"}), "")
             if label == "inspect nixos-upgrade unit":
                 return subprocess.CompletedProcess(argv, 0, f"[Service]\nExecStart={self.unit_script}\n", "")
             if label == "check nixos-upgrade.service inactive":
@@ -254,11 +267,14 @@ class LinuxRollbackTests(unittest.TestCase):
         self.assertTrue(res["timer_restored"])
         self.assertIn("rollback nix_timer_hold restore", calls)
 
-        # Pre-mutation hold: remote and host already at previous_deploy_sha -> refuse without rollback
+        # Pre-mutation hold: fresh run where remote and host are already at previous_deploy_sha -> refuse without rollback
+        fresh_run = self.tmp / "fresh-hold-run"
+        fresh_run.mkdir(mode=0o700)
         calls2: list[str] = []
         with self.assertRaisesRegex(ValueError, "pre-mutation hold"):
             lr.run_linux_rollback(**self._common_kwargs(
                 calls=calls2,
+                run_dir=fresh_run,
                 runner=self._runner(calls=calls2, rev_seq=[self.prev_sha, self.prev_sha]),
             ))
         self.assertNotIn("rollback nix_timer_hold quiesce", calls2)
@@ -321,29 +337,109 @@ class LinuxRollbackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "mandatory rollback revocation"):
             lr.run_linux_rollback(**self._common_kwargs(calls=[], controller_cmd="", controller_dir=""))
 
-        # R2-H3: split revert-only -> activate-only requires revert-receipt.json
+        # R3-H4: split revert-only -> activate-only requires --target-ssh & verifies remote preflight; emits revert-receipt.json
         split_run = self.tmp / "split-rb-run"
         split_run.mkdir(mode=0o700)
         rcpt = split_run / "revert-receipt.json"
         ap = self._make_approval(self.prev_sha)
+        subprocess.run(
+            ["git", "-C", str(self.deploy), "push", "--force", "-q", "origin", f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
+            check=True,
+        )
+        # Missing --target-ssh fails closed on revert-only
+        with self.assertRaisesRegex(ValueError, "--target-ssh is required"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=[], run_dir=split_run, mode="revert-only",
+                approval_file=ap, revert_receipt_path=rcpt,
+            ))
+
+        def ssh_rb_runner(argv, *, label, capture=True, timeout=360, env=None):
+            if label == "verify remote hostname":
+                return subprocess.CompletedProcess(argv, 0, "vps-hub\n", "")
+            if label in ("inspect paseo.service User/MainPID", "verify remote paseo.service"):
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    f"User=djbclark\nMainPID=1111\nActiveState=active\nSubState=running\nEnvironment=PASEO_HOME={self.home.resolve()}\n",
+                    "",
+                )
+            if label == "read remote paseo.pid":
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"pid": 1111, "serverId": "srv_N-kMZYxz7uv1"}), "")
+            if label == "verify remote daemon server_id":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"localDaemon": "running", "connectedDaemon": "reachable", "serverId": "srv_N-kMZYxz7uv1", "pid": 1111}),
+                    "",
+                )
+            return self._runner(calls=[])(argv, label=label, capture=capture, timeout=timeout, env=env)
+
         rv = lr.run_linux_rollback(**self._common_kwargs(
-            calls=[], run_dir=split_run, mode="revert-only",
-            approval_file=ap, revert_receipt_path=rcpt,
+            calls=[], run_dir=split_run, mode="revert-only", target_ssh="vps-hub",
+            paseo_home=self.home.resolve(),
+            approval_file=ap, revert_receipt_path=rcpt, runner=ssh_rb_runner,
         ))
         self.assertTrue(rcpt.is_file())
         self.assertEqual(rv["revert_receipt"], str(rcpt))
+        self.assertEqual(json.loads(rcpt.read_text(encoding="utf-8"))["rollback_claim_id"], "rbc_0123456789abcdef")
+
+        # R3-H4: lost ACK recovery in revert-only when write-ahead branch_restore_pending matches remote restore_sha
+        rcpt.unlink()
+        rcpt.with_name(rcpt.name + ".sha256").unlink()
+        mcr._write_json_with_sidecar(split_run / "rollback-state.json", {
+            "schema": 1,
+            "phase": "branch_restore_pending",
+            "host": "vps-hub",
+            "rollout_id": self.rollout_id,
+            "promoted_sha": self.promoted_sha,
+            "previous_deploy_sha": self.prev_sha,
+            "restored_sha": self.prev_sha,
+            "revert_strategy": "cas",
+            "approval_sha256": json.loads(ap.with_name(ap.name + ".sha256").read_text(encoding="utf-8").split()[0] and f'"{ap.with_name(ap.name + ".sha256").read_text(encoding="utf-8").split()[0]}"'),
+            "rollback_claim_id": "rbc_0123456789abcdef",
+            "updated_at": mcr._format_utc(self.now),
+        })
+        rv_resume = lr.run_linux_rollback(**self._common_kwargs(
+            calls=[], run_dir=split_run, mode="revert-only", target_ssh="vps-hub",
+            paseo_home=self.home.resolve(),
+            approval_file=ap, revert_receipt_path=rcpt, runner=ssh_rb_runner,
+        ))
+        self.assertTrue(rv_resume["branch_resumed_from_checkpoint"])
+        self.assertTrue(rcpt.is_file())
+
         with self.assertRaisesRegex(ValueError, "revert receipt"):
             lr.run_linux_rollback(**self._common_kwargs(
                 calls=[], run_dir=split_run, mode="activate-only",
                 approval_file=ap, revert_receipt_path=split_run / "missing-revert.json",
             ))
 
-        # R2-H3: nix_timer_hold.sh fails loudly when systemctl list-jobs exits non-zero
+        # R3-H6: quiesce pre-write refusal (exit 3 / exit 4) MUST NOT run restore!
+        subprocess.run(
+            ["git", "-C", str(self.deploy), "push", "--force", "-q", "origin", f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
+            check=True,
+        )
+        refuse_run = self.tmp / "refuse-rb-run"
+        refuse_run.mkdir(mode=0o700)
+        for refusal_rc in (3, 4):
+            calls_ref: list[str] = []
+            base_ref = self._runner(calls=calls_ref)
+
+            def refuse_runner(argv, *, label, capture=True, timeout=360, env=None, _rc=refusal_rc, _base=base_ref):
+                if label == "rollback nix_timer_hold quiesce":
+                    calls_ref.append(label)
+                    return subprocess.CompletedProcess(argv, _rc, "", f"refused exit {_rc}")
+                return _base(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+            with self.assertRaisesRegex(RuntimeError, f"refused \\(exit {refusal_rc}\\)"):
+                lr.run_linux_rollback(**self._common_kwargs(
+                    calls=calls_ref, run_dir=refuse_run, runner=refuse_runner,
+                ))
+            self.assertNotIn("rollback nix_timer_hold restore", calls_ref)
+
+        # R2-H3 & R3-H6: nix_timer_hold.sh fails loudly on list-jobs error and enforces --owner
         helper = Path(__file__).resolve().parent / "nix_timer_hold.sh"
         self.assertEqual(subprocess.run(["/bin/sh", "-n", str(helper)], capture_output=True).returncode, 0)
         h = subprocess.run(["/bin/sh", str(helper), "--help"], capture_output=True, text=True)
         self.assertEqual(h.returncode, 0)
-        self.assertIn("status", h.stdout)
+        self.assertIn("--owner", h.stdout)
         fake_bin = self.tmp / "fake-systemctl-bin"
         fake_bin.mkdir()
         fake_sc = fake_bin / "systemctl"
@@ -358,8 +454,66 @@ class LinuxRollbackTests(unittest.TestCase):
         fake_sc.chmod(0o755)
         env = dict(os.environ)
         env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
-        q_res = subprocess.run(["/bin/sh", str(helper), "quiesce"], capture_output=True, text=True, env=env)
+        q_res = subprocess.run(["/bin/sh", str(helper), "quiesce", "--owner", "rbc_1234"], capture_output=True, text=True, env=env)
         self.assertNotEqual(q_res.returncode, 0, "nix_timer_hold.sh must NOT mask systemctl list-jobs failure")
+        q_no_owner = subprocess.run(["/bin/sh", str(helper), "quiesce"], capture_output=True, text=True, env=env)
+        self.assertEqual(q_no_owner.returncode, 2)
+
+    def test_r4_remote_revert_only_without_local_home_and_incomplete_baseline_rejected(self) -> None:
+        # Remote revert-only runs on mac where /nonexistent-remote-dann/paseo-home does not exist locally.
+        remote_home = Path("/nonexistent-remote-dann/paseo-home")
+        remote_run = self.tmp / "remote-rv-run"
+        remote_run.mkdir(mode=0o700)
+        remote_baseline = remote_run / "linux-baseline.json"
+        base_obj = json.loads(self.baseline.read_text(encoding="utf-8"))
+        base_obj["paseo_home"] = str(remote_home)
+        mcr._write_json_with_sidecar(remote_baseline, base_obj)
+
+        def remote_runner(argv, *, label, capture=True, timeout=360, env=None):
+            if label == "verify remote hostname":
+                return subprocess.CompletedProcess(argv, 0, "vps-hub\n", "")
+            if label in ("inspect paseo.service User/MainPID", "verify remote paseo.service"):
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    f"User=djbclark\nMainPID=1111\nActiveState=active\nSubState=running\nEnvironment=PASEO_HOME={remote_home}\n",
+                    "",
+                )
+            if label == "read remote paseo.pid":
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"pid": 1111, "serverId": "srv_N-kMZYxz7uv1"}), "")
+            if label == "verify remote daemon server_id":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"localDaemon": "running", "connectedDaemon": "reachable", "serverId": "srv_N-kMZYxz7uv1", "pid": 1111}),
+                    "",
+                )
+            return self._runner(calls=[])(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+        subprocess.run(
+            ["git", "-C", str(self.deploy), "push", "--force", "-q", "origin", f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
+            check=True,
+        )
+        rv = lr.run_linux_rollback(**self._common_kwargs(
+            calls=[], run_dir=remote_run, mode="revert-only", target_ssh="vps-hub",
+            baseline_file=remote_baseline, paseo_home=remote_home,
+            approval_file=self._make_approval(self.prev_sha),
+            revert_receipt_path=remote_run / "revert-receipt.json",
+            runner=remote_runner,
+        ))
+        self.assertTrue(rv["ok"])
+        self.assertTrue((remote_run / "revert-receipt.json").is_file())
+
+        # Incomplete digest-valid baseline (empty identity_file_hashes) rejected BEFORE any push.
+        bad_baseline = remote_run / "bad-baseline.json"
+        mcr._write_json_with_sidecar(bad_baseline, {**base_obj, "identity_file_hashes": {}})
+        calls_bad: list[str] = []
+        with self.assertRaisesRegex(ValueError, "identity_file_hashes"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=calls_bad, run_dir=remote_run, mode="revert-only", target_ssh="vps-hub",
+                baseline_file=bad_baseline, paseo_home=remote_home,
+                approval_file=self._make_approval(self.prev_sha),
+                runner=remote_runner,
+            ))
+        self.assertNotIn("CAS rollback push", calls_bad)
 
 
 if __name__ == "__main__":
