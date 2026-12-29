@@ -678,11 +678,13 @@ Separately runnable even when `$CONTROL_STATE` is `REVOKED`. Repeat the PR #1988
      --controller-cmd "$CONTROLLER_CMD" --controller-dir "$CONTROLLER_DIR" \
      --control-state "$CONTROL_STATE"
    ```
-3. Inspect timer status afterwards if any failure occurred (fenced owner-bound `restore` runs automatically in `finally:`, `status` confirms state, and `--force-recover` clears a provably dead holder's lock/drop-in after manual reconciliation):
+3. Inspect timer status afterwards if any failure occurred (fenced owner-bound `restore` runs automatically in `finally:`, `status` confirms state, and `--force-recover` clears a provably dead holder's lock/drop-in after manual reconciliation). If a rollback wrapper dies in `launch_pending` before publishing `running` and releasing the launch gate pipe (child exits `97` without switching), reconcile the dead launcher record under the same lock before restoring:
    ```sh
    sudo /bin/sh "$KIT"/nix_timer_hold.sh status
+   sudo /bin/sh "$KIT"/nix_timer_hold.sh reconcile-pre-go --owner "$ROLLBACK_OWNER_ID.$ATTEMPT_ID"
    sudo /bin/sh "$KIT"/nix_timer_hold.sh restore --owner "$ROLLBACK_OWNER_ID.$ATTEMPT_ID"
    ```
+   Authoritative controller commits (`control_state.json`) use generation-atomic `CURRENT.json` pointers with crash-safe mirror recovery (leaving `control_state.json` schema pure for synced readers). Live `controller-rollback-release` requires the exact current active attempt and `fence_seq` (use explicit `controller-rollback-abort-owner --expected-fence-seq` only when no attempt is active); `controller-rollback-status` and `release` check `completed_operations` first so historical releases remain visible even after a newer owner starts. Retrying a completed `revert-only` handoff returns/re-mirrors the bound `revert-receipt.json` without re-claiming, and `nix_timer_hold.sh` migrates settled legacy R6 lock records in-place (preserving the lock inode).
 
 ## 7. Fleet Plugin Convergence & Currency Gate (`paseo-plugin-updates` and `verify-plugin-inventory`)
 

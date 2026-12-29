@@ -968,6 +968,7 @@ class MacCanaryReceiptTests(unittest.TestCase):
             control_dir=linux_ctrl, host="vps-hub",
             rollout_id="paseo-v0.21.1-fork15-linux",
             approval_sha256=apr_sha, reason="test rollback claim",
+            attempt_id="rba_967",
             now=self.t0 + dt.timedelta(minutes=3, seconds=20),
         )
         cid = claim1["rollback_owner"]["claim_id"]
@@ -982,11 +983,13 @@ class MacCanaryReceiptTests(unittest.TestCase):
             control_dir=linux_ctrl, host="vps-hub",
             rollout_id="paseo-v0.21.1-fork15-linux",
             approval_sha256=apr_sha, reason="resume caller",
-            resume_claim_id=cid, now=self.t0 + dt.timedelta(minutes=3, seconds=26),
+            resume_claim_id=cid, attempt_id="rba_967",
+            now=self.t0 + dt.timedelta(minutes=3, seconds=26),
         )
         self.assertTrue(claim_resume["resumed"])
         rel = mcr.release_controller_rollback(
             control_dir=linux_ctrl, host="vps-hub", claim_id=cid,
+            attempt_id="rba_967", fence_seq=1,
             outcome="succeeded", observed_revision=sha,
             now=self.t0 + dt.timedelta(minutes=3, seconds=30),
         )
@@ -994,13 +997,15 @@ class MacCanaryReceiptTests(unittest.TestCase):
         # H2: matching retry of completed release is idempotent; conflicting retry fails closed
         rel_retry = mcr.release_controller_rollback(
             control_dir=linux_ctrl, host="vps-hub", claim_id=cid,
+            attempt_id="rba_967", fence_seq=1,
             outcome="succeeded", observed_revision=sha,
             now=self.t0 + dt.timedelta(minutes=3, seconds=31),
         )
         self.assertTrue(rel_retry["idempotent_retry"])
-        with self.assertRaisesRegex(ValueError, "different outcome/attempt/revision"):
+        with self.assertRaisesRegex(ValueError, "different outcome/attempt/fence/revision"):
             mcr.release_controller_rollback(
                 control_dir=linux_ctrl, host="vps-hub", claim_id=cid,
+                attempt_id="rba_967", fence_seq=1,
                 outcome="aborted", observed_revision="aborted",
                 now=self.t0 + dt.timedelta(minutes=3, seconds=32),
             )
@@ -1149,6 +1154,199 @@ class MacCanaryReceiptTests(unittest.TestCase):
         )
         self.assertEqual(st_rel["status"], "ALREADY_RELEASED")
         self.assertTrue(st_rel["already_released"])
+
+    def test_r8_controller_atomic_commit_h3_m1_m2(self) -> None:
+        # ---- H2: controller generation-atomic commit survives crash between state & sidecar and after commit ----
+        ctrl = self.tmp / "r8-ctrl"
+        ctrl.mkdir(mode=0o700)
+        cs = ctrl / "control_state.json"
+        pins_file = ctrl / "pins.json"
+        sha_rev = _hex("d", 40)
+        linux_pins = {
+            "rollout_id": "r8-rollout",
+            "rollout_scope": "linux-only",
+            "source_sha": _hex("a", 40),
+            "tree_sha": _hex("b", 40),
+            "release_tag": "v0.21.1-fork15",
+            "new_version": "0.21.1",
+            "new_fork_build": "djbclark fork 15",
+            "paseo_nix_rev": _hex("c", 40),
+            "paseo_nix_nar_hash": "sha256-test",
+            "kit_manifest_sha256": self.kit_sha,
+            "linux_deploy_targets": {
+                "vps-hub": {
+                    "deploy_branch": "deploy-vps-hub",
+                    "deploy_remote_url": "https://github.com/frdminc/site-djbclark.git",
+                    "target_sha": sha_rev,
+                    "evaluated_paseo_package_out_path": "/nix/store/aaaa-paseo",
+                    "evaluated_paseo_package_drv_path": "/nix/store/aaaa-paseo.drv",
+                },
+            },
+        }
+        mcr._write_json_with_sidecar(pins_file, linux_pins)
+        (ctrl / "kit-manifest.json").write_bytes(self.kit_manifest.read_bytes())
+        (ctrl / "kit-manifest.json.sha256").write_bytes(
+            self.kit_manifest.with_name(self.kit_manifest.name + ".sha256").read_bytes()
+        )
+        mcr._write_control_state_atomic(cs, {
+            "schema": 1, "generation": 1, "rollout_id": "r8-rollout",
+            "rollout_scope": "linux-only",
+            "status": "ADMITTED", "revoked": False, "updated_at": mcr._format_utc(self.t0),
+            "pins_sha256": _hex("1", 64), "kit_manifest_sha256": self.kit_sha,
+            "admitted_hosts": ["vps-hub"], "offline_handoff_approved_hosts": [],
+            "expected_canary_run_dir": None, "grants": {}, "in_flight": {}, "completed_operations": [],
+        })
+        apr_a = _hex("2", 64)
+        for hook_stage in ("between_state_and_sidecar", "after_commit"):
+            c_h2 = mcr.claim_controller_rollback(
+                control_dir=ctrl, host="vps-hub", rollout_id="r8-rollout",
+                approval_sha256=apr_a, reason=f"h2-{hook_stage}",
+                request_id=f"rbr_{hook_stage}", phase="full", attempt_id=f"rba_{hook_stage}",
+                now=self.t0,
+            )
+            cid_h2 = c_h2["rollback_owner"]["claim_id"]
+
+            def _crash(stage: str, _p: Path, _target=hook_stage) -> None:
+                if stage == _target:
+                    raise RuntimeError(f"simulated crash at {stage}")
+
+            mcr._CONTROL_STATE_WRITE_HOOK = _crash
+            try:
+                with self.assertRaisesRegex(RuntimeError, f"simulated crash at {hook_stage}"):
+                    mcr.release_controller_rollback(
+                        control_dir=ctrl, host="vps-hub", claim_id=cid_h2,
+                        attempt_id=f"rba_{hook_stage}", fence_seq=1,
+                        outcome="succeeded", observed_revision=sha_rev, now=self.t0,
+                    )
+            finally:
+                mcr._CONTROL_STATE_WRITE_HOOK = None
+
+            # Read-only status MUST succeed without mutating CURRENT.json mirror_pending=True!
+            ptr_file = ctrl / ".control_state.json.generations" / "CURRENT.json"
+            self.assertTrue(json.loads(ptr_file.read_text(encoding="utf-8"))["mirror_pending"])
+            st_ro = mcr.inspect_controller_rollback_status(
+                control_dir=ctrl, host="vps-hub", claim_id=cid_h2,
+                attempt_id=f"rba_{hook_stage}", fence_seq=1,
+                outcome="succeeded", observed_revision=sha_rev,
+            )
+            self.assertEqual(st_ro["status"], "ALREADY_RELEASED")
+            self.assertTrue(json.loads(ptr_file.read_text(encoding="utf-8"))["mirror_pending"])
+
+            # Mutating retry returns idempotent_retry=True and repairs sidecar + mirror_pending=False!
+            ret = mcr.release_controller_rollback(
+                control_dir=ctrl, host="vps-hub", claim_id=cid_h2,
+                attempt_id=f"rba_{hook_stage}", fence_seq=1,
+                outcome="succeeded", observed_revision=sha_rev, now=self.t0,
+            )
+            self.assertTrue(ret["idempotent_retry"])
+            self.assertFalse(json.loads(ptr_file.read_text(encoding="utf-8"))["mirror_pending"])
+            _, cs_sha = mcr._read_regular_json(cs, "repaired cs")
+            mcr._verify_mandatory_sidecar(cs, cs_sha, "repaired cs")
+
+        # Arbitrary corrupt sidecar when mirror_pending=False STILL fails closed
+        sc_path = cs.with_name(cs.name + ".sha256")
+        saved_sc = sc_path.read_bytes()
+        sc_path.write_text("0" * 64 + "  control_state.json\n", encoding="utf-8")
+        try:
+            with self.assertRaisesRegex(ValueError, "sha256 mismatch"):
+                mcr.inspect_controller_rollback_status(control_dir=ctrl, host="vps-hub", claim_id=cid_h2)
+        finally:
+            sc_path.write_bytes(saved_sc)
+
+        # ---- H3: superseded attempt A cannot release after B ends failed; explicit abort-owner works ----
+        c_h3 = mcr.claim_controller_rollback(
+            control_dir=ctrl, host="vps-hub", rollout_id="r8-rollout",
+            approval_sha256=apr_a, reason="h3 test",
+            request_id="rbr_h3", phase="full", attempt_id="rba_A", now=self.t0,
+        )
+        cid_h3 = c_h3["rollback_owner"]["claim_id"]
+        mcr.claim_controller_rollback(
+            control_dir=ctrl, host="vps-hub", rollout_id="r8-rollout",
+            approval_sha256=apr_a, reason="supersede A",
+            resume_claim_id=cid_h3, phase="full", attempt_id="rba_B",
+            supersede_attempt_id="rba_A", now=self.t0,
+        )
+        mcr.end_controller_rollback_attempt(
+            control_dir=ctrl, host="vps-hub", claim_id=cid_h3, attempt_id="rba_B",
+            fence_seq=2, outcome="failed", reason="B failed", now=self.t0,
+        )
+        for bad_att, bad_fence in (("rba_A", 1), ("rba_A", None), (None, None)):
+            with self.assertRaisesRegex(ValueError, "no active attempt"):
+                mcr.release_controller_rollback(
+                    control_dir=ctrl, host="vps-hub", claim_id=cid_h3,
+                    attempt_id=bad_att, fence_seq=bad_fence,
+                    outcome="succeeded", observed_revision=sha_rev, now=self.t0,
+                )
+        with self.assertRaisesRegex(ValueError, "expected_fence_seq mismatch"):
+            mcr.abort_controller_rollback_owner(
+                control_dir=ctrl, host="vps-hub", claim_id=cid_h3,
+                expected_fence_seq=1, reason="wrong fence", now=self.t0,
+            )
+        ab = mcr.abort_controller_rollback_owner(
+            control_dir=ctrl, host="vps-hub", claim_id=cid_h3,
+            expected_fence_seq=2, reason="operator owner-only abort after B failed", now=self.t0,
+        )
+        self.assertEqual(ab["status"], "OWNER_ABORTED")
+        ab_retry = mcr.abort_controller_rollback_owner(
+            control_dir=ctrl, host="vps-hub", claim_id=cid_h3,
+            expected_fence_seq=2, reason="retry", now=self.t0,
+        )
+        self.assertTrue(ab_retry["idempotent_retry"])
+
+        # ---- M1: implicit replacement of bound handoff_receipt_sha256 rejected; explicit allowed ----
+        hr1, hr2 = _hex("5", 64), _hex("6", 64)
+        c_m1 = mcr.claim_controller_rollback(
+            control_dir=ctrl, host="vps-hub", rollout_id="r8-rollout",
+            approval_sha256=apr_a, reason="m1 test",
+            request_id="rbr_m1", phase="revert", attempt_id="rba_m1a", now=self.t0,
+        )
+        cid_m1 = c_m1["rollback_owner"]["claim_id"]
+        mcr.end_controller_rollback_attempt(
+            control_dir=ctrl, host="vps-hub", claim_id=cid_m1, attempt_id="rba_m1a",
+            fence_seq=1, outcome="handed_off", handoff_receipt_sha256=hr1, now=self.t0,
+        )
+        mcr.claim_controller_rollback(
+            control_dir=ctrl, host="vps-hub", rollout_id="r8-rollout",
+            approval_sha256=apr_a, reason="m1 second revert",
+            resume_claim_id=cid_m1, phase="revert", attempt_id="rba_m1b", now=self.t0,
+        )
+        with self.assertRaisesRegex(ValueError, "refusing implicit replacement"):
+            mcr.end_controller_rollback_attempt(
+                control_dir=ctrl, host="vps-hub", claim_id=cid_m1, attempt_id="rba_m1b",
+                fence_seq=2, outcome="handed_off", handoff_receipt_sha256=hr2, now=self.t0,
+            )
+        rep = mcr.end_controller_rollback_attempt(
+            control_dir=ctrl, host="vps-hub", claim_id=cid_m1, attempt_id="rba_m1b",
+            fence_seq=2, outcome="handed_off", handoff_receipt_sha256=hr2,
+            replace_handoff_receipt_sha256=hr1, now=self.t0,
+        )
+        self.assertEqual(rep["rollback_owner"]["handoff_receipt_sha256"], hr2)
+        self.assertEqual(rep["rollback_owner"]["replaced_handoff_receipt_sha256s"], [hr1])
+        mcr.abort_controller_rollback_owner(
+            control_dir=ctrl, host="vps-hub", claim_id=cid_m1,
+            expected_fence_seq=2, reason="clean up m1", now=self.t0,
+        )
+
+        # ---- M2: historical status & idempotent release remain visible after a new claim becomes active ----
+        c_m2_new = mcr.claim_controller_rollback(
+            control_dir=ctrl, host="dann", rollout_id="r8-rollout",
+            approval_sha256=apr_a, reason="new dann owner",
+            request_id="rbr_m2_new", phase="full", attempt_id="rba_m2_new", now=self.t0,
+        )
+        self.assertNotEqual(c_m2_new["rollback_owner"]["claim_id"], cid_h2)
+        st_hist = mcr.inspect_controller_rollback_status(
+            control_dir=ctrl, host="vps-hub", claim_id=cid_h2,
+            attempt_id="rba_after_commit", fence_seq=1,
+            outcome="succeeded", observed_revision=sha_rev,
+        )
+        self.assertEqual(st_hist["status"], "ALREADY_RELEASED")
+        self.assertTrue(st_hist["already_released"])
+        rel_hist = mcr.release_controller_rollback(
+            control_dir=ctrl, host="vps-hub", claim_id=cid_h2,
+            attempt_id="rba_after_commit", fence_seq=1,
+            outcome="succeeded", observed_revision=sha_rev, now=self.t0,
+        )
+        self.assertTrue(rel_hist["idempotent_retry"])
 
 
 if __name__ == "__main__":

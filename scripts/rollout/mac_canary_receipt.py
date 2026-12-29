@@ -424,6 +424,182 @@ def _read_atomic_journal(path: Path, label: str) -> dict[str, Any]:
     return data
 
 
+_CONTROL_STATE_WRITE_HOOK: Callable[[str, Path], None] | None = None
+_CTRL_GEN_RE = re.compile(r"^seq-(\d{6})\.json$")
+
+
+def _canonical_json_bytes(obj: dict[str, Any]) -> bytes:
+    return (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _write_control_state_atomic(cs_path: Path, state: dict[str, Any]) -> str:
+    """Generation-atomic commit for authoritative controller state with pure compatibility mirror."""
+    if cs_path.is_symlink():
+        raise ValueError(f"controller state path must not be a symlink: {cs_path}")
+    gen_dir = cs_path.parent / f".{cs_path.name}.generations"
+    if gen_dir.is_symlink():
+        raise ValueError(f"controller state generations directory must not be a symlink: {gen_dir}")
+    cs_path.parent.mkdir(parents=True, exist_ok=True)
+    if not gen_dir.exists():
+        gen_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _fsync_dir(cs_path.parent)
+    elif not gen_dir.is_dir():
+        raise ValueError(f"controller state generations path is not a directory: {gen_dir}")
+
+    ptr_path = gen_dir / "CURRENT.json"
+    if ptr_path.is_symlink():
+        raise ValueError(f"controller state pointer must not be a symlink: {ptr_path}")
+
+    prev_digest: str | None = None
+    max_seq = 0
+    for entry in gen_dir.iterdir():
+        m = _CTRL_GEN_RE.fullmatch(entry.name)
+        if m:
+            max_seq = max(max_seq, int(m.group(1)))
+    if ptr_path.exists():
+        ptr_data, _ptr_raw_sha = _read_regular_json(ptr_path, "controller state pointer")
+        p_seq = ptr_data.get("seq")
+        if type(p_seq) is int and p_seq > max_seq:
+            max_seq = p_seq
+        p_sha = ptr_data.get("record_sha256")
+        if isinstance(p_sha, str) and SHA256_RE.fullmatch(p_sha):
+            prev_digest = p_sha
+    elif cs_path.exists():
+        try:
+            prev_digest = _sha256_file(cs_path, "existing controller state")
+        except ValueError:
+            prev_digest = None
+
+    next_seq = max_seq + 1
+    raw = _canonical_json_bytes(state)
+    digest = _sha256_bytes(raw)
+    gen_name = f"seq-{next_seq:06d}.json"
+    gen_file = gen_dir / gen_name
+    gen_sha = gen_dir / f"{gen_name}.sha256"
+    _atomic_write_0600(gen_file, raw)
+    _atomic_write_0600(gen_sha, f"{digest}  {gen_name}\n".encode("utf-8"))
+
+    pending_body: dict[str, Any] = {
+        "schema": SCHEMA,
+        "seq": next_seq,
+        "record_file": gen_name,
+        "record_sha256": digest,
+        "prev_record_sha256": prev_digest,
+        "mirror_pending": True,
+    }
+    pending_env = {**pending_body, "pointer_sha256": _sha256_bytes(_canonical_json_bytes(pending_body))}
+    _atomic_write_0600(ptr_path, _canonical_json_bytes(pending_env))
+    if _CONTROL_STATE_WRITE_HOOK is not None:
+        _CONTROL_STATE_WRITE_HOOK("after_commit", cs_path)
+
+    _atomic_write_0600(cs_path, raw)
+    if _CONTROL_STATE_WRITE_HOOK is not None:
+        _CONTROL_STATE_WRITE_HOOK("between_state_and_sidecar", cs_path)
+
+    sha_path = cs_path.with_name(cs_path.name + ".sha256")
+    _atomic_write_0600(sha_path, f"{digest}  {cs_path.name}\n".encode("utf-8"))
+
+    committed_body: dict[str, Any] = {
+        **pending_body,
+        "mirror_pending": False,
+    }
+    committed_env = {**committed_body, "pointer_sha256": _sha256_bytes(_canonical_json_bytes(committed_body))}
+    _atomic_write_0600(ptr_path, _canonical_json_bytes(committed_env))
+    return digest
+
+
+def _read_control_state_atomic(
+    cs_path: Path,
+    label: str,
+    *,
+    repair_mirror: bool = False,
+) -> tuple[dict[str, Any], str]:
+    """Read authoritative controller state, recovering an interrupted mirror publication when valid."""
+    cs_data, cs_digest = _read_regular_json(cs_path, label)
+    sha_path = cs_path.with_name(cs_path.name + ".sha256")
+    if sha_path.is_symlink():
+        raise ValueError(f"{label} sha256 sidecar must not be a symlink: {sha_path}")
+    sidecar_recorded: str | None = None
+    sidecar_exists = sha_path.exists()
+    if sidecar_exists:
+        raw_sc = _read_regular_bytes(sha_path, f"{label} sha256 sidecar").decode("utf-8").strip()
+        tok = raw_sc.split()[0] if raw_sc else ""
+        if SHA256_RE.fullmatch(tok):
+            sidecar_recorded = tok
+    sidecar_matches = sidecar_recorded == cs_digest
+
+    gen_dir = cs_path.parent / f".{cs_path.name}.generations"
+    if gen_dir.is_symlink():
+        raise ValueError(f"{label} generations directory must not be a symlink: {gen_dir}")
+    ptr_path = gen_dir / "CURRENT.json"
+    if ptr_path.is_symlink():
+        raise ValueError(f"{label} pointer must not be a symlink: {ptr_path}")
+    if not ptr_path.exists():
+        _verify_mandatory_sidecar(cs_path, cs_digest, label)
+        return cs_data, cs_digest
+
+    ptr_data, _ptr_raw_sha = _read_regular_json(ptr_path, f"{label} pointer")
+    ptr_sha = ptr_data.get("pointer_sha256")
+    if not isinstance(ptr_sha, str) or not SHA256_RE.fullmatch(ptr_sha):
+        raise ValueError(f"{label} pointer has invalid pointer_sha256: {ptr_sha!r}")
+    ptr_body = {k: v for k, v in ptr_data.items() if k != "pointer_sha256"}
+    if _sha256_bytes(_canonical_json_bytes(ptr_body)) != ptr_sha:
+        raise ValueError(f"{label} pointer pointer_sha256 mismatch")
+    seq = ptr_body.get("seq")
+    if type(seq) is not int or seq < 1:
+        raise ValueError(f"{label} pointer has invalid seq: {seq!r}")
+    expected_file = f"seq-{seq:06d}.json"
+    if ptr_body.get("record_file") != expected_file:
+        raise ValueError(
+            f"{label} pointer record_file {ptr_body.get('record_file')!r} != expected {expected_file!r}"
+        )
+    gen_sha_expected = ptr_body.get("record_sha256")
+    if not isinstance(gen_sha_expected, str) or not SHA256_RE.fullmatch(gen_sha_expected):
+        raise ValueError(f"{label} pointer has invalid record_sha256: {gen_sha_expected!r}")
+    mirror_pending = ptr_body.get("mirror_pending")
+    if type(mirror_pending) is not bool:
+        raise ValueError(f"{label} pointer has invalid mirror_pending: {mirror_pending!r}")
+
+    if not mirror_pending:
+        _verify_mandatory_sidecar(cs_path, cs_digest, label)
+        return cs_data, cs_digest
+
+    gen_file = gen_dir / expected_file
+    gen_data, gen_digest = _read_regular_json(gen_file, f"{label} generation {seq}")
+    _verify_mandatory_sidecar(gen_file, gen_digest, f"{label} generation {seq}")
+    if gen_digest != gen_sha_expected:
+        raise ValueError(
+            f"{label} generation {seq} sha256 mismatch: file={gen_digest}, pointer={gen_sha_expected}"
+        )
+    prev_digest = ptr_body.get("prev_record_sha256")
+    if prev_digest is not None and (not isinstance(prev_digest, str) or not SHA256_RE.fullmatch(prev_digest)):
+        raise ValueError(f"{label} pointer has invalid prev_record_sha256: {prev_digest!r}")
+
+    # Only accept the 3 exact interrupted-publication mirror states between Steps 3 and 5.
+    state_4b_5 = cs_digest == gen_digest and sidecar_matches
+    state_4a_4b = cs_digest == gen_digest and (
+        not sidecar_exists or (prev_digest is not None and sidecar_recorded == prev_digest)
+    )
+    state_3_4a = prev_digest is not None and cs_digest == prev_digest and sidecar_matches
+    if not (state_4b_5 or state_4a_4b or state_3_4a):
+        raise ValueError(
+            f"{label} sha256 mismatch during pending mirror recovery "
+            f"(cs={cs_digest}, sidecar={sidecar_recorded}, committed={gen_digest}, prev={prev_digest})"
+        )
+
+    if repair_mirror:
+        gen_raw = _canonical_json_bytes(gen_data)
+        if cs_digest != gen_digest:
+            _atomic_write_0600(cs_path, gen_raw)
+        if not (cs_digest == gen_digest and sidecar_matches):
+            _atomic_write_0600(sha_path, f"{gen_digest}  {cs_path.name}\n".encode("utf-8"))
+        committed_body = {**ptr_body, "mirror_pending": False}
+        committed_env = {**committed_body, "pointer_sha256": _sha256_bytes(_canonical_json_bytes(committed_body))}
+        _atomic_write_0600(ptr_path, _canonical_json_bytes(committed_env))
+
+    return gen_data, gen_digest
+
+
 @contextlib.contextmanager
 def _control_lock(control_dir: Path):
     control_dir.mkdir(parents=True, exist_ok=True)
@@ -1492,8 +1668,7 @@ def verify_control_state(
     if host not in DOWNSTREAM_HOSTS:
         raise ValueError(f"downstream host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
 
-    state, digest = _read_regular_json(control_state_path, "controller state")
-    _verify_mandatory_sidecar(control_state_path, digest, "controller state")
+    state, digest = _read_control_state_atomic(control_state_path, "controller state", repair_mirror=False)
 
     if state.get("schema") != SCHEMA:
         raise ValueError(f"unsupported controller state schema: {state.get('schema')!r}")
@@ -1874,8 +2049,9 @@ def write_control_state(
         recovery_reason = None
 
         if control_state_path.exists() or control_state_path.is_symlink():
-            old, old_digest = _read_regular_json(control_state_path, "existing controller state")
-            _verify_mandatory_sidecar(control_state_path, old_digest, "existing controller state")
+            old, old_digest = _read_control_state_atomic(
+                control_state_path, "existing controller state", repair_mirror=True
+            )
             if old.get("revoked") is True or old.get("status") == "REVOKED":
                 raise ValueError(
                     f"cannot refresh REVOKED controller state (generation={old.get('generation')}) via ordinary admit; "
@@ -1929,7 +2105,7 @@ def write_control_state(
         }
         if is_linux_only:
             state["rollout_scope"] = "linux-only"
-        digest = _write_json_with_sidecar(control_state_path, state)
+        digest = _write_control_state_atomic(control_state_path, state)
     return {**state, "control_state_sha256": digest}
 
 
@@ -1981,8 +2157,9 @@ def readmit_control_state(
                 raise ValueError(f"offline handoff host {host!r} must also be in admitted_hosts")
 
     with _control_lock(control_state_path.parent):
-        old, old_digest = _read_regular_json(control_state_path, "revoked controller state")
-        _verify_mandatory_sidecar(control_state_path, old_digest, "revoked controller state")
+        old, old_digest = _read_control_state_atomic(
+            control_state_path, "revoked controller state", repair_mirror=True
+        )
         if old.get("revoked") is not True or old.get("status") != "REVOKED":
             raise ValueError(f"controller-readmit requires REVOKED state, got status={old.get('status')!r}")
         if old.get("generation") != from_revoked_generation:
@@ -2024,7 +2201,7 @@ def readmit_control_state(
         }
         if is_linux_only:
             state["rollout_scope"] = "linux-only"
-        digest = _write_json_with_sidecar(control_state_path, state)
+        digest = _write_control_state_atomic(control_state_path, state)
     return {**state, "control_state_sha256": digest}
 
 
@@ -2045,11 +2222,18 @@ def revoke_admission(
         existing: dict[str, Any] = {}
         if control_state_path.is_file() and not control_state_path.is_symlink():
             try:
-                parsed = json.loads(control_state_path.read_text(encoding="utf-8"))
+                parsed, _existing_digest = _read_control_state_atomic(
+                    control_state_path, "controller state", repair_mirror=True
+                )
                 if isinstance(parsed, dict):
                     existing = parsed
             except Exception:
-                existing = {}
+                try:
+                    parsed = json.loads(control_state_path.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        existing = parsed
+                except Exception:
+                    existing = {}
         prev_gen = existing.get("generation") if type(existing.get("generation")) is int else 0
         current = _now_utc(clock, now)
         state: dict[str, Any] = {
@@ -2071,7 +2255,7 @@ def revoke_admission(
             "rollback_owner": existing.get("rollback_owner") if isinstance(existing.get("rollback_owner"), dict) else None,
             "completed_operations": list(existing.get("completed_operations") or []),
         }
-        digest = _write_json_with_sidecar(control_state_path, state)
+        digest = _write_control_state_atomic(control_state_path, state)
     return {**state, "control_state_sha256": digest}
 
 
@@ -2146,8 +2330,7 @@ def claim_controller_rollback(
 
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
-        state, current_digest = _read_regular_json(cs_path, "controller state")
-        _verify_mandatory_sidecar(cs_path, current_digest, "controller state")
+        state, current_digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
         existing_rid = state.get("rollout_id")
         if existing_rid and existing_rid != "unknown" and existing_rid != rid:
             raise ValueError(
@@ -2167,7 +2350,7 @@ def claim_controller_rollback(
             state["grants"] = {}
             state["updated_at"] = now_str
             # Persist REVOKED immediately so no new forward grant can slip in while in_flight drains.
-            current_digest = _write_json_with_sidecar(cs_path, state)
+            current_digest = _write_control_state_atomic(cs_path, state)
 
         in_flight = _validate_dict_map(state.get("in_flight"), "controller state in_flight")
         if in_flight:
@@ -2334,7 +2517,7 @@ def claim_controller_rollback(
             if mutated:
                 state["rollback_owner"] = existing_owner
                 state["updated_at"] = now_str
-                current_digest = _write_json_with_sidecar(cs_path, state)
+                current_digest = _write_control_state_atomic(cs_path, state)
             return {
                 "schema": SCHEMA,
                 "ok": True,
@@ -2375,7 +2558,7 @@ def claim_controller_rollback(
         }
         state["rollback_owner"] = owner_obj
         state["updated_at"] = now_str
-        new_digest = _write_json_with_sidecar(cs_path, state)
+        new_digest = _write_control_state_atomic(cs_path, state)
     return {
         "schema": SCHEMA,
         "ok": True,
@@ -2388,6 +2571,14 @@ def claim_controller_rollback(
     }
 
 
+def _validate_positive_fence_seq(value: int | None, label: str = "fence_seq") -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{label} must be a positive integer, got {value!r}")
+    return value
+
+
 def end_controller_rollback_attempt(
     *,
     control_dir: Path,
@@ -2397,6 +2588,8 @@ def end_controller_rollback_attempt(
     outcome: str,
     reason: str | None = None,
     handoff_receipt_sha256: str | None = None,
+    replace_handoff_receipt_sha256: str | None = None,
+    fence_seq: int | None = None,
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
@@ -2412,16 +2605,24 @@ def end_controller_rollback_attempt(
             raise ValueError(
                 f"handoff_receipt_sha256 must be 64-char lowercase hex, got {handoff_receipt_sha256!r}"
             )
+    if replace_handoff_receipt_sha256 is not None:
+        if outcome != "handed_off":
+            raise ValueError("replace_handoff_receipt_sha256 is only valid when outcome == 'handed_off'")
+        if not SHA256_RE.fullmatch(replace_handoff_receipt_sha256):
+            raise ValueError(
+                f"replace_handoff_receipt_sha256 must be 64-char lowercase hex, got {replace_handoff_receipt_sha256!r}"
+            )
+    clean_fence = _validate_positive_fence_seq(fence_seq)
     clean_claim = _validate_rollback_token(claim_id, "claim_id")
     clean_attempt = _validate_rollback_token(attempt_id, "attempt_id")
     if not clean_claim or not clean_attempt:
         raise ValueError("claim_id and attempt_id must be non-empty strings")
     clean_handoff_receipt = handoff_receipt_sha256.strip() if handoff_receipt_sha256 else None
+    clean_replace_receipt = replace_handoff_receipt_sha256.strip() if replace_handoff_receipt_sha256 else None
 
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
-        state, digest = _read_regular_json(cs_path, "controller state")
-        _verify_mandatory_sidecar(cs_path, digest, "controller state")
+        state, digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
         owner = state.get("rollback_owner")
         if not isinstance(owner, dict):
             raise ValueError("no active rollback_owner claim")
@@ -2439,6 +2640,11 @@ def end_controller_rollback_attempt(
                     raise ValueError(
                         f"rollback attempt {clean_attempt!r} already ended with conflicting outcome "
                         f"{recorded_outcome!r} != {outcome!r}"
+                    )
+                if clean_fence is not None and ended[-1].get("fence_seq") != clean_fence:
+                    raise ValueError(
+                        f"rollback attempt {clean_attempt!r} fence_seq mismatch on idempotent retry: "
+                        f"recorded={ended[-1].get('fence_seq')!r}, requested={clean_fence!r}"
                     )
                 if (
                     clean_handoff_receipt is not None
@@ -2466,6 +2672,27 @@ def end_controller_rollback_attempt(
                 f"active attempt mismatch: active={cur_att.get('attempt_id') if isinstance(cur_att, dict) else cur_att!r}, "
                 f"requested={clean_attempt!r}"
             )
+        if clean_fence is not None and cur_att.get("fence_seq") != clean_fence:
+            raise ValueError(
+                f"active attempt fence_seq mismatch: active={cur_att.get('fence_seq')!r}, requested={clean_fence!r}"
+            )
+        existing_hr = owner.get("handoff_receipt_sha256")
+        replaced_hrs = list(owner.get("replaced_handoff_receipt_sha256s") or [])
+        if outcome == "handed_off" and clean_handoff_receipt is not None:
+            if existing_hr is not None and existing_hr != clean_handoff_receipt:
+                if clean_replace_receipt != existing_hr:
+                    raise ValueError(
+                        f"rollback claim {clean_claim!r} already bound to handoff_receipt_sha256 "
+                        f"{existing_hr!r}; refusing implicit replacement with {clean_handoff_receipt!r}"
+                    )
+                replaced_hrs.append(existing_hr)
+            elif existing_hr is None and clean_replace_receipt is not None:
+                raise ValueError(
+                    f"rollback claim {clean_claim!r} has no prior handoff_receipt_sha256 to replace"
+                )
+        elif clean_replace_receipt is not None:
+            raise ValueError("replace_handoff_receipt_sha256 requires handoff_receipt_sha256")
+
         now_str = _format_utc(_now_utc(clock, now))
         ended.append({
             **cur_att,
@@ -2474,13 +2701,15 @@ def end_controller_rollback_attempt(
             "ended_at": now_str,
         })
         if outcome == "handed_off" and clean_handoff_receipt is not None:
+            if replaced_hrs:
+                owner["replaced_handoff_receipt_sha256s"] = replaced_hrs
             owner["handoff_receipt_sha256"] = clean_handoff_receipt
             owner["handoff_approval_sha256"] = owner.get("approval_sha256")
         owner["active_attempt"] = None
         owner["ended_attempts"] = ended
         state["rollback_owner"] = owner
         state["updated_at"] = now_str
-        new_digest = _write_json_with_sidecar(cs_path, state)
+        new_digest = _write_control_state_atomic(cs_path, state)
     return {
         "schema": SCHEMA,
         "ok": True,
@@ -2491,16 +2720,29 @@ def end_controller_rollback_attempt(
     }
 
 
+def _find_completed_rollback_record(
+    completed: list[dict[str, Any]],
+    *,
+    host: str,
+    claim_id: str,
+) -> dict[str, Any] | None:
+    for rec in completed:
+        if rec.get("phase") == "rollback" and rec.get("host") == host and rec.get("claim_id") == claim_id:
+            return rec
+    return None
+
+
 def inspect_controller_rollback_status(
     *,
     control_dir: Path,
     host: str,
     claim_id: str,
     attempt_id: str | None = None,
+    fence_seq: int | None = None,
     outcome: str = "succeeded",
     observed_revision: str | None = None,
 ) -> dict[str, Any]:
-    """Read-only inspection of whether a rollback claim is active, already released, or absent."""
+    """Read-only inspection of whether a rollback claim is already released, active, or absent."""
     if host not in DOWNSTREAM_HOSTS:
         raise ValueError(f"host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
     if outcome not in ("succeeded", "aborted"):
@@ -2509,16 +2751,38 @@ def inspect_controller_rollback_status(
     if not clean_claim:
         raise ValueError("claim_id must be a non-empty string")
     clean_attempt = _validate_rollback_token(attempt_id, "attempt_id")
+    clean_fence = _validate_positive_fence_seq(fence_seq)
     clean_rev = observed_revision.strip() if isinstance(observed_revision, str) and observed_revision.strip() else None
 
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
-        state, digest = _read_regular_json(cs_path, "controller state")
-        _verify_mandatory_sidecar(cs_path, digest, "controller state")
+        state, digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=False)
         owner = state.get("rollback_owner")
         completed = list(
             _validate_completed_list(state.get("completed_operations"), "controller state completed_operations")
         )
+        # M2: check completed_operations BEFORE treating a newer active rollback_owner as a mismatch.
+        rec = _find_completed_rollback_record(completed, host=host, claim_id=clean_claim)
+        if rec is not None:
+            if (
+                rec.get("outcome") == outcome
+                and (clean_attempt is None or rec.get("attempt_id") == clean_attempt)
+                and (clean_fence is None or rec.get("fence_seq") == clean_fence)
+                and (clean_rev is None or rec.get("observed_revision") == clean_rev)
+            ):
+                return {
+                    "schema": SCHEMA,
+                    "ok": True,
+                    "status": "ALREADY_RELEASED",
+                    "already_released": True,
+                    "record": rec,
+                    "control_state_sha256": digest,
+                }
+            raise ValueError(
+                f"rollback claim {clean_claim!r} already completed with different "
+                f"outcome/attempt/fence/revision (recorded={rec.get('outcome')!r}/"
+                f"{rec.get('attempt_id')!r}/{rec.get('fence_seq')!r}/{rec.get('observed_revision')!r})"
+            )
         if isinstance(owner, dict):
             if owner.get("claim_id") == clean_claim and owner.get("host") == host:
                 return {
@@ -2535,30 +2799,6 @@ def inspect_controller_rollback_status(
             )
         if owner is not None:
             raise ValueError("controller state rollback_owner must be an object or null")
-        for rec in completed:
-            if (
-                rec.get("phase") == "rollback"
-                and rec.get("host") == host
-                and rec.get("claim_id") == clean_claim
-            ):
-                if (
-                    rec.get("outcome") == outcome
-                    and (clean_attempt is None or rec.get("attempt_id") == clean_attempt)
-                    and (clean_rev is None or rec.get("observed_revision") == clean_rev)
-                ):
-                    return {
-                        "schema": SCHEMA,
-                        "ok": True,
-                        "status": "ALREADY_RELEASED",
-                        "already_released": True,
-                        "record": rec,
-                        "control_state_sha256": digest,
-                    }
-                raise ValueError(
-                    f"rollback claim {clean_claim!r} already completed with different "
-                    f"outcome/attempt/revision (recorded={rec.get('outcome')!r}/"
-                    f"{rec.get('attempt_id')!r}/{rec.get('observed_revision')!r})"
-                )
         return {
             "schema": SCHEMA,
             "ok": True,
@@ -2576,11 +2816,12 @@ def release_controller_rollback(
     outcome: str,
     observed_revision: str,
     attempt_id: str | None = None,
+    fence_seq: int | None = None,
     reason: str | None = None,
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
-    """Release an active rollback_owner claim and record its terminal outcome."""
+    """Release an active rollback_owner claim bound to the exact current active attempt and fence."""
     if host not in DOWNSTREAM_HOSTS:
         raise ValueError(f"host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
     if outcome not in ("succeeded", "aborted"):
@@ -2589,57 +2830,69 @@ def release_controller_rollback(
         raise ValueError("claim_id must be a non-empty string")
     if not isinstance(observed_revision, str) or not observed_revision.strip():
         raise ValueError("observed_revision must be a non-empty string")
+    clean_claim = claim_id.strip()
     clean_attempt = _validate_rollback_token(attempt_id, "attempt_id")
+    clean_fence = _validate_positive_fence_seq(fence_seq)
 
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
-        state, digest = _read_regular_json(cs_path, "controller state")
-        _verify_mandatory_sidecar(cs_path, digest, "controller state")
+        state, digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
         owner = state.get("rollback_owner")
         completed = list(_validate_completed_list(state.get("completed_operations"), "controller state completed_operations"))
+        # M2: match historical completed record first even if a later claim owns rollback_owner.
+        rec = _find_completed_rollback_record(completed, host=host, claim_id=clean_claim)
+        if rec is not None:
+            if (
+                rec.get("outcome") == outcome
+                and rec.get("observed_revision") == observed_revision.strip()
+                and (clean_attempt is None or rec.get("attempt_id") == clean_attempt)
+                and (clean_fence is None or rec.get("fence_seq") == clean_fence)
+            ):
+                return {
+                    "schema": SCHEMA,
+                    "ok": True,
+                    "status": "RELEASED",
+                    "idempotent_retry": True,
+                    "controller_status": state.get("status"),
+                    "generation": state.get("generation"),
+                    "record": rec,
+                    "control_state_sha256": digest,
+                }
+            raise ValueError(
+                f"rollback claim {clean_claim!r} already completed with different "
+                f"outcome/attempt/fence/revision (recorded={rec.get('outcome')!r}/"
+                f"{rec.get('attempt_id')!r}/{rec.get('fence_seq')!r}/{rec.get('observed_revision')!r})"
+            )
         if not isinstance(owner, dict):
-            for rec in completed:
-                if (
-                    rec.get("phase") == "rollback"
-                    and rec.get("host") == host
-                    and rec.get("claim_id") == claim_id.strip()
-                ):
-                    if (
-                        rec.get("outcome") == outcome
-                        and rec.get("observed_revision") == observed_revision.strip()
-                        and (clean_attempt is None or rec.get("attempt_id") == clean_attempt)
-                    ):
-                        return {
-                            "schema": SCHEMA,
-                            "ok": True,
-                            "status": "RELEASED",
-                            "idempotent_retry": True,
-                            "controller_status": state.get("status"),
-                            "generation": state.get("generation"),
-                            "record": rec,
-                            "control_state_sha256": digest,
-                        }
-                    raise ValueError(
-                        f"rollback claim {claim_id.strip()!r} already completed with different "
-                        f"outcome/attempt/revision (recorded={rec.get('outcome')!r}/"
-                        f"{rec.get('attempt_id')!r}/{rec.get('observed_revision')!r})"
-                    )
             raise ValueError("no active rollback_owner claim to release")
-        if owner.get("claim_id") != claim_id.strip() or owner.get("host") != host:
+        if owner.get("claim_id") != clean_claim or owner.get("host") != host:
             raise ValueError(
                 f"rollback_owner mismatch: active={owner.get('claim_id')!r}/{owner.get('host')!r}, "
-                f"requested={claim_id.strip()!r}/{host!r}"
+                f"requested={clean_claim!r}/{host!r}"
             )
+        # H3: require an exact active attempt and matching fence_seq for any live release.
         cur_att = owner.get("active_attempt")
-        if isinstance(cur_att, dict) and clean_attempt is not None and cur_att.get("attempt_id") != clean_attempt:
+        if not isinstance(cur_att, dict):
+            raise ValueError(
+                f"rollback claim {clean_claim!r} has no active attempt; refusing release "
+                "(use controller-rollback-abort-owner for explicit owner-only abort)"
+            )
+        if clean_attempt is None:
+            raise ValueError(
+                f"rollback claim {clean_claim!r} has active attempt {cur_att.get('attempt_id')!r}; "
+                "--attempt-id is required to release"
+            )
+        if cur_att.get("attempt_id") != clean_attempt:
             raise ValueError(
                 f"rollback attempt fence mismatch: active={cur_att.get('attempt_id')!r}, "
                 f"requested={clean_attempt!r}"
             )
-        if isinstance(cur_att, dict) and clean_attempt is None:
+        active_fence = cur_att.get("fence_seq")
+        owner_fence = owner.get("fence_seq")
+        if clean_fence is not None and (active_fence != clean_fence or owner_fence != clean_fence):
             raise ValueError(
-                f"rollback claim {claim_id.strip()!r} has active attempt {cur_att.get('attempt_id')!r}; "
-                "--attempt-id is required to release"
+                f"rollback fence_seq mismatch: active={active_fence!r}, owner={owner_fence!r}, "
+                f"requested={clean_fence!r}"
             )
         current = _now_utc(clock, now)
         now_str = _format_utc(current)
@@ -2647,9 +2900,10 @@ def release_controller_rollback(
             "host": host,
             "rollout_id": owner.get("rollout_id"),
             "phase": "rollback",
-            "claim_id": claim_id.strip(),
+            "claim_id": clean_claim,
             "request_id": owner.get("request_id"),
             "attempt_id": clean_attempt,
+            "fence_seq": active_fence,
             "generation": owner.get("generation"),
             "outcome": outcome,
             "observed_revision": observed_revision.strip(),
@@ -2661,11 +2915,109 @@ def release_controller_rollback(
         state["completed_operations"] = completed
         state["rollback_owner"] = None
         state["updated_at"] = now_str
-        new_digest = _write_json_with_sidecar(cs_path, state)
+        new_digest = _write_control_state_atomic(cs_path, state)
     return {
         "schema": SCHEMA,
         "ok": True,
         "status": "RELEASED",
+        "controller_status": state.get("status"),
+        "generation": state.get("generation"),
+        "record": record,
+        "control_state_sha256": new_digest,
+    }
+
+
+def abort_controller_rollback_owner(
+    *,
+    control_dir: Path,
+    host: str,
+    claim_id: str,
+    expected_fence_seq: int,
+    reason: str,
+    now: dt.datetime | None = None,
+    clock: Callable[[], dt.datetime] | None = None,
+) -> dict[str, Any]:
+    """Explicit owner-only abort clearing a rollback claim that has no active attempt."""
+    if host not in DOWNSTREAM_HOSTS:
+        raise ValueError(f"host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
+    clean_claim = _validate_rollback_token(claim_id, "claim_id")
+    if not clean_claim:
+        raise ValueError("claim_id must be a non-empty string")
+    clean_fence = _validate_positive_fence_seq(expected_fence_seq, "expected_fence_seq")
+    assert clean_fence is not None
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("reason must be a non-empty string")
+
+    cs_path = control_dir / "control_state.json"
+    with _control_lock(control_dir):
+        state, digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
+        owner = state.get("rollback_owner")
+        completed = list(_validate_completed_list(state.get("completed_operations"), "controller state completed_operations"))
+        rec = _find_completed_rollback_record(completed, host=host, claim_id=clean_claim)
+        if rec is not None:
+            if (
+                rec.get("owner_only_abort") is True
+                and rec.get("outcome") == "aborted"
+                and rec.get("fence_seq") == clean_fence
+            ):
+                return {
+                    "schema": SCHEMA,
+                    "ok": True,
+                    "status": "OWNER_ABORTED",
+                    "idempotent_retry": True,
+                    "controller_status": state.get("status"),
+                    "generation": state.get("generation"),
+                    "record": rec,
+                    "control_state_sha256": digest,
+                }
+            raise ValueError(
+                f"rollback claim {clean_claim!r} already completed with different record {rec!r}"
+            )
+        if not isinstance(owner, dict):
+            raise ValueError("no active rollback_owner claim to abort")
+        if owner.get("claim_id") != clean_claim or owner.get("host") != host:
+            raise ValueError(
+                f"rollback_owner mismatch: active={owner.get('claim_id')!r}/{owner.get('host')!r}, "
+                f"requested={clean_claim!r}/{host!r}"
+            )
+        if owner.get("active_attempt") is not None:
+            raise ValueError(
+                f"rollback claim {clean_claim!r} still has active_attempt {owner.get('active_attempt')!r}; "
+                "end the attempt before owner-only abort"
+            )
+        if owner.get("fence_seq") != clean_fence:
+            raise ValueError(
+                f"rollback expected_fence_seq mismatch: owner={owner.get('fence_seq')!r}, "
+                f"requested={clean_fence!r}"
+            )
+        current = _now_utc(clock, now)
+        now_str = _format_utc(current)
+        record = {
+            "host": host,
+            "rollout_id": owner.get("rollout_id"),
+            "phase": "rollback",
+            "claim_id": clean_claim,
+            "request_id": owner.get("request_id"),
+            "attempt_id": None,
+            "fence_seq": clean_fence,
+            "owner_only_abort": True,
+            "generation": owner.get("generation"),
+            "outcome": "aborted",
+            "observed_revision": "aborted",
+            "reason": reason.strip(),
+            "claimed_at": owner.get("claimed_at"),
+            "completed_at": now_str,
+        }
+        completed.append(record)
+        state["completed_operations"] = completed
+        state["rollback_owner"] = None
+        state["updated_at"] = now_str
+        new_digest = _write_control_state_atomic(cs_path, state)
+    return {
+        "schema": SCHEMA,
+        "ok": True,
+        "status": "OWNER_ABORTED",
+        "idempotent_retry": False,
         "controller_status": state.get("status"),
         "generation": state.get("generation"),
         "record": record,
@@ -2745,7 +3097,7 @@ def complete_controller_operation(
             state["grants"] = {}
             state["updated_at"] = now_str
 
-        new_digest = _write_json_with_sidecar(cs_path, state)
+        new_digest = _write_control_state_atomic(cs_path, state)
     return {
         "schema": SCHEMA,
         "ok": True,
@@ -2934,7 +3286,7 @@ def issue_controller_grant(
                 raise ValueError(
                     f"target_sha {target_sha!r} != pinned linux_deploy_targets[{host!r}].target_sha {targets[host]['target_sha']!r}"
                 )
-        state, _ = _read_regular_json(cs_path, "controller state")
+        state, _ = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
         in_flight = _validate_dict_map(state.get("in_flight"), "controller state in_flight")
         if host in in_flight:
             raise ValueError(
@@ -2966,7 +3318,7 @@ def issue_controller_grant(
         grants = _validate_dict_map(state.get("grants"), "controller state grants")
         grants[grant_id] = grant
         state["grants"] = grants
-        _write_json_with_sidecar(cs_path, state)
+        _write_control_state_atomic(cs_path, state)
     if out_path is not None:
         _write_json_with_sidecar(out_path, grant)
     return grant
@@ -3041,7 +3393,7 @@ def consume_controller_grant(
                 raise ValueError(
                     f"target_sha {target_sha!r} != pinned linux_deploy_targets[{host!r}].target_sha {targets[host]['target_sha']!r}"
                 )
-        state, cs_digest = _read_regular_json(cs_path, "controller state")
+        state, cs_digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
         grants = _validate_dict_map(state.get("grants"), "controller state grants")
         if grant_id not in grants:
             raise ValueError(f"grant {grant_id!r} not found or invalidated in authoritative controller state")
@@ -3126,7 +3478,7 @@ def consume_controller_grant(
             "entered_at": now_str,
         }
         state["in_flight"] = in_flight
-        new_digest = _write_json_with_sidecar(cs_path, state)
+        new_digest = _write_control_state_atomic(cs_path, state)
     return {
         "schema": SCHEMA,
         "ok": True,
@@ -3330,12 +3682,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_rba.add_argument("--outcome", required=True, choices=("handed_off", "failed", "aborted"))
     p_rba.add_argument("--reason", default=None)
     p_rba.add_argument("--handoff-receipt-sha256", default=None)
+    p_rba.add_argument("--replace-handoff-receipt-sha256", default=None)
+    p_rba.add_argument("--fence-seq", type=int, default=None)
 
     p_rbs = sub.add_parser("controller-rollback-status", help="Read-only inspection of rollback claim status.")
     p_rbs.add_argument("--control-dir", required=True, type=Path)
     p_rbs.add_argument("--host", required=True, choices=DOWNSTREAM_HOSTS)
     p_rbs.add_argument("--claim-id", required=True)
     p_rbs.add_argument("--attempt-id", default=None)
+    p_rbs.add_argument("--fence-seq", type=int, default=None)
     p_rbs.add_argument("--outcome", default="succeeded", choices=("succeeded", "aborted"))
     p_rbs.add_argument("--observed-revision", default=None)
 
@@ -3344,9 +3699,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_rbr.add_argument("--host", required=True, choices=DOWNSTREAM_HOSTS)
     p_rbr.add_argument("--claim-id", required=True)
     p_rbr.add_argument("--attempt-id", default=None)
+    p_rbr.add_argument("--fence-seq", type=int, default=None)
     p_rbr.add_argument("--outcome", required=True, choices=("succeeded", "aborted"))
     p_rbr.add_argument("--observed-revision", required=True)
     p_rbr.add_argument("--reason", default=None)
+
+    p_rbo = sub.add_parser("controller-rollback-abort-owner", help="Explicit owner-only abort when no attempt is active.")
+    p_rbo.add_argument("--control-dir", required=True, type=Path)
+    p_rbo.add_argument("--host", required=True, choices=DOWNSTREAM_HOSTS)
+    p_rbo.add_argument("--claim-id", required=True)
+    p_rbo.add_argument("--expected-fence-seq", required=True, type=int)
+    p_rbo.add_argument("--reason", required=True)
 
     return parser
 
@@ -3550,6 +3913,8 @@ def main(argv: list[str] | None = None) -> int:
                 outcome=args.outcome,
                 reason=args.reason,
                 handoff_receipt_sha256=args.handoff_receipt_sha256,
+                replace_handoff_receipt_sha256=args.replace_handoff_receipt_sha256,
+                fence_seq=args.fence_seq,
             )
         elif args.cmd == "controller-rollback-status":
             result = inspect_controller_rollback_status(
@@ -3557,6 +3922,7 @@ def main(argv: list[str] | None = None) -> int:
                 host=args.host,
                 claim_id=args.claim_id,
                 attempt_id=args.attempt_id,
+                fence_seq=args.fence_seq,
                 outcome=args.outcome,
                 observed_revision=args.observed_revision,
             )
@@ -3566,8 +3932,17 @@ def main(argv: list[str] | None = None) -> int:
                 host=args.host,
                 claim_id=args.claim_id,
                 attempt_id=args.attempt_id,
+                fence_seq=args.fence_seq,
                 outcome=args.outcome,
                 observed_revision=args.observed_revision,
+                reason=args.reason,
+            )
+        elif args.cmd == "controller-rollback-abort-owner":
+            result = abort_controller_rollback_owner(
+                control_dir=args.control_dir,
+                host=args.host,
+                claim_id=args.claim_id,
+                expected_fence_seq=args.expected_fence_seq,
                 reason=args.reason,
             )
         else:

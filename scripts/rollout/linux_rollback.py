@@ -548,9 +548,11 @@ def _run_switch_supervised(
 ) -> subprocess.CompletedProcess:
     base_meta = {
         "schema": 1,
+        "owner": f"{claim_id}.{attempt_id}",
         "claim_id": claim_id,
         "attempt_id": attempt_id,
         "launch_id": secrets.token_hex(8),
+        "launch_mode": "pipe_gated",
         "wrapper_pid": os.getpid(),
         "wrapper_starttime": _read_proc_starttime(os.getpid()),
         "started_at": mcr._format_utc(now or mcr._utc_now()),
@@ -958,10 +960,12 @@ def _write_rollback_state(
     claim_attempt_id: str,
     rollback_claim_id: str | None,
     now: dt.datetime | None,
+    claim_fence_seq: int | None = None,
     activated_revision: str | None = None,
     pending_attempt_end_outcome: str | None = None,
     pending_attempt_end_reason: str | None = None,
     pending_handoff_receipt_sha256: str | None = None,
+    handoff_receipt_sha256: str | None = None,
     attempt_end_outcome: str | None = None,
     pending_release_outcome: str | None = None,
     historical_release_preserved: bool | None = None,
@@ -984,6 +988,8 @@ def _write_rollback_state(
         "rollback_claim_id": rollback_claim_id,
         "updated_at": mcr._format_utc(now or mcr._utc_now()),
     }
+    if claim_fence_seq is not None:
+        payload["claim_fence_seq"] = claim_fence_seq
     if activated_revision is not None:
         payload["activated_revision"] = activated_revision
     if pending_attempt_end_outcome is not None:
@@ -992,6 +998,8 @@ def _write_rollback_state(
         payload["pending_attempt_end_reason"] = pending_attempt_end_reason
     if pending_handoff_receipt_sha256 is not None:
         payload["pending_handoff_receipt_sha256"] = pending_handoff_receipt_sha256
+    if handoff_receipt_sha256 is not None:
+        payload["handoff_receipt_sha256"] = handoff_receipt_sha256
     if attempt_end_outcome is not None:
         payload["attempt_end_outcome"] = attempt_end_outcome
     if pending_release_outcome is not None:
@@ -1003,7 +1011,7 @@ def _write_rollback_state(
     return mcr._write_atomic_journal(state_path, payload)
 
 
-def _verify_rollback_claim_result(proc: subprocess.CompletedProcess) -> str:
+def _verify_rollback_claim_result(proc: subprocess.CompletedProcess) -> tuple[str, int | None]:
     try:
         data = json.loads(proc.stdout or "")
     except json.JSONDecodeError as exc:
@@ -1013,7 +1021,10 @@ def _verify_rollback_claim_result(proc: subprocess.CompletedProcess) -> str:
     owner = data.get("rollback_owner")
     if not isinstance(owner, dict) or not isinstance(owner.get("claim_id"), str) or not owner["claim_id"].strip():
         raise RuntimeError(f"controller-rollback-claim missing rollback_owner.claim_id: {data!r}")
-    return owner["claim_id"].strip()
+    active_att = owner.get("active_attempt")
+    raw_fence = active_att.get("fence_seq") if isinstance(active_att, dict) else owner.get("fence_seq")
+    fence_seq = raw_fence if type(raw_fence) is int and raw_fence >= 1 else None
+    return owner["claim_id"].strip(), fence_seq
 
 
 def _end_authoritative_rollback_attempt(
@@ -1026,6 +1037,7 @@ def _end_authoritative_rollback_attempt(
     outcome: str,
     reason: str | None,
     handoff_receipt_sha256: str | None = None,
+    fence_seq: int | None = None,
     runner,
 ) -> dict[str, Any]:
     argv = [
@@ -1041,6 +1053,8 @@ def _end_authoritative_rollback_attempt(
         argv.extend(["--reason", reason])
     if handoff_receipt_sha256:
         argv.extend(["--handoff-receipt-sha256", handoff_receipt_sha256])
+    if fence_seq is not None:
+        argv.extend(["--fence-seq", str(fence_seq)])
     proc = runner(argv, label=f"authoritative controller-rollback-attempt-end ({outcome})")
     return json.loads(proc.stdout or "{}")
 
@@ -1052,6 +1066,7 @@ def _inspect_authoritative_rollback_status(
     host: str,
     claim_id: str,
     attempt_id: str | None = None,
+    fence_seq: int | None = None,
     outcome: str = "succeeded",
     observed_revision: str | None = None,
     runner,
@@ -1066,6 +1081,8 @@ def _inspect_authoritative_rollback_status(
     ]
     if attempt_id:
         argv.extend(["--attempt-id", attempt_id])
+    if fence_seq is not None:
+        argv.extend(["--fence-seq", str(fence_seq)])
     if observed_revision:
         argv.extend(["--observed-revision", observed_revision])
     proc = runner(argv, label="authoritative controller-rollback-status")
@@ -1079,6 +1096,7 @@ def _release_authoritative_rollback(
     host: str,
     claim_id: str,
     attempt_id: str | None = None,
+    fence_seq: int | None = None,
     outcome: str,
     observed_revision: str,
     reason: str | None,
@@ -1095,6 +1113,8 @@ def _release_authoritative_rollback(
     ]
     if attempt_id:
         argv.extend(["--attempt-id", attempt_id])
+    if fence_seq is not None:
+        argv.extend(["--fence-seq", str(fence_seq)])
     if reason:
         argv.extend(["--reason", reason])
     proc = runner(argv, label=f"authoritative controller-rollback-release ({outcome})")
@@ -1510,6 +1530,7 @@ def _run_linux_rollback_locked(
         reason: str | None,
         branch_state: str,
         request_id: str,
+        fence_seq: int | None = None,
         handoff_receipt_sha256: str | None = None,
     ) -> None:
         _write_rollback_state(
@@ -1526,6 +1547,7 @@ def _run_linux_rollback_locked(
             approval_sha256=approval["approval_sha256"],
             claim_request_id=request_id,
             claim_attempt_id=attempt_id,
+            claim_fence_seq=fence_seq,
             rollback_claim_id=claim_id,
             pending_attempt_end_outcome=outcome,
             pending_attempt_end_reason=reason,
@@ -1541,6 +1563,7 @@ def _run_linux_rollback_locked(
             outcome=outcome,
             reason=reason,
             handoff_receipt_sha256=handoff_receipt_sha256,
+            fence_seq=fence_seq,
             runner=runner,
         )
         _write_rollback_state(
@@ -1557,7 +1580,9 @@ def _run_linux_rollback_locked(
             approval_sha256=approval["approval_sha256"],
             claim_request_id=request_id,
             claim_attempt_id=attempt_id,
+            claim_fence_seq=fence_seq,
             rollback_claim_id=claim_id,
+            handoff_receipt_sha256=handoff_receipt_sha256,
             attempt_end_outcome=outcome,
             now=now,
         )
@@ -1585,6 +1610,8 @@ def _run_linux_rollback_locked(
     if existing_state is not None and existing_state.get("claim_state") == "attempt_end_pending":
         pe_claim = existing_state.get("rollback_claim_id")
         pe_attempt = existing_state.get("claim_attempt_id")
+        pe_fence_raw = existing_state.get("claim_fence_seq")
+        pe_fence = pe_fence_raw if type(pe_fence_raw) is int and pe_fence_raw >= 1 else None
         pe_outcome = existing_state.get("pending_attempt_end_outcome")
         pe_reason = existing_state.get("pending_attempt_end_reason")
         pe_hr_sha = existing_state.get("pending_handoff_receipt_sha256")
@@ -1607,6 +1634,7 @@ def _run_linux_rollback_locked(
             outcome=pe_outcome,
             reason=str(pe_reason) if isinstance(pe_reason, str) else None,
             handoff_receipt_sha256=str(pe_hr_sha) if isinstance(pe_hr_sha, str) and pe_hr_sha else None,
+            fence_seq=pe_fence,
             runner=runner,
         )
         _write_rollback_state(
@@ -1623,7 +1651,9 @@ def _run_linux_rollback_locked(
             approval_sha256=approval["approval_sha256"],
             claim_request_id=pe_req,
             claim_attempt_id=pe_attempt.strip(),
+            claim_fence_seq=pe_fence,
             rollback_claim_id=pe_claim.strip(),
+            handoff_receipt_sha256=str(pe_hr_sha) if isinstance(pe_hr_sha, str) and pe_hr_sha else None,
             attempt_end_outcome=pe_outcome,
             now=now,
         )
@@ -1633,7 +1663,7 @@ def _run_linux_rollback_locked(
                     f"deploy_ref_drift resuming revert-only attempt-end: {deploy_branch} head "
                     f"{remote_head!r} != {restore_sha!r}"
                 )
-            _verify_revert_receipt(
+            _rv_data, rv_digest = _verify_revert_receipt(
                 revert_receipt_path=eff_revert_receipt,
                 host=host,
                 rollout_id=rollout_id.strip(),
@@ -1648,6 +1678,10 @@ def _run_linux_rollback_locked(
                 supersedes_approval_sha256=approval.get("supersedes_approval_sha256"),
                 unit_info=unit_info,
             )
+            if isinstance(pe_hr_sha, str) and pe_hr_sha and rv_digest != pe_hr_sha:
+                raise ValueError(
+                    f"existing revert-receipt.json digest {rv_digest!r} != journaled handoff_receipt_sha256 {pe_hr_sha!r}"
+                )
             if eff_target_ssh and target_run_dir is not None:
                 rec_sidecar = eff_revert_receipt.with_name(eff_revert_receipt.name + ".sha256")
                 lp._write_remote_file_0600(
@@ -1677,16 +1711,99 @@ def _run_linux_rollback_locked(
                 "kit_manifest_sha256": kit_info["kit_manifest_sha256"],
                 "rollback_claim_id": pe_claim.strip(),
                 "rollback_attempt_id": pe_attempt.strip(),
+                "claim_fence_seq": pe_fence,
                 "claim_request_id": pe_req,
+                "handoff_receipt_sha256": rv_digest,
                 "revert_receipt": str(eff_revert_receipt),
                 "resumed_attempt_end": True,
             }
         existing_state["claim_state"] = "attempt_ended"
         existing_state["attempt_end_outcome"] = pe_outcome
 
+    # M1: retrying an already-ended revert-only handoff returns/re-mirrors the bound receipt without re-claiming.
+    if (
+        mode == "revert-only"
+        and existing_state is not None
+        and existing_state.get("claim_state") == "attempt_ended"
+        and existing_state.get("attempt_end_outcome") == "handed_off"
+    ):
+        ch_claim = existing_state.get("rollback_claim_id")
+        ch_attempt = existing_state.get("claim_attempt_id")
+        ch_fence_raw = existing_state.get("claim_fence_seq")
+        ch_fence = ch_fence_raw if type(ch_fence_raw) is int and ch_fence_raw >= 1 else None
+        ch_req = str(existing_state.get("claim_request_id") or "")
+        expected_hr = existing_state.get("handoff_receipt_sha256")
+        if remote_head != restore_sha:
+            raise RuntimeError(
+                f"deploy_ref_drift resuming completed handoff: {deploy_branch} head "
+                f"{remote_head!r} != {restore_sha!r}"
+            )
+        rv_data, rv_digest = _verify_revert_receipt(
+            revert_receipt_path=eff_revert_receipt,
+            host=host,
+            rollout_id=rollout_id.strip(),
+            deploy_remote_url=push_url,
+            deploy_branch=deploy_branch,
+            previous_deploy_sha=prev_sha,
+            restored_sha=restore_sha,
+            revert_strategy=revert_strategy,
+            approval_sha256=approval["approval_sha256"],
+            kit_manifest_sha256=kit_info["kit_manifest_sha256"],
+            renew_claim_id=approval.get("renew_claim_id"),
+            supersedes_approval_sha256=approval.get("supersedes_approval_sha256"),
+            unit_info=unit_info,
+        )
+        if not isinstance(ch_claim, str) or rv_data.get("rollback_claim_id") != ch_claim.strip():
+            raise ValueError(
+                f"existing revert-receipt.json rollback_claim_id {rv_data.get('rollback_claim_id')!r} "
+                f"!= journaled {ch_claim!r}"
+            )
+        if isinstance(expected_hr, str) and expected_hr and rv_digest != expected_hr:
+            raise ValueError(
+                f"existing revert-receipt.json digest mismatch against journaled handoff_receipt_sha256: "
+                f"{rv_digest!r} != {expected_hr!r}"
+            )
+        if eff_target_ssh and target_run_dir is not None:
+            rec_sidecar = eff_revert_receipt.with_name(eff_revert_receipt.name + ".sha256")
+            lp._write_remote_file_0600(
+                eff_target_ssh,
+                str(target_run_dir / eff_revert_receipt.name),
+                eff_revert_receipt.read_bytes(),
+                runner,
+                label="mirror remote revert-receipt.json",
+            )
+            lp._write_remote_file_0600(
+                eff_target_ssh,
+                str(target_run_dir / rec_sidecar.name),
+                rec_sidecar.read_bytes(),
+                runner,
+                label="mirror remote revert-receipt.json.sha256",
+            )
+        return {
+            "ok": True,
+            "mode": mode,
+            "host": host,
+            "revert_strategy": revert_strategy,
+            "previous_deploy_sha": prev_sha,
+            "restored_sha": restore_sha,
+            "remote_head": remote_head,
+            "rollout_id": rollout_id.strip(),
+            "approval_id": approval["approval_id"],
+            "kit_manifest_sha256": kit_info["kit_manifest_sha256"],
+            "rollback_claim_id": ch_claim.strip(),
+            "rollback_attempt_id": ch_attempt.strip() if isinstance(ch_attempt, str) else None,
+            "claim_fence_seq": ch_fence,
+            "claim_request_id": ch_req,
+            "handoff_receipt_sha256": rv_digest,
+            "revert_receipt": str(eff_revert_receipt),
+            "resumed_completed_handoff": True,
+        }
+
     if existing_state is not None and existing_state.get("claim_state") == "release_pending":
         rp_claim = existing_state.get("rollback_claim_id")
         rp_attempt = existing_state.get("claim_attempt_id")
+        rp_fence_raw = existing_state.get("claim_fence_seq")
+        rp_fence = rp_fence_raw if type(rp_fence_raw) is int and rp_fence_raw >= 1 else None
         rp_outcome = existing_state.get("pending_release_outcome") or "succeeded"
         rp_rev = existing_state.get("activated_revision") or restore_sha
         rp_req = str(existing_state.get("claim_request_id") or "")
@@ -1702,6 +1819,7 @@ def _run_linux_rollback_locked(
                 host=host,
                 claim_id=rp_claim.strip(),
                 attempt_id=rp_attempt.strip(),
+                fence_seq=rp_fence,
                 outcome="aborted",
                 observed_revision="aborted",
                 reason="reconciled pending aborted rollback release",
@@ -1721,6 +1839,7 @@ def _run_linux_rollback_locked(
                 approval_sha256=approval["approval_sha256"],
                 claim_request_id=rp_req,
                 claim_attempt_id=rp_attempt.strip(),
+                claim_fence_seq=rp_fence,
                 rollback_claim_id=rp_claim.strip(),
                 activated_revision="aborted",
                 pending_release_outcome="aborted",
@@ -1761,6 +1880,7 @@ def _run_linux_rollback_locked(
                 host=host,
                 claim_id=rp_claim.strip(),
                 attempt_id=rp_attempt.strip(),
+                fence_seq=rp_fence,
                 outcome="succeeded",
                 observed_revision=str(rp_rev),
                 runner=runner,
@@ -1780,6 +1900,7 @@ def _run_linux_rollback_locked(
                     approval_sha256=approval["approval_sha256"],
                     claim_request_id=rp_req,
                     claim_attempt_id=rp_attempt.strip(),
+                    claim_fence_seq=rp_fence,
                     rollback_claim_id=rp_claim.strip(),
                     activated_revision=str(rp_rev),
                     pending_release_outcome="succeeded",
@@ -1801,6 +1922,7 @@ def _run_linux_rollback_locked(
             host=host,
             claim_id=rp_claim.strip(),
             attempt_id=rp_attempt.strip(),
+            fence_seq=rp_fence,
             outcome="succeeded",
             observed_revision=str(rp_rev),
             reason=None,
@@ -1820,6 +1942,7 @@ def _run_linux_rollback_locked(
             approval_sha256=approval["approval_sha256"],
             claim_request_id=rp_req,
             claim_attempt_id=rp_attempt.strip(),
+            claim_fence_seq=rp_fence,
             rollback_claim_id=rp_claim.strip(),
             activated_revision=str(rp_rev),
             pending_release_outcome="succeeded",
@@ -1955,7 +2078,7 @@ def _run_linux_rollback_locked(
     if has_supersede:
         claim_argv.extend(["--supersede-attempt-id", supersede_attempt_id.strip()])
     claim_proc = runner(claim_argv, label="authoritative controller-rollback-claim")
-    claim_id = _verify_rollback_claim_result(claim_proc)
+    claim_id, claim_fence_seq = _verify_rollback_claim_result(claim_proc)
     checkpoint_written = cur_branch_state != "none"
     _write_rollback_state(
         rollback_state_path,
@@ -1971,6 +2094,7 @@ def _run_linux_rollback_locked(
         approval_sha256=approval["approval_sha256"],
         claim_request_id=claim_request_id,
         claim_attempt_id=attempt_id,
+        claim_fence_seq=claim_fence_seq,
         rollback_claim_id=claim_id,
         now=now,
     )
@@ -2084,6 +2208,7 @@ def _run_linux_rollback_locked(
                     approval_sha256=approval["approval_sha256"],
                     claim_request_id=claim_request_id,
                     claim_attempt_id=attempt_id,
+                    claim_fence_seq=claim_fence_seq,
                     rollback_claim_id=claim_id,
                     activated_revision="aborted",
                     pending_release_outcome="aborted",
@@ -2095,6 +2220,7 @@ def _run_linux_rollback_locked(
                     host=host,
                     claim_id=claim_id,
                     attempt_id=attempt_id,
+                    fence_seq=claim_fence_seq,
                     outcome="aborted",
                     observed_revision="aborted",
                     reason=str(exc),
@@ -2114,6 +2240,7 @@ def _run_linux_rollback_locked(
                     approval_sha256=approval["approval_sha256"],
                     claim_request_id=claim_request_id,
                     claim_attempt_id=attempt_id,
+                    claim_fence_seq=claim_fence_seq,
                     rollback_claim_id=claim_id,
                     activated_revision="aborted",
                     pending_release_outcome="aborted",
@@ -2130,6 +2257,7 @@ def _run_linux_rollback_locked(
                     reason=str(exc),
                     branch_state=cur_branch_state,
                     request_id=claim_request_id,
+                    fence_seq=claim_fence_seq,
                 )
             except Exception:
                 pass
@@ -2196,9 +2324,10 @@ def _run_linux_rollback_locked(
             reason="revert-only complete; ready for activate-only",
             branch_state=cur_branch_state,
             request_id=claim_request_id,
+            fence_seq=claim_fence_seq,
             handoff_receipt_sha256=rv_digest,
         )
-        return {**result, "revert_receipt": str(eff_revert_receipt)}
+        return {**result, "revert_receipt": str(eff_revert_receipt), "handoff_receipt_sha256": rv_digest}
 
     # Target activation with verified immutable helper copy (M3), single shared kernel flock (H3),
     # strict cgroup v2 check + reset-failed (M2), typed pinned switch supervision (H1/H3),
@@ -2277,6 +2406,7 @@ def _run_linux_rollback_locked(
             ) from exc
         _write_lock_metadata(eff_target_meta, {
             "schema": 1,
+            "owner": fenced_owner,
             "claim_id": claim_id,
             "attempt_id": attempt_id,
             "wrapper_pid": os.getpid(),
@@ -2415,6 +2545,7 @@ def _run_linux_rollback_locked(
                         reason=str(primary_error),
                         branch_state=cur_branch_state,
                         request_id=claim_request_id,
+                        fence_seq=claim_fence_seq,
                     )
                 except Exception:
                     pass
@@ -2435,6 +2566,7 @@ def _run_linux_rollback_locked(
                 reason=drift_msg,
                 branch_state=cur_branch_state,
                 request_id=claim_request_id,
+                fence_seq=claim_fence_seq,
             )
         except Exception:
             pass
@@ -2455,6 +2587,7 @@ def _run_linux_rollback_locked(
         approval_sha256=approval["approval_sha256"],
         claim_request_id=claim_request_id,
         claim_attempt_id=attempt_id,
+        claim_fence_seq=claim_fence_seq,
         rollback_claim_id=claim_id,
         activated_revision=result["activated_revision"],
         pending_release_outcome="succeeded",
@@ -2466,6 +2599,7 @@ def _run_linux_rollback_locked(
         host=host,
         claim_id=claim_id,
         attempt_id=attempt_id,
+        fence_seq=claim_fence_seq,
         outcome="succeeded",
         observed_revision=result["activated_revision"],
         reason=None,
@@ -2485,6 +2619,7 @@ def _run_linux_rollback_locked(
         approval_sha256=approval["approval_sha256"],
         claim_request_id=claim_request_id,
         claim_attempt_id=attempt_id,
+        claim_fence_seq=claim_fence_seq,
         rollback_claim_id=claim_id,
         activated_revision=result["activated_revision"],
         pending_release_outcome="succeeded",

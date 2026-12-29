@@ -1404,6 +1404,327 @@ class LinuxRollbackTests(unittest.TestCase):
         self.assertEqual(seen_m3_attempts[1], seen_m3_attempts[2])
         self.assertEqual(mcr._read_atomic_journal(m1_run / "rollback-state.json", "m3 done")["claim_state"], "released")
 
+    def test_r8_h1_h2_h3_m1_m2_m3_regressions(self) -> None:
+        import signal
+        import time
+
+        # ---- H1: dead pre-GO pipe-gated wrapper -> reconcile-pre-go -> restore -> subsequent quiesce ----
+        helper_h1, _dropin_h1, env_h1 = self._make_timer_hold_sandbox("r8-h1")
+        h1_lock = self.tmp / "r8-h1.lock"
+        h1_meta = lr._lock_meta_path(h1_lock)
+        owner_h1 = "rbc_r8h1.rba_r8h1"
+        q0 = subprocess.run(
+            ["/bin/sh", str(helper_h1), "quiesce", "--owner", owner_h1, "--lock-file", str(h1_lock)],
+            capture_output=True, text=True, env=env_h1,
+        )
+        self.assertEqual(q0.returncode, 0, msg=q0.stderr)
+
+        marker = self.tmp / "r8-h1-marker"
+        ready_flag = self.tmp / "r8-h1-ready"
+        wrapper_code = (
+            "import json, os, pathlib, subprocess, sys, time\n"
+            "meta_p = pathlib.Path(sys.argv[1])\n"
+            "ready_p = pathlib.Path(sys.argv[2])\n"
+            "marker_p = pathlib.Path(sys.argv[3])\n"
+            "owner = sys.argv[4]\n"
+            "gate_src = sys.argv[5]\n"
+            "cid, aid = owner.split('.', 1)\n"
+            "def st(pid):\n"
+            "    try:\n"
+            "        t = pathlib.Path(f'/proc/{pid}/stat').read_text()\n"
+            "        return t[t.rfind(') ') + 2:].split()[19]\n"
+            "    except OSError:\n"
+            "        return None\n"
+            "meta = {\n"
+            "    'schema': 1, 'owner': owner, 'claim_id': cid, 'attempt_id': aid,\n"
+            "    'launch_id': 'lnch_r8h1', 'launch_mode': 'pipe_gated',\n"
+            "    'wrapper_pid': os.getpid(), 'wrapper_starttime': st(os.getpid()),\n"
+            "    'switch_state': 'launch_pending', 'switch_active': True,\n"
+            "    'switch_pid': None, 'switch_pgid': None, 'switch_starttime': None,\n"
+            "}\n"
+            "meta_p.write_text(json.dumps(meta) + '\\n')\n"
+            "gr, gw = os.pipe()\n"
+            "cmd = [sys.executable, '-c', f'import pathlib; pathlib.Path({str(marker_p)!r}).write_text(\"ran\")']\n"
+            "subprocess.Popen([sys.executable, '-I', '-B', '-c', gate_src, str(gr), *cmd], start_new_session=True, pass_fds=(gr,))\n"
+            "os.close(gr)\n"
+            "ready_p.write_text('ready')\n"
+            "time.sleep(30)\n"
+        )
+        wrapper = subprocess.Popen(
+            [sys.executable, "-c", wrapper_code, str(h1_meta), str(ready_flag), str(marker), owner_h1, lr._SWITCH_LAUNCH_GATE],
+        )
+        deadline = time.monotonic() + 5.0
+        while not ready_flag.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ready_flag.exists())
+
+        # While wrapper is STILL alive, reconcile-pre-go MUST refuse (exit 4)
+        rec_live = subprocess.run(
+            ["/bin/sh", str(helper_h1), "reconcile-pre-go", "--owner", owner_h1],
+            capture_output=True, text=True, env=env_h1,
+        )
+        self.assertEqual(rec_live.returncode, 4, msg=rec_live.stderr)
+
+        # SIGKILL wrapper before running/GO\n; gated child exits 97 without touching marker
+        os.kill(wrapper.pid, signal.SIGKILL)
+        wrapper.wait(timeout=5)
+        time.sleep(0.2)
+        self.assertFalse(marker.exists())
+
+        # Both restore modes still refuse raw launch_pending (exit 4)
+        for r_args in (["restore", "--owner", owner_h1], ["restore", "--force-recover"]):
+            rr = subprocess.run(["/bin/sh", str(helper_h1), *r_args], capture_output=True, text=True, env=env_h1)
+            self.assertEqual(rr.returncode, 4, msg=rr.stderr)
+        # Wrong owner refuses reconcile-pre-go (exit 4)
+        rec_bad_owner = subprocess.run(
+            ["/bin/sh", str(helper_h1), "reconcile-pre-go", "--owner", "rbc_other.rba_other"],
+            capture_output=True, text=True, env=env_h1,
+        )
+        self.assertEqual(rec_bad_owner.returncode, 4, msg=rec_bad_owner.stderr)
+        # Valid owner-bound reconcile-pre-go succeeds, transitions to idle, then restore + fresh quiesce succeed!
+        rec_ok = subprocess.run(
+            ["/bin/sh", str(helper_h1), "reconcile-pre-go", "--owner", owner_h1],
+            capture_output=True, text=True, env=env_h1,
+        )
+        self.assertEqual(rec_ok.returncode, 0, msg=rec_ok.stderr)
+        rec_meta = json.loads(h1_meta.read_text(encoding="utf-8"))
+        self.assertEqual(rec_meta["switch_state"], "idle")
+        self.assertEqual(rec_meta["reconciled_from"], "launch_pending")
+        self.assertFalse(rec_meta["switch_active"])
+        res_ok = subprocess.run(
+            ["/bin/sh", str(helper_h1), "restore", "--owner", owner_h1],
+            capture_output=True, text=True, env=env_h1,
+        )
+        self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+        q1 = subprocess.run(
+            ["/bin/sh", str(helper_h1), "quiesce", "--owner", "rbc_next.rba_next", "--lock-file", str(h1_lock)],
+            capture_output=True, text=True, env=env_h1,
+        )
+        self.assertEqual(q1.returncode, 0, msg=q1.stderr)
+        subprocess.run(
+            ["/bin/sh", str(helper_h1), "restore", "--owner", "rbc_next.rba_next"],
+            capture_output=True, text=True, env=env_h1, check=True,
+        )
+
+        # ---- H2: real controller interrupted between state & sidecar during release recovers on worker retry ----
+        h2_ctrl, h2_cs, h2_ctrl_cmd = self._new_ctrl("r8-h2")
+        h2_ap = self._make_approval(self.prev_sha)
+        h2_ap_sha = h2_ap.with_name(h2_ap.name + ".sha256").read_text(encoding="utf-8").split()[0]
+        c_h2 = mcr.claim_controller_rollback(
+            control_dir=h2_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+            approval_sha256=h2_ap_sha, reason="r8 h2",
+            request_id="rbr_r8h2", phase="full", attempt_id="rba_r8h2", now=self.now,
+        )
+        cid_h2 = c_h2["rollback_owner"]["claim_id"]
+
+        def _hook(stage: str, _p: Path) -> None:
+            if stage == "between_state_and_sidecar":
+                raise RuntimeError("simulated mid-release crash")
+
+        mcr._CONTROL_STATE_WRITE_HOOK = _hook
+        try:
+            with self.assertRaisesRegex(RuntimeError, "simulated mid-release crash"):
+                mcr.release_controller_rollback(
+                    control_dir=h2_ctrl, host="vps-hub", claim_id=cid_h2,
+                    attempt_id="rba_r8h2", fence_seq=1,
+                    outcome="succeeded", observed_revision=self.prev_sha, now=self.now,
+                )
+        finally:
+            mcr._CONTROL_STATE_WRITE_HOOK = None
+
+        h2_run = self.tmp / "r8-h2-run"
+        h2_run.mkdir(mode=0o700)
+        lr._write_rollback_state(
+            h2_run / "rollback-state.json",
+            phase="release_pending", branch_state="restored", claim_state="release_pending",
+            host="vps-hub", rollout_id=self.rollout_id, promoted_sha=self.promoted_sha,
+            previous_deploy_sha=self.prev_sha, restored_sha=self.prev_sha, revert_strategy="cas",
+            approval_sha256=h2_ap_sha, claim_request_id="rbr_r8h2", claim_attempt_id="rba_r8h2",
+            claim_fence_seq=1, rollback_claim_id=cid_h2, activated_revision=self.prev_sha,
+            pending_release_outcome="succeeded", now=self.now,
+        )
+        subprocess.run(["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.prev_sha}:refs/heads/deploy-vps-hub"], check=True)
+        h2_base = self._runner(calls=[])
+
+        def h2_runner(argv, *, label, capture=True, timeout=360, env=None):
+            if label.startswith("authoritative controller-rollback-"):
+                return lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+            if label == "check pre-rollback configuration-revision":
+                return subprocess.CompletedProcess(argv, 0, self.prev_sha + "\n", "")
+            return h2_base(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+        h2_done = lr.run_linux_rollback(**self._common_kwargs(
+            calls=[], run_dir=h2_run, approval_file=h2_ap,
+            controller_cmd=h2_ctrl_cmd, controller_dir=str(h2_ctrl), control_state_path=h2_cs,
+            runner=h2_runner,
+        ))
+        self.assertTrue(h2_done["resumed_release"])
+        ptr = json.loads((h2_ctrl / ".control_state.json.generations" / "CURRENT.json").read_text(encoding="utf-8"))
+        self.assertFalse(ptr["mirror_pending"])
+
+        # ---- H3: superseded attempt A's release_pending fails closed after replacement B ends failed ----
+        h3_ctrl, h3_cs, h3_ctrl_cmd = self._new_ctrl("r8-h3")
+        c_h3 = mcr.claim_controller_rollback(
+            control_dir=h3_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+            approval_sha256=h2_ap_sha, reason="r8 h3 A",
+            request_id="rbr_r8h3", phase="full", attempt_id="rba_A", now=self.now,
+        )
+        cid_h3 = c_h3["rollback_owner"]["claim_id"]
+        mcr.claim_controller_rollback(
+            control_dir=h3_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+            approval_sha256=h2_ap_sha, reason="r8 h3 B",
+            resume_claim_id=cid_h3, phase="full", attempt_id="rba_B",
+            supersede_attempt_id="rba_A", now=self.now,
+        )
+        mcr.end_controller_rollback_attempt(
+            control_dir=h3_ctrl, host="vps-hub", claim_id=cid_h3, attempt_id="rba_B",
+            fence_seq=2, outcome="failed", reason="B failed", now=self.now,
+        )
+        h3_run = self.tmp / "r8-h3-run"
+        h3_run.mkdir(mode=0o700)
+        lr._write_rollback_state(
+            h3_run / "rollback-state.json",
+            phase="release_pending", branch_state="restored", claim_state="release_pending",
+            host="vps-hub", rollout_id=self.rollout_id, promoted_sha=self.promoted_sha,
+            previous_deploy_sha=self.prev_sha, restored_sha=self.prev_sha, revert_strategy="cas",
+            approval_sha256=h2_ap_sha, claim_request_id="rbr_r8h3", claim_attempt_id="rba_A",
+            claim_fence_seq=1, rollback_claim_id=cid_h3, activated_revision=self.prev_sha,
+            pending_release_outcome="succeeded", now=self.now,
+        )
+        with self.assertRaisesRegex(RuntimeError, "no active attempt"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=[], run_dir=h3_run, approval_file=h2_ap,
+                controller_cmd=h3_ctrl_cmd, controller_dir=str(h3_ctrl), control_state_path=h3_cs,
+                runner=h2_runner,
+            ))
+
+        # ---- M1: retrying completed revert-only handoff returns identical receipt without re-claiming ----
+        m1_ctrl, m1_cs, m1_ctrl_cmd = self._new_ctrl("r8-m1")
+        m1_run = self.tmp / "r8-m1-run"
+        m1_run.mkdir(mode=0o700)
+        m1_rcpt = m1_run / "revert-receipt.json"
+        subprocess.run(["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"], check=True)
+        m1_claims: list[str] = []
+
+        def m1_ssh_runner(argv, *, label, capture=True, timeout=360, env=None):
+            if label == "verify remote hostname":
+                return subprocess.CompletedProcess(argv, 0, "vps-hub\n", "")
+            if label in ("inspect paseo.service User/MainPID", "verify remote paseo.service"):
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    f"User=djbclark\nMainPID=1111\nActiveState=active\nSubState=running\nEnvironment=PASEO_HOME={self.home.resolve()}\n",
+                    "",
+                )
+            if label == "read remote paseo.pid":
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"pid": 1111, "serverId": "srv_N-kMZYxz7uv1"}), "")
+            if label == "verify remote daemon server_id":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"localDaemon": "running", "connectedDaemon": "reachable", "serverId": "srv_N-kMZYxz7uv1", "pid": 1111}),
+                    "",
+                )
+            if label == "authoritative controller-rollback-claim":
+                m1_claims.append(label)
+                return lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+            if label.startswith("authoritative controller-rollback-"):
+                return lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+            return h2_base(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+        rv1 = lr.run_linux_rollback(**self._common_kwargs(
+            calls=[], run_dir=m1_run, mode="revert-only", target_ssh="vps-hub",
+            paseo_home=self.home.resolve(), approval_file=h2_ap, revert_receipt_path=m1_rcpt,
+            controller_cmd=m1_ctrl_cmd, controller_dir=str(m1_ctrl), control_state_path=m1_cs,
+            runner=m1_ssh_runner,
+        ))
+        rcpt_bytes_1 = m1_rcpt.read_bytes()
+        rv2 = lr.run_linux_rollback(**self._common_kwargs(
+            calls=[], run_dir=m1_run, mode="revert-only", target_ssh="vps-hub",
+            paseo_home=self.home.resolve(), approval_file=h2_ap, revert_receipt_path=m1_rcpt,
+            controller_cmd=m1_ctrl_cmd, controller_dir=str(m1_ctrl), control_state_path=m1_cs,
+            runner=m1_ssh_runner,
+        ))
+        self.assertTrue(rv2["resumed_completed_handoff"])
+        self.assertEqual(rv1["handoff_receipt_sha256"], rv2["handoff_receipt_sha256"])
+        self.assertEqual(m1_rcpt.read_bytes(), rcpt_bytes_1)
+        self.assertEqual(len(m1_claims), 1)
+        # activate-only succeeds using the original receipt
+        act_res = lr.run_linux_rollback(**self._common_kwargs(
+            calls=[], run_dir=m1_run, mode="activate-only",
+            approval_file=h2_ap, revert_receipt_path=m1_rcpt,
+            controller_cmd=m1_ctrl_cmd, controller_dir=str(m1_ctrl), control_state_path=m1_cs,
+            runner=h2_runner,
+        ))
+        self.assertTrue(act_res["ok"])
+
+        # ---- M2: historical release preserved even after a new rollback_owner starts on dann ----
+        mcr.claim_controller_rollback(
+            control_dir=h2_ctrl, host="dann", rollout_id=self.rollout_id,
+            approval_sha256=h2_ap_sha, reason="new dann claim",
+            request_id="rbr_r8m2_dann", phase="full", attempt_id="rba_r8m2_dann", now=self.now,
+        )
+        m2_run = self.tmp / "r8-m2-run"
+        m2_run.mkdir(mode=0o700)
+        lr._write_rollback_state(
+            m2_run / "rollback-state.json",
+            phase="release_pending", branch_state="restored", claim_state="release_pending",
+            host="vps-hub", rollout_id=self.rollout_id, promoted_sha=self.promoted_sha,
+            previous_deploy_sha=self.prev_sha, restored_sha=self.prev_sha, revert_strategy="cas",
+            approval_sha256=h2_ap_sha, claim_request_id="rbr_r8h2", claim_attempt_id="rba_r8h2",
+            claim_fence_seq=1, rollback_claim_id=cid_h2, activated_revision=self.prev_sha,
+            pending_release_outcome="succeeded", now=self.now,
+        )
+        subprocess.run(["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"], check=True)
+        with self.assertRaisesRegex(RuntimeError, "reconciliation_failure.*already committed and preserved"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=[], run_dir=m2_run, approval_file=h2_ap,
+                controller_cmd=h2_ctrl_cmd, controller_dir=str(h2_ctrl), control_state_path=h2_cs,
+                runner=h2_runner,
+            ))
+        m2_state = mcr._read_atomic_journal(m2_run / "rollback-state.json", "r8 m2")
+        self.assertTrue(m2_state["historical_release_preserved"])
+        self.assertEqual(
+            json.loads(h2_cs.read_text(encoding="utf-8"))["rollback_owner"]["host"],
+            "dann",
+        )
+
+        # ---- M3: settled legacy R6 lock record migrates in-place (preserving inode); ambiguous/live/corrupt refuse ----
+        helper_m3, _dropin_m3, env_m3 = self._make_timer_hold_sandbox("r8-m3")
+        m3_lock = self.tmp / "r8-m3.lock"
+        m3_lock.write_text(json.dumps({
+            "switch_active": False, "switch_pid": None, "switch_pgid": None,
+        }) + "\n", encoding="utf-8")
+        orig_ino = m3_lock.stat().st_ino
+        qm3 = subprocess.run(
+            ["/bin/sh", str(helper_m3), "quiesce", "--owner", "rbc_m3.rba_m3", "--lock-file", str(m3_lock)],
+            capture_output=True, text=True, env=env_m3,
+        )
+        self.assertEqual(qm3.returncode, 0, msg=qm3.stderr)
+        self.assertEqual(m3_lock.stat().st_ino, orig_ino)
+        self.assertEqual(m3_lock.read_text(encoding="utf-8"), "")
+        # Also test restore migrating a settled R6 record written directly into the lock inode
+        m3_lock.write_text(json.dumps({
+            "switch_active": False, "switch_pid": None, "switch_pgid": None,
+        }) + "\n", encoding="utf-8")
+        rm3 = subprocess.run(
+            ["/bin/sh", str(helper_m3), "restore", "--owner", "rbc_m3.rba_m3"],
+            capture_output=True, text=True, env=env_m3,
+        )
+        self.assertEqual(rm3.returncode, 0, msg=rm3.stderr)
+        self.assertEqual(m3_lock.stat().st_ino, orig_ino)
+        self.assertEqual(m3_lock.read_text(encoding="utf-8"), "")
+        # Ambiguous and corrupt legacy lock records refuse exit 4 without truncating!
+        for bad_raw in (
+            json.dumps({"switch_active": True, "switch_pid": None, "switch_pgid": None}) + "\n",
+            "{not-json",
+        ):
+            m3_lock.write_text(bad_raw, encoding="utf-8")
+            rb = subprocess.run(
+                ["/bin/sh", str(helper_m3), "quiesce", "--owner", "rbc_m3b.rba_m3b", "--lock-file", str(m3_lock)],
+                capture_output=True, text=True, env=env_m3,
+            )
+            self.assertEqual(rb.returncode, 4, msg=rb.stderr)
+            self.assertEqual(m3_lock.read_text(encoding="utf-8"), bad_raw)
+
 
 if __name__ == "__main__":
     unittest.main()

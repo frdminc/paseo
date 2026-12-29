@@ -191,7 +191,7 @@ def _parse_with_real_script(script_path: Path, script_argv: list[str]) -> argpar
     if script_path.name == "nix_timer_hold.sh":
         if script_argv == ["status"]:
             return argparse.Namespace(action="status")
-        if len(script_argv) == 3 and script_argv[0] in ("quiesce", "restore") and script_argv[1] == "--owner" and script_argv[2]:
+        if len(script_argv) == 3 and script_argv[0] in ("quiesce", "restore", "reconcile-pre-go") and script_argv[1] == "--owner" and script_argv[2]:
             return argparse.Namespace(action=script_argv[0], owner=script_argv[2])
         if script_argv == ["restore", "--force-recover"]:
             return argparse.Namespace(action="restore", force_recover=True)

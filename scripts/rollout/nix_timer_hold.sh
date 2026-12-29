@@ -23,6 +23,7 @@
 #   sudo /bin/sh "$KIT/nix_timer_hold.sh" quiesce --owner <claim_id> [--lock-file <abs_path>]
 #   sudo /bin/sh "$KIT/nix_timer_hold.sh" restore --owner <claim_id> [--lock-file <abs_path>]
 #   sudo /bin/sh "$KIT/nix_timer_hold.sh" restore --force-recover [--lock-file <abs_path>]
+#   sudo /bin/sh "$KIT/nix_timer_hold.sh" reconcile-pre-go --owner <claim_id>.<attempt_id> [--lock-file <abs_path>]
 set -eu
 
 DROPIN_DIR="/run/systemd/system/nixos-upgrade.timer.d"
@@ -39,19 +40,25 @@ usage:
   nix_timer_hold.sh quiesce --owner <claim_id> [--lock-file <abs_path>]
   nix_timer_hold.sh restore --owner <claim_id> [--lock-file <abs_path>]
   nix_timer_hold.sh restore --force-recover [--lock-file <abs_path>]
+  nix_timer_hold.sh reconcile-pre-go --owner <claim_id>.<attempt_id> [--lock-file <abs_path>]
 
 Commands:
-  status   Show hold drop-in presence, owner, lock path, nixos-upgrade.timer/service state, and queued jobs.
-  quiesce  Rollback-only: acquire kernel flock(s), refuse (exit 3) if nixos-upgrade.service is
-           active, queued, lacks explicit PID/cgroup evidence, or has a populated cgroup; refuse
-           (exit 4) if locked or held by another owner or unrecognized drop-in; write owner file,
-           lock pointer, and 99-paseo-rollout-hold.conf; reload systemd; stop nixos-upgrade.timer;
-           and verify exclusion (auto-restoring on failure so a broken quiesce never strands the hold).
-  restore  Acquire the same kernel flock(s) (refuse exit 4 while switch or another recoverer holds
-           them, or while a recorded switch PID/PGID is still alive); refuse (exit 3) if
-           nixos-upgrade.service is active/queued/populated; verify matching --owner (bypass only
-           with --force-recover); remove hold drop-in, owner file, and lock pointer (leaving lock
-           files persistent); reload systemd; start nixos-upgrade.timer; and verify active schedule.
+  status           Show hold drop-in presence, owner, lock path, nixos-upgrade.timer/service state, and queued jobs.
+  quiesce          Rollback-only: acquire kernel flock(s), migrate any settled legacy R6 lock bytes in-place,
+                   refuse (exit 3) if nixos-upgrade.service is active, queued, lacks explicit PID/cgroup evidence,
+                   or has a populated cgroup; refuse (exit 4) if locked or held by another owner or unrecognized
+                   drop-in; write owner file, lock metadata, lock pointer, and 99-paseo-rollout-hold.conf; reload
+                   systemd; stop nixos-upgrade.timer; and verify exclusion (auto-restoring on failure so a broken
+                   quiesce never strands the hold).
+  restore          Acquire the same kernel flock(s) (refuse exit 4 while switch or another recoverer holds
+                   them, on launch_pending/indeterminate/corrupt metadata, or while a recorded switch PID/PGID
+                   is still alive); refuse (exit 3) if nixos-upgrade.service is active/queued/populated; verify
+                   matching --owner (bypass only with --force-recover); remove hold drop-in, metadata, owner file,
+                   and lock pointer (leaving lock files persistent); reload systemd; start nixos-upgrade.timer;
+                   and verify active schedule.
+  reconcile-pre-go Owner-bound recovery for a valid pipe-gated launch_pending record whose launcher wrapper
+                   died before publishing running/GO\n: acquires the same kernel flock(s), verifies owner match
+                   and dead wrapper PID/starttime, and transitions .meta.json atomically to restorable idle.
 EOF
 }
 
@@ -324,6 +331,323 @@ except BaseException:
 ' "$lp_path" "$meta_path" "$owner_id"
 }
 
+migrate_legacy_lock_record() {
+  lp_path="$1"
+  if [ -z "$lp_path" ]; then
+    return 0
+  fi
+  python3 -I -B -c '
+import json, os, pathlib, stat, sys
+
+lock_path = pathlib.Path(sys.argv[1])
+if lock_path.is_symlink():
+    sys.stderr.write(f"nix_timer_hold: refusing action; lock path is a symlink: {lock_path}\n")
+    sys.exit(4)
+if not lock_path.exists():
+    sys.exit(0)
+if not lock_path.is_file():
+    sys.stderr.write(f"nix_timer_hold: refusing action; lock path is not a regular file: {lock_path}\n")
+    sys.exit(4)
+try:
+    raw = lock_path.read_text(encoding="utf-8")
+except OSError as exc:
+    sys.stderr.write(f"nix_timer_hold: refusing action; cannot read lock file {lock_path}: {exc}\n")
+    sys.exit(4)
+if not raw.strip():
+    sys.exit(0)
+
+try:
+    data = json.loads(raw)
+except Exception as exc:
+    sys.stderr.write(f"nix_timer_hold: refusing action; corrupt lock record in {lock_path}: {exc}\n")
+    sys.exit(4)
+if not isinstance(data, dict):
+    sys.stderr.write(f"nix_timer_hold: refusing action; lock record in {lock_path} is not a JSON object\n")
+    sys.exit(4)
+
+def read_proc_starttime(pid):
+    stat_path = pathlib.Path(f"/proc/{pid}/stat")
+    try:
+        txt = stat_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    pos = txt.rfind(") ")
+    if pos == -1:
+        return None
+    fields = txt[pos + 2:].split()
+    return fields[19] if len(fields) >= 20 else None
+
+def pid_alive(pid, expected_start):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    if isinstance(expected_start, str) and expected_start.strip():
+        cur = read_proc_starttime(pid)
+        if cur is not None and cur != expected_start.strip():
+            return False
+    return True
+
+def pgid_has_live_members(pgid):
+    proc_root = pathlib.Path("/proc")
+    if proc_root.is_dir():
+        target = str(pgid)
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                txt = (entry / "stat").read_text(encoding="utf-8")
+            except OSError:
+                continue
+            pos = txt.rfind(") ")
+            if pos == -1:
+                continue
+            fields = txt[pos + 2:].split()
+            if len(fields) >= 3 and fields[0] != "Z":
+                if fields[2] == target or (len(fields) >= 4 and fields[3] == target):
+                    return True
+        return False
+    try:
+        os.kill(-pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+sw_active = data.get("switch_active")
+if type(sw_active) is not bool:
+    sys.stderr.write(f"nix_timer_hold: refusing action; invalid switch_active={sw_active!r} in {lock_path}\n")
+    sys.exit(4)
+
+sw_pid = data.get("switch_pid")
+sw_pgid = data.get("switch_pgid")
+sw_start = data.get("switch_starttime")
+has_pid = type(sw_pid) is int and sw_pid > 0
+has_pgid = type(sw_pgid) is int and sw_pgid > 0
+
+if sw_pid is not None and not has_pid:
+    sys.stderr.write(f"nix_timer_hold: refusing action; invalid switch_pid={sw_pid!r} in {lock_path}\n")
+    sys.exit(4)
+if sw_pgid is not None and not has_pgid:
+    sys.stderr.write(f"nix_timer_hold: refusing action; invalid switch_pgid={sw_pgid!r} in {lock_path}\n")
+    sys.exit(4)
+
+if "switch_state" in data:
+    sw_state = data.get("switch_state")
+    if sw_state == "launch_pending":
+        sys.stderr.write(f"nix_timer_hold: refusing action; indeterminate launch_pending in {lock_path}\n")
+        sys.exit(4)
+    if sw_state not in ("quiesced", "idle", "running", "descendants_survived"):
+        sys.stderr.write(f"nix_timer_hold: refusing action; invalid switch_state={sw_state!r} in {lock_path}\n")
+        sys.exit(4)
+    if (sw_state in ("running", "descendants_survived") or sw_active is True) and not (has_pid and has_pgid):
+        sys.stderr.write(f"nix_timer_hold: refusing action; active lock record missing PID/PGID in {lock_path}\n")
+        sys.exit(4)
+elif sw_active is True:
+    if not (has_pid and has_pgid):
+        sys.stderr.write(
+            f"nix_timer_hold: refusing action; ambiguous legacy lock record (switch_active=true without PID/PGID) in {lock_path}\n"
+        )
+        sys.exit(4)
+
+if has_pid and pid_alive(sw_pid, sw_start):
+    sys.stderr.write(f"nix_timer_hold: refusing action; switch_pid={sw_pid} in {lock_path} is still alive\n")
+    sys.exit(4)
+if has_pgid and pgid_has_live_members(sw_pgid):
+    sys.stderr.write(
+        f"nix_timer_hold: refusing action; switch process group/session pgid={sw_pgid} in {lock_path} still has live members\n"
+    )
+    sys.exit(4)
+
+# Record is proven settled; truncate the persistent lock inode in-place (never unlink/rename).
+flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(str(lock_path), flags)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.stderr.write(f"nix_timer_hold: refusing action; lock path is not regular during migration: {lock_path}\n")
+        sys.exit(4)
+    os.ftruncate(fd, 0)
+    os.fsync(fd)
+finally:
+    os.close(fd)
+' "$lp_path"
+}
+
+reconcile_pre_go_meta() {
+  lp_path="$1"
+  owner_id="$2"
+  meta_path="${lp_path}.meta.json"
+  python3 -I -B -c '
+import errno, json, os, pathlib, stat, sys, tempfile
+
+lock_path = pathlib.Path(sys.argv[1])
+meta_path = pathlib.Path(sys.argv[2])
+owner_id = sys.argv[3]
+
+if meta_path.is_symlink():
+    sys.stderr.write(f"nix_timer_hold: refusing reconcile-pre-go; metadata path is a symlink: {meta_path}\n")
+    sys.exit(4)
+if not meta_path.exists() or not meta_path.is_file():
+    sys.stderr.write(f"nix_timer_hold: refusing reconcile-pre-go; missing regular metadata file: {meta_path}\n")
+    sys.exit(4)
+try:
+    raw = meta_path.read_text(encoding="utf-8")
+except OSError as exc:
+    sys.stderr.write(f"nix_timer_hold: refusing reconcile-pre-go; cannot read {meta_path}: {exc}\n")
+    sys.exit(4)
+if not raw.strip():
+    sys.stderr.write(f"nix_timer_hold: refusing reconcile-pre-go; empty metadata file: {meta_path}\n")
+    sys.exit(4)
+try:
+    data = json.loads(raw)
+except Exception as exc:
+    sys.stderr.write(f"nix_timer_hold: refusing reconcile-pre-go; corrupt metadata in {meta_path}: {exc}\n")
+    sys.exit(4)
+if not isinstance(data, dict):
+    sys.stderr.write(f"nix_timer_hold: refusing reconcile-pre-go; metadata in {meta_path} is not a JSON object\n")
+    sys.exit(4)
+
+schema_val = data.get("schema")
+if schema_val != 1:
+    sys.stderr.write(f"nix_timer_hold: refusing reconcile-pre-go; invalid schema={schema_val!r}\n")
+    sys.exit(4)
+sw_state = data.get("switch_state")
+if sw_state != "launch_pending":
+    sys.stderr.write(
+        f"nix_timer_hold: refusing reconcile-pre-go; switch_state={sw_state!r} != launch_pending\n"
+    )
+    sys.exit(4)
+sw_active = data.get("switch_active")
+if sw_active is not True:
+    sys.stderr.write(
+        f"nix_timer_hold: refusing reconcile-pre-go; switch_active={sw_active!r} != true\n"
+    )
+    sys.exit(4)
+launch_mode = data.get("launch_mode")
+if launch_mode != "pipe_gated":
+    sys.stderr.write(
+        f"nix_timer_hold: refusing reconcile-pre-go; launch_mode={launch_mode!r} != pipe_gated\n"
+    )
+    sys.exit(4)
+launch_id = data.get("launch_id")
+if not isinstance(launch_id, str) or not launch_id.strip():
+    sys.stderr.write("nix_timer_hold: refusing reconcile-pre-go; missing non-empty launch_id\n")
+    sys.exit(4)
+if data.get("switch_pid") is not None or data.get("switch_pgid") is not None:
+    sys.stderr.write("nix_timer_hold: refusing reconcile-pre-go; switch_pid/switch_pgid must be null in pre-GO record\n")
+    sys.exit(4)
+
+claim_id = data.get("claim_id")
+attempt_id = data.get("attempt_id")
+rec_owner = data.get("owner")
+if (
+    not isinstance(claim_id, str)
+    or not isinstance(attempt_id, str)
+    or rec_owner != owner_id
+    or f"{claim_id}.{attempt_id}" != owner_id
+):
+    sys.stderr.write(
+        f"nix_timer_hold: refusing reconcile-pre-go; metadata owner {rec_owner!r} does not match --owner {owner_id!r}\n"
+    )
+    sys.exit(4)
+
+wrapper_pid = data.get("wrapper_pid")
+wrapper_start = data.get("wrapper_starttime")
+if type(wrapper_pid) is not int or wrapper_pid <= 0:
+    sys.stderr.write(f"nix_timer_hold: refusing reconcile-pre-go; invalid wrapper_pid={wrapper_pid!r}\n")
+    sys.exit(4)
+if pathlib.Path("/proc").is_dir() and (not isinstance(wrapper_start, str) or not wrapper_start.strip()):
+    sys.stderr.write(
+        "nix_timer_hold: refusing reconcile-pre-go; missing wrapper_starttime on /proc host (ambiguous PID reuse)\n"
+    )
+    sys.exit(4)
+
+def read_proc_starttime(pid):
+    try:
+        txt = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    pos = txt.rfind(") ")
+    if pos == -1:
+        return None
+    fields = txt[pos + 2:].split()
+    return fields[19] if len(fields) >= 20 else None
+
+def pid_alive(pid, expected_start):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    if isinstance(expected_start, str) and expected_start.strip():
+        cur = read_proc_starttime(pid)
+        if cur is not None and cur != expected_start.strip():
+            return False
+    return True
+
+if pid_alive(wrapper_pid, wrapper_start):
+    sys.stderr.write(
+        f"nix_timer_hold: refusing reconcile-pre-go; launcher wrapper_pid={wrapper_pid} is still alive\n"
+    )
+    sys.exit(4)
+
+reconciled = {
+    "schema": 1,
+    "owner": owner_id,
+    "claim_id": claim_id,
+    "attempt_id": attempt_id,
+    "launch_id": launch_id.strip(),
+    "launch_mode": "pipe_gated",
+    "reconciled_from": "launch_pending",
+    "reconciled_dead_wrapper_pid": wrapper_pid,
+    "switch_state": "idle",
+    "switch_active": False,
+    "switch_pid": None,
+    "switch_pgid": None,
+    "switch_starttime": None,
+}
+raw_out = (json.dumps(reconciled, sort_keys=True) + "\n").encode("utf-8")
+parent = meta_path.parent
+fd, tmp_name = tempfile.mkstemp(prefix=f".{meta_path.name}.", suffix=".tmp", dir=str(parent))
+tmp_path = pathlib.Path(tmp_name)
+try:
+    os.fchmod(fd, 0o600)
+    if os.geteuid() == 0:
+        try:
+            lst = os.lstat(lock_path)
+            if stat.S_ISREG(lst.st_mode):
+                os.fchown(fd, lst.st_uid, lst.st_gid)
+        except OSError:
+            pass
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(raw_out)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, meta_path)
+    try:
+        dfd = os.open(str(parent), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+            raise
+except BaseException:
+    try:
+        tmp_path.unlink()
+    except OSError:
+        pass
+    raise
+print(f"nix_timer_hold: reconciled pre-GO launch_pending for owner={owner_id} (dead wrapper_pid={wrapper_pid})")
+' "$lp_path" "$meta_path" "$owner_id"
+}
+
 check_no_live_activation_process() {
   lp_path="$1"
   hold_present="${2:-0}"
@@ -480,15 +804,6 @@ elif hold_present:
         f"nix_timer_hold: refusing restore; indeterminate: hold exists without activation metadata {meta_path}\n"
     )
     sys.exit(4)
-
-if lock_path.exists() and not lock_path.is_symlink() and lock_path.is_file():
-    try:
-        lock_raw = lock_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        sys.stderr.write(f"nix_timer_hold: refusing restore; cannot read lock file {lock_path}: {exc}\n")
-        sys.exit(4)
-    if lock_raw.strip():
-        validate_meta_obj(lock_raw, lock_path)
 ' "$lp_path" "$hold_present"
 }
 
@@ -769,6 +1084,9 @@ case "${1:-}" in
       exit 4
     fi
 
+    # M3: validate and migrate any settled legacy R6 lock bytes in-place before writing a new hold.
+    migrate_legacy_lock_record "$TARGET_LOCK"
+
     # Re-check service/cgroup/jobs inside the kernel lock before writing drop-in.
     check_service_idle_or_settled_failed
 
@@ -844,8 +1162,10 @@ case "${1:-}" in
     if [ -e "$DROPIN_FILE" ] || [ -L "$DROPIN_FILE" ] || [ -e "$OWNER_FILE" ] || [ -L "$OWNER_FILE" ] || [ -e "$LOCK_PTR_FILE" ] || [ -L "$LOCK_PTR_FILE" ]; then
       HOLD_PRESENT=1
     fi
+    migrate_legacy_lock_record "$TARGET_LOCK"
     check_no_live_activation_process "$TARGET_LOCK" "$HOLD_PRESENT"
     if [ -n "$EXTRA_LOCK" ] && [ "$EXTRA_LOCK" != "$TARGET_LOCK" ]; then
+      migrate_legacy_lock_record "$EXTRA_LOCK"
       check_no_live_activation_process "$EXTRA_LOCK" "0"
     fi
     check_service_idle_or_settled_failed
@@ -867,6 +1187,48 @@ case "${1:-}" in
     fi
 
     restore_timer
+    trap - INT TERM HUP EXIT
+    close_locks
+    ;;
+  reconcile-pre-go)
+    shift
+    OWNER_ID=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --owner)
+          [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+          OWNER_ID="$2"
+          shift 2
+          ;;
+        --lock-file)
+          [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+          CLI_LOCK_FILE="$2"
+          shift 2
+          ;;
+        *)
+          usage >&2
+          exit 2
+          ;;
+      esac
+    done
+    validate_owner "$OWNER_ID"
+
+    acquire_kernel_locks restore 0
+    trap 'close_locks' EXIT
+    trap 'trap - INT TERM HUP EXIT; close_locks; exit 143' INT TERM HUP
+
+    if [ ! -f "$OWNER_FILE" ] || [ -L "$OWNER_FILE" ]; then
+      echo "nix_timer_hold: refusing reconcile-pre-go; missing or invalid owner file $OWNER_FILE" >&2
+      exit 4
+    fi
+    existing_owner="$(cat "$OWNER_FILE")"
+    if [ "$existing_owner" != "$OWNER_ID" ]; then
+      echo "nix_timer_hold: refusing reconcile-pre-go; hold owned by '$existing_owner' (requested '$OWNER_ID')" >&2
+      exit 4
+    fi
+
+    migrate_legacy_lock_record "$TARGET_LOCK"
+    reconcile_pre_go_meta "$TARGET_LOCK" "$OWNER_ID"
     trap - INT TERM HUP EXIT
     close_locks
     ;;
