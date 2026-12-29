@@ -9809,6 +9809,10 @@ class LinuxPromoteTests(unittest.TestCase):
         bound_r24_path = run_dir / f"consume-intent-pre-activate-{grant_id}.r26bound.json"
         mcr._write_atomic_journal(
             bound_r24_path,
+            {k: v for k, v in intent.items() if k not in ("generation", *mcr._JOURNAL_ENVELOPE_KEYS)},
+        )
+        mcr._write_atomic_journal(
+            bound_r24_path,
             {**r23_payload, "local_cleanup_control_state_path": str(absent_cs.resolve())},
         )
         with self.assertRaisesRegex(ValueError, "unbound legacy R23"):
@@ -10236,6 +10240,446 @@ class LinuxPromoteTests(unittest.TestCase):
         finally:
             mcr._DETACHED_INSTALL_LOCK_HOOK = orig_inst_hook
             mcr._DETACHED_VERIFIED_ABSENT_LOCK_HOOK = orig_abs_hook
+
+    def test_r28_m1_legacy_bound_provenance_and_r26_upgrade_compat(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        class _HardCrash(BaseException):
+            pass
+
+        base_vps = self._hybrid_runner(host="vps-hub")
+        run_dir = self.tmp / "r28"
+        run_dir.mkdir(mode=0o700)
+
+        def _crash_runner(argv, *, label, **kw):
+            if label == "pinned nixos-rebuild switch activation":
+                raise _HardCrash("simulated crash")
+            return base_vps(argv, label=label, **kw)
+
+        with self.assertRaises(_HardCrash):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_dir, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=_crash_runner,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        intent_path = sorted(run_dir.glob("consume-intent-pre-activate-*.json"))[0]
+        intent = mcr._read_atomic_journal(intent_path, "r28-intent")
+        sw_unit = intent["switch_unit"]
+        grant_id = intent["grant_id"]
+        agent_id = "01e043c2-daa2-4bcf-b66f-3cad14f88df5"
+        res_file = run_dir / "switch-exit-resolution.json"
+        mcr._atomic_write_0600(
+            run_dir / f".promote-switch-{sw_unit}.json",
+            (json.dumps({
+                "schema": 1,
+                "host": "vps-hub",
+                "rollout_id": self.rollout_id,
+                "grant_id": grant_id,
+                "switch_unit": sw_unit,
+                "state": "exited_nonzero",
+                "returncode": 1,
+                "launcher_pid": os.getpid(),
+                "updated_at": mcr._format_utc(mcr._utc_now()),
+            }, sort_keys=True) + "\n").encode("utf-8"),
+        )
+        dec = self._ingest_signed_switch_card(
+            run_dir, question_card_id="qc-r28", host="vps-hub", grant_id=grant_id, switch_unit=sw_unit
+        )
+        issued = mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+            question_card_id="qc-r28", issued_by=agent_id,
+            observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha, summary="testing R28 legacy bound provenance and R26 compat",
+            journal_checked=True, process_tree_checked=True,
+        )
+        short_live = self.prev_sha[:12]
+
+        def _drop_after_commit(argv, *, label, **kw):
+            if label == "verify promote switch target revision":
+                return subprocess.CompletedProcess(argv, 0, short_live + "\n", "")
+            out = base_vps(argv, label=label, **kw)
+            if label.startswith("authoritative controller-complete"):
+                raise _HardCrash("drop reply after commit")
+            return out
+
+        with self.assertRaises(_HardCrash):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="r28 prepare completion",
+                runner=_drop_after_commit,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub", cgroup_probe=lambda _cg: {"status": "absent"},
+                resolution_receipt_path=res_file,
+            )
+
+        stale_bytes = (self.vps_ctrl / "control_state.json").read_bytes()
+        stale_sha_bytes = (self.vps_ctrl / "control_state.json.sha256").read_bytes()
+        rev_gen = int(json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["generation"])
+        r28_swr = {
+            "resolution_id": issued["resolution_id"],
+            "question_card_id": "qc-r28",
+            "authorized_by": "djbclark",
+            "decision_sha256": dec["decision_sha256"],
+            "switch_unit": sw_unit,
+            "disposition": "unsubmitted_pre_launch_refusal",
+            "observed_fence_state": "exited_nonzero",
+            "approved_observed_revision": self.prev_sha,
+            "live_observed_revision": short_live,
+            "resolution_sha256": issued["resolution_sha256"],
+        }
+        pre_cleanup = {
+            k: v for k, v in intent.items() if k not in ("generation", *mcr._JOURNAL_ENVELOPE_KEYS)
+        }
+        unbound_r23 = {
+            **pre_cleanup,
+            "state": "local_cleanup_pending",
+            "reconciled_action": "recovered_committed_completion",
+            "controller_status": "REVOKED",
+            "reconciled_generation": rev_gen,
+            "switch_launched": False,
+            "switch_exited": True,
+            "switch_unit": sw_unit,
+            "switch_exit_resolution": r28_swr,
+            "reconciliation_errors": ["local detached snapshot revoke failed: disk full"],
+            "updated_at": mcr._format_utc(mcr._utc_now()),
+        }
+        unbound_r23.pop("local_cleanup_control_state_path", None)
+        unbound_r23.pop("local_cleanup_require_existing_snapshot", None)
+
+        def _forbid_all(argv, *, label, **kw):
+            raise AssertionError(f"forbidden call during R28 provenance test: {label}")
+
+        def _fresh_det_dir(name: str) -> tuple[Path, Path]:
+            det_dir = self.tmp / name
+            det_dir.mkdir(mode=0o700)
+            shutil.copy2(self.vps_ctrl / "pins.json", det_dir / "pins.json")
+            shutil.copy2(self.vps_ctrl / "kit-manifest.json", det_dir / "kit-manifest.json")
+            cs = det_dir / "control_state.json"
+            return cs, cs.with_name(cs.name + ".sha256")
+
+        def _write_journal_gens(name: str, gens: list[dict[str, object]]) -> Path:
+            jpath = run_dir / name
+            for gen_rec in gens:
+                mcr._write_atomic_journal(jpath, gen_rec)
+            return jpath
+
+        def _remove_snap(cs: Path, sha_p: Path) -> None:
+            if cs.exists():
+                cs.unlink()
+            if sha_p.exists():
+                sha_p.unlink()
+
+        evidence_text = "verified detached snapshot genuinely removed after R26 upgrade"
+
+        # ---- Case 1: exact R26-adopted R23 bound shapes (4-gen and 2-gen) ----
+        det_cs, det_sha = _fresh_det_dir("r28-c1-det")
+        other_cs, _ = _fresh_det_dir("r28-c1-other")
+        bound_r26 = {
+            **unbound_r23,
+            "local_cleanup_control_state_path": str(det_cs.resolve()),
+        }
+        bound_r26.pop("reconciliation_errors", None)
+        bound_r26.pop("local_cleanup_require_existing_snapshot", None)
+        bound_r26_err = {
+            **bound_r26,
+            "reconciliation_errors": ["local detached snapshot revoke failed: missing snapshot"],
+        }
+        shapes = (
+            ("4gen-r26-adopted", [pre_cleanup, unbound_r23, bound_r26, bound_r26_err]),
+            ("2gen-r26-adopted", [unbound_r23, bound_r26]),
+        )
+        for shape_name, shape_gens in shapes:
+            with self.subTest(case1=shape_name):
+                # Missing snapshot: normal retry refuses silent skip and persists explicit True.
+                _remove_snap(det_cs, det_sha)
+                jp = _write_journal_gens(f"r28-{shape_name}-miss.json", shape_gens)
+                with self.assertRaisesRegex(RuntimeError, "refusing silent skip"):
+                    lp.reconcile_consume_intent_file(
+                        jp, controller_cmd=self.controller_cmd,
+                        reason="r28 c1 normal retry missing", runner=_forbid_all,
+                        control_state_path=det_cs, resolution_receipt_path=res_file,
+                    )
+                cp_persisted = mcr._read_atomic_journal(jp, f"r28-{shape_name}-persisted")
+                self.assertEqual(cp_persisted["state"], "local_cleanup_pending")
+                self.assertEqual(cp_persisted["local_cleanup_control_state_path"], str(det_cs.resolve()))
+                self.assertIs(cp_persisted["local_cleanup_require_existing_snapshot"], True)
+
+                # Subsequent normal retry and target-adopt retry still refuse silent skip.
+                with self.assertRaisesRegex(RuntimeError, "refusing silent skip"):
+                    lp.reconcile_consume_intent_file(
+                        jp, controller_cmd=self.controller_cmd,
+                        reason="r28 c1 retry 2", runner=_forbid_all,
+                        control_state_path=det_cs, resolution_receipt_path=res_file,
+                    )
+                with self.assertRaisesRegex(RuntimeError, "refusing silent skip"):
+                    lp.reconcile_consume_intent_file(
+                        jp, controller_cmd=self.controller_cmd,
+                        reason="r28 c1 target adopt retry", runner=_forbid_all,
+                        control_state_path=det_cs, resolution_receipt_path=res_file,
+                        adopt_r23_local_cleanup_target=True,
+                    )
+                # Wrong path or short evidence refused.
+                with self.assertRaisesRegex(ValueError, "disagrees with local_cleanup_pending target"):
+                    lp.reconcile_consume_intent_file(
+                        jp, controller_cmd=self.controller_cmd,
+                        reason="r28 c1 wrong path", runner=_forbid_all,
+                        control_state_path=other_cs,
+                        adopt_r23_local_cleanup_absent=True,
+                        r23_absent_evidence=evidence_text,
+                    )
+                with self.assertRaisesRegex(ValueError, "at least 10 characters"):
+                    lp.reconcile_consume_intent_file(
+                        jp, controller_cmd=self.controller_cmd,
+                        reason="r28 c1 short evidence", runner=_forbid_all,
+                        control_state_path=det_cs,
+                        adopt_r23_local_cleanup_absent=True,
+                        r23_absent_evidence="short",
+                    )
+                # Explicit CLI verified-absent closure succeeds and strips binding keys.
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc_abs = lp.main([
+                        "--reconcile-intent-file", str(jp),
+                        "--controller-cmd", self.controller_cmd,
+                        "--reason", f"r28 c1 cli absent close {shape_name}",
+                        "--control-state", str(det_cs),
+                        "--adopt-r23-local-cleanup-absent",
+                        "--r23-absent-evidence", evidence_text,
+                    ])
+                self.assertEqual(rc_abs, 0, err_buf.getvalue())
+                abs_res = json.loads(out_buf.getvalue())
+                self.assertEqual(abs_res["state"], "reconciled_revoked")
+                self.assertEqual(abs_res["local_cleanup_disposition"], "r23_verified_absent")
+                self.assertEqual(abs_res["local_cleanup_verified_absent_path"], str(det_cs.resolve()))
+                self.assertEqual(abs_res["local_cleanup_absent_evidence"], evidence_text)
+                self.assertEqual(abs_res["switch_exit_resolution"]["live_observed_revision"], short_live)
+                self.assertNotIn("local_cleanup_control_state_path", abs_res)
+                self.assertNotIn("local_cleanup_require_existing_snapshot", abs_res)
+
+                # Immediate verified-absent on fresh R26-bound fixture (no prior failing retry).
+                jp_imm = _write_journal_gens(f"r28-{shape_name}-imm.json", shape_gens)
+                det_cs.write_bytes(stale_bytes)
+                det_sha.write_bytes(stale_sha_bytes)
+                with self.assertRaisesRegex(ValueError, "still present"):
+                    lp.reconcile_consume_intent_file(
+                        jp_imm, controller_cmd=self.controller_cmd,
+                        reason="r28 c1 immediate absent while present", runner=_forbid_all,
+                        control_state_path=det_cs,
+                        adopt_r23_local_cleanup_absent=True,
+                        r23_absent_evidence=evidence_text,
+                    )
+                _remove_snap(det_cs, det_sha)
+                rec_imm = lp.reconcile_consume_intent_file(
+                    jp_imm, controller_cmd=self.controller_cmd,
+                    reason="r28 c1 immediate absent", runner=_forbid_all,
+                    control_state_path=det_cs,
+                    adopt_r23_local_cleanup_absent=True,
+                    r23_absent_evidence=evidence_text,
+                )
+                self.assertEqual(rec_imm["state"], "reconciled_revoked")
+                self.assertEqual(rec_imm["local_cleanup_disposition"], "r23_verified_absent")
+                self.assertNotIn("local_cleanup_control_state_path", rec_imm)
+                self.assertNotIn("local_cleanup_require_existing_snapshot", rec_imm)
+
+                # Present snapshot: normal retry revokes to REVOKED and strips binding keys.
+                jp_pres = _write_journal_gens(f"r28-{shape_name}-pres.json", shape_gens)
+                det_cs.write_bytes(stale_bytes)
+                det_sha.write_bytes(stale_sha_bytes)
+                rec_pres = lp.reconcile_consume_intent_file(
+                    jp_pres, controller_cmd=self.controller_cmd,
+                    reason="r28 c1 present revoke", runner=_forbid_all,
+                    control_state_path=det_cs, resolution_receipt_path=res_file,
+                )
+                self.assertEqual(rec_pres["state"], "reconciled_revoked")
+                self.assertNotIn("local_cleanup_control_state_path", rec_pres)
+                self.assertNotIn("local_cleanup_require_existing_snapshot", rec_pres)
+                self.assertEqual(json.loads(det_cs.read_text(encoding="utf-8"))["status"], "REVOKED")
+
+        # ---- Case 2: ambiguous legacy bound fixtures (no explicit flag, non-ordinary history) ----
+        amb_cs, amb_sha = _fresh_det_dir("r28-c2-det")
+        amb_other_cs, _ = _fresh_det_dir("r28-c2-other")
+        amb_bound = {
+            **unbound_r23,
+            "local_cleanup_control_state_path": str(amb_cs.resolve()),
+        }
+        amb_bound.pop("reconciliation_errors", None)
+        amb_bound.pop("local_cleanup_require_existing_snapshot", None)
+        amb_bound_other = {
+            **amb_bound,
+            "local_cleanup_control_state_path": str(amb_other_cs.resolve()),
+        }
+        amb_bound_req_true = {
+            **amb_bound,
+            "local_cleanup_require_existing_snapshot": True,
+        }
+        amb_mismatch_pre = {**pre_cleanup, "grant_id": "other-grant-id"}
+
+        def _build_amb(name: str, variant: str) -> Path:
+            if variant == "2a-single-gen":
+                return _write_journal_gens(name, [amb_bound])
+            if variant == "2b-missing-gen1":
+                jp = _write_journal_gens(name, [pre_cleanup, amb_bound])
+                (jp.parent / f".{jp.name}.generations" / "gen-000001.json").unlink()
+                return jp
+            if variant == "2b-tampered-gen1-sha":
+                jp = _write_journal_gens(name, [pre_cleanup, amb_bound])
+                (jp.parent / f".{jp.name}.generations" / "gen-000001.json.sha256").write_text(
+                    f"{'0' * 64}  gen-000001.json\n", encoding="utf-8"
+                )
+                return jp
+            if variant == "2b-mismatched-grant":
+                return _write_journal_gens(name, [amb_mismatch_pre, amb_bound])
+            if variant == "2c-different-path":
+                return _write_journal_gens(name, [pre_cleanup, amb_bound_other, amb_bound])
+            if variant == "2d-prior-req-true":
+                return _write_journal_gens(name, [pre_cleanup, amb_bound_req_true, amb_bound])
+            raise AssertionError(f"unknown ambiguous variant {variant}")
+
+        for variant in (
+            "2a-single-gen",
+            "2b-missing-gen1",
+            "2b-tampered-gen1-sha",
+            "2b-mismatched-grant",
+            "2c-different-path",
+            "2d-prior-req-true",
+        ):
+            with self.subTest(case2=variant):
+                # Present snapshot: normal retry revokes; verified-absent refused.
+                jp_p = _build_amb(f"r28-{variant}-pres.json", variant)
+                amb_cs.write_bytes(stale_bytes)
+                amb_sha.write_bytes(stale_sha_bytes)
+                with self.assertRaisesRegex(ValueError, "still present"):
+                    lp.reconcile_consume_intent_file(
+                        jp_p, controller_cmd=self.controller_cmd,
+                        reason="r28 c2 absent while present", runner=_forbid_all,
+                        control_state_path=amb_cs,
+                        adopt_r23_local_cleanup_absent=True,
+                        r23_absent_evidence=evidence_text,
+                    )
+                rec_p = lp.reconcile_consume_intent_file(
+                    jp_p, controller_cmd=self.controller_cmd,
+                    reason="r28 c2 present revoke", runner=_forbid_all,
+                    control_state_path=amb_cs, resolution_receipt_path=res_file,
+                )
+                self.assertEqual(rec_p["state"], "reconciled_revoked")
+                self.assertEqual(json.loads(amb_cs.read_text(encoding="utf-8"))["status"], "REVOKED")
+
+                # Missing snapshot: normal retry refuses & persists True; explicit absent closes cleanly.
+                _remove_snap(amb_cs, amb_sha)
+                jp_m = _build_amb(f"r28-{variant}-miss.json", variant)
+                with self.assertRaisesRegex(RuntimeError, "refusing silent skip"):
+                    lp.reconcile_consume_intent_file(
+                        jp_m, controller_cmd=self.controller_cmd,
+                        reason="r28 c2 missing refuse", runner=_forbid_all,
+                        control_state_path=amb_cs, resolution_receipt_path=res_file,
+                    )
+                cp_m = mcr._read_atomic_journal(jp_m, f"r28-{variant}-persisted")
+                self.assertEqual(cp_m["state"], "local_cleanup_pending")
+                self.assertIs(cp_m["local_cleanup_require_existing_snapshot"], True)
+                rec_m = lp.reconcile_consume_intent_file(
+                    jp_m, controller_cmd=self.controller_cmd,
+                    reason="r28 c2 verified absent close", runner=_forbid_all,
+                    control_state_path=amb_cs,
+                    adopt_r23_local_cleanup_absent=True,
+                    r23_absent_evidence=evidence_text,
+                )
+                self.assertEqual(rec_m["state"], "reconciled_revoked")
+                self.assertEqual(rec_m["local_cleanup_disposition"], "r23_verified_absent")
+                self.assertNotIn("local_cleanup_control_state_path", rec_m)
+                self.assertNotIn("local_cleanup_require_existing_snapshot", rec_m)
+
+        # ---- Case 3: authentic legacy ordinary bound fixture & explicit False / invalid non-bool ----
+        ord_cs, ord_sha = _fresh_det_dir("r28-c3-det")
+        ord_bound = {
+            **unbound_r23,
+            "local_cleanup_control_state_path": str(ord_cs.resolve()),
+        }
+        ord_bound.pop("reconciliation_errors", None)
+        ord_bound.pop("local_cleanup_require_existing_snapshot", None)
+        ord_bound_err = {
+            **ord_bound,
+            "reconciliation_errors": ["local detached snapshot revoke failed: transient io error"],
+        }
+        jp_ord = _write_journal_gens("r28-c3-ordinary.json", [pre_cleanup, ord_bound, ord_bound_err])
+        _remove_snap(ord_cs, ord_sha)
+
+        with self.assertRaisesRegex(ValueError, "unbound legacy R23"):
+            lp.reconcile_consume_intent_file(
+                jp_ord, controller_cmd=self.controller_cmd,
+                reason="r28 c3 ordinary rejects absent flag", runner=_forbid_all,
+                control_state_path=ord_cs,
+                adopt_r23_local_cleanup_absent=True,
+                r23_absent_evidence=evidence_text,
+            )
+        # Transient revoke failure during R28 retry writes explicit False.
+        with mock.patch.object(
+            mcr, "revoke_detached_control_state_snapshot",
+            side_effect=OSError("r28 c3 transient write fail"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "r28 c3 transient write fail"):
+                lp.reconcile_consume_intent_file(
+                    jp_ord, controller_cmd=self.controller_cmd,
+                    reason="r28 c3 transient fail persists false", runner=_forbid_all,
+                    control_state_path=ord_cs, resolution_receipt_path=res_file,
+                )
+        cp_ord = mcr._read_atomic_journal(jp_ord, "r28-c3-ord-cp")
+        self.assertEqual(cp_ord["state"], "local_cleanup_pending")
+        self.assertIs(cp_ord["local_cleanup_require_existing_snapshot"], False)
+
+        # Normal retry on missing snapshot succeeds cleanly with no disposition and stripped keys.
+        rec_ord = lp.reconcile_consume_intent_file(
+            jp_ord, controller_cmd=self.controller_cmd,
+            reason="r28 c3 ordinary skip missing", runner=_forbid_all,
+            control_state_path=ord_cs, resolution_receipt_path=res_file,
+        )
+        self.assertEqual(rec_ord["state"], "reconciled_revoked")
+        self.assertNotIn("local_cleanup_disposition", rec_ord)
+        self.assertNotIn("local_cleanup_control_state_path", rec_ord)
+        self.assertNotIn("local_cleanup_require_existing_snapshot", rec_ord)
+
+        # Explicit False: rejects verified-absent, skips missing snapshot on normal retry.
+        jp_false = _write_journal_gens(
+            "r28-c3-explicit-false.json",
+            [{**ord_bound, "local_cleanup_require_existing_snapshot": False}],
+        )
+        with self.assertRaisesRegex(ValueError, "unbound legacy R23"):
+            lp.reconcile_consume_intent_file(
+                jp_false, controller_cmd=self.controller_cmd,
+                reason="r28 c3 false rejects absent", runner=_forbid_all,
+                control_state_path=ord_cs,
+                adopt_r23_local_cleanup_absent=True,
+                r23_absent_evidence=evidence_text,
+            )
+        rec_false = lp.reconcile_consume_intent_file(
+            jp_false, controller_cmd=self.controller_cmd,
+            reason="r28 c3 false skips missing", runner=_forbid_all,
+            control_state_path=ord_cs, resolution_receipt_path=res_file,
+        )
+        self.assertEqual(rec_false["state"], "reconciled_revoked")
+        self.assertNotIn("local_cleanup_disposition", rec_false)
+        self.assertNotIn("local_cleanup_control_state_path", rec_false)
+        self.assertNotIn("local_cleanup_require_existing_snapshot", rec_false)
+
+        # Invalid non-bool flag rejected.
+        jp_bad_bool = _write_journal_gens(
+            "r28-c3-bad-bool.json",
+            [{**ord_bound, "local_cleanup_require_existing_snapshot": "yes"}],
+        )
+        with self.assertRaisesRegex(ValueError, "invalid local_cleanup_require_existing_snapshot"):
+            lp.reconcile_consume_intent_file(
+                jp_bad_bool, controller_cmd=self.controller_cmd,
+                reason="r28 c3 invalid non-bool", runner=_forbid_all,
+                control_state_path=ord_cs, resolution_receipt_path=res_file,
+            )
 
 
 if __name__ == "__main__":

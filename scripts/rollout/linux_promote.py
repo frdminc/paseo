@@ -3560,13 +3560,10 @@ def _finalize_reconciled_intent_with_local_cleanup(
     pending_payload = {
         **clean_payload,
         "local_cleanup_control_state_path": canonical_cs,
+        "local_cleanup_require_existing_snapshot": bool(require_existing_snapshot),
         "state": "local_cleanup_pending",
         "updated_at": now_str,
     }
-    if require_existing_snapshot:
-        pending_payload["local_cleanup_require_existing_snapshot"] = True
-    else:
-        pending_payload.pop("local_cleanup_require_existing_snapshot", None)
     mcr._write_atomic_journal(intent_path, pending_payload)
     try:
         mcr.revoke_detached_control_state_snapshot(
@@ -3645,6 +3642,106 @@ def _publish_r23_verified_absent_locked(
             "updated_at": mcr._format_utc(now or mcr._utc_now()),
         })
     return {"ok": True, **committed}
+
+
+_PRE_LOCAL_CLEANUP_STATES = UNRESOLVED_CONSUME_INTENT_STATES - frozenset({"local_cleanup_pending"})
+_LOCAL_CLEANUP_PROVENANCE_IDENTITY_KEYS = (
+    "schema",
+    "host",
+    "rollout_id",
+    "phase",
+    "grant_id",
+    "controller_dir",
+)
+
+
+def _infer_legacy_local_cleanup_provenance(
+    *,
+    intent_path: Path,
+    current_intent: dict[str, Any],
+    recorded_cs: Path,
+    is_legacy_r13: bool,
+) -> str:
+    """Classify a bound legacy `local_cleanup_pending` checkpoint lacking an explicit existence flag.
+
+    Returns `"r23_adopted"`, `"ordinary"`, or `"ambiguous"`.
+    """
+    if is_legacy_r13:
+        return "ambiguous"
+    current_gen = current_intent.get("generation")
+    if type(current_gen) is not int or current_gen < 2:
+        return "ambiguous"
+    gen_dir = intent_path.parent / f".{intent_path.name}.generations"
+    if gen_dir.is_symlink() or not gen_dir.is_dir():
+        return "ambiguous"
+
+    history: list[dict[str, Any]] = []
+    for gen_num in range(1, current_gen + 1):
+        gen_file = gen_dir / f"gen-{gen_num:06d}.json"
+        try:
+            gen_data, gen_digest = mcr._read_regular_json(
+                gen_file, f"consume intent history generation {gen_num}"
+            )
+            mcr._verify_mandatory_sidecar(
+                gen_file, gen_digest, f"consume intent history generation {gen_num}"
+            )
+        except ValueError:
+            return "ambiguous"
+        if type(gen_data.get("generation")) is not int or gen_data["generation"] != gen_num:
+            return "ambiguous"
+        for key in _LOCAL_CLEANUP_PROVENANCE_IDENTITY_KEYS:
+            if gen_data.get(key) != current_intent.get(key):
+                return "ambiguous"
+        if gen_num == current_gen and gen_data != current_intent:
+            return "ambiguous"
+        history.append(gen_data)
+
+    first_lcp_idx: int | None = None
+    saw_r23_adoption = False
+    for idx, gen_data in enumerate(history):
+        gen_state = gen_data.get("state")
+        if gen_state == "local_cleanup_pending":
+            if first_lcp_idx is None:
+                first_lcp_idx = idx
+            if "local_cleanup_control_state_path" not in gen_data:
+                saw_r23_adoption = True
+                continue
+            gen_req = gen_data.get("local_cleanup_require_existing_snapshot")
+            if gen_req is True:
+                saw_r23_adoption = True
+            elif gen_req is not None and gen_req is not False:
+                return "ambiguous"
+            gen_cs_raw = gen_data.get("local_cleanup_control_state_path")
+            if (
+                not isinstance(gen_cs_raw, str)
+                or not gen_cs_raw.strip()
+                or not Path(gen_cs_raw.strip()).is_absolute()
+            ):
+                return "ambiguous"
+            try:
+                gen_cs = Path(gen_cs_raw.strip()).resolve()
+            except OSError:
+                return "ambiguous"
+            if gen_cs != recorded_cs:
+                return "ambiguous"
+        else:
+            if first_lcp_idx is not None:
+                return "ambiguous"
+            if gen_state not in _PRE_LOCAL_CLEANUP_STATES:
+                return "ambiguous"
+            if gen_data.get("local_cleanup_require_existing_snapshot") is True:
+                saw_r23_adoption = True
+            elif (
+                "local_cleanup_control_state_path" in gen_data
+                or "local_cleanup_require_existing_snapshot" in gen_data
+            ):
+                return "ambiguous"
+
+    if saw_r23_adoption:
+        return "r23_adopted"
+    if first_lcp_idx is None or first_lcp_idx < 1:
+        return "ambiguous"
+    return "ordinary"
 
 
 def _lookup_authoritative_completion(
@@ -4034,11 +4131,6 @@ def reconcile_consume_intent_file(
                         )
                 require_existing_snapshot = False
                 if "local_cleanup_control_state_path" in intent:
-                    recorded_require_existing = intent.get("local_cleanup_require_existing_snapshot", False)
-                    if not isinstance(recorded_require_existing, bool):
-                        raise ValueError(
-                            "local_cleanup_pending intent has invalid local_cleanup_require_existing_snapshot"
-                        )
                     recorded_cs_raw = intent.get("local_cleanup_control_state_path")
                     if (
                         not isinstance(recorded_cs_raw, str)
@@ -4059,11 +4151,28 @@ def reconcile_consume_intent_file(
                             f"control_state_path {str(control_state_path.resolve())!r} disagrees with "
                             f"local_cleanup_pending target {str(recorded_cs)!r}"
                         )
-                    if adopt_r23_local_cleanup_absent:
-                        if not recorded_require_existing:
+                    if "local_cleanup_require_existing_snapshot" in intent:
+                        recorded_require_existing = intent.get("local_cleanup_require_existing_snapshot")
+                        if not isinstance(recorded_require_existing, bool):
                             raise ValueError(
-                                "--adopt-r23-local-cleanup-absent is only valid for unbound legacy R23 "
-                                "or R23-adopted local_cleanup_pending intents"
+                                "local_cleanup_pending intent has invalid local_cleanup_require_existing_snapshot"
+                            )
+                        require_existing_snapshot = recorded_require_existing
+                        allow_verified_absent = recorded_require_existing
+                    else:
+                        provenance = _infer_legacy_local_cleanup_provenance(
+                            intent_path=intent_path,
+                            current_intent=intent,
+                            recorded_cs=recorded_cs,
+                            is_legacy_r13=is_legacy_r13,
+                        )
+                        require_existing_snapshot = provenance != "ordinary"
+                        allow_verified_absent = provenance != "ordinary"
+                    if adopt_r23_local_cleanup_absent:
+                        if not allow_verified_absent:
+                            raise ValueError(
+                                "--adopt-r23-local-cleanup-absent is only valid for unbound legacy R23, "
+                                "R23-adopted, or ambiguous legacy bound local_cleanup_pending intents"
                             )
                         return _publish_r23_verified_absent_locked(
                             intent_path=intent_path,
@@ -4074,7 +4183,6 @@ def reconcile_consume_intent_file(
                             r23_absent_evidence=r23_absent_evidence,
                             now=now,
                         )
-                    require_existing_snapshot = recorded_require_existing
                 elif adopt_r23_local_cleanup_absent:
                     return _publish_r23_verified_absent_locked(
                         intent_path=intent_path,
@@ -5928,6 +6036,7 @@ def run_linux_promote(
                 intent_extra["reconciliation_errors"] = list(auth_errors)
             else:
                 intent_extra["local_cleanup_control_state_path"] = str(control_state_path.resolve())
+                intent_extra["local_cleanup_require_existing_snapshot"] = False
             try:
                 _write_consume_intent(
                     active_in_flight[0],
@@ -6081,7 +6190,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--adopt-r23-local-cleanup-absent",
         action="store_true",
-        help="Close an unbound legacy R23 local_cleanup_pending intent when no detached snapshot remains at --control-state.",
+        help="Close an unbound legacy R23, R23-adopted, or ambiguous legacy bound local_cleanup_pending intent when no detached snapshot remains at --control-state.",
     )
     parser.add_argument(
         "--r23-absent-evidence",
