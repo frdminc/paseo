@@ -96,8 +96,23 @@ describe("workspace label wire schemas", () => {
 
   test("normalizes and validates optional custom hex colors while preserving named colors", () => {
     expect(normalizeWorkspaceLabelCustomColor(" #3B82F6 ")).toBe("#3b82f6");
+    expect(normalizeWorkspaceLabelCustomColor("\t#00FFAA\t")).toBe("#00ffaa");
     expect(normalizeWorkspaceLabelCustomColor("#00ffaa")).toBe("#00ffaa");
-    for (const invalid of ["", "   ", "#fff", "#3b82f6ff", "3b82f6", "red", "#zzzzzz"]) {
+    for (const invalid of [
+      "",
+      "   ",
+      "#fff",
+      "#3b82f6ff",
+      "3b82f6",
+      "red",
+      "#zzzzzz",
+      "\n#3b82f6",
+      "#3b82f6\n",
+      "#3b82f6\r",
+      "\u00a0#3b82f6",
+      "\ufeff#3b82f6",
+      `${" ".repeat(26)}#3b82f6`,
+    ]) {
       expect(normalizeWorkspaceLabelCustomColor(invalid)).toBeNull();
     }
 
@@ -134,6 +149,15 @@ describe("workspace label wire schemas", () => {
     ).toMatchObject({ label: { name: "Brand", color: "violet", customColor: " #FF5500 " } });
     expect(
       SessionInboundMessageSchema.parse({
+        type: "workspace.label.assignment.set.request",
+        requestId: "req-assign-custom-tab",
+        workspaceId: "wks_1",
+        label: { name: "Brand", color: "violet", customColor: "\t#FF5500\t" },
+        assigned: true,
+      }),
+    ).toMatchObject({ label: { name: "Brand", color: "violet", customColor: "\t#FF5500\t" } });
+    expect(
+      SessionInboundMessageSchema.parse({
         type: "workspace.label.update.request",
         requestId: "req-clear-custom",
         name: "Brand",
@@ -145,7 +169,19 @@ describe("workspace label wire schemas", () => {
       name: "Brand",
       customColor: null,
     });
-    for (const invalid of ["#fff", "#11223344", "112233", "blue"]) {
+    for (const invalid of [
+      "#fff",
+      "#11223344",
+      "112233",
+      "blue",
+      "\n#3b82f6",
+      "#3b82f6\n",
+      "#3b82f6\r",
+      "\u00a0#3b82f6",
+      "\ufeff#3b82f6",
+      `${"\n".repeat(1000)}#3b82f6`,
+      `${" ".repeat(26)}#3b82f6`,
+    ]) {
       expect(() =>
         SessionInboundMessageSchema.parse({
           type: "workspace.label.update.request",

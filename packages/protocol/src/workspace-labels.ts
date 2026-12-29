@@ -14,6 +14,8 @@ export const WORKSPACE_LABEL_COLORS = [
 export type WorkspaceLabelColor = (typeof WORKSPACE_LABEL_COLORS)[number];
 
 export const WORKSPACE_LABEL_CUSTOM_COLOR_PATTERN = /^#[0-9a-f]{6}$/;
+export const WORKSPACE_LABEL_CUSTOM_COLOR_MAX_INPUT_LENGTH = 32;
+export const WORKSPACE_LABEL_CUSTOM_COLOR_INPUT_PATTERN = /^[ \t]*#[0-9a-fA-F]{6}[ \t]*$/;
 
 export interface WorkspaceLabelDefinition {
   name: string;
@@ -32,10 +34,11 @@ export function workspaceLabelKey(name: string): string {
 
 /**
  * Normalize a user-supplied custom label color to lowercase opaque `#rrggbb`.
- * Rejects 3-digit shorthand, alpha channels (`#rrggbbaa`), missing `#`, and non-hex strings.
+ * Rejects 3-digit shorthand, alpha channels (`#rrggbbaa`), missing `#`, non-hex strings,
+ * oversized inputs, and non-horizontal outer whitespace (e.g. `\n`, `\r`, `\u00a0`).
  */
 export function normalizeWorkspaceLabelCustomColor(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!/^#[0-9a-fA-F]{6}$/.test(trimmed)) return null;
-  return trimmed.toLowerCase();
+  if (raw.length > WORKSPACE_LABEL_CUSTOM_COLOR_MAX_INPUT_LENGTH) return null;
+  if (!WORKSPACE_LABEL_CUSTOM_COLOR_INPUT_PATTERN.test(raw)) return null;
+  return raw.trim().toLowerCase();
 }

@@ -60,6 +60,21 @@ function resolveOpaqueSurface(colorScheme: WorkspaceLabelColorScheme, surface?: 
   return FALLBACK_SURFACE[colorScheme];
 }
 
+function selectContrastTarget(
+  background: string,
+  colorScheme: WorkspaceLabelColorScheme,
+  minContrast: number,
+): string {
+  const preferred = CONTRAST_TARGET[colorScheme];
+  if (contrastRatio(background, preferred) >= minContrast) {
+    return preferred;
+  }
+  const alternate = preferred === "#000000" ? "#ffffff" : "#000000";
+  return contrastRatio(background, alternate) > contrastRatio(background, preferred)
+    ? alternate
+    : preferred;
+}
+
 function adjustColorForContrast(
   hex: string,
   background: string,
@@ -69,7 +84,7 @@ function adjustColorForContrast(
   if (contrastRatio(background, hex) >= minContrast) {
     return hex;
   }
-  const target = CONTRAST_TARGET[colorScheme];
+  const target = selectContrastTarget(background, colorScheme, minContrast);
   let low = 0;
   let high = 1;
   let best = target;

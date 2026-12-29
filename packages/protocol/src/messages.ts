@@ -105,6 +105,8 @@ import { ProviderPaseoToolsPolicySchema } from "./provider-config.js";
 import { TOOL_CALL_ICON_NAMES } from "./agent-types.js";
 import {
   WORKSPACE_LABEL_COLORS,
+  WORKSPACE_LABEL_CUSTOM_COLOR_INPUT_PATTERN,
+  WORKSPACE_LABEL_CUSTOM_COLOR_MAX_INPUT_LENGTH,
   WORKSPACE_LABEL_CUSTOM_COLOR_PATTERN,
 } from "./workspace-labels.js";
 import {
@@ -1373,7 +1375,8 @@ export const WorkspaceLabelCustomColorSchema = z
   .regex(WORKSPACE_LABEL_CUSTOM_COLOR_PATTERN, "Must be a lowercase 6-digit hex color");
 export const WorkspaceLabelCustomColorInputSchema = z
   .string()
-  .regex(/^\s*#[0-9a-fA-F]{6}\s*$/, "Must be a 6-digit hex color");
+  .max(WORKSPACE_LABEL_CUSTOM_COLOR_MAX_INPUT_LENGTH)
+  .regex(WORKSPACE_LABEL_CUSTOM_COLOR_INPUT_PATTERN, "Must be a 6-digit hex color");
 export const WorkspaceLabelDefinitionSchema = z.object({
   name: z.string(),
   color: WorkspaceLabelColorSchema,

@@ -46,6 +46,7 @@ describe("custom workspace label color helpers", () => {
     const surfaces = [
       { scheme: "light" as const, surface: "#ffffff", alpha: 0.12 },
       { scheme: "light" as const, surface: "#f4f4f5", alpha: 0.12 },
+      { scheme: "light" as const, surface: "#737373", alpha: 0.12 },
       { scheme: "dark" as const, surface: "#181b1a", alpha: 0.16 },
       { scheme: "dark" as const, surface: "#141716", alpha: 0.16 },
       { scheme: "dark" as const, surface: "#000000", alpha: 0.16 },
@@ -61,6 +62,17 @@ describe("custom workspace label color helpers", () => {
         ).toBeGreaterThanOrEqual(4.5);
       }
     }
+
+    const midToneLight = resolveCustomLabelChipColors("#737373", "light", "#737373");
+    const midToneComposited = mixHexColors(
+      "#737373",
+      tintToHex(midToneLight.backgroundColor),
+      0.12,
+    );
+    expect(contrastRatio(midToneComposited, midToneLight.foregroundColor)).toBeGreaterThanOrEqual(
+      4.5,
+    );
+    expect(contrastRatio(midToneComposited, "#000000")).toBeLessThan(4.5);
   });
 
   test("adds a visible contrast border only when a custom dot blends into the theme surface", () => {
