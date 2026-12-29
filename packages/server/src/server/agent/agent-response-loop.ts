@@ -519,18 +519,29 @@ function extractFirstJsonSnippet(text: string): string | null {
 }
 
 function containsNonFiniteNumber(value: unknown): boolean {
-  if (typeof value === "number") {
-    return !Number.isFinite(value);
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (typeof current === "number") {
+      if (!Number.isFinite(current)) {
+        return true;
+      }
+      continue;
+    }
+    if (current === null || typeof current !== "object") {
+      continue;
+    }
+    if (Array.isArray(current)) {
+      for (let i = 0; i < current.length; i += 1) {
+        stack.push(current[i]);
+      }
+      continue;
+    }
+    for (const entry of Object.values(current as Record<string, unknown>)) {
+      stack.push(entry);
+    }
   }
-  if (value === null || typeof value !== "object") {
-    return false;
-  }
-  if (Array.isArray(value)) {
-    return value.some((item) => containsNonFiniteNumber(item));
-  }
-  return Object.values(value as Record<string, unknown>).some((entry) =>
-    containsNonFiniteNumber(entry),
-  );
+  return false;
 }
 
 export async function getStructuredAgentResponse<T>(

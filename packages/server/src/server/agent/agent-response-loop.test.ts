@@ -839,4 +839,23 @@ describe("generateStructuredAgentResponseWithFallback", () => {
       nowSpy.mockRestore();
     }
   });
+
+  it("handles deeply nested JSON and deeply nested non-finite numbers iteratively and retries", async () => {
+    const deepArray = `${"[".repeat(20_000)}${"]".repeat(20_000)}`;
+    const deepInfinity = `${"[".repeat(10_000)}1e309${"]".repeat(10_000)}`;
+    const speechSchema = {
+      type: "object",
+      properties: { speech: { type: "string" } },
+      required: ["speech"],
+    };
+    const { caller, prompts } = createScriptedCaller([deepArray, deepInfinity, '{"speech":"ok"}']);
+    const result = await getStructuredAgentResponse({
+      caller,
+      prompt: "Return speech",
+      schema: speechSchema,
+      maxRetries: 2,
+    });
+    expect(result).toEqual({ speech: "ok" });
+    expect(prompts).toHaveLength(3);
+  });
 });
