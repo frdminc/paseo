@@ -432,10 +432,84 @@ def _canonical_json_bytes(obj: dict[str, Any]) -> bytes:
     return (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-def _write_control_state_atomic(cs_path: Path, state: dict[str, Any]) -> str:
+def _control_state_exists(cs_path: Path) -> bool:
+    gen_dir = cs_path.parent / f".{cs_path.name}.generations"
+    ptr_path = gen_dir / "CURRENT.json"
+    if gen_dir.is_symlink() or (gen_dir.exists() and not gen_dir.is_dir()):
+        return True
+    return cs_path.exists() or cs_path.is_symlink() or ptr_path.exists() or ptr_path.is_symlink()
+
+
+def _validate_and_load_committed_generation(
+    cs_path: Path,
+    label: str,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    gen_dir = cs_path.parent / f".{cs_path.name}.generations"
+    if gen_dir.is_symlink():
+        raise ValueError(f"{label} generations directory must not be a symlink: {gen_dir}")
+    if not gen_dir.is_dir():
+        raise ValueError(f"{label} generations path is not a directory: {gen_dir}")
+    ptr_path = gen_dir / "CURRENT.json"
+    if ptr_path.is_symlink():
+        raise ValueError(f"{label} pointer must not be a symlink: {ptr_path}")
+    ptr_data, _ptr_raw_sha = _read_regular_json(ptr_path, f"{label} pointer")
+    if ptr_data.get("schema") != SCHEMA:
+        raise ValueError(f"{label} pointer has unsupported schema: {ptr_data.get('schema')!r}")
+    ptr_sha = ptr_data.get("pointer_sha256")
+    if not isinstance(ptr_sha, str) or not SHA256_RE.fullmatch(ptr_sha):
+        raise ValueError(f"{label} pointer has invalid pointer_sha256: {ptr_sha!r}")
+    ptr_body = {k: v for k, v in ptr_data.items() if k != "pointer_sha256"}
+    if _sha256_bytes(_canonical_json_bytes(ptr_body)) != ptr_sha:
+        raise ValueError(f"{label} pointer pointer_sha256 mismatch")
+    seq = ptr_body.get("seq")
+    if type(seq) is not int or seq < 1:
+        raise ValueError(f"{label} pointer has invalid seq: {seq!r}")
+    expected_file = f"seq-{seq:06d}.json"
+    if ptr_body.get("record_file") != expected_file:
+        raise ValueError(
+            f"{label} pointer record_file {ptr_body.get('record_file')!r} != expected {expected_file!r}"
+        )
+    gen_sha_expected = ptr_body.get("record_sha256")
+    if not isinstance(gen_sha_expected, str) or not SHA256_RE.fullmatch(gen_sha_expected):
+        raise ValueError(f"{label} pointer has invalid record_sha256: {gen_sha_expected!r}")
+    mirror_pending = ptr_body.get("mirror_pending")
+    if type(mirror_pending) is not bool:
+        raise ValueError(f"{label} pointer has invalid mirror_pending: {mirror_pending!r}")
+    prev_digest = ptr_body.get("prev_record_sha256")
+    if prev_digest is not None and (not isinstance(prev_digest, str) or not SHA256_RE.fullmatch(prev_digest)):
+        raise ValueError(f"{label} pointer has invalid prev_record_sha256: {prev_digest!r}")
+
+    gen_file = gen_dir / expected_file
+    gen_data, gen_digest = _read_regular_json(gen_file, f"{label} generation {seq}")
+    _verify_mandatory_sidecar(gen_file, gen_digest, f"{label} generation {seq}")
+    if gen_digest != gen_sha_expected:
+        raise ValueError(
+            f"{label} generation {seq} sha256 mismatch: file={gen_digest}, pointer={gen_sha_expected}"
+        )
+    return ptr_body, gen_data, gen_digest
+
+
+def _require_determinate_controller_state(state: dict[str, Any], action: str = "controller operation") -> None:
+    if state.get("authoritative_state_indeterminate") is True or state.get("status") == "REVOKED_INDETERMINATE":
+        raise ValueError(
+            f"refusing {action}: controller state is REVOKED_INDETERMINATE "
+            "(prior in_flight/rollback_owner unknown; manual reconciliation required; "
+            f"reason={state.get('indeterminate_reason')!r})"
+        )
+
+
+def _write_control_state_atomic(
+    cs_path: Path,
+    state: dict[str, Any],
+    *,
+    allow_corrupt_pointer: bool = False,
+) -> str:
     """Generation-atomic commit for authoritative controller state with pure compatibility mirror."""
     if cs_path.is_symlink():
         raise ValueError(f"controller state path must not be a symlink: {cs_path}")
+    sha_path = cs_path.with_name(cs_path.name + ".sha256")
+    if sha_path.is_symlink():
+        raise ValueError(f"controller state sha256 sidecar must not be a symlink: {sha_path}")
     gen_dir = cs_path.parent / f".{cs_path.name}.generations"
     if gen_dir.is_symlink():
         raise ValueError(f"controller state generations directory must not be a symlink: {gen_dir}")
@@ -457,13 +531,27 @@ def _write_control_state_atomic(cs_path: Path, state: dict[str, Any]) -> str:
         if m:
             max_seq = max(max_seq, int(m.group(1)))
     if ptr_path.exists():
-        ptr_data, _ptr_raw_sha = _read_regular_json(ptr_path, "controller state pointer")
-        p_seq = ptr_data.get("seq")
-        if type(p_seq) is int and p_seq > max_seq:
-            max_seq = p_seq
-        p_sha = ptr_data.get("record_sha256")
-        if isinstance(p_sha, str) and SHA256_RE.fullmatch(p_sha):
-            prev_digest = p_sha
+        if allow_corrupt_pointer:
+            try:
+                ptr_data, _ptr_raw_sha = _read_regular_json(ptr_path, "controller state pointer")
+                p_seq = ptr_data.get("seq")
+                if type(p_seq) is int and p_seq > max_seq:
+                    max_seq = p_seq
+                p_sha = ptr_data.get("record_sha256")
+                if isinstance(p_sha, str) and SHA256_RE.fullmatch(p_sha) and cs_path.exists():
+                    try:
+                        if _sha256_file(cs_path, "existing controller state") == p_sha:
+                            prev_digest = p_sha
+                    except ValueError:
+                        prev_digest = None
+            except Exception:
+                prev_digest = None
+        else:
+            ptr_body, _gen_data, gen_digest = _validate_and_load_committed_generation(cs_path, "controller state")
+            p_seq = ptr_body["seq"]
+            if p_seq > max_seq:
+                max_seq = p_seq
+            prev_digest = gen_digest
     elif cs_path.exists():
         try:
             prev_digest = _sha256_file(cs_path, "existing controller state")
@@ -496,7 +584,6 @@ def _write_control_state_atomic(cs_path: Path, state: dict[str, Any]) -> str:
     if _CONTROL_STATE_WRITE_HOOK is not None:
         _CONTROL_STATE_WRITE_HOOK("between_state_and_sidecar", cs_path)
 
-    sha_path = cs_path.with_name(cs_path.name + ".sha256")
     _atomic_write_0600(sha_path, f"{digest}  {cs_path.name}\n".encode("utf-8"))
 
     committed_body: dict[str, Any] = {
@@ -514,74 +601,77 @@ def _read_control_state_atomic(
     *,
     repair_mirror: bool = False,
 ) -> tuple[dict[str, Any], str]:
-    """Read authoritative controller state, recovering an interrupted mirror publication when valid."""
-    cs_data, cs_digest = _read_regular_json(cs_path, label)
+    """Read authoritative controller state, validating committed generation ahead of compatibility mirror."""
+    if cs_path.is_symlink():
+        raise ValueError(f"{label} path must not be a symlink: {cs_path}")
     sha_path = cs_path.with_name(cs_path.name + ".sha256")
     if sha_path.is_symlink():
         raise ValueError(f"{label} sha256 sidecar must not be a symlink: {sha_path}")
-    sidecar_recorded: str | None = None
-    sidecar_exists = sha_path.exists()
-    if sidecar_exists:
-        raw_sc = _read_regular_bytes(sha_path, f"{label} sha256 sidecar").decode("utf-8").strip()
-        tok = raw_sc.split()[0] if raw_sc else ""
-        if SHA256_RE.fullmatch(tok):
-            sidecar_recorded = tok
-    sidecar_matches = sidecar_recorded == cs_digest
-
     gen_dir = cs_path.parent / f".{cs_path.name}.generations"
     if gen_dir.is_symlink():
         raise ValueError(f"{label} generations directory must not be a symlink: {gen_dir}")
+    if gen_dir.exists() and not gen_dir.is_dir():
+        raise ValueError(f"{label} generations path is not a directory: {gen_dir}")
     ptr_path = gen_dir / "CURRENT.json"
     if ptr_path.is_symlink():
         raise ValueError(f"{label} pointer must not be a symlink: {ptr_path}")
+
+    # Detached synced mirror copy with no controller journal.
     if not ptr_path.exists():
+        cs_data, cs_digest = _read_regular_json(cs_path, label)
         _verify_mandatory_sidecar(cs_path, cs_digest, label)
         return cs_data, cs_digest
 
-    ptr_data, _ptr_raw_sha = _read_regular_json(ptr_path, f"{label} pointer")
-    ptr_sha = ptr_data.get("pointer_sha256")
-    if not isinstance(ptr_sha, str) or not SHA256_RE.fullmatch(ptr_sha):
-        raise ValueError(f"{label} pointer has invalid pointer_sha256: {ptr_sha!r}")
-    ptr_body = {k: v for k, v in ptr_data.items() if k != "pointer_sha256"}
-    if _sha256_bytes(_canonical_json_bytes(ptr_body)) != ptr_sha:
-        raise ValueError(f"{label} pointer pointer_sha256 mismatch")
-    seq = ptr_body.get("seq")
-    if type(seq) is not int or seq < 1:
-        raise ValueError(f"{label} pointer has invalid seq: {seq!r}")
-    expected_file = f"seq-{seq:06d}.json"
-    if ptr_body.get("record_file") != expected_file:
-        raise ValueError(
-            f"{label} pointer record_file {ptr_body.get('record_file')!r} != expected {expected_file!r}"
-        )
-    gen_sha_expected = ptr_body.get("record_sha256")
-    if not isinstance(gen_sha_expected, str) or not SHA256_RE.fullmatch(gen_sha_expected):
-        raise ValueError(f"{label} pointer has invalid record_sha256: {gen_sha_expected!r}")
-    mirror_pending = ptr_body.get("mirror_pending")
-    if type(mirror_pending) is not bool:
-        raise ValueError(f"{label} pointer has invalid mirror_pending: {mirror_pending!r}")
+    # Authoritative controller directory: validate CURRENT.json and committed generation FIRST.
+    ptr_body, gen_data, gen_digest = _validate_and_load_committed_generation(cs_path, label)
+    mirror_pending = ptr_body["mirror_pending"]
+    prev_digest = ptr_body.get("prev_record_sha256")
+
+    cs_exists = cs_path.exists()
+    sidecar_exists = sha_path.exists()
+    cs_digest: str | None = None
+    sidecar_recorded: str | None = None
+    if sidecar_exists:
+        try:
+            raw_sc = _read_regular_bytes(sha_path, f"{label} sha256 sidecar").decode("utf-8").strip()
+            tok = raw_sc.split()[0] if raw_sc else ""
+            if SHA256_RE.fullmatch(tok):
+                sidecar_recorded = tok
+        except UnicodeDecodeError:
+            sidecar_recorded = None
+    if cs_exists:
+        _cs_data, cs_digest = _read_regular_json(cs_path, label)
+    sidecar_matches = (cs_digest is not None) and (sidecar_recorded == cs_digest)
 
     if not mirror_pending:
+        if not cs_exists or cs_digest is None:
+            raise ValueError(
+                f"{label} compatibility mirror is missing while committed generation {ptr_body['seq']} is finalized"
+            )
         _verify_mandatory_sidecar(cs_path, cs_digest, label)
-        return cs_data, cs_digest
+        if cs_digest != gen_digest:
+            raise ValueError(
+                f"{label} compatibility mirror digest mismatch against committed generation "
+                f"{ptr_body['seq']}: mirror={cs_digest}, committed={gen_digest}"
+            )
+        return gen_data, gen_digest
 
-    gen_file = gen_dir / expected_file
-    gen_data, gen_digest = _read_regular_json(gen_file, f"{label} generation {seq}")
-    _verify_mandatory_sidecar(gen_file, gen_digest, f"{label} generation {seq}")
-    if gen_digest != gen_sha_expected:
-        raise ValueError(
-            f"{label} generation {seq} sha256 mismatch: file={gen_digest}, pointer={gen_sha_expected}"
-        )
-    prev_digest = ptr_body.get("prev_record_sha256")
-    if prev_digest is not None and (not isinstance(prev_digest, str) or not SHA256_RE.fullmatch(prev_digest)):
-        raise ValueError(f"{label} pointer has invalid prev_record_sha256: {prev_digest!r}")
-
-    # Only accept the 3 exact interrupted-publication mirror states between Steps 3 and 5.
-    state_4b_5 = cs_digest == gen_digest and sidecar_matches
-    state_4a_4b = cs_digest == gen_digest and (
-        not sidecar_exists or (prev_digest is not None and sidecar_recorded == prev_digest)
+    # Only accept the 4 exact interrupted-publication mirror states (including initial first-write crash).
+    state_first_3_4a = (prev_digest is None) and (not cs_exists) and (not sidecar_exists)
+    state_3_4a = (
+        prev_digest is not None
+        and cs_exists
+        and cs_digest == prev_digest
+        and sidecar_exists
+        and sidecar_recorded == prev_digest
     )
-    state_3_4a = prev_digest is not None and cs_digest == prev_digest and sidecar_matches
-    if not (state_4b_5 or state_4a_4b or state_3_4a):
+    state_4a_4b = (
+        cs_exists
+        and cs_digest == gen_digest
+        and ((not sidecar_exists) or (prev_digest is not None and sidecar_recorded == prev_digest))
+    )
+    state_4b_5 = cs_exists and cs_digest == gen_digest and sidecar_exists and sidecar_recorded == gen_digest
+    if not (state_first_3_4a or state_3_4a or state_4a_4b or state_4b_5):
         raise ValueError(
             f"{label} sha256 mismatch during pending mirror recovery "
             f"(cs={cs_digest}, sidecar={sidecar_recorded}, committed={gen_digest}, prev={prev_digest})"
@@ -589,9 +679,9 @@ def _read_control_state_atomic(
 
     if repair_mirror:
         gen_raw = _canonical_json_bytes(gen_data)
-        if cs_digest != gen_digest:
+        if (not cs_exists) or (cs_digest != gen_digest):
             _atomic_write_0600(cs_path, gen_raw)
-        if not (cs_digest == gen_digest and sidecar_matches):
+        if not (cs_exists and cs_digest == gen_digest and sidecar_matches):
             _atomic_write_0600(sha_path, f"{gen_digest}  {cs_path.name}\n".encode("utf-8"))
         committed_body = {**ptr_body, "mirror_pending": False}
         committed_env = {**committed_body, "pointer_sha256": _sha256_bytes(_canonical_json_bytes(committed_body))}
@@ -1669,6 +1759,7 @@ def verify_control_state(
         raise ValueError(f"downstream host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
 
     state, digest = _read_control_state_atomic(control_state_path, "controller state", repair_mirror=False)
+    _require_determinate_controller_state(state, "verify_control_state")
 
     if state.get("schema") != SCHEMA:
         raise ValueError(f"unsupported controller state schema: {state.get('schema')!r}")
@@ -2048,10 +2139,11 @@ def write_control_state(
         readmitted_from = None
         recovery_reason = None
 
-        if control_state_path.exists() or control_state_path.is_symlink():
+        if _control_state_exists(control_state_path):
             old, old_digest = _read_control_state_atomic(
                 control_state_path, "existing controller state", repair_mirror=True
             )
+            _require_determinate_controller_state(old, "admit")
             if old.get("revoked") is True or old.get("status") == "REVOKED":
                 raise ValueError(
                     f"cannot refresh REVOKED controller state (generation={old.get('generation')}) via ordinary admit; "
@@ -2160,6 +2252,7 @@ def readmit_control_state(
         old, old_digest = _read_control_state_atomic(
             control_state_path, "revoked controller state", repair_mirror=True
         )
+        _require_determinate_controller_state(old, "controller-readmit")
         if old.get("revoked") is not True or old.get("status") != "REVOKED":
             raise ValueError(f"controller-readmit requires REVOKED state, got status={old.get('status')!r}")
         if old.get("generation") != from_revoked_generation:
@@ -2219,43 +2312,144 @@ def revoke_admission(
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("reason must be a non-empty string")
     with _control_lock(control_state_path.parent):
-        existing: dict[str, Any] = {}
-        if control_state_path.is_file() and not control_state_path.is_symlink():
+        sha_path = control_state_path.with_name(control_state_path.name + ".sha256")
+        gen_dir = control_state_path.parent / f".{control_state_path.name}.generations"
+        ptr_path = gen_dir / "CURRENT.json"
+        if control_state_path.is_symlink():
+            raise ValueError(f"controller state path must not be a symlink: {control_state_path}")
+        if sha_path.is_symlink():
+            raise ValueError(f"controller state sha256 sidecar must not be a symlink: {sha_path}")
+        if gen_dir.is_symlink():
+            raise ValueError(f"controller state generations directory must not be a symlink: {gen_dir}")
+        if gen_dir.exists() and not gen_dir.is_dir():
+            raise ValueError(f"controller state generations path is not a directory: {gen_dir}")
+        if ptr_path.is_symlink():
+            raise ValueError(f"controller state pointer must not be a symlink: {ptr_path}")
+
+        gen_entries = list(gen_dir.iterdir()) if gen_dir.is_dir() else []
+        has_any_artifact = (
+            control_state_path.exists()
+            or sha_path.exists()
+            or ptr_path.exists()
+            or bool(gen_entries)
+        )
+        existing: dict[str, Any] | None = None
+        indeterminate_err: str | None = None
+
+        if not has_any_artifact:
+            existing = {}
+        elif ptr_path.exists():
+            # H2: recover committed generation independently of the compatibility mirror.
             try:
-                parsed, _existing_digest = _read_control_state_atomic(
-                    control_state_path, "controller state", repair_mirror=True
+                _ptr_body, gen_data, _gen_digest = _validate_and_load_committed_generation(
+                    control_state_path, "controller state"
                 )
-                if isinstance(parsed, dict):
-                    existing = parsed
-            except Exception:
+                existing = gen_data
+            except Exception as exc:
+                indeterminate_err = f"unrecoverable committed controller generation: {exc}"
+        elif gen_entries:
+            try:
+                parsed, digest = _read_regular_json(control_state_path, "controller state")
+                _verify_mandatory_sidecar(control_state_path, digest, "controller state")
+                existing = parsed
+            except Exception as exc:
+                indeterminate_err = f"unrecoverable controller state without CURRENT.json: {exc}"
+        else:
+            try:
+                parsed, digest = _read_regular_json(control_state_path, "controller state")
+                _verify_mandatory_sidecar(control_state_path, digest, "controller state")
+                existing = parsed
+            except Exception as exc:
+                indeterminate_err = f"unrecoverable controller mirror: {exc}"
+
+        if indeterminate_err is None and has_any_artifact and isinstance(existing, dict):
+            if existing.get("authoritative_state_indeterminate") is True or existing.get("status") == "REVOKED_INDETERMINATE":
+                indeterminate_err = str(
+                    existing.get("indeterminate_reason") or "prior state already REVOKED_INDETERMINATE"
+                )
+            elif (
+                not isinstance(existing.get("in_flight"), dict)
+                or (existing.get("rollback_owner") is not None and not isinstance(existing.get("rollback_owner"), dict))
+                or not isinstance(existing.get("completed_operations"), list)
+            ):
+                indeterminate_err = (
+                    "existing controller state has malformed in_flight/rollback_owner/completed_operations"
+                )
+
+        if isinstance(existing, dict) and type(existing.get("generation")) is int:
+            prev_gen = existing["generation"]
+        elif indeterminate_err is not None:
+            best_gen = 1
+            for entry in gen_entries:
+                m = _CTRL_GEN_RE.fullmatch(entry.name)
+                if not m:
+                    continue
+                seq_num = int(m.group(1))
+                if seq_num > best_gen:
+                    best_gen = seq_num
                 try:
-                    parsed = json.loads(control_state_path.read_text(encoding="utf-8"))
-                    if isinstance(parsed, dict):
-                        existing = parsed
+                    g_obj, _g_sha = _read_regular_json(entry, "generation scan")
+                    g_val = g_obj.get("generation")
+                    if type(g_val) is int and g_val > best_gen:
+                        best_gen = g_val
                 except Exception:
-                    existing = {}
-        prev_gen = existing.get("generation") if type(existing.get("generation")) is int else 0
+                    pass
+            prev_gen = best_gen
+        else:
+            prev_gen = 0
+
         current = _now_utc(clock, now)
-        state: dict[str, Any] = {
-            "schema": SCHEMA,
-            "generation": prev_gen + 1,
-            "rollout_id": (rollout_id.strip() if rollout_id else existing.get("rollout_id")) or "unknown",
-            "status": "REVOKED",
-            "revoked": True,
-            "revoked_by_host": host.strip(),
-            "revoked_reason": reason.strip(),
-            "updated_at": _format_utc(current),
-            "pins_sha256": existing.get("pins_sha256"),
-            "kit_manifest_sha256": existing.get("kit_manifest_sha256"),
-            "admitted_hosts": [],
-            "offline_handoff_approved_hosts": [],
-            "expected_canary_run_dir": existing.get("expected_canary_run_dir"),
-            "grants": {},
-            "in_flight": existing.get("in_flight") if isinstance(existing.get("in_flight"), dict) else {},
-            "rollback_owner": existing.get("rollback_owner") if isinstance(existing.get("rollback_owner"), dict) else None,
-            "completed_operations": list(existing.get("completed_operations") or []),
-        }
-        digest = _write_control_state_atomic(control_state_path, state)
+        if indeterminate_err is not None:
+            state: dict[str, Any] = {
+                "schema": SCHEMA,
+                "generation": prev_gen + 1,
+                "rollout_id": (
+                    rollout_id.strip()
+                    if rollout_id
+                    else (existing.get("rollout_id") if isinstance(existing, dict) else None)
+                ) or "unknown",
+                "status": "REVOKED_INDETERMINATE",
+                "revoked": True,
+                "authoritative_state_indeterminate": True,
+                "indeterminate_reason": indeterminate_err,
+                "revoked_by_host": host.strip(),
+                "revoked_reason": reason.strip(),
+                "updated_at": _format_utc(current),
+                "pins_sha256": None,
+                "kit_manifest_sha256": None,
+                "admitted_hosts": [],
+                "offline_handoff_approved_hosts": [],
+                "expected_canary_run_dir": None,
+                "grants": {},
+                "in_flight": None,
+                "rollback_owner": None,
+                "completed_operations": None,
+            }
+            digest = _write_control_state_atomic(control_state_path, state, allow_corrupt_pointer=True)
+        else:
+            assert isinstance(existing, dict)
+            state = {
+                "schema": SCHEMA,
+                "generation": prev_gen + 1,
+                "rollout_id": (rollout_id.strip() if rollout_id else existing.get("rollout_id")) or "unknown",
+                "status": "REVOKED",
+                "revoked": True,
+                "revoked_by_host": host.strip(),
+                "revoked_reason": reason.strip(),
+                "updated_at": _format_utc(current),
+                "pins_sha256": existing.get("pins_sha256"),
+                "kit_manifest_sha256": existing.get("kit_manifest_sha256"),
+                "admitted_hosts": [],
+                "offline_handoff_approved_hosts": [],
+                "expected_canary_run_dir": existing.get("expected_canary_run_dir"),
+                "grants": {},
+                "in_flight": existing.get("in_flight") if isinstance(existing.get("in_flight"), dict) else {},
+                "rollback_owner": existing.get("rollback_owner") if isinstance(existing.get("rollback_owner"), dict) else None,
+                "completed_operations": list(existing.get("completed_operations") or []),
+            }
+            if "rollout_scope" in existing:
+                state["rollout_scope"] = existing["rollout_scope"]
+            digest = _write_control_state_atomic(control_state_path, state)
     return {**state, "control_state_sha256": digest}
 
 
@@ -2331,6 +2525,7 @@ def claim_controller_rollback(
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
         state, current_digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
+        _require_determinate_controller_state(state, "controller-rollback-claim")
         existing_rid = state.get("rollout_id")
         if existing_rid and existing_rid != "unknown" and existing_rid != rid:
             raise ValueError(
@@ -2456,14 +2651,32 @@ def claim_controller_rollback(
                         )
 
             ended_list = list(existing_owner.get("ended_attempts") or [])
+            retired_attempt_ids = {
+                e.get("attempt_id")
+                for e in ended_list
+                if isinstance(e, dict) and isinstance(e.get("attempt_id"), str)
+            }
             cur_att = existing_owner.get("active_attempt")
             cur_seq = existing_owner.get("fence_seq") if type(existing_owner.get("fence_seq")) is int else 1
             att_action: str | None = None
             if clean_attempt is not None:
+                # M2: reject retired attempt IDs on EVERY claim path, including supersession.
+                if clean_attempt in retired_attempt_ids:
+                    raise ValueError(
+                        f"rollback attempt {clean_attempt!r} already ended; refusing reuse/replay"
+                    )
                 if isinstance(cur_att, dict):
                     if cur_att.get("attempt_id") == clean_attempt and cur_att.get("phase") == phase:
+                        if clean_supersede_att is not None:
+                            raise ValueError(
+                                f"cannot supersede attempt {clean_supersede_att!r} with identical attempt_id {clean_attempt!r}"
+                            )
                         att_action = "noop"
                     elif clean_supersede_att is not None and cur_att.get("attempt_id") == clean_supersede_att:
+                        if clean_attempt == cur_att.get("attempt_id"):
+                            raise ValueError(
+                                f"replacement attempt_id {clean_attempt!r} must differ from superseded attempt {clean_supersede_att!r}"
+                            )
                         att_action = "supersede"
                     else:
                         raise ValueError(
@@ -2472,10 +2685,6 @@ def claim_controller_rollback(
                             "refusing concurrent resume"
                         )
                 elif cur_att is None:
-                    if any(isinstance(e, dict) and e.get("attempt_id") == clean_attempt for e in ended_list):
-                        raise ValueError(
-                            f"rollback attempt {clean_attempt!r} already ended; refusing replay"
-                        )
                     att_action = "start"
                 else:
                     raise ValueError("controller state rollback_owner.active_attempt must be an object or null")
@@ -2623,6 +2832,7 @@ def end_controller_rollback_attempt(
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
         state, digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
+        _require_determinate_controller_state(state, "controller-rollback-attempt-end")
         owner = state.get("rollback_owner")
         if not isinstance(owner, dict):
             raise ValueError("no active rollback_owner claim")
@@ -2757,6 +2967,7 @@ def inspect_controller_rollback_status(
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
         state, digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=False)
+        _require_determinate_controller_state(state, "controller-rollback-status")
         owner = state.get("rollback_owner")
         completed = list(
             _validate_completed_list(state.get("completed_operations"), "controller state completed_operations")
@@ -2837,6 +3048,7 @@ def release_controller_rollback(
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
         state, digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
+        _require_determinate_controller_state(state, "controller-rollback-release")
         owner = state.get("rollback_owner")
         completed = list(_validate_completed_list(state.get("completed_operations"), "controller state completed_operations"))
         # M2: match historical completed record first even if a later claim owns rollback_owner.
@@ -2889,7 +3101,18 @@ def release_controller_rollback(
             )
         active_fence = cur_att.get("fence_seq")
         owner_fence = owner.get("fence_seq")
-        if clean_fence is not None and (active_fence != clean_fence or owner_fence != clean_fence):
+        if type(active_fence) is not int or active_fence < 1 or type(owner_fence) is not int or owner_fence < 1:
+            raise ValueError(
+                f"rollback claim {clean_claim!r} has invalid stored fence_seq "
+                f"(active={active_fence!r}, owner={owner_fence!r})"
+            )
+        # M2: require a positive exact --fence-seq on every live release.
+        if clean_fence is None:
+            raise ValueError(
+                f"rollback claim {clean_claim!r} live release requires positive --fence-seq "
+                f"(active={active_fence!r})"
+            )
+        if active_fence != clean_fence or owner_fence != clean_fence:
             raise ValueError(
                 f"rollback fence_seq mismatch: active={active_fence!r}, owner={owner_fence!r}, "
                 f"requested={clean_fence!r}"
@@ -2951,6 +3174,7 @@ def abort_controller_rollback_owner(
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
         state, digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
+        _require_determinate_controller_state(state, "controller-rollback-abort-owner")
         owner = state.get("rollback_owner")
         completed = list(_validate_completed_list(state.get("completed_operations"), "controller state completed_operations"))
         rec = _find_completed_rollback_record(completed, host=host, claim_id=clean_claim)
@@ -3054,8 +3278,8 @@ def complete_controller_operation(
 
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
-        state, digest = _read_regular_json(cs_path, "controller state")
-        _verify_mandatory_sidecar(cs_path, digest, "controller state")
+        state, digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
+        _require_determinate_controller_state(state, "controller-complete")
         in_flight = _validate_dict_map(state.get("in_flight"), "controller state in_flight")
         if host not in in_flight:
             raise ValueError(f"no active in_flight operation for host {host!r}")
@@ -3287,6 +3511,7 @@ def issue_controller_grant(
                     f"target_sha {target_sha!r} != pinned linux_deploy_targets[{host!r}].target_sha {targets[host]['target_sha']!r}"
                 )
         state, _ = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
+        _require_determinate_controller_state(state, "controller-grant")
         in_flight = _validate_dict_map(state.get("in_flight"), "controller state in_flight")
         if host in in_flight:
             raise ValueError(
@@ -3394,6 +3619,7 @@ def consume_controller_grant(
                     f"target_sha {target_sha!r} != pinned linux_deploy_targets[{host!r}].target_sha {targets[host]['target_sha']!r}"
                 )
         state, cs_digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
+        _require_determinate_controller_state(state, "controller-consume")
         grants = _validate_dict_map(state.get("grants"), "controller state grants")
         if grant_id not in grants:
             raise ValueError(f"grant {grant_id!r} not found or invalidated in authoritative controller state")
@@ -3698,8 +3924,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rbr.add_argument("--control-dir", required=True, type=Path)
     p_rbr.add_argument("--host", required=True, choices=DOWNSTREAM_HOSTS)
     p_rbr.add_argument("--claim-id", required=True)
-    p_rbr.add_argument("--attempt-id", default=None)
-    p_rbr.add_argument("--fence-seq", type=int, default=None)
+    p_rbr.add_argument("--attempt-id", required=True)
+    p_rbr.add_argument("--fence-seq", required=True, type=int)
     p_rbr.add_argument("--outcome", required=True, choices=("succeeded", "aborted"))
     p_rbr.add_argument("--observed-revision", required=True)
     p_rbr.add_argument("--reason", default=None)

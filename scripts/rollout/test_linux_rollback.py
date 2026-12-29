@@ -193,11 +193,17 @@ class LinuxRollbackTests(unittest.TestCase):
                 reset_done["v"] = True
                 return subprocess.CompletedProcess(argv, 0, "", "")
             if label == "authoritative controller-rollback-claim":
+                att_id = argv[argv.index("--attempt-id") + 1] if "--attempt-id" in argv else "rba_mock"
                 return subprocess.CompletedProcess(
                     argv, 0,
                     json.dumps({
                         "status": "REVOKED", "revoked": True, "resumed": False,
-                        "rollback_owner": {"claim_id": "rbc_0123456789abcdef", "host": "vps-hub"},
+                        "rollback_owner": {
+                            "claim_id": "rbc_0123456789abcdef",
+                            "host": "vps-hub",
+                            "fence_seq": 1,
+                            "active_attempt": {"attempt_id": att_id, "fence_seq": 1},
+                        },
                     }),
                     "",
                 )
@@ -600,11 +606,11 @@ class LinuxRollbackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fence mismatch"):
             mcr.release_controller_rollback(
                 control_dir=ctrl, host="vps-hub", claim_id=cid, attempt_id="rba_1",
-                outcome="succeeded", observed_revision=self.prev_sha, now=self.now,
+                fence_seq=1, outcome="succeeded", observed_revision=self.prev_sha, now=self.now,
             )
         rel = mcr.release_controller_rollback(
             control_dir=ctrl, host="vps-hub", claim_id=cid, attempt_id="rba_2",
-            outcome="succeeded", observed_revision=self.prev_sha, now=self.now,
+            fence_seq=2, outcome="succeeded", observed_revision=self.prev_sha, now=self.now,
         )
         self.assertEqual(rel["status"], "RELEASED")
 
@@ -1188,7 +1194,7 @@ class LinuxRollbackTests(unittest.TestCase):
         # (b) Already released in controller (lost ACK) + subsequent remote ref drift -> preserve historical release & raise
         mcr.release_controller_rollback(
             control_dir=h2_ctrl, host="vps-hub", claim_id=cid_h2, attempt_id="rba_r7h2",
-            outcome="succeeded", observed_revision=self.prev_sha, now=self.now,
+            fence_seq=1, outcome="succeeded", observed_revision=self.prev_sha, now=self.now,
         )
         subprocess.run(["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"], check=True)
         with self.assertRaisesRegex(RuntimeError, "reconciliation_failure.*already committed and preserved"):
@@ -1724,6 +1730,261 @@ class LinuxRollbackTests(unittest.TestCase):
             )
             self.assertEqual(rb.returncode, 4, msg=rb.stderr)
             self.assertEqual(m3_lock.read_text(encoding="utf-8"), bad_raw)
+
+    def test_r9_m2_m3_regressions(self) -> None:
+        # ---- M2 (worker): missing/mismatched fence_seq in claim response fails BEFORE any push ----
+        bad_claim_cases = [
+            ("missing_fence", {"status": "REVOKED", "revoked": True, "rollback_owner": {"claim_id": "rbc_x", "active_attempt": {"attempt_id": "a"}}}),
+            ("mismatched_fence", {"status": "REVOKED", "revoked": True, "rollback_owner": {"claim_id": "rbc_x", "fence_seq": 2, "active_attempt": {"attempt_id": "a", "fence_seq": 1}}}),
+            ("missing_active_attempt", {"status": "REVOKED", "revoked": True, "rollback_owner": {"claim_id": "rbc_x", "fence_seq": 1, "active_attempt": None}}),
+        ]
+        for case_name, payload in bad_claim_cases:
+            with self.subTest(bad_claim=case_name):
+                with self.assertRaises(RuntimeError):
+                    lr._verify_rollback_claim_result(
+                        subprocess.CompletedProcess(["cmd"], 0, json.dumps(payload), ""),
+                        expected_attempt_id="a",
+                    )
+
+        # Missing active_attempt.fence_seq via run_linux_rollback stops before CAS push
+        m2_ctrl, m2_cs, m2_ctrl_cmd = self._new_ctrl("r9-m2-claim")
+        m2_ap = self._make_approval(self.prev_sha)
+        m2_ap_sha = m2_ap.with_name(m2_ap.name + ".sha256").read_text(encoding="utf-8").split()[0]
+        subprocess.run(["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"], check=True)
+        m2_calls: list[str] = []
+        m2_base = self._runner(calls=m2_calls)
+
+        def bad_claim_runner(argv, *, label, capture=True, timeout=360, env=None):
+            if label == "authoritative controller-rollback-claim":
+                m2_calls.append(label)
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({
+                        "status": "REVOKED",
+                        "revoked": True,
+                        "rollback_owner": {
+                            "claim_id": "rbc_badfence",
+                            "fence_seq": 1,
+                            "active_attempt": {"attempt_id": "rba_wrong"},
+                        },
+                    }),
+                    "",
+                )
+            return m2_base(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+        m2_bad_run = self.tmp / "r9-m2-bad-run"
+        m2_bad_run.mkdir(mode=0o700)
+        with self.assertRaisesRegex(RuntimeError, "attempt_id|fence_seq"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=m2_calls, run_dir=m2_bad_run, approval_file=m2_ap,
+                controller_cmd=m2_ctrl_cmd, controller_dir=str(m2_ctrl), control_state_path=m2_cs,
+                runner=bad_claim_runner,
+            ))
+        self.assertNotIn("CAS rollback push", m2_calls)
+
+        # claim_fence_seq survives across branch_restore_pending / branch_restored checkpoints on full run
+        m2_ok_run = self.tmp / "r9-m2-ok-run"
+        m2_ok_run.mkdir(mode=0o700)
+        seen_fence_in_branch: list[int | None] = []
+        orig_write_state = lr._write_rollback_state
+
+        def _spy_write_state(path: Path, **kw):
+            if kw.get("phase") in ("branch_restore_pending", "branch_restored"):
+                seen_fence_in_branch.append(kw.get("claim_fence_seq"))
+            return orig_write_state(path, **kw)
+
+        def m2_real_ctrl_runner(argv, *, label, capture=True, timeout=360, env=None):
+            if label.startswith("authoritative controller-rollback-"):
+                return lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+            return m2_base(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+        orig_fn = lr._write_rollback_state
+        lr._write_rollback_state = _spy_write_state
+        try:
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=[], run_dir=m2_ok_run, approval_file=m2_ap,
+                controller_cmd=m2_ctrl_cmd, controller_dir=str(m2_ctrl), control_state_path=m2_cs,
+                runner=m2_real_ctrl_runner,
+            ))
+        finally:
+            lr._write_rollback_state = orig_fn
+        self.assertEqual(seen_fence_in_branch, [1, 1])
+
+        # Legacy pre-R8 release_pending checkpoint lacking claim_fence_seq:
+        # (a) uncommitted in controller -> fails closed BEFORE calling controller-rollback-release
+        leg_ctrl, leg_cs, leg_ctrl_cmd = self._new_ctrl("r9-m2-leg")
+        leg_c = mcr.claim_controller_rollback(
+            control_dir=leg_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+            approval_sha256=m2_ap_sha, reason="legacy",
+            request_id="rbr_leg", phase="full", attempt_id="rba_leg", now=self.now,
+        )
+        leg_cid = leg_c["rollback_owner"]["claim_id"]
+        leg_run = self.tmp / "r9-m2-leg-run"
+        leg_run.mkdir(mode=0o700)
+        lr._write_rollback_state(
+            leg_run / "rollback-state.json",
+            phase="release_pending", branch_state="restored", claim_state="release_pending",
+            host="vps-hub", rollout_id=self.rollout_id, promoted_sha=self.promoted_sha,
+            previous_deploy_sha=self.prev_sha, restored_sha=self.prev_sha, revert_strategy="cas",
+            approval_sha256=m2_ap_sha, claim_request_id="rbr_leg", claim_attempt_id="rba_leg",
+            claim_fence_seq=None, rollback_claim_id=leg_cid, activated_revision=self.prev_sha,
+            pending_release_outcome="succeeded", now=self.now,
+        )
+        subprocess.run(["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.prev_sha}:refs/heads/deploy-vps-hub"], check=True)
+        leg_calls: list[str] = []
+        leg_base = self._runner(calls=leg_calls)
+
+        def leg_runner(argv, *, label, capture=True, timeout=360, env=None):
+            if label.startswith("authoritative controller-rollback-"):
+                leg_calls.append(label)
+                return lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+            if label == "check pre-rollback configuration-revision":
+                return subprocess.CompletedProcess(argv, 0, self.prev_sha + "\n", "")
+            return leg_base(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+        with self.assertRaisesRegex(RuntimeError, "lacks claim_fence_seq"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=leg_calls, run_dir=leg_run, approval_file=m2_ap,
+                controller_cmd=leg_ctrl_cmd, controller_dir=str(leg_ctrl), control_state_path=leg_cs,
+                runner=leg_runner,
+            ))
+        self.assertNotIn("authoritative controller-rollback-release (succeeded)", leg_calls)
+        # (b) already released in controller -> read-only status reconciles cleanly
+        mcr.release_controller_rollback(
+            control_dir=leg_ctrl, host="vps-hub", claim_id=leg_cid,
+            attempt_id="rba_leg", fence_seq=1, outcome="succeeded",
+            observed_revision=self.prev_sha, now=self.now,
+        )
+        leg_ok = lr.run_linux_rollback(**self._common_kwargs(
+            calls=[], run_dir=leg_run, approval_file=m2_ap,
+            controller_cmd=leg_ctrl_cmd, controller_dir=str(leg_ctrl), control_state_path=leg_cs,
+            runner=leg_runner,
+        ))
+        self.assertTrue(leg_ok["resumed_release"])
+        self.assertEqual(leg_ok["claim_fence_seq"], 1)
+        leg_state = mcr._read_atomic_journal(leg_run / "rollback-state.json", "leg done")
+        self.assertEqual(leg_state["claim_state"], "released")
+        self.assertEqual(leg_state["claim_fence_seq"], 1)
+
+        # ---- M3: direct R8 restore of interrupted R6 hold (no .meta.json) ----
+        def _seed_r6_hold(dropin_dir: Path, lock_path: Path, owner: str, lock_payload: str) -> int:
+            dropin_dir.mkdir(parents=True, exist_ok=True)
+            (dropin_dir / "99-paseo-rollout-hold.conf").write_text(f"# Owner: {owner}\n[Timer]\nPersistent=false\n", encoding="utf-8")
+            (dropin_dir / ".paseo-rollout-hold.owner").write_text(f"{owner}\n", encoding="utf-8")
+            (dropin_dir / ".paseo-rollout-hold.lockpath").write_text(f"{lock_path}\n", encoding="utf-8")
+            lock_path.write_text(lock_payload, encoding="utf-8")
+            meta_p = lr._lock_meta_path(lock_path)
+            if meta_p.exists():
+                meta_p.unlink()
+            return lock_path.stat().st_ino
+
+        helper_m3, dropin_m3, env_m3 = self._make_timer_hold_sandbox("r9-m3")
+        owner_r6 = "rbc_r6.rba_r6"
+        lock_r6 = self.tmp / "r9-m3.lock"
+        meta_r6 = lr._lock_meta_path(lock_r6)
+
+        # (1) Wrong --owner refuses exit 4 WITHOUT truncating lock file or creating .meta.json
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        dead_proc.wait(timeout=5)
+        dead_payload = json.dumps({"switch_active": True, "switch_pid": dead_proc.pid, "switch_pgid": dead_proc.pid}) + "\n"
+        orig_ino = _seed_r6_hold(dropin_m3, lock_r6, owner_r6, dead_payload)
+        rw = subprocess.run(
+            ["/bin/sh", str(helper_m3), "restore", "--owner", "rbc_wrong.rba_wrong"],
+            capture_output=True, text=True, env=env_m3,
+        )
+        self.assertEqual(rw.returncode, 4, msg=rw.stderr)
+        self.assertEqual(lock_r6.read_text(encoding="utf-8"), dead_payload)
+        self.assertFalse(meta_r6.exists())
+
+        # (2) Live PID refuses exit 4 for BOTH --owner and --force-recover without truncating or writing .meta.json
+        live_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        try:
+            live_payload = json.dumps({"switch_active": True, "switch_pid": live_proc.pid, "switch_pgid": live_proc.pid}) + "\n"
+            _seed_r6_hold(dropin_m3, lock_r6, owner_r6, live_payload)
+            for r_args in (["restore", "--owner", owner_r6], ["restore", "--force-recover"]):
+                rl = subprocess.run(["/bin/sh", str(helper_m3), *r_args], capture_output=True, text=True, env=env_m3)
+                self.assertEqual(rl.returncode, 4, msg=rl.stderr)
+                self.assertEqual(lock_r6.read_text(encoding="utf-8"), live_payload)
+                self.assertFalse(meta_r6.exists())
+        finally:
+            live_proc.terminate()
+            live_proc.wait(timeout=5)
+
+        # (3) Settled R6 hold (switch_active=true dead PID/PGID, and switch_active=false null PID/PGID) restores directly
+        for idx, payload in enumerate((
+            dead_payload,
+            json.dumps({"switch_active": False, "switch_pid": None, "switch_pgid": None}) + "\n",
+        )):
+            with self.subTest(r6_settled_direct=idx):
+                _seed_r6_hold(dropin_m3, lock_r6, owner_r6, payload)
+                rok = subprocess.run(
+                    ["/bin/sh", str(helper_m3), "restore", "--owner", owner_r6],
+                    capture_output=True, text=True, env=env_m3,
+                )
+                self.assertEqual(rok.returncode, 0, msg=rok.stderr)
+                self.assertEqual(lock_r6.stat().st_ino, orig_ino)
+                self.assertEqual(lock_r6.read_text(encoding="utf-8"), "")
+                self.assertFalse((dropin_m3 / "99-paseo-rollout-hold.conf").exists())
+                self.assertFalse((dropin_m3 / ".paseo-rollout-hold.owner").exists())
+                self.assertFalse((dropin_m3 / ".paseo-rollout-hold.lockpath").exists())
+                self.assertFalse(meta_r6.exists())
+
+        # (4) Direct --force-recover on settled R6 hold also succeeds
+        _seed_r6_hold(dropin_m3, lock_r6, owner_r6, dead_payload)
+        rf = subprocess.run(
+            ["/bin/sh", str(helper_m3), "restore", "--force-recover"],
+            capture_output=True, text=True, env=env_m3,
+        )
+        self.assertEqual(rf.returncode, 0, msg=rf.stderr)
+        self.assertEqual(lock_r6.stat().st_ino, orig_ino)
+        self.assertEqual(lock_r6.read_text(encoding="utf-8"), "")
+        self.assertFalse(meta_r6.exists())
+
+        # (5) Service temporarily active -> exit 3, durable settled .meta.json preserved, retry succeeds once settled
+        _seed_r6_hold(dropin_m3, lock_r6, owner_r6, dead_payload)
+        active_bin = self.tmp / "fake-bin-r9-m3-active"
+        active_bin.mkdir()
+        active_sc = active_bin / "systemctl"
+        active_sc.write_text(
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            "  *\"-p LoadState -p ActiveState -p SubState -p MainPID -p ControlPID -p ControlGroup nixos-upgrade.service\"*)\n"
+            "    printf 'LoadState=loaded\\nActiveState=activating\\nSubState=start\\nMainPID=42\\nControlPID=0\\nControlGroup=/system.slice/nixos-upgrade.service\\n'\n"
+            "    exit 0 ;;\n"
+            "esac\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        active_sc.chmod(0o755)
+        env_active = dict(env_m3)
+        env_active["PATH"] = f"{active_bin}:{env_m3['PATH']}"
+        r_busy = subprocess.run(
+            ["/bin/sh", str(helper_m3), "restore", "--owner", owner_r6],
+            capture_output=True, text=True, env=env_active,
+        )
+        self.assertEqual(r_busy.returncode, 3, msg=r_busy.stderr)
+        self.assertTrue(meta_r6.exists())
+        migrated_meta = json.loads(meta_r6.read_text(encoding="utf-8"))
+        self.assertTrue(migrated_meta["migrated_from_legacy_lock"])
+        self.assertEqual(migrated_meta["switch_state"], "idle")
+        self.assertEqual(lock_r6.read_text(encoding="utf-8"), "")
+        # Retry once service settles -> succeeds cleanly
+        r_retry = subprocess.run(
+            ["/bin/sh", str(helper_m3), "restore", "--owner", owner_r6],
+            capture_output=True, text=True, env=env_m3,
+        )
+        self.assertEqual(r_retry.returncode, 0, msg=r_retry.stderr)
+        self.assertFalse(meta_r6.exists())
+        self.assertFalse((dropin_m3 / "99-paseo-rollout-hold.conf").exists())
+
+        # (6) Indeterminate hold (drop-in present, no .meta.json, empty lock file) STILL refuses exit 4
+        _seed_r6_hold(dropin_m3, lock_r6, owner_r6, "")
+        r_ind = subprocess.run(
+            ["/bin/sh", str(helper_m3), "restore", "--owner", owner_r6],
+            capture_output=True, text=True, env=env_m3,
+        )
+        self.assertEqual(r_ind.returncode, 4, msg=r_ind.stderr)
+        self.assertTrue((dropin_m3 / "99-paseo-rollout-hold.conf").exists())
 
 
 if __name__ == "__main__":

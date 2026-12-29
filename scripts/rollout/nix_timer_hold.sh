@@ -333,13 +333,24 @@ except BaseException:
 
 migrate_legacy_lock_record() {
   lp_path="$1"
+  publish_settled_meta="${2:-0}"
+  expected_owner="${3:-}"
+  force_recover="${4:-0}"
   if [ -z "$lp_path" ]; then
     return 0
   fi
   python3 -I -B -c '
-import json, os, pathlib, stat, sys
+import errno, json, os, pathlib, stat, sys, tempfile
 
 lock_path = pathlib.Path(sys.argv[1])
+publish_settled_meta = sys.argv[2] == "1"
+expected_owner = sys.argv[3]
+force_recover = sys.argv[4] == "1"
+meta_path = pathlib.Path(f"{lock_path}.meta.json")
+
+if meta_path.is_symlink():
+    sys.stderr.write(f"nix_timer_hold: refusing action; metadata path is a symlink: {meta_path}\n")
+    sys.exit(4)
 if lock_path.is_symlink():
     sys.stderr.write(f"nix_timer_hold: refusing action; lock path is a symlink: {lock_path}\n")
     sys.exit(4)
@@ -453,6 +464,27 @@ elif sw_active is True:
         )
         sys.exit(4)
 
+rec_owner = data.get("owner")
+rec_claim = data.get("claim_id")
+rec_attempt = data.get("attempt_id")
+if publish_settled_meta and (not force_recover) and expected_owner:
+    if isinstance(rec_owner, str) and rec_owner.strip() and rec_owner.strip() != expected_owner:
+        sys.stderr.write(
+            f"nix_timer_hold: refusing restore; legacy lock owner {rec_owner!r} does not match --owner {expected_owner!r}\n"
+        )
+        sys.exit(4)
+    if (
+        isinstance(rec_claim, str)
+        and rec_claim.strip()
+        and isinstance(rec_attempt, str)
+        and rec_attempt.strip()
+        and f"{rec_claim.strip()}.{rec_attempt.strip()}" != expected_owner
+    ):
+        sys.stderr.write(
+            f"nix_timer_hold: refusing restore; legacy lock claim/attempt does not match --owner {expected_owner!r}\n"
+        )
+        sys.exit(4)
+
 if has_pid and pid_alive(sw_pid, sw_start):
     sys.stderr.write(f"nix_timer_hold: refusing action; switch_pid={sw_pid} in {lock_path} is still alive\n")
     sys.exit(4)
@@ -461,6 +493,60 @@ if has_pgid and pgid_has_live_members(sw_pgid):
         f"nix_timer_hold: refusing action; switch process group/session pgid={sw_pgid} in {lock_path} still has live members\n"
     )
     sys.exit(4)
+
+# M3: publish durable settled companion metadata BEFORE clearing legacy bytes on restore.
+if publish_settled_meta and not meta_path.exists():
+    if expected_owner:
+        meta_owner = expected_owner
+    elif isinstance(rec_owner, str) and rec_owner.strip():
+        meta_owner = rec_owner.strip()
+    elif isinstance(rec_claim, str) and rec_claim.strip() and isinstance(rec_attempt, str) and rec_attempt.strip():
+        meta_owner = f"{rec_claim.strip()}.{rec_attempt.strip()}"
+    else:
+        meta_owner = "force-recover"
+    settled_meta = {
+        "schema": 1,
+        "owner": meta_owner,
+        "migrated_from_legacy_lock": True,
+        "switch_state": "idle",
+        "switch_active": False,
+        "switch_pid": sw_pid if has_pid else None,
+        "switch_pgid": sw_pgid if has_pgid else None,
+        "switch_starttime": sw_start.strip() if isinstance(sw_start, str) and sw_start.strip() else None,
+    }
+    raw_meta = (json.dumps(settled_meta, sort_keys=True) + "\n").encode("utf-8")
+    parent = meta_path.parent
+    mfd, tmp_name = tempfile.mkstemp(prefix=f".{meta_path.name}.", suffix=".tmp", dir=str(parent))
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        os.fchmod(mfd, 0o600)
+        if os.geteuid() == 0:
+            try:
+                lst = os.lstat(lock_path)
+                if stat.S_ISREG(lst.st_mode):
+                    os.fchown(mfd, lst.st_uid, lst.st_gid)
+            except OSError:
+                pass
+        with os.fdopen(mfd, "wb") as fh:
+            fh.write(raw_meta)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, meta_path)
+        try:
+            dfd = os.open(str(parent), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+                raise
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 # Record is proven settled; truncate the persistent lock inode in-place (never unlink/rename).
 flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
@@ -474,7 +560,7 @@ try:
     os.fsync(fd)
 finally:
     os.close(fd)
-' "$lp_path"
+' "$lp_path" "$publish_settled_meta" "$expected_owner" "$force_recover"
 }
 
 reconcile_pre_go_meta() {
@@ -1085,7 +1171,8 @@ case "${1:-}" in
     fi
 
     # M3: validate and migrate any settled legacy R6 lock bytes in-place before writing a new hold.
-    migrate_legacy_lock_record "$TARGET_LOCK"
+    migrate_legacy_lock_record "$TARGET_LOCK" "0" "" "0"
+    check_no_live_activation_process "$TARGET_LOCK" "0"
 
     # Re-check service/cgroup/jobs inside the kernel lock before writing drop-in.
     check_service_idle_or_settled_failed
@@ -1162,14 +1249,6 @@ case "${1:-}" in
     if [ -e "$DROPIN_FILE" ] || [ -L "$DROPIN_FILE" ] || [ -e "$OWNER_FILE" ] || [ -L "$OWNER_FILE" ] || [ -e "$LOCK_PTR_FILE" ] || [ -L "$LOCK_PTR_FILE" ]; then
       HOLD_PRESENT=1
     fi
-    migrate_legacy_lock_record "$TARGET_LOCK"
-    check_no_live_activation_process "$TARGET_LOCK" "$HOLD_PRESENT"
-    if [ -n "$EXTRA_LOCK" ] && [ "$EXTRA_LOCK" != "$TARGET_LOCK" ]; then
-      migrate_legacy_lock_record "$EXTRA_LOCK"
-      check_no_live_activation_process "$EXTRA_LOCK" "0"
-    fi
-    check_service_idle_or_settled_failed
-
     if [ "$FORCE_RECOVER" -eq 0 ]; then
       if [ -f "$OWNER_FILE" ] && [ ! -L "$OWNER_FILE" ]; then
         existing_owner="$(cat "$OWNER_FILE")"
@@ -1185,6 +1264,13 @@ case "${1:-}" in
         exit 4
       fi
     fi
+    migrate_legacy_lock_record "$TARGET_LOCK" "$HOLD_PRESENT" "$OWNER_ID" "$FORCE_RECOVER"
+    check_no_live_activation_process "$TARGET_LOCK" "$HOLD_PRESENT"
+    if [ -n "$EXTRA_LOCK" ] && [ "$EXTRA_LOCK" != "$TARGET_LOCK" ]; then
+      migrate_legacy_lock_record "$EXTRA_LOCK" "0" "" "$FORCE_RECOVER"
+      check_no_live_activation_process "$EXTRA_LOCK" "0"
+    fi
+    check_service_idle_or_settled_failed
 
     restore_timer
     trap - INT TERM HUP EXIT
@@ -1227,7 +1313,7 @@ case "${1:-}" in
       exit 4
     fi
 
-    migrate_legacy_lock_record "$TARGET_LOCK"
+    migrate_legacy_lock_record "$TARGET_LOCK" "0" "$OWNER_ID" "0"
     reconcile_pre_go_meta "$TARGET_LOCK" "$OWNER_ID"
     trap - INT TERM HUP EXIT
     close_locks

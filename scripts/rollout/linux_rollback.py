@@ -1011,7 +1011,11 @@ def _write_rollback_state(
     return mcr._write_atomic_journal(state_path, payload)
 
 
-def _verify_rollback_claim_result(proc: subprocess.CompletedProcess) -> tuple[str, int | None]:
+def _verify_rollback_claim_result(
+    proc: subprocess.CompletedProcess,
+    *,
+    expected_attempt_id: str | None = None,
+) -> tuple[str, int]:
     try:
         data = json.loads(proc.stdout or "")
     except json.JSONDecodeError as exc:
@@ -1022,9 +1026,26 @@ def _verify_rollback_claim_result(proc: subprocess.CompletedProcess) -> tuple[st
     if not isinstance(owner, dict) or not isinstance(owner.get("claim_id"), str) or not owner["claim_id"].strip():
         raise RuntimeError(f"controller-rollback-claim missing rollback_owner.claim_id: {data!r}")
     active_att = owner.get("active_attempt")
-    raw_fence = active_att.get("fence_seq") if isinstance(active_att, dict) else owner.get("fence_seq")
-    fence_seq = raw_fence if type(raw_fence) is int and raw_fence >= 1 else None
-    return owner["claim_id"].strip(), fence_seq
+    if not isinstance(active_att, dict):
+        raise RuntimeError(f"controller-rollback-claim missing rollback_owner.active_attempt: {data!r}")
+    if expected_attempt_id is not None and active_att.get("attempt_id") != expected_attempt_id:
+        raise RuntimeError(
+            f"controller-rollback-claim active_attempt.attempt_id {active_att.get('attempt_id')!r} "
+            f"!= expected {expected_attempt_id!r}"
+        )
+    att_fence = active_att.get("fence_seq")
+    owner_fence = owner.get("fence_seq")
+    if type(att_fence) is not int or att_fence < 1 or type(owner_fence) is not int or owner_fence < 1:
+        raise RuntimeError(
+            f"controller-rollback-claim missing positive fence_seq "
+            f"(active={att_fence!r}, owner={owner_fence!r})"
+        )
+    if att_fence != owner_fence:
+        raise RuntimeError(
+            f"controller-rollback-claim fence_seq mismatch "
+            f"(active={att_fence!r}, owner={owner_fence!r})"
+        )
+    return owner["claim_id"].strip(), att_fence
 
 
 def _end_authoritative_rollback_attempt(
@@ -1095,26 +1116,28 @@ def _release_authoritative_rollback(
     controller_dir: str,
     host: str,
     claim_id: str,
-    attempt_id: str | None = None,
-    fence_seq: int | None = None,
+    attempt_id: str,
+    fence_seq: int,
     outcome: str,
     observed_revision: str,
     reason: str | None,
     runner,
 ) -> dict[str, Any]:
+    if not isinstance(attempt_id, str) or not attempt_id.strip():
+        raise ValueError("attempt_id must be a non-empty string for live controller-rollback-release")
+    if type(fence_seq) is not int or fence_seq < 1:
+        raise ValueError(f"fence_seq must be a positive integer for live controller-rollback-release, got {fence_seq!r}")
     argv = [
         *shlex.split(controller_cmd),
         "controller-rollback-release",
         "--control-dir", controller_dir,
         "--host", host,
         "--claim-id", claim_id,
+        "--attempt-id", attempt_id.strip(),
+        "--fence-seq", str(fence_seq),
         "--outcome", outcome,
         "--observed-revision", observed_revision,
     ]
-    if attempt_id:
-        argv.extend(["--attempt-id", attempt_id])
-    if fence_seq is not None:
-        argv.extend(["--fence-seq", str(fence_seq)])
     if reason:
         argv.extend(["--reason", reason])
     proc = runner(argv, label=f"authoritative controller-rollback-release ({outcome})")
@@ -1813,6 +1836,50 @@ def _run_linux_rollback_locked(
         if not isinstance(rp_attempt, str) or not rp_attempt.strip():
             raise ValueError("release_pending checkpoint missing claim_attempt_id")
         if rp_outcome == "aborted":
+            if rp_fence is None:
+                status_res = _inspect_authoritative_rollback_status(
+                    controller_cmd=controller_cmd,
+                    controller_dir=controller_dir,
+                    host=host,
+                    claim_id=rp_claim.strip(),
+                    attempt_id=rp_attempt.strip(),
+                    fence_seq=None,
+                    outcome="aborted",
+                    observed_revision="aborted",
+                    runner=runner,
+                )
+                if status_res.get("already_released") is True:
+                    rec_obj = status_res.get("record")
+                    hist_fence_raw = rec_obj.get("fence_seq") if isinstance(rec_obj, dict) else None
+                    hist_fence = hist_fence_raw if type(hist_fence_raw) is int and hist_fence_raw >= 1 else None
+                    _write_rollback_state(
+                        rollback_state_path,
+                        phase="verified",
+                        branch_state=rp_bs,
+                        claim_state="released",
+                        host=host,
+                        rollout_id=rollout_id.strip(),
+                        promoted_sha=promoted_sha,
+                        previous_deploy_sha=prev_sha,
+                        restored_sha=restore_sha,
+                        revert_strategy=revert_strategy,
+                        approval_sha256=approval["approval_sha256"],
+                        claim_request_id=rp_req,
+                        claim_attempt_id=rp_attempt.strip(),
+                        claim_fence_seq=hist_fence,
+                        rollback_claim_id=rp_claim.strip(),
+                        activated_revision="aborted",
+                        pending_release_outcome="aborted",
+                        now=now,
+                    )
+                    raise RuntimeError(
+                        f"reconciled pending aborted rollback release for {rp_claim.strip()}; "
+                        "start a new rollback if still required"
+                    )
+                raise RuntimeError(
+                    f"legacy release_pending checkpoint for {rp_claim.strip()} lacks claim_fence_seq; "
+                    "refusing sequence-less live release (verify active fence on controller and release with explicit --fence-seq)"
+                )
             _release_authoritative_rollback(
                 controller_cmd=controller_cmd,
                 controller_dir=controller_dir,
@@ -1914,6 +1981,67 @@ def _run_linux_rollback_locked(
                 )
             raise RuntimeError(
                 f"release_retry_drift: refusing uncommitted release for {rp_claim.strip()}: {drift_summary}"
+            )
+
+        if rp_fence is None:
+            status_res = _inspect_authoritative_rollback_status(
+                controller_cmd=controller_cmd,
+                controller_dir=controller_dir,
+                host=host,
+                claim_id=rp_claim.strip(),
+                attempt_id=rp_attempt.strip(),
+                fence_seq=None,
+                outcome="succeeded",
+                observed_revision=str(rp_rev),
+                runner=runner,
+            )
+            if status_res.get("already_released") is True:
+                rec_obj = status_res.get("record")
+                hist_fence_raw = rec_obj.get("fence_seq") if isinstance(rec_obj, dict) else None
+                hist_fence = hist_fence_raw if type(hist_fence_raw) is int and hist_fence_raw >= 1 else None
+                _write_rollback_state(
+                    rollback_state_path,
+                    phase="verified",
+                    branch_state=rp_bs,
+                    claim_state="released",
+                    host=host,
+                    rollout_id=rollout_id.strip(),
+                    promoted_sha=promoted_sha,
+                    previous_deploy_sha=prev_sha,
+                    restored_sha=restore_sha,
+                    revert_strategy=revert_strategy,
+                    approval_sha256=approval["approval_sha256"],
+                    claim_request_id=rp_req,
+                    claim_attempt_id=rp_attempt.strip(),
+                    claim_fence_seq=hist_fence,
+                    rollback_claim_id=rp_claim.strip(),
+                    activated_revision=str(rp_rev),
+                    pending_release_outcome="succeeded",
+                    now=now,
+                )
+                return {
+                    "ok": True,
+                    "mode": mode,
+                    "host": host,
+                    "revert_strategy": revert_strategy,
+                    "previous_deploy_sha": prev_sha,
+                    "restored_sha": restore_sha,
+                    "remote_head": remote_head,
+                    "rollout_id": rollout_id.strip(),
+                    "approval_id": approval["approval_id"],
+                    "kit_manifest_sha256": kit_info["kit_manifest_sha256"],
+                    "rollback_claim_id": rp_claim.strip(),
+                    "rollback_attempt_id": rp_attempt.strip(),
+                    "claim_fence_seq": hist_fence,
+                    "claim_request_id": rp_req,
+                    "activated_revision": str(rp_rev),
+                    "pinned_flake_uri": pinned_restore_uri,
+                    "timer_restored": True,
+                    "resumed_release": True,
+                }
+            raise RuntimeError(
+                f"legacy release_pending checkpoint for {rp_claim.strip()} lacks claim_fence_seq; "
+                "refusing sequence-less live release (verify active fence on controller and release with explicit --fence-seq)"
             )
 
         _release_authoritative_rollback(
@@ -2078,7 +2206,7 @@ def _run_linux_rollback_locked(
     if has_supersede:
         claim_argv.extend(["--supersede-attempt-id", supersede_attempt_id.strip()])
     claim_proc = runner(claim_argv, label="authoritative controller-rollback-claim")
-    claim_id, claim_fence_seq = _verify_rollback_claim_result(claim_proc)
+    claim_id, claim_fence_seq = _verify_rollback_claim_result(claim_proc, expected_attempt_id=attempt_id)
     checkpoint_written = cur_branch_state != "none"
     _write_rollback_state(
         rollback_state_path,
@@ -2126,6 +2254,7 @@ def _run_linux_rollback_locked(
                 approval_sha256=approval["approval_sha256"],
                 claim_request_id=claim_request_id,
                 claim_attempt_id=attempt_id,
+                claim_fence_seq=claim_fence_seq,
                 rollback_claim_id=claim_id,
                 now=now,
             )
@@ -2147,6 +2276,7 @@ def _run_linux_rollback_locked(
                 approval_sha256=approval["approval_sha256"],
                 claim_request_id=claim_request_id,
                 claim_attempt_id=attempt_id,
+                claim_fence_seq=claim_fence_seq,
                 rollback_claim_id=claim_id,
                 now=now,
             )
@@ -2188,6 +2318,7 @@ def _run_linux_rollback_locked(
                 approval_sha256=approval["approval_sha256"],
                 claim_request_id=claim_request_id,
                 claim_attempt_id=attempt_id,
+                claim_fence_seq=claim_fence_seq,
                 rollback_claim_id=claim_id,
                 now=now,
             )

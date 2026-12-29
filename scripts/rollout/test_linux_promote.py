@@ -1508,6 +1508,13 @@ class LinuxPromoteTests(unittest.TestCase):
         )
         shutil.copy2(self.auth_ctrl / "control_state.json", self.vps_ctrl / "control_state.json")
         shutil.copy2(self.auth_ctrl / "control_state.json.sha256", self.vps_ctrl / "control_state.json.sha256")
+        if (self.vps_ctrl / ".control_state.json.generations").exists():
+            shutil.rmtree(self.vps_ctrl / ".control_state.json.generations")
+        if (self.auth_ctrl / ".control_state.json.generations").exists():
+            shutil.copytree(
+                self.auth_ctrl / ".control_state.json.generations",
+                self.vps_ctrl / ".control_state.json.generations",
+            )
         retried = lp.run_linux_promote(
             host="vps-hub",
             run_dir=self.vps_run,
@@ -2268,11 +2275,31 @@ class LinuxPromoteTests(unittest.TestCase):
                 3600.0,
             )
 
-        # Snapshot ADMITTED control state before timeout_push_runner revokes it
-        saved_vps_cs = (self.vps_ctrl / "control_state.json").read_bytes()
-        saved_vps_sha = (self.vps_ctrl / "control_state.json.sha256").read_bytes()
-        saved_auth_cs = (self.auth_ctrl / "control_state.json").read_bytes()
-        saved_auth_sha = (self.auth_ctrl / "control_state.json.sha256").read_bytes()
+        # Snapshot ADMITTED control state (mirror + sidecar + generations) before timeout_push_runner revokes it
+        def _snap_ctrl(ctrl_dir: Path, name: str) -> Path:
+            dest = self.tmp / f"snap-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(ctrl_dir / "control_state.json", dest / "control_state.json")
+            shutil.copy2(ctrl_dir / "control_state.json.sha256", dest / "control_state.json.sha256")
+            gen_src = ctrl_dir / ".control_state.json.generations"
+            if gen_src.exists():
+                shutil.copytree(gen_src, dest / ".control_state.json.generations")
+            return dest
+
+        def _restore_ctrl(snap_dir: Path, ctrl_dir: Path) -> None:
+            shutil.copy2(snap_dir / "control_state.json", ctrl_dir / "control_state.json")
+            shutil.copy2(snap_dir / "control_state.json.sha256", ctrl_dir / "control_state.json.sha256")
+            gen_dst = ctrl_dir / ".control_state.json.generations"
+            if gen_dst.exists():
+                shutil.rmtree(gen_dst)
+            gen_src = snap_dir / ".control_state.json.generations"
+            if gen_src.exists():
+                shutil.copytree(gen_src, gen_dst)
+
+        snap_vps_r4 = _snap_ctrl(self.vps_ctrl, "vps-r4")
+        snap_auth_r4 = _snap_ctrl(self.auth_ctrl, "auth-r4")
 
         # R4-H1: push timeout records promote-intent.json phase='ambiguous_push'
         amb_run = self.tmp / "amb-push-run"
@@ -2303,10 +2330,8 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertEqual(amb_intent["previous_deploy_sha"], self.prev_sha)
 
         # Restore ADMITTED control state for deadline_exceeded scenario
-        (self.vps_ctrl / "control_state.json").write_bytes(saved_vps_cs)
-        (self.vps_ctrl / "control_state.json.sha256").write_bytes(saved_vps_sha)
-        (self.auth_ctrl / "control_state.json").write_bytes(saved_auth_cs)
-        (self.auth_ctrl / "control_state.json.sha256").write_bytes(saved_auth_sha)
+        _restore_ctrl(snap_vps_r4, self.vps_ctrl)
+        _restore_ctrl(snap_auth_r4, self.auth_ctrl)
 
         # R4-H1: post-push clock past deadline records phase='deadline_exceeded'
         dl_run = self.tmp / "dl-exceeded-run"
@@ -2458,10 +2483,30 @@ class LinuxPromoteTests(unittest.TestCase):
 
         # M1: target clock advancing during pre-push preparation blocks BEFORE git push;
         # and bounded push timeout reflects remaining - PRE_PUSH_RECOVERY_RESERVE_SECONDS.
-        saved_vps_cs = (self.vps_ctrl / "control_state.json").read_bytes()
-        saved_vps_sha = (self.vps_ctrl / "control_state.json.sha256").read_bytes()
-        saved_auth_cs = (self.auth_ctrl / "control_state.json").read_bytes()
-        saved_auth_sha = (self.auth_ctrl / "control_state.json.sha256").read_bytes()
+        def _snap_ctrl_m1(ctrl_dir: Path, name: str) -> Path:
+            dest = self.tmp / f"snap-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(ctrl_dir / "control_state.json", dest / "control_state.json")
+            shutil.copy2(ctrl_dir / "control_state.json.sha256", dest / "control_state.json.sha256")
+            gen_src = ctrl_dir / ".control_state.json.generations"
+            if gen_src.exists():
+                shutil.copytree(gen_src, dest / ".control_state.json.generations")
+            return dest
+
+        def _restore_ctrl_m1(snap_dir: Path, ctrl_dir: Path) -> None:
+            shutil.copy2(snap_dir / "control_state.json", ctrl_dir / "control_state.json")
+            shutil.copy2(snap_dir / "control_state.json.sha256", ctrl_dir / "control_state.json.sha256")
+            gen_dst = ctrl_dir / ".control_state.json.generations"
+            if gen_dst.exists():
+                shutil.rmtree(gen_dst)
+            gen_src = snap_dir / ".control_state.json.generations"
+            if gen_src.exists():
+                shutil.copytree(gen_src, gen_dst)
+
+        snap_vps_m1 = _snap_ctrl_m1(self.vps_ctrl, "vps-m1")
+        snap_auth_m1 = _snap_ctrl_m1(self.auth_ctrl, "auth-m1")
         m1_approval = self.tmp / "m1-tight-approval.json"
         mcr.issue_approval_receipt(
             out_path=m1_approval,
@@ -2483,10 +2528,8 @@ class LinuxPromoteTests(unittest.TestCase):
             ("tight budget", 0, True, 120),              # 630s left -> 630-480=150 -> capped at 120
             ("exact 600s budget", 30, True, 120),        # 600s left -> 600-480=120
         ):
-            (self.vps_ctrl / "control_state.json").write_bytes(saved_vps_cs)
-            (self.vps_ctrl / "control_state.json.sha256").write_bytes(saved_vps_sha)
-            (self.auth_ctrl / "control_state.json").write_bytes(saved_auth_cs)
-            (self.auth_ctrl / "control_state.json.sha256").write_bytes(saved_auth_sha)
+            _restore_ctrl_m1(snap_vps_m1, self.vps_ctrl)
+            _restore_ctrl_m1(snap_auth_m1, self.auth_ctrl)
             subprocess.run(["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"], check=True)
             m1_run = self.tmp / f"m1-{case_name.replace(' ', '-')}"
             m1_run.mkdir(mode=0o700)
@@ -2537,10 +2580,8 @@ class LinuxPromoteTests(unittest.TestCase):
                     self.assertEqual(seen_push_to, [expect_timeout])
 
         # Also verify a sub-120s push_budget (remaining=600s, reserve=550s -> 50s push timeout)
-        (self.vps_ctrl / "control_state.json").write_bytes(saved_vps_cs)
-        (self.vps_ctrl / "control_state.json.sha256").write_bytes(saved_vps_sha)
-        (self.auth_ctrl / "control_state.json").write_bytes(saved_auth_cs)
-        (self.auth_ctrl / "control_state.json.sha256").write_bytes(saved_auth_sha)
+        _restore_ctrl_m1(snap_vps_m1, self.vps_ctrl)
+        _restore_ctrl_m1(snap_auth_m1, self.auth_ctrl)
         subprocess.run(["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"], check=True)
         m1_sub_run = self.tmp / "m1-sub120"
         m1_sub_run.mkdir(mode=0o700)

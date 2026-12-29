@@ -594,16 +594,17 @@ class MacCanaryReceiptTests(unittest.TestCase):
             ])
         self.assertEqual(rc, 1)
 
-        # Stripping expected_canary_run_dir from control_state.json fails closed in verify
+        # Stripping expected_canary_run_dir from a detached control_state copy fails closed in verify
         raw = json.loads(self.control_state.read_text(encoding="utf-8"))
         raw["expected_canary_run_dir"] = None
-        mcr._write_json_with_sidecar(self.control_state, raw)
+        bad_cs = self.control_dir / "bad-no-run-dir.json"
+        mcr._write_json_with_sidecar(bad_cs, raw)
         with self.assertRaisesRegex(ValueError, "missing mandatory non-empty expected_canary_run_dir"):
             mcr.verify_downstream_admission(
                 host="vps-hub",
                 receipt_path=self.receipt_file,
                 pins_file=self.pins_file,
-                control_state_path=self.control_state,
+                control_state_path=bad_cs,
                 kit_manifest_path=self.kit_manifest,
                 repo_root=self.repo,
                 now=self.t0 + dt.timedelta(minutes=21),
@@ -1146,7 +1147,7 @@ class MacCanaryReceiptTests(unittest.TestCase):
         rev = _hex("d", 40)
         mcr.release_controller_rollback(
             control_dir=ctrl, host="vps-hub", claim_id=cid, attempt_id="rba_3",
-            outcome="succeeded", observed_revision=rev, now=self.t0,
+            fence_seq=3, outcome="succeeded", observed_revision=rev, now=self.t0,
         )
         st_rel = mcr.inspect_controller_rollback_status(
             control_dir=ctrl, host="vps-hub", claim_id=cid, attempt_id="rba_3",
@@ -1347,6 +1348,385 @@ class MacCanaryReceiptTests(unittest.TestCase):
             outcome="succeeded", observed_revision=sha_rev, now=self.t0,
         )
         self.assertTrue(rel_hist["idempotent_retry"])
+
+    def test_r9_h1_h2_m1_m2_regressions(self) -> None:
+        import base64
+        import shutil
+
+        r9_repo = self.tmp / "r9-repo"
+        shutil.copytree(self.repo, r9_repo)
+        sha_a, sha_b, sha_c, sha_rev = _hex("a", 40), _hex("b", 40), _hex("c", 40), _hex("d", 40)
+        nar_hash = "sha256-" + ("A" * 43) + "="
+        tb_hex = _hex("e", 64)
+        tb_sri = "sha256-" + base64.b64encode(bytes.fromhex(tb_hex)).decode("ascii")
+        (r9_repo / "docs" / "rollout" / "fork15-release-record.json").write_text(json.dumps({
+            "schema": 1,
+            "source_sha": sha_a,
+            "tree_sha": sha_b,
+            "new_version": "0.21.1",
+            "new_fork_build": "djbclark fork 15",
+            "paseo_nix_rev": sha_c,
+            "paseo_nix_nar_hash": nar_hash,
+            "paseo_nix_release_tag": "paseo-0.21.1-fork15-r5",
+            "paseo_nix_tarball_url": "https://example.invalid/paseo.tar.gz",
+            "paseo_nix_tarball_sri": tb_sri,
+            "paseo_nix_tarball_sha256": tb_hex,
+        }), encoding="utf-8")
+
+        def _make_linux_ctrl(name: str):
+            cdir = self.tmp / name
+            cdir.mkdir(mode=0o700)
+            km = mcr.build_kit_manifest(repo_root=r9_repo, out_path=cdir / "kit-manifest.json")
+            pf = cdir / "pins.json"
+            pins_obj = {
+                "rollout_scope": "linux-only",
+                "rollout_id": "r9-rollout",
+                "source_sha": sha_a,
+                "tree_sha": sha_b,
+                "new_version": "0.21.1",
+                "new_fork_build": "djbclark fork 15",
+                "paseo_nix_rev": sha_c,
+                "paseo_nix_tarball_sha256": tb_hex,
+                "kit_manifest_sha256": km["kit_manifest_sha256"],
+                "linux_deploy_remotes": {
+                    "vps-hub": "https://github.com/frdminc/site-djbclark.git",
+                    "dann": "https://github.com/djbclark/site-dann.git",
+                },
+                "linux_deploy_targets": {
+                    "vps-hub": {
+                        "deploy_remote_url": "https://github.com/frdminc/site-djbclark.git",
+                        "deploy_branch": "deploy-vps-hub",
+                        "target_sha": sha_rev,
+                        "flake_lock_path": "nixos/flake.lock",
+                        "paseo_nix_rev": sha_c,
+                        "paseo_nix_nar_hash": nar_hash,
+                        "paseo_nix_tarball_sha256": tb_hex,
+                        "evaluated_paseo_package_out_path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15",
+                        "evaluated_paseo_package_drv": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv",
+                        "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                        "evaluated_paseo_src_sri": tb_sri,
+                        "evaluated_toplevel_ci_run": "https://github.com/frdminc/site-djbclark/actions/runs/1",
+                    },
+                    "dann": {
+                        "deploy_remote_url": "https://github.com/djbclark/site-dann.git",
+                        "deploy_branch": "deploy-dann",
+                        "target_sha": sha_rev,
+                        "flake_lock_path": "nixos/flake.lock",
+                        "paseo_nix_rev": sha_c,
+                        "paseo_nix_nar_hash": nar_hash,
+                        "paseo_nix_tarball_sha256": tb_hex,
+                        "evaluated_paseo_package_out_path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15",
+                        "evaluated_paseo_package_drv": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv",
+                        "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                        "evaluated_paseo_src_sri": tb_sri,
+                        "evaluated_toplevel_ci_run": "https://github.com/djbclark/site-dann/actions/runs/2",
+                    },
+                },
+            }
+            mcr._write_json_with_sidecar(pf, pins_obj)
+            return cdir, cdir / "control_state.json", pf, cdir / "kit-manifest.json"
+
+        # ---- H1: valid older mirror pair cannot override committed generation; detached mirror still reads ----
+        h1_dir, h1_cs, h1_pf, h1_km = _make_linux_ctrl("r9-h1")
+        mcr.write_control_state(
+            control_state_path=h1_cs, pins_file=h1_pf,
+            admitted_hosts=["vps-hub"], repo_root=r9_repo, now=self.t0,
+        )
+        old_mirror = h1_cs.read_bytes()
+        old_sc = h1_cs.with_name(h1_cs.name + ".sha256").read_bytes()
+        # Detached mirror copy with no CURRENT.json continues to read cleanly
+        det_dir = self.tmp / "r9-h1-detached"
+        det_dir.mkdir(mode=0o700)
+        det_cs = det_dir / "control_state.json"
+        det_cs.write_bytes(old_mirror)
+        det_cs.with_name(det_cs.name + ".sha256").write_bytes(old_sc)
+        self.assertTrue(mcr.verify_linux_admission(
+            host="vps-hub", pins_file=h1_pf, control_state_path=det_cs,
+            kit_manifest_path=h1_km, repo_root=r9_repo, now=self.t0,
+        )["ok"])
+        # Commit gen 2 REVOKED, then put gen-1 valid mirror pair back while CURRENT.json says mirror_pending=False
+        mcr.revoke_admission(control_state_path=h1_cs, host="vps-hub", reason="revoked gen 2", now=self.t0)
+        h1_cs.write_bytes(old_mirror)
+        h1_cs.with_name(h1_cs.name + ".sha256").write_bytes(old_sc)
+        for fn in (
+            lambda: mcr.verify_linux_admission(
+                host="vps-hub", pins_file=h1_pf, control_state_path=h1_cs,
+                kit_manifest_path=h1_km, repo_root=r9_repo, now=self.t0,
+            ),
+            lambda: mcr.issue_controller_grant(
+                control_dir=h1_dir, host="vps-hub", target_sha=sha_rev,
+                phase="pre-promote", repo_root=r9_repo, now=self.t0,
+            ),
+            lambda: mcr.complete_controller_operation(
+                control_dir=h1_dir, host="vps-hub", grant_id="grt_none",
+                phase="pre-promote", outcome="succeeded", observed_revision=sha_rev, now=self.t0,
+            ),
+            lambda: mcr.claim_controller_rollback(
+                control_dir=h1_dir, host="vps-hub", rollout_id="r9-rollout",
+                approval_sha256=_hex("1", 64), reason="stale mirror", now=self.t0,
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "compatibility mirror digest mismatch"):
+                fn()
+
+        # ---- H2 part 1: damaged mirror with valid CURRENT preserves in_flight across revoke_admission ----
+        h2a_dir, h2a_cs, h2a_pf, h2a_km = _make_linux_ctrl("r9-h2a")
+        mcr.write_control_state(
+            control_state_path=h2a_cs, pins_file=h2a_pf,
+            admitted_hosts=["vps-hub"], repo_root=r9_repo, now=self.t0,
+        )
+        g_h2a = mcr.issue_controller_grant(
+            control_dir=h2a_dir, host="vps-hub", target_sha=sha_rev,
+            phase="pre-promote", repo_root=r9_repo, now=self.t0,
+        )
+        mcr.consume_controller_grant(
+            control_dir=h2a_dir, host="vps-hub", grant_id=g_h2a["grant_id"],
+            target_sha=sha_rev, phase="pre-promote", repo_root=r9_repo, now=self.t0,
+        )
+        h2a_cs.write_text("{corrupt-mirror", encoding="utf-8")
+        h2a_cs.with_name(h2a_cs.name + ".sha256").write_text("0" * 64 + "  control_state.json\n", encoding="utf-8")
+        rev_h2a = mcr.revoke_admission(
+            control_state_path=h2a_cs, host="vps-hub", reason="mirror damaged", now=self.t0,
+        )
+        self.assertEqual(rev_h2a["status"], "REVOKED")
+        self.assertIn("vps-hub", rev_h2a["in_flight"])
+        self.assertEqual(rev_h2a["in_flight"]["vps-hub"]["grant_id"], g_h2a["grant_id"])
+        with self.assertRaisesRegex(ValueError, "in_flight"):
+            mcr.claim_controller_rollback(
+                control_dir=h2a_dir, host="vps-hub", rollout_id="r9-rollout",
+                approval_sha256=_hex("2", 64), reason="blocked by preserved in_flight", now=self.t0,
+            )
+        # Bonus catch: complete_controller_operation recovers cleanly via _read_control_state_atomic too
+        mcr.complete_controller_operation(
+            control_dir=h2a_dir, host="vps-hub", grant_id=g_h2a["grant_id"],
+            phase="pre-promote", outcome="failed", observed_revision="failed", now=self.t0,
+        )
+
+        # ---- H2 part 2: unrecoverable authoritative read emits REVOKED_INDETERMINATE and blocks every op ----
+        h2b_dir, h2b_cs, h2b_pf, h2b_km = _make_linux_ctrl("r9-h2b")
+        mcr.write_control_state(
+            control_state_path=h2b_cs, pins_file=h2b_pf,
+            admitted_hosts=["vps-hub"], repo_root=r9_repo, now=self.t0,
+        )
+        h2b_ptr = h2b_dir / ".control_state.json.generations" / "CURRENT.json"
+        h2b_ptr.write_text("{corrupt-pointer", encoding="utf-8")
+        ind1 = mcr.revoke_admission(
+            control_state_path=h2b_cs, host="vps-hub", reason="corrupt ptr", now=self.t0,
+        )
+        self.assertEqual(ind1["status"], "REVOKED_INDETERMINATE")
+        self.assertTrue(ind1["revoked"])
+        self.assertTrue(ind1["authoritative_state_indeterminate"])
+        self.assertIsNone(ind1["in_flight"])
+        self.assertIsNone(ind1["completed_operations"])
+        # Second revoke preserves REVOKED_INDETERMINATE (never clears to empty in_flight)
+        ind2 = mcr.revoke_admission(
+            control_state_path=h2b_cs, host="vps-hub", reason="second revoke", now=self.t0,
+        )
+        self.assertEqual(ind2["status"], "REVOKED_INDETERMINATE")
+        self.assertTrue(ind2["authoritative_state_indeterminate"])
+        self.assertIsNone(ind2["in_flight"])
+        for fn in (
+            lambda: mcr.verify_linux_admission(
+                host="vps-hub", pins_file=h2b_pf, control_state_path=h2b_cs,
+                kit_manifest_path=h2b_km, repo_root=r9_repo, now=self.t0,
+            ),
+            lambda: mcr.write_control_state(
+                control_state_path=h2b_cs, pins_file=h2b_pf,
+                admitted_hosts=["vps-hub"], repo_root=r9_repo, now=self.t0,
+            ),
+            lambda: mcr.readmit_control_state(
+                control_state_path=h2b_cs, pins_file=h2b_pf,
+                from_revoked_generation=ind2["generation"], recovery_reason="try clear",
+                admitted_hosts=["vps-hub"], repo_root=r9_repo, now=self.t0,
+            ),
+            lambda: mcr.issue_controller_grant(
+                control_dir=h2b_dir, host="vps-hub", target_sha=sha_rev,
+                phase="pre-promote", repo_root=r9_repo, now=self.t0,
+            ),
+            lambda: mcr.consume_controller_grant(
+                control_dir=h2b_dir, host="vps-hub", grant_id="grt_x",
+                target_sha=sha_rev, phase="pre-promote", repo_root=r9_repo, now=self.t0,
+            ),
+            lambda: mcr.complete_controller_operation(
+                control_dir=h2b_dir, host="vps-hub", grant_id="grt_x",
+                phase="pre-promote", outcome="succeeded", observed_revision=sha_rev, now=self.t0,
+            ),
+            lambda: mcr.claim_controller_rollback(
+                control_dir=h2b_dir, host="vps-hub", rollout_id="r9-rollout",
+                approval_sha256=_hex("3", 64), reason="try claim", now=self.t0,
+            ),
+            lambda: mcr.inspect_controller_rollback_status(
+                control_dir=h2b_dir, host="vps-hub", claim_id="rbc_x",
+            ),
+            lambda: mcr.release_controller_rollback(
+                control_dir=h2b_dir, host="vps-hub", claim_id="rbc_x",
+                attempt_id="rba_x", fence_seq=1, outcome="succeeded",
+                observed_revision=sha_rev, now=self.t0,
+            ),
+            lambda: mcr.abort_controller_rollback_owner(
+                control_dir=h2b_dir, host="vps-hub", claim_id="rbc_x",
+                expected_fence_seq=1, reason="try abort", now=self.t0,
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "REVOKED_INDETERMINATE"):
+                fn()
+
+        # ---- M1: first committed generation survives crash after_commit & between_state_and_sidecar ----
+        m1a_dir, m1a_cs, m1a_pf, m1a_km = _make_linux_ctrl("r9-m1a")
+
+        def _crash_after_commit(stage: str, _p: Path) -> None:
+            if stage == "after_commit":
+                raise RuntimeError("first-write after_commit crash")
+
+        mcr._CONTROL_STATE_WRITE_HOOK = _crash_after_commit
+        try:
+            with self.assertRaisesRegex(RuntimeError, "first-write after_commit crash"):
+                mcr.write_control_state(
+                    control_state_path=m1a_cs, pins_file=m1a_pf,
+                    admitted_hosts=["vps-hub"], repo_root=r9_repo, now=self.t0,
+                )
+        finally:
+            mcr._CONTROL_STATE_WRITE_HOOK = None
+        self.assertFalse(m1a_cs.exists())
+        m1a_ptr = m1a_dir / ".control_state.json.generations" / "CURRENT.json"
+        self.assertTrue(json.loads(m1a_ptr.read_text(encoding="utf-8"))["mirror_pending"])
+        # Read-only verify recovers gen 1 without clearing mirror_pending
+        self.assertTrue(mcr.verify_linux_admission(
+            host="vps-hub", pins_file=m1a_pf, control_state_path=m1a_cs,
+            kit_manifest_path=m1a_km, repo_root=r9_repo, now=self.t0,
+        )["ok"])
+        self.assertTrue(json.loads(m1a_ptr.read_text(encoding="utf-8"))["mirror_pending"])
+        # Orphan sidecar without mirror on first write MUST fail closed
+        m1a_sc = m1a_cs.with_name(m1a_cs.name + ".sha256")
+        m1a_sc.write_text("0" * 64 + "  control_state.json\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "pending mirror recovery"):
+            mcr.verify_linux_admission(
+                host="vps-hub", pins_file=m1a_pf, control_state_path=m1a_cs,
+                kit_manifest_path=m1a_km, repo_root=r9_repo, now=self.t0,
+            )
+        m1a_sc.unlink()
+        # Retrying write_control_state repairs mirror + sidecar + mirror_pending=False
+        mcr.write_control_state(
+            control_state_path=m1a_cs, pins_file=m1a_pf,
+            admitted_hosts=["vps-hub"], repo_root=r9_repo, now=self.t0,
+        )
+        self.assertTrue(m1a_cs.exists())
+        self.assertTrue(m1a_sc.exists())
+        self.assertFalse(json.loads(m1a_ptr.read_text(encoding="utf-8"))["mirror_pending"])
+
+        # First-write REVOKED crashing after_commit: retry of write_control_state MUST NOT overwrite it!
+        m1b_dir, m1b_cs, m1b_pf, _m1b_km = _make_linux_ctrl("r9-m1b")
+        mcr._CONTROL_STATE_WRITE_HOOK = _crash_after_commit
+        try:
+            with self.assertRaisesRegex(RuntimeError, "first-write after_commit crash"):
+                mcr.revoke_admission(
+                    control_state_path=m1b_cs, host="vps-hub", reason="initial revoke", now=self.t0,
+                )
+        finally:
+            mcr._CONTROL_STATE_WRITE_HOOK = None
+        self.assertFalse(m1b_cs.exists())
+        with self.assertRaisesRegex(ValueError, "cannot refresh REVOKED"):
+            mcr.write_control_state(
+                control_state_path=m1b_cs, pins_file=m1b_pf,
+                admitted_hosts=["vps-hub"], repo_root=r9_repo, now=self.t0,
+            )
+
+        # First-write crash between_state_and_sidecar (mirror exists, sidecar absent)
+        m1c_dir, m1c_cs, m1c_pf, m1c_km = _make_linux_ctrl("r9-m1c")
+
+        def _crash_between(stage: str, _p: Path) -> None:
+            if stage == "between_state_and_sidecar":
+                raise RuntimeError("first-write between crash")
+
+        mcr._CONTROL_STATE_WRITE_HOOK = _crash_between
+        try:
+            with self.assertRaisesRegex(RuntimeError, "first-write between crash"):
+                mcr.write_control_state(
+                    control_state_path=m1c_cs, pins_file=m1c_pf,
+                    admitted_hosts=["vps-hub"], repo_root=r9_repo, now=self.t0,
+                )
+        finally:
+            mcr._CONTROL_STATE_WRITE_HOOK = None
+        self.assertTrue(m1c_cs.exists())
+        self.assertFalse(m1c_cs.with_name(m1c_cs.name + ".sha256").exists())
+        self.assertTrue(mcr.verify_linux_admission(
+            host="vps-hub", pins_file=m1c_pf, control_state_path=m1c_cs,
+            kit_manifest_path=m1c_km, repo_root=r9_repo, now=self.t0,
+        )["ok"])
+
+        # ---- M2: retired attempt IDs rejected on supersession; live release requires positive --fence-seq ----
+        m2_dir, m2_cs, m2_pf, _m2_km = _make_linux_ctrl("r9-m2")
+        mcr.write_control_state(
+            control_state_path=m2_cs, pins_file=m2_pf,
+            admitted_hosts=["vps-hub"], repo_root=r9_repo, now=self.t0,
+        )
+        apr_m2 = _hex("4", 64)
+        c_m2 = mcr.claim_controller_rollback(
+            control_dir=m2_dir, host="vps-hub", rollout_id="r9-rollout",
+            approval_sha256=apr_m2, reason="m2 1",
+            request_id="rbr_m2", phase="full", attempt_id="rba_1", now=self.t0,
+        )
+        cid_m2 = c_m2["rollback_owner"]["claim_id"]
+        mcr.end_controller_rollback_attempt(
+            control_dir=m2_dir, host="vps-hub", claim_id=cid_m2,
+            attempt_id="rba_1", fence_seq=1, outcome="failed", now=self.t0,
+        )
+        mcr.claim_controller_rollback(
+            control_dir=m2_dir, host="vps-hub", rollout_id="r9-rollout",
+            approval_sha256=apr_m2, reason="m2 2",
+            resume_claim_id=cid_m2, phase="full", attempt_id="rba_2", now=self.t0,
+        )
+        # Reusing ended rba_1 on supersession MUST fail closed
+        with self.assertRaisesRegex(ValueError, "already ended"):
+            mcr.claim_controller_rollback(
+                control_dir=m2_dir, host="vps-hub", rollout_id="r9-rollout",
+                approval_sha256=apr_m2, reason="reuse rba_1",
+                resume_claim_id=cid_m2, phase="full", attempt_id="rba_1",
+                supersede_attempt_id="rba_2", now=self.t0,
+            )
+        # Superseding rba_2 with itself (same or different phase) MUST fail closed
+        with self.assertRaisesRegex(ValueError, "cannot supersede attempt"):
+            mcr.claim_controller_rollback(
+                control_dir=m2_dir, host="vps-hub", rollout_id="r9-rollout",
+                approval_sha256=apr_m2, reason="self supersede same phase",
+                resume_claim_id=cid_m2, phase="full", attempt_id="rba_2",
+                supersede_attempt_id="rba_2", now=self.t0,
+            )
+        with self.assertRaisesRegex(ValueError, "must differ from superseded"):
+            mcr.claim_controller_rollback(
+                control_dir=m2_dir, host="vps-hub", rollout_id="r9-rollout",
+                approval_sha256=apr_m2, reason="self supersede diff phase",
+                resume_claim_id=cid_m2, phase="activate", attempt_id="rba_2",
+                supersede_attempt_id="rba_2", now=self.t0,
+            )
+        # Live release without fence_seq fails closed; CLI requires --fence-seq
+        with self.assertRaisesRegex(ValueError, "requires positive --fence-seq"):
+            mcr.release_controller_rollback(
+                control_dir=m2_dir, host="vps-hub", claim_id=cid_m2,
+                attempt_id="rba_2", fence_seq=None, outcome="succeeded",
+                observed_revision=sha_rev, now=self.t0,
+            )
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                mcr.main([
+                    "controller-rollback-release",
+                    "--control-dir", str(m2_dir), "--host", "vps-hub",
+                    "--claim-id", cid_m2, "--attempt-id", "rba_2",
+                    "--outcome", "succeeded", "--observed-revision", sha_rev,
+                ])
+        self.assertEqual(cm.exception.code, 2)
+        # Exact fence_seq succeeds, and historical release retry without fence_seq still succeeds
+        mcr.release_controller_rollback(
+            control_dir=m2_dir, host="vps-hub", claim_id=cid_m2,
+            attempt_id="rba_2", fence_seq=2, outcome="succeeded",
+            observed_revision=sha_rev, now=self.t0,
+        )
+        hist = mcr.release_controller_rollback(
+            control_dir=m2_dir, host="vps-hub", claim_id=cid_m2,
+            attempt_id="rba_2", fence_seq=None, outcome="succeeded",
+            observed_revision=sha_rev, now=self.t0,
+        )
+        self.assertTrue(hist["idempotent_retry"])
 
 
 if __name__ == "__main__":
