@@ -32,6 +32,48 @@ class VerifyUparrowSmokeTests(unittest.TestCase):
     def _now_iso(self, delta_seconds: int = 0) -> str:
         return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=delta_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    def _make_paseo_shim(
+        self,
+        *,
+        target_sid: str = "srv_N-kMZYxz7uv1",
+        self_sid: str = "srv_N-kMZYxz7uv1",
+        peer_sid: str = "srv_3QHQeiJniWBD",
+        queue_api: bool = True,
+        name: str | None = None,
+    ) -> Path:
+        fname = name or f"fake-paseo-{target_sid}-{self_sid}-{peer_sid}-{queue_api}"
+        paseo = self.tmp / fname
+        script = f"""#!{sys.executable}
+import json, sys
+args = sys.argv[1:]
+host = None
+if len(args) >= 2 and args[0] == "--host":
+    host = args[1]
+    args = args[2:]
+if args[:2] == ["daemon", "status"]:
+    sid = {target_sid!r}
+    if host == "wss://bigmac.ts.net:7263":
+        sid = {peer_sid!r}
+    elif host == "wss://vps-hub.ts.net:6767":
+        sid = {self_sid!r}
+    elif host in (None, "vps-hub"):
+        sid = {target_sid!r}
+    else:
+        sid = {peer_sid!r}
+    sys.stdout.write(json.dumps({{
+        "localDaemon": "running",
+        "connectedDaemon": "reachable",
+        "serverId": sid,
+        "features": {{"queueReadinessApi": {queue_api!r}}},
+    }}))
+    raise SystemExit(0)
+sys.stderr.write("unexpected args: " + repr(sys.argv[1:]))
+raise SystemExit(2)
+"""
+        paseo.write_text(script, encoding="utf-8")
+        paseo.chmod(0o755)
+        return paseo
+
     def _good_receipt(self, *, host: str = "vps-hub", case_ids=("a", "b", "c", "d", "e")) -> dict:
         return {
             "schema": "ade.uparrow-smoke.receipt/v1",
@@ -39,7 +81,11 @@ class VerifyUparrowSmokeTests(unittest.TestCase):
             "paseo_version": "0.21.1",
             "started_at": self._now_iso(-15),
             "finished_at": self._now_iso(0),
-            "ok": True,
+            "result": "pass",
+            "exit": 0,
+            "error": None,
+            "failed": [],
+            "daemon": {"serverId": "srv_N-kMZYxz7uv1"},
             "cases": [
                 {
                     "id": cid,
@@ -48,12 +94,13 @@ class VerifyUparrowSmokeTests(unittest.TestCase):
                     "delivered_at": self._now_iso(-5),
                     "delivered": True,
                     "mechanism": "idle_drain" if cid in ("a", "c", "d") else "soft_steer",
+                    **({"promoted": True} if cid in ("b", "e", "f") else {}),
                     "detail": "ok",
                 }
                 for cid in case_ids
             ],
-            "queue_age": {"held_idle": 0, "stuck_idle": 0, "aged_running": 0},
-            "scratch_agent": {"id": "agt_smoke_1", "archived": True},
+            "queue_age": {"ok": True, "held_idle": 0, "stuck_idle": 0, "aged_running": 0},
+            "cleanup": [{"agent_archived": True, "workspace_archived": True, "scratch_dir": "/tmp/s"}],
         }
 
     def _make_smoke_cli(self, *, receipt: dict, rc: int = 0) -> Path:
@@ -82,9 +129,7 @@ raise SystemExit({rc})
         return rc, out_buf.getvalue(), err_buf.getvalue()
 
     def test_pass_full_and_cross_host_and_scrubs_env(self) -> None:
-        fake_paseo = self.tmp / "fake-paseo"
-        fake_paseo.write_text("#!/bin/sh\n", encoding="utf-8")
-        fake_paseo.chmod(0o755)
+        fake_paseo = self._make_paseo_shim()
         cli = self._make_smoke_cli(receipt=self._good_receipt(case_ids=("a", "b", "c", "d", "e", "f")))
 
         # --peer-host without --self-url MUST fail closed
@@ -123,74 +168,132 @@ raise SystemExit({rc})
         self.assertIsNone(logged["PASEO_HOST"])
         self.assertIsNone(logged["PASEO_AGENT_ID"])
 
+        # Pre-mutation wrong target serverId or wrong --self-url MUST fail BEFORE launching child!
+        sentinel = self.tmp / "child-ran.flag"
+        if self.env_log.exists():
+            self.env_log.unlink()
+        bad_paseo = self._make_paseo_shim(target_sid="srv_DIviLykMZPIM")
+        rc_pre, _, err_pre = self._run_cli([
+            "--ade-uparrow-smoke", str(cli), "--host", "vps-hub",
+            "--paseo-cli", str(bad_paseo), "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc_pre, 0)
+        self.assertIn("pre-mutation target daemon serverId", err_pre)
+        self.assertFalse(self.env_log.exists(), "child smoke CLI must NOT run on wrong target serverId")
+        self.assertFalse(sentinel.exists())
+
+        bad_self = self._make_paseo_shim(self_sid="srv_3QHQeiJniWBD")
+        rc_self, _, err_self = self._run_cli([
+            "--ade-uparrow-smoke", str(cli), "--host", "vps-hub",
+            "--paseo-cli", str(bad_self),
+            "--peer-host", "wss://bigmac.ts.net:7263",
+            "--self-url", "wss://vps-hub.ts.net:6767",
+            "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc_self, 0)
+        self.assertIn("--self-url", err_self)
+        self.assertFalse(self.env_log.exists(), "child smoke CLI must NOT run on wrong --self-url")
+
+        loop_peer = self._make_paseo_shim(peer_sid="srv_N-kMZYxz7uv1")
+        rc_lp, _, err_lp = self._run_cli([
+            "--ade-uparrow-smoke", str(cli), "--host", "vps-hub",
+            "--paseo-cli", str(loop_peer),
+            "--peer-host", "wss://bigmac.ts.net:7263",
+            "--self-url", "wss://vps-hub.ts.net:6767",
+            "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc_lp, 0)
+        self.assertIn("--peer-host", err_lp)
+        self.assertFalse(self.env_log.exists(), "child smoke CLI must NOT run when peer points to target")
+
         # Real ade-uparrow-smoke receipt shape (result="pass", exit=0, cleanup, promoted, daemon.serverId)
-        real_receipt = {
-            "schema": "ade.uparrow-smoke.receipt/v1",
-            "host": "vps-hub",
-            "started_at": self._now_iso(-15),
-            "finished_at": self._now_iso(0),
-            "result": "pass",
-            "exit": 0,
-            "failed": [],
-            "daemon": {"serverId": "srv_N-kMZYxz7uv1"},
-            "cases": [
-                {"id": cid, "delivered": True, **({"promoted": True} if cid in ("b", "e") else {})}
-                for cid in ("a", "b", "c", "d", "e")
-            ],
-            "queue_age": {"ok": True, "held_idle": 0, "stuck_idle": 0},
-            "cleanup": [{"agent_archived": True, "workspace_archived": True, "scratch_dir": "/tmp/s"}],
-        }
+        real_receipt = self._good_receipt()
         rc_real, _, err_real = self._run_cli([
             "--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=real_receipt)),
-            "--host", "vps-hub", "--expected-server-id", "srv_N-kMZYxz7uv1", "--out", str(self.out),
+            "--host", "vps-hub", "--paseo-cli", str(fake_paseo),
+            "--expected-server-id", "srv_N-kMZYxz7uv1", "--out", str(self.out),
         ])
         self.assertEqual(rc_real, 0, msg=err_real)
 
-        # Wrong serverId or unpromoted case b fails closed
+        # Known-host receipt missing daemon.serverId MUST fail closed even without --expected-server-id
+        no_sid = {**real_receipt, "daemon": {}}
+        rc_ns, _, err_ns = self._run_cli([
+            "--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=no_sid)),
+            "--host", "vps-hub", "--paseo-cli", str(fake_paseo), "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc_ns, 0)
+        self.assertIn("serverId", err_ns)
+
+        # Omitted promoted field on case b/e/f MUST fail closed
+        no_promo = self._good_receipt()
+        del no_promo["cases"][1]["promoted"]
+        rc_np, _, err_np = self._run_cli([
+            "--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=no_promo)),
+            "--host", "vps-hub", "--paseo-cli", str(fake_paseo), "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc_np, 0)
+        self.assertIn("missing promoted=true", err_np)
+
+        # Case f without promoted=true MUST fail closed (R2-M3)
+        f_no_promo = self._good_receipt(case_ids=("a", "b", "c", "d", "e", "f"))
+        del f_no_promo["cases"][5]["promoted"]
+        rc_fp, _, err_fp = self._run_cli([
+            "--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=f_no_promo)),
+            "--host", "vps-hub", "--paseo-cli", str(fake_paseo),
+            "--peer-host", "wss://bigmac.ts.net:7263",
+            "--self-url", "wss://vps-hub.ts.net:6767",
+            "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc_fp, 0)
+        self.assertIn("case 'f' missing promoted=true", err_fp)
+
+        # Wrong serverId fails closed
         bad_sid = {**real_receipt, "daemon": {"serverId": "srv_DIviLykMZPIM"}}
         rc_sid, _, err_sid = self._run_cli([
             "--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=bad_sid)),
-            "--host", "vps-hub", "--expected-server-id", "srv_N-kMZYxz7uv1", "--out", str(self.out),
+            "--host", "vps-hub", "--paseo-cli", str(fake_paseo),
+            "--expected-server-id", "srv_N-kMZYxz7uv1", "--out", str(self.out),
         ])
         self.assertNotEqual(rc_sid, 0)
         self.assertIn("serverId", err_sid)
 
     def test_fail_closed_conditions(self) -> None:
+        fake_paseo = self._make_paseo_shim()
         # 1. held_idle > 0
         bad_held = self._good_receipt()
         bad_held["queue_age"]["held_idle"] = 1
-        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=bad_held)), "--host", "vps-hub", "--out", str(self.out)])
+        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=bad_held)), "--host", "vps-hub", "--paseo-cli", str(fake_paseo), "--out", str(self.out)])
         self.assertNotEqual(rc, 0)
         self.assertIn("held_idle", err)
 
         # 2. stuck_idle bool False (not int 0)
         bad_bool = self._good_receipt()
         bad_bool["queue_age"]["stuck_idle"] = False
-        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=bad_bool)), "--host", "vps-hub", "--out", str(self.out)])
+        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=bad_bool)), "--host", "vps-hub", "--paseo-cli", str(fake_paseo), "--out", str(self.out)])
         self.assertNotEqual(rc, 0)
         self.assertIn("stuck_idle", err)
 
         # 3. Missing case e when not --quick
         missing_e = self._good_receipt(case_ids=("a", "b", "c", "d"))
-        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=missing_e)), "--host", "vps-hub", "--out", str(self.out)])
+        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=missing_e)), "--host", "vps-hub", "--paseo-cli", str(fake_paseo), "--out", str(self.out)])
         self.assertNotEqual(rc, 0)
         self.assertIn("missing required smoke cases: e", err)
 
         # 4. Same receipt passes with --quick
-        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=missing_e)), "--host", "vps-hub", "--quick", "--out", str(self.out)])
+        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=missing_e)), "--host", "vps-hub", "--paseo-cli", str(fake_paseo), "--quick", "--out", str(self.out)])
         self.assertEqual(rc, 0, msg=err)
 
         # 5. Scratch agent not archived -> fail
         unarchived = self._good_receipt()
-        unarchived["scratch_agent"]["archived"] = False
-        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=unarchived)), "--host", "vps-hub", "--out", str(self.out)])
+        unarchived["cleanup"][0]["agent_archived"] = False
+        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=unarchived)), "--host", "vps-hub", "--paseo-cli", str(fake_paseo), "--out", str(self.out)])
         self.assertNotEqual(rc, 0)
         self.assertIn("not archived", err)
 
         # 6. Case d undelivered -> fail
         undeliv = self._good_receipt()
         undeliv["cases"][3]["delivered"] = False
-        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=undeliv)), "--host", "vps-hub", "--out", str(self.out)])
+        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=undeliv)), "--host", "vps-hub", "--paseo-cli", str(fake_paseo), "--out", str(self.out)])
         self.assertNotEqual(rc, 0)
         self.assertIn("case 'd' not delivered", err)
 
@@ -198,12 +301,12 @@ raise SystemExit({rc})
         stale = self._good_receipt()
         stale["started_at"] = "2020-01-01T00:00:00Z"
         stale["finished_at"] = "2020-01-01T00:01:00Z"
-        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=stale)), "--host", "vps-hub", "--out", str(self.out)])
+        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=stale)), "--host", "vps-hub", "--paseo-cli", str(fake_paseo), "--out", str(self.out)])
         self.assertNotEqual(rc, 0)
         self.assertIn("freshness", err)
 
         # 8. Non-zero exit -> fail
-        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=self._good_receipt(), rc=1)), "--host", "vps-hub", "--out", str(self.out)])
+        rc, _, err = self._run_cli(["--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=self._good_receipt(), rc=1)), "--host", "vps-hub", "--paseo-cli", str(fake_paseo), "--out", str(self.out)])
         self.assertNotEqual(rc, 0)
         self.assertIn("exited 1", err)
 

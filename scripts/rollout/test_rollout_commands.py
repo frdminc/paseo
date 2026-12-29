@@ -48,6 +48,8 @@ def _dummy_vars() -> dict[str, str]:
         "KIT": str(KIT_DIR),
         "REPO_ROOT": str(REPO_ROOT),
         "RUN": "/tmp/dummy-run",
+        "TARGET_RUN": "/tmp/dummy-target-run",
+        "TARGET_KIT": "/tmp/dummy-target-kit",
         "ONLINE_RUN": "/tmp/dummy-online-run",
         "DATA_ROOT": "/tmp/dummy-paseo-home",
         "SERVICE_HOME": "/tmp/dummy-service-home",
@@ -66,12 +68,15 @@ def _dummy_vars() -> dict[str, str]:
         "APPROVAL_FILE": "/tmp/dummy-approval.json",
         "DEPLOY_REPO": "/tmp/dummy-deploy-repo",
         "DEPLOY_REMOTE_URL": "ssh://git@forgejo.mit.edu/djbclark/site-djbclark.git",
+        "READ_REMOTE_URL": "https://github.com/djbclark/site-djbclark.git",
         "DEPLOY_BRANCH": "deploy-vps-hub",
         "DEPLOY_REMOTE": "origin",
         "TARGET_SHA": "d" * 40,
         "PREV_DEPLOY_SHA": "a" * 40,
         "REVERT_COMMIT_SHA": "b" * 40,
         "PROMOTE_RECEIPT": "/tmp/dummy-promote-receipt.json",
+        "REVERT_RECEIPT": "/tmp/dummy-revert-receipt.json",
+        "QUIET_OVERRIDE_ID": "11111111-2222-3333-4444-555555555555",
         "TARGET_SSH": "dann",
         "PINS_SHA256": "c" * 64,
         "PEER_HOST": "wss://bigmac.ts.net:7263",
@@ -347,6 +352,9 @@ class RolloutCommandsParserTests(unittest.TestCase):
         self.assertEqual(by_id["pre-activation-preservation"]["phase"], "preflight")
         self.assertEqual(by_id["post-activation-recovery"]["phase"], "post")
         self.assertEqual(by_id["nix-promote"]["phase"], "apply")
+        self.assertEqual(by_id["nix-promote"]["hosts"], ["vps-hub"])
+        self.assertEqual(by_id["nix-promote-coordinated"]["phase"], "apply")
+        self.assertEqual(by_id["nix-promote-coordinated"]["hosts"], ["dann"])
         self.assertEqual(by_id["verify-uparrow-smoke"]["phase"], "post")
         self.assertTrue(by_id["verify-uparrow-smoke"].get("mutates"))
 
@@ -383,6 +391,7 @@ class RolloutCommandsParserTests(unittest.TestCase):
         self.assertGreaterEqual(verify_linux_seen, 2)
 
     def test_linux_only_admit_revoke_readmit_roundtrip_without_canary_dir(self) -> None:
+        import base64
         import mac_canary_receipt as mcr
         import tempfile, json
         with tempfile.TemporaryDirectory() as td:
@@ -393,10 +402,25 @@ class RolloutCommandsParserTests(unittest.TestCase):
             (repo / "scripts" / "rollout").mkdir(parents=True)
             (repo / ".ade" / "rollout.toml").write_text("schema = 1\n", encoding="utf-8")
             (repo / "docs" / "rollout" / "RUNBOOK.md").write_text("# rb\n", encoding="utf-8")
+            tarball_hex = "d" * 64
+            tarball_sri = "sha256-" + base64.b64encode(bytes.fromhex(tarball_hex)).decode("ascii")
+            nar_hash = "sha256-" + ("A" * 43) + "="
+            (repo / "docs" / "rollout" / "fork15-release-record.json").write_text(json.dumps({
+                "schema": 1,
+                "source_sha": "a" * 40,
+                "tree_sha": "b" * 40,
+                "new_version": "0.21.1",
+                "new_fork_build": "djbclark fork 15",
+                "paseo_nix_rev": "c" * 40,
+                "paseo_nix_nar_hash": nar_hash,
+                "paseo_nix_release_tag": "paseo-0.21.1-fork15-r5",
+                "paseo_nix_tarball_url": "https://example.invalid/paseo.tar.gz",
+                "paseo_nix_tarball_sri": tarball_sri,
+                "paseo_nix_tarball_sha256": tarball_hex,
+            }), encoding="utf-8")
             for i in range(4):
                 (repo / "scripts" / "rollout" / f"s{i}.py").write_text("# ok\n", encoding="utf-8")
             km = mcr.build_kit_manifest(repo_root=repo, out_path=root / "kit-manifest.json")
-            nar_hash = "sha256-" + ("A" * 43) + "="
             sha = "e" * 40
             pins_path = root / "pins.json"
             pins_path.write_text(json.dumps({
@@ -407,7 +431,7 @@ class RolloutCommandsParserTests(unittest.TestCase):
                 "new_version": "0.21.1",
                 "new_fork_build": "djbclark fork 15",
                 "paseo_nix_rev": "c" * 40,
-                "paseo_nix_tarball_sha256": "d" * 64,
+                "paseo_nix_tarball_sha256": tarball_hex,
                 "kit_manifest_sha256": km["kit_manifest_sha256"],
                 "linux_deploy_remotes": {
                     "vps-hub": "https://github.com/djbclark/site-djbclark.git",
@@ -421,7 +445,7 @@ class RolloutCommandsParserTests(unittest.TestCase):
                         "flake_lock_path": "nixos/flake.lock",
                         "paseo_nix_rev": "c" * 40,
                         "paseo_nix_nar_hash": nar_hash,
-                        "paseo_nix_tarball_sha256": "d" * 64,
+                        "paseo_nix_tarball_sha256": tarball_hex,
                     },
                     "dann": {
                         "deploy_remote_url": "https://github.com/djbclark/site-dann.git",
@@ -430,18 +454,19 @@ class RolloutCommandsParserTests(unittest.TestCase):
                         "flake_lock_path": "nixos/flake.lock",
                         "paseo_nix_rev": "c" * 40,
                         "paseo_nix_nar_hash": nar_hash,
-                        "paseo_nix_tarball_sha256": "d" * 64,
+                        "paseo_nix_tarball_sha256": tarball_hex,
                     },
                 },
             }), encoding="utf-8")
             cs = root / "control_state.json"
             with redirect_stdout(io.StringIO()):
-                self.assertEqual(mcr.main(["admit", "--control-state", str(cs), "--pins-file", str(pins_path), "--admit-host", "vps-hub"]), 0)
+                self.assertEqual(mcr.main(["admit", "--control-state", str(cs), "--pins-file", str(pins_path), "--admit-host", "vps-hub", "--repo-root", str(repo)]), 0)
                 self.assertEqual(mcr.main(["revoke", "--control-state", str(cs), "--host", "vps-hub", "--reason", "drill"]), 0)
                 rev_gen = json.loads(cs.read_text(encoding="utf-8"))["generation"]
                 self.assertEqual(mcr.main([
                     "controller-readmit", "--control-state", str(cs), "--pins-file", str(pins_path),
                     "--from-revoked-generation", str(rev_gen), "--recovery-reason", "resolved", "--admit-host", "vps-hub",
+                    "--repo-root", str(repo),
                 ]), 0)
             self.assertEqual(json.loads(cs.read_text(encoding="utf-8"))["status"], "ADMITTED")
 

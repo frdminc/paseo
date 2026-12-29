@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "rollout_wave": "v0.21.1-fork15-linux",
+  "source_repo": "https://github.com/frdminc/paseo.git",
+  "source_sha": "d16f9fc8627115ae7fbd5de29aaa669499b796d5",
+  "tree_sha": "7c57a9abbb4fcf9d976bf14a169614ca4e818b2d",
+  "new_version": "0.21.1",
+  "new_fork_build": "djbclark fork 15",
+  "paseo_nix_repo": "frdminc/paseo-nix",
+  "paseo_nix_rev": "b389b53ece0b23498d1f65d0e67fcde5b6914f02",
+  "paseo_nix_nar_hash": "sha256-h4srRNs029p5pPB2sR1Uboyk9UKXnIYFMeRaFYgbhP4=",
+  "paseo_nix_release_tag": "paseo-0.21.1-fork15-r5",
+  "paseo_nix_tarball_url": "https://github.com/frdminc/paseo-nix/releases/download/paseo-0.21.1-fork15-r5/paseo-0.21.1-fork15-linux-x64.tar.gz",
+  "paseo_nix_tarball_sri": "sha256-Bp2ZXyX0G5GXDMxp97Y65m5vfbMrfB1JSlTGJRsZNw4=",
+  "paseo_nix_tarball_sha256": "069d995f25f41b91970ccc69f7b63ae66e6f7db32b7c1d494a54c6251b19370e",
+  "ci_runs": {
+    "paseo_nix_build": "https://github.com/frdminc/paseo-nix/actions/runs/52521727833",
+    "paseo_nix_flake_check": "https://github.com/frdminc/paseo-nix/actions/runs/52523551389"
+  }
+}

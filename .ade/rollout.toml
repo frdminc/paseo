@@ -25,7 +25,10 @@
 # Variables a `run` or `readiness` command string may use (never a `<placeholder>`, which a shell reads
 # as a redirection):
 #   $KIT             absolute path to `<repo>/scripts/rollout` on the reviewed rollout revision
+#   $REPO_ROOT       absolute path to the checked-out rollout revision (`$KIT/../..`)
 #   $RUN             this run's private mode-0700 sibling directory directly under the effective run base
+#   $TARGET_RUN      remote target host's private mode-0700 run directory (used with `--target-ssh`)
+#   $TARGET_KIT      remote target host's reviewed `<repo>/scripts/rollout` directory (used with `--target-ssh`)
 #   $ONLINE_RUN      Step 9b's separate mode-0700 sibling directory directly under the effective run base
 #   $DATA_ROOT       the host's real Paseo home (the host's `data_root`)
 #   $SERVICE_HOME    the Linux service user's PASEO_HOME, verified by the helper against the live supervisor
@@ -35,22 +38,25 @@
 #   $ROLLOUT_ID      unique rollout identifier for this v0.21.1 wave (matches `$PINS_FILE`)
 #   $PINS_FILE       external read-only JSON file of qualified source, release, artifact, and kit-manifest pins
 #   $KIT_MANIFEST    external `kit-manifest.json` (+ mandatory `.sha256`) stored outside the repo in control dir
-#   $CONTROL_STATE   external `control_state.json` (+ mandatory `.sha256`) refreshed by the live controller (<=15m)
+#   $CONTROL_STATE   external `control_state.json` (+ mandatory `.sha256`) refreshed by the live controller (<=15m; `expected_canary_run_dir` is `null` in `linux-only` mode, mandatory non-empty in `full` mode)
 #   $CANARY_RECEIPT  path to the mac canary PASS receipt JSON (+ mandatory `.sha256`)
-#   $MAC_CANARY_RUN  Stage 1 `mac` canary `$RUN` directory path (mandatory `--expected-canary-run-dir` binding)
+#   $MAC_CANARY_RUN  Stage 1 `mac` canary `$RUN` directory path (`full` macOS wave only; omitted/null in `linux-only` mode)
 #   $REVOKED_GEN     exact revoked controller generation integer for explicit `controller-readmit` recovery
 #   $RECOVERY_REASON operator recovery explanation for explicit `controller-readmit`
 #   $OWNER_PINS      external JSON mapping every directory plugin ID to manifest_version + git_head/snapshot_sha256
 #   $APPROVAL_FILE   controller-issued `question-card` approval receipt JSON (+ mandatory `.sha256`)
 #   $DEPLOY_REPO     local checkout of the host's deploy repo (`site-djbclark` or `site-dann`)
 #   $DEPLOY_REMOTE_URL approved git push remote URL for `$HOST_NAME` (bound in `$PINS_FILE` & `$APPROVAL_FILE`)
+#   $READ_REMOTE_URL reachable read-only git remote URL for pushless `activate-only` `ls-remote` checks
 #   $DEPLOY_BRANCH   host deploy branch (`deploy-vps-hub` for `vps-hub`, `deploy-dann` for `dann`)
 #   $DEPLOY_REMOTE   git remote name in `$DEPLOY_REPO` (default `origin`)
 #   $TARGET_SHA      40-char hex git commit SHA being promoted to `$DEPLOY_BRANCH`
 #   $PREV_DEPLOY_SHA 40-char hex previous deployed SHA recorded in `$RUN/pre-promote-deploy-sha.json`
 #   $REVERT_COMMIT_SHA 40-char hex fast-forward revert commit SHA (when rollback uses `revert-commit`)
-#   $PROMOTE_RECEIPT atomic 0600 receipt written by `linux_promote.py --mode promote-only` (+ `.sha256`)
-#   $TARGET_SSH      SSH alias of target Linux host for `linux_promote.py --mode promote-only` probes
+#   $PROMOTE_RECEIPT atomic 0600 receipt written by `linux_promote.py --mode promote-only` (+ `.sha256`, TTL <=10m)
+#   $REVERT_RECEIPT  atomic 0600 receipt written by `linux_rollback.py --mode revert-only` (+ `.sha256`)
+#   $QUIET_OVERRIDE_ID operator question-card message UUID when using a Linux quiet override (never bypasses PR #1988 preservation)
+#   $TARGET_SSH      SSH alias of target Linux host for `linux_promote.py --mode coordinated|promote-only` remote probes
 #   $PINS_SHA256     64-char hex SHA-256 of `$PINS_FILE` bound into approval receipts & controller grants
 #   $CONTROLLER_CMD  synchronous command prefix reaching the live authoritative controller's `mac_canary_receipt.py`
 #   $CONTROLLER_DIR  authoritative rollout control directory path on the live controller (`mac` lead `01e043c2` for Linux wave)
@@ -58,7 +64,7 @@
 #   $ZIP_PATH        signed macOS release ZIP path verified against `$PINS_FILE`
 #   $MAIN_LOG        macOS Electron main/updater log path inspected by `inspect-updater-bundle`
 #   $PASEO_CLI       path to the verified host `paseo` CLI binary bound to the running daemon
-#   $ADE             path to the host's checked-out `djbclark-ade` repository (provides `bin/ade-paseo-plugins` and `config/paseo-plugins.toml`)
+#   $ADE             path to the host's checked-out `djbclark-ade` repository (provides `bin/ade-paseo-plugins`; rollout uses pinned `$REPO_ROOT/docs/rollout/paseo-plugins-fork15.toml`)
 #
 # Restart evidence (docs/rollout.md `readiness`): a restart that never happened must never pass the wait.
 # Each host records its supervisor (PID, start time, restart count) with `capture` just before activation
@@ -405,11 +411,21 @@ on_fail = "rollback"
 [[checks]]
 id = "nix-promote"
 phase = "apply"
-platforms = ["nixos"]
+hosts = ["vps-hub"]
 mutates = true
 approval = "operator-message"
-run = 'python3 -I -B "$KIT"/linux_promote.py --host "$HOST_NAME" --run-dir "$RUN" --paseo-home "$SERVICE_HOME" --paseo-cli /run/current-system/sw/bin/paseo --deploy-repo "$DEPLOY_REPO" --deploy-branch "$DEPLOY_BRANCH" --deploy-remote "$DEPLOY_REMOTE" --target-sha "$TARGET_SHA" --approval-file "$APPROVAL_FILE" --pins-file "$PINS_FILE" --control-state "$CONTROL_STATE" --kit-manifest "$KIT_MANIFEST" --controller-cmd "$CONTROLLER_CMD" --controller-dir "$CONTROLLER_DIR" --apply'
-describe = "Executable NixOS forward promotion & activation entry point (serially vps-hub -> dann while mac lead 01e043c2 stays live; supports --mode full, plus split --mode promote-only --target-ssh $HOST_NAME on push origin + --mode activate-only --promote-receipt $PROMOTE_RECEIPT on pushless hosts like dann with /run/wrappers/bin/sudo -n systemctl start nixos-upgrade.service). NEVER stops nixos-upgrade.timer or writes /var/lib/hermes-migration/upgrade.hold per 2026-12-25 ruling #1935. Binds external $KIT_MANIFEST, linux-only admission (single load, zero re-reads), target commit flake.lock paseo-nix rev/narHash against linux_deploy_targets, approval pins_sha256, controller-grant/consume pins_sha256 & scope, live reachable daemon status + paseo.pid cross-check, stock unit ExecStart --flake target, strict systemd KV/job/lstat probes, NextElapseUSecRealtime >= 3600s margin, host-TZ 02:30-05:30 guard across the full margin, post-controller boundary recheck, unexpected-activation check, immutable $RUN/pre-promote-deploy-sha.json (+ .sha256), fresh fork10_quiet_gate --check, two-phase fork10_wait_ready, configuration-revision check, and terminal controller-complete."
+run = 'python3 -I -B "$KIT"/linux_promote.py --host "$HOST_NAME" --run-dir "$RUN" --paseo-home "$SERVICE_HOME" --paseo-cli /run/current-system/sw/bin/paseo --deploy-repo "$DEPLOY_REPO" --deploy-branch "$DEPLOY_BRANCH" --deploy-remote "$DEPLOY_REMOTE" --target-sha "$TARGET_SHA" --approval-file "$APPROVAL_FILE" --pins-file "$PINS_FILE" --control-state "$CONTROL_STATE" --kit-manifest "$KIT_MANIFEST" --controller-cmd "$CONTROLLER_CMD" --controller-dir "$CONTROLLER_DIR" --mode full --apply'
+describe = "Executable NixOS forward promotion & activation entry point for hosts with push credentials (vps-hub, --mode full). NEVER stops nixos-upgrade.timer or writes /var/lib/hermes-migration/upgrade.hold per 2026-12-25 ruling #1935. Binds external $KIT_MANIFEST, reviewed docs/rollout/fork15-release-record.json, unit ?dir= + root.inputs.paseo-nix + flake.nix wiring, target UTC clock + RTT/skew bounds, strict required systemd properties, NextElapseUSecRealtime >= 3600s margin, host-TZ 02:30-05:30 guard, fresh post-consume live target & deploy-branch re-probe, InvocationID + ExecMainStartTimestamp verification, optional --quiet-operator-message-id, two-phase fork10_wait_ready, configuration-revision check, and terminal controller-complete."
+on_fail = "rollback"
+
+[[checks]]
+id = "nix-promote-coordinated"
+phase = "apply"
+hosts = ["dann"]
+mutates = true
+approval = "operator-message"
+run = 'python3 -I -B "$KIT"/linux_promote.py --host "$HOST_NAME" --run-dir "$RUN" --paseo-home "$SERVICE_HOME" --paseo-cli /run/current-system/sw/bin/paseo --deploy-repo "$DEPLOY_REPO" --deploy-branch "$DEPLOY_BRANCH" --deploy-remote "$DEPLOY_REMOTE" --target-sha "$TARGET_SHA" --approval-file "$APPROVAL_FILE" --pins-file "$PINS_FILE" --control-state "$CONTROL_STATE" --kit-manifest "$KIT_MANIFEST" --controller-cmd "$CONTROLLER_CMD" --controller-dir "$CONTROLLER_DIR" --mode coordinated --target-ssh "$TARGET_SSH" --target-run-dir "$TARGET_RUN" --target-kit-dir "$TARGET_KIT" --upgrade-cmd "/run/wrappers/bin/sudo -n systemctl start nixos-upgrade.service" --apply'
+describe = "Coordinated single-run promotion & activation for pushless hosts (dann): runs push/git/controller operations on the push origin (mac) while executing ALL target probes (hostname, paseo.service, paseo.pid, daemon status, unit store-script read, hold-path lstat, target UTC clock, quiet gate, readiness capture/wait, activation, and revision check) over SSH on $TARGET_SSH in one run. Eliminates abandoned split-handoff delay windows; split --mode promote-only (with --target-ssh/--target-run-dir/--target-kit-dir) + --mode activate-only (with --promote-receipt <=10m TTL and --read-remote-url) remains available in docs/rollout/RUNBOOK.md."
 on_fail = "rollback"
 
 [[checks]]
@@ -417,7 +433,7 @@ id = "linux-verify"
 phase = "verify"
 platforms = ["nixos"]
 run = 'python3 -I -B "$KIT"/linux_verify.py --verify --before "$RUN/linux-baseline.json" --host "$HOST_NAME" --paseo-home "$SERVICE_HOME" --paseo-cli /run/current-system/sw/bin/paseo --expect-revision "$TARGET_SHA" --expect-version 0.21.1 --expect-fork-build "djbclark fork 15" --expect-feature crossTabTimelineSearch=true --expect-feature pluginSourcePinning=true --out "$RUN/linux-verify-after.json"'
-describe = "Read-only NixOS post-activation continuity verifier: confirms reachable daemon status (rejecting not_probed snapshots), configuration-revision == $TARGET_SHA, daemonVersion == '0.21.1', forkBuild == 'djbclark fork 15', features.crossTabTimelineSearch == true, features.pluginSourcePinning == true, unchanged serverId/service User/identity+key+pairing SHA-256 fingerprints/relay continuity, SQLite quick_check ok, and full pre-upgrade agent-ID subset."
+describe = "Read-only NixOS post-activation continuity verifier: requires mandatory baseline .sha256 sidecar, non-empty service User, live active/running paseo.service with PASEO_HOME == canonical baseline paseo_home and MainPID == paseo.pid (verified stable across evidence collection), configuration-revision == $TARGET_SHA, daemonVersion == '0.21.1', forkBuild == 'djbclark fork 15', features.crossTabTimelineSearch == true, features.pluginSourcePinning == true, unchanged serverId/identity+key+pairing SHA-256 fingerprints/relay continuity, non-empty SQLite quick_check ok (rejecting symlinks and requiring paseo.db plus every prior DB), and full pre-upgrade agent-ID subset."
 on_fail = "rollback"
 
 [[checks]]
@@ -432,8 +448,8 @@ on_fail = "rollback"
 id = "verify-plugin-inventory"
 phase = "verify"
 platforms = ["nixos", "macos"]
-run = 'python3 -I -B "$KIT"/verify_plugins.py --paseo-cli "$PASEO_CLI" --paseo-home "$DATA_ROOT" --host "$HOST_NAME" --owner-pins "$OWNER_PINS" --ade-paseo-plugins "$ADE"/bin/ade-paseo-plugins --fleet-manifest "$ADE"/config/paseo-plugins.toml --require-pinned-forks --require-commit transcript-search=5ccdd7d1347efe75125eec76d05f59579cd0f45e --require-remote transcript-search=https://github.com/frdminc/paseo-transcript-search.git --require-commit go-to-session=093244cd01c65525a8f3c820101b8aa3d324fb25 --require-remote go-to-session=https://github.com/frdminc/paseo-go-to-session.git --out "$RUN/plugin-inventory-after.json"'
-describe = "Read-only source-aware plugin currency and fleet-manifest convergence receipt against the verified host daemon CLI, aligned in verify phase BEFORE mac-smoke (scrubs PASEO_HOST/PASEO_AGENT_ID, pins PASEO_HOME, verifies live daemon serverId and supervisor PID). Runs ade-paseo-plugins verify against $ADE/config/paseo-plugins.toml (ade.paseo-plugins.receipt/v1), cross-checks live plugin ls + plugins/sources.json, and explicitly enforces exact commit SHA and remote URL for transcript-search (5ccdd7d1347efe75125eec76d05f59579cd0f45e) and go-to-session (093244cd01c65525a8f3c820101b8aa3d324fb25). Fails closed (hold) on wrong commit/remote, unavailable CLI, wrong serverId, empty/corrupt inventory, any error, stale/unverifiable plugins, missing/drifted fleet plugins, unpinned forks, dirty/mismatched directory plugins, or unmet host requirements (mac vitals>=1.3.1)."
+run = 'python3 -I -B "$KIT"/verify_plugins.py --paseo-cli "$PASEO_CLI" --paseo-home "$DATA_ROOT" --host "$HOST_NAME" --owner-pins "$OWNER_PINS" --ade-paseo-plugins "$ADE"/bin/ade-paseo-plugins --fleet-manifest "$REPO_ROOT"/docs/rollout/paseo-plugins-fork15.toml --require-pinned-forks --require-commit transcript-search=5ccdd7d1347efe75125eec76d05f59579cd0f45e --require-remote transcript-search=https://github.com/frdminc/paseo-transcript-search.git --require-commit go-to-session=093244cd01c65525a8f3c820101b8aa3d324fb25 --require-remote go-to-session=https://github.com/frdminc/paseo-go-to-session.git --out "$RUN/plugin-inventory-after.json"'
+describe = "Read-only source-aware plugin currency and fleet-manifest convergence receipt against the verified host daemon CLI, aligned in verify phase BEFORE mac-smoke (scrubs PASEO_HOST/PASEO_AGENT_ID, pins PASEO_HOME, verifies live daemon serverId and supervisor PID). Runs ade-paseo-plugins verify against the reviewed pinned rollout manifest $REPO_ROOT/docs/rollout/paseo-plugins-fork15.toml (ade.paseo-plugins.receipt/v1), requires agreeing plugin ls / update --check / plugins/sources.json / fleet receipt revisions, enforces pinned=true and no upstream registry binding on owned forks, and enforces exact commit SHA and remote URL for transcript-search (5ccdd7d1347efe75125eec76d05f59579cd0f45e) and go-to-session (093244cd01c65525a8f3c820101b8aa3d324fb25). Fails closed (hold) on any drift, disagreement, or unmet requirement."
 on_fail = "hold"
 
 [[checks]]
@@ -506,7 +522,7 @@ platforms = ["nixos"]
 mutates = true
 approval = "operator-message"
 run = 'python3 -I -B "$KIT"/linux_rollback.py --host "$HOST_NAME" --run-dir "$RUN" --kit-manifest "$KIT_MANIFEST" --approval-file "$APPROVAL_FILE" --pre-promote-file "$RUN/pre-promote-deploy-sha.json" --baseline "$RUN/linux-baseline.json" --paseo-home "$SERVICE_HOME" --paseo-cli /run/current-system/sw/bin/paseo --deploy-repo "$DEPLOY_REPO" --deploy-branch "$DEPLOY_BRANCH" --deploy-remote "$DEPLOY_REMOTE" --mode full --revert-strategy cas --controller-cmd "$CONTROLLER_CMD" --controller-dir "$CONTROLLER_DIR" --control-state "$CONTROL_STATE"'
-describe = "Separately approved transactional NixOS rollback runnable even when $CONTROL_STATE is REVOKED (independently verifies $KIT_MANIFEST and rollback approval action='rollback'). Refuses to start on pre-mutation holds (remote & host already at previous_deploy_sha). Synchronously revokes the authoritative controller, restores the deploy branch via compare-and-swap (--force-with-lease) or tree-verified fast-forward --revert-strategy revert-commit (supports split --mode revert-only + --mode activate-only for pushless hosts like dann), refuses timer hold if nixos-upgrade.service is active/queued, captures rollback readiness, activates, verifies via linux_verify.py --verify --rollback against old baseline version/fork, and unconditionally restores nixos-upgrade.timer inside finally: (verifying active & drop-in absent) on every exit path."
+describe = "Separately approved transactional NixOS rollback runnable even when $CONTROL_STATE is REVOKED (independently verifies $KIT_MANIFEST and rollback approval action='rollback'). Requires mandatory --controller-cmd/--controller-dir/--control-state revocation, proves baseline (.sha256 mandatory), executing hostname, paseo.service User/PASEO_HOME, live serverId (or --allow-stopped-daemon), stock unit --flake target, and idle nixos-upgrade.service BEFORE any branch mutation. Persists resumable $RUN/rollback-state.json (+ .sha256) and split $RUN/revert-receipt.json (+ .sha256; pair with --read-remote-url on pushless activate-only). Wraps nix_timer_hold.sh quiesce inside try/finally so restore always runs and verifies full effective schedule (LoadState=loaded, ActiveState=active, SubState=waiting, TimersCalendar non-empty, valid NextElapseUSecRealtime, hold drop-in absent on disk & DropInPaths), and verifies restored state via linux_verify.py --verify --rollback."
 on_fail = "stop"
 
 [[checks]]
@@ -516,7 +532,7 @@ platforms = ["nixos", "macos"]
 mutates = true
 approval = "operator-message"
 run = 'python3 -I -B "$KIT"/verify_uparrow_smoke.py --ade-uparrow-smoke "$ADE"/bin/ade-uparrow-smoke --host "$HOST_NAME" --paseo-home "$DATA_ROOT" --paseo-cli "$PASEO_CLI" --out "$RUN/uparrow-smoke-after.json"'
-describe = "Approved mutating post-verify gate (creates, prompts, and archives throwaway scratch agent(s); never run in read-only verify phase). Binds --paseo and ADE_PASEO_BIN explicitly, scrubs PASEO_HOST/PASEO_AGENT_ID, requires --peer-host and --self-url together for cross-host case (f), verifies daemon.serverId, queue_age.held_idle == 0, queue_age.stuck_idle == 0, promoted=true on cases b/e/f, and complete cleanup (agent_archived=true, zero leaked scratch workspaces)."
+describe = "Approved mutating post-verify gate (creates, prompts, and archives throwaway scratch agent(s); never run in read-only verify phase). Probes target (and --self-url/--peer-host when set) daemon serverId and queueReadinessApi BEFORE launching any scratch agent, binds --paseo and ADE_PASEO_BIN explicitly, scrubs PASEO_HOST/PASEO_AGENT_ID, requires daemon.serverId, queue_age.held_idle == 0, queue_age.stuck_idle == 0, mandatory promoted=true and mechanism in (soft_steer, doorbell) on cases b/e/f, and complete cleanup (agent_archived=true, zero leaked scratch workspaces)."
 on_fail = "hold"
 
 [[checks]]
@@ -532,7 +548,7 @@ phase = "post"
 platforms = ["nixos", "macos"]
 mutates = true
 approval = "operator-message"
-describe = "When fleet plugin convergence or plugin updates are needed after daemon readiness (or if verify-plugin-inventory holds on missing/drifted/stale plugins), run every plugin command as the host daemon/service account with PASEO_HOME bound to the effective host data_root read from its running supervisor; unset inherited PASEO_HOST and PASEO_AGENT_ID. Before any plugin reload/restart, repeat the PR #1988 pre-activation preservation checkpoint (stop on missing checkpoints or work that would be lost even if quiet is overridden). First dry-run then apply `$ADE/bin/ade-paseo-plugins reconcile --manifest $ADE/config/paseo-plugins.toml --paseo-home $DATA_ROOT --host $HOST_NAME --json` to converge the canonical active fleet superset; if the receipt sets restart_required=true, perform a gated reload/restart through the rollout kit. Next dry-run then run ADE's 30-paseo-plugins updater for non-fork remote plugins; verify directory plugins against owner snapshots. Do NOT treat reconciler or 30-paseo-plugins exit 0 alone as a currency receipt: re-run verify-plugin-inventory (and mac-smoke on macOS) afterward."
+describe = "When fleet plugin convergence or plugin updates are needed after daemon readiness (or if verify-plugin-inventory holds on missing/drifted/stale plugins), run every plugin command as the host daemon/service account with PASEO_HOME bound to the effective host data_root read from its running supervisor; unset inherited PASEO_HOST and PASEO_AGENT_ID. Before any plugin reload/restart, repeat the PR #1988 pre-activation preservation checkpoint (stop on missing checkpoints or work that would be lost even if quiet is overridden). First dry-run then apply `$ADE/bin/ade-paseo-plugins reconcile --manifest $REPO_ROOT/docs/rollout/paseo-plugins-fork15.toml --paseo-home $DATA_ROOT --host $HOST_NAME --json` to converge the pinned Fork 15 fleet superset; if the receipt sets restart_required=true, perform a gated reload/restart through the rollout kit. Next dry-run then run ADE's 30-paseo-plugins updater for non-fork remote plugins; verify directory plugins against owner snapshots. Do NOT treat reconciler or 30-paseo-plugins exit 0 alone as a currency receipt: re-run verify-plugin-inventory (and mac-smoke on macOS) afterward."
 on_fail = "hold"
 
 [[checks]]

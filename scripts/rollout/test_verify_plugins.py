@@ -81,6 +81,7 @@ class VerifyPluginsTests(unittest.TestCase):
         ls_rc: int = 0,
         check_rc: int = 0,
         status_rc: int = 0,
+        name: str = "fake-paseo",
     ) -> Path:
         status_out = json.dumps({
             "localDaemon": "running",
@@ -89,7 +90,7 @@ class VerifyPluginsTests(unittest.TestCase):
             "home": str(self.home),
             "pid": 4242,
         })
-        shim = self.tmp / "fake-paseo"
+        shim = self.tmp / name
         script = f"""#!{sys.executable}
 import json, os, sys
 from pathlib import Path
@@ -350,6 +351,7 @@ raise SystemExit({rc})
                     "kind": "git",
                     "remote": "https://github.com/frdminc/better-paseo.git",
                     "ref": "main",
+                    "commit": "a" * 40,
                     "pinned": True,
                 }
             }),
@@ -454,6 +456,74 @@ raise SystemExit({rc})
         ])
         self.assertNotEqual(rc, 0)
         self.assertIn("required commit", err)
+
+        # 1c. R2-M2: ls vs check revision disagreement fails closed
+        chk_mismatch = [
+            {"id": "better-paseo", "outcome": "current", "current": {"currentRevision": "c" * 40}},
+            {"id": "ade-claim", "outcome": "local"},
+        ]
+        shim_mismatch = self._make_shim(
+            ls_out=json.dumps(ls_ok),
+            check_out=json.dumps(chk_mismatch),
+            server_id="srv_N-kMZYxz7uv1",
+            name="fake-paseo-mismatch",
+        )
+        rc, _, err = self._run_cli([
+            "--paseo-cli", str(shim_mismatch), "--paseo-home", str(self.home), "--host", "vps-hub",
+            "--owner-pins", str(self.owner_pins_file),
+            "--ade-paseo-plugins", str(fleet_cli), "--fleet-manifest", str(manifest),
+            "--require-pinned-forks",
+            "--require-commit", f"better-paseo={'a' * 40}",
+            "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("live revision mismatch", err)
+
+        # 1d. R2-M2: missing revision in sources.json fails closed when --require-commit is set
+        sources_file.write_text(
+            json.dumps({
+                "better-paseo": {
+                    "kind": "git",
+                    "remote": "https://github.com/frdminc/better-paseo.git",
+                    "ref": "main",
+                    "pinned": True,
+                }
+            }),
+            encoding="utf-8",
+        )
+        rc, _, err = self._run_cli([
+            "--paseo-cli", str(paseo_shim), "--paseo-home", str(self.home), "--host", "vps-hub",
+            "--owner-pins", str(self.owner_pins_file),
+            "--ade-paseo-plugins", str(fleet_cli), "--fleet-manifest", str(manifest),
+            "--require-pinned-forks",
+            "--require-commit", f"better-paseo={'a' * 40}",
+            "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("sources.json revision", err)
+        # Restore commit for remaining checks
+        sources_file.write_text(
+            json.dumps({
+                "better-paseo": {
+                    "kind": "git",
+                    "remote": "https://github.com/frdminc/better-paseo.git",
+                    "ref": "main",
+                    "commit": "a" * 40,
+                    "pinned": True,
+                }
+            }),
+            encoding="utf-8",
+        )
+
+        # 1e. R2-M2: pinned rollout manifest docs/rollout/paseo-plugins-fork15.toml pins exact commits
+        import tomllib
+        pinned_manifest = Path(__file__).resolve().parents[2] / "docs" / "rollout" / "paseo-plugins-fork15.toml"
+        pdata = tomllib.loads(pinned_manifest.read_text(encoding="utf-8"))
+        by_pid = {p["id"]: p for p in pdata["plugin"]}
+        self.assertEqual(by_pid["transcript-search"]["ref"], "5ccdd7d1347efe75125eec76d05f59579cd0f45e")
+        self.assertTrue(by_pid["transcript-search"]["fork"])
+        self.assertEqual(by_pid["go-to-session"]["ref"], "093244cd01c65525a8f3c820101b8aa3d324fb25")
+        self.assertFalse(by_pid["go-to-session"]["fork"])
 
         rc, _, err = self._run_cli([
             "--paseo-cli", str(paseo_shim), "--paseo-home", str(self.home), "--host", "vps-hub",

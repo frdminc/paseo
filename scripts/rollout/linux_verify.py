@@ -38,6 +38,7 @@ if str(HERE) not in sys.path:
 import mac_canary_receipt as mcr  # noqa: E402
 
 SCHEMA = 1
+DEFAULT_SERVICE_INFO_CMD = "systemctl show -p User -p MainPID -p ActiveState -p SubState -p Environment paseo.service"
 REV_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 SHA1_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 IDENTITY_SUBDIRS = ("keys", "auth", "pairing")
@@ -126,15 +127,23 @@ def _check_sqlite_databases(paseo_home: Path) -> dict[str, str]:
     """Run read-only PRAGMA quick_check on SQLite files directly under PASEO_HOME (and db/data)."""
     root = paseo_home.resolve()
     candidates: list[Path] = []
-    for entry in sorted(root.iterdir(), key=lambda p: p.name):
-        if entry.is_file() and not entry.is_symlink() and entry.suffix.lower() in (".db", ".sqlite"):
-            candidates.append(entry)
+    scan_dirs = [root]
     for sub_name in ("db", "data"):
         sub = root / sub_name
-        if sub.is_dir() and not sub.is_symlink():
-            for entry in sorted(sub.iterdir(), key=lambda p: p.name):
-                if entry.is_file() and not entry.is_symlink() and entry.suffix.lower() in (".db", ".sqlite"):
-                    candidates.append(entry)
+        if sub.is_symlink():
+            raise ValueError(f"database directory {sub_name!r} must not be a symlink")
+        if sub.is_dir():
+            scan_dirs.append(sub)
+    for scan_dir in scan_dirs:
+        for entry in sorted(scan_dir.iterdir(), key=lambda p: p.name):
+            if entry.suffix.lower() not in (".db", ".sqlite"):
+                continue
+            rel = entry.relative_to(root).as_posix()
+            if entry.is_symlink():
+                raise ValueError(f"SQLite database {rel!r} must not be a symlink")
+            if not entry.is_file():
+                raise ValueError(f"SQLite database {rel!r} is not a regular file")
+            candidates.append(entry)
 
     results: dict[str, str] = {}
     for db_path in candidates:
@@ -150,6 +159,8 @@ def _check_sqlite_databases(paseo_home: Path) -> dict[str, str]:
         if len(rows) != 1 or str(rows[0][0]).lower() != "ok":
             raise ValueError(f"SQLite quick_check failed for {rel}: {rows!r}")
         results[rel] = "ok"
+    if "paseo.db" not in results:
+        raise ValueError("required daemon SQLite database 'paseo.db' is missing under PASEO_HOME")
     return results
 
 
@@ -196,25 +207,73 @@ def _parse_agent_ids(raw_json: str) -> list[str]:
 
 def _parse_service_info(stdout: str) -> dict[str, Any]:
     lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
-    info: dict[str, Any] = {"user": None, "main_pid": None}
+    info: dict[str, Any] = {
+        "user": None,
+        "main_pid": None,
+        "active_state": None,
+        "sub_state": None,
+        "paseo_home": None,
+    }
     if any("=" in ln for ln in lines):
+        seen: set[str] = set()
         for ln in lines:
             if "=" not in ln:
-                continue
+                raise ValueError(f"malformed paseo.service line: {ln!r}")
             k, v = ln.split("=", 1)
             k, v = k.strip(), v.strip()
+            if k in seen:
+                raise ValueError(f"duplicate key {k!r} in paseo.service output")
+            seen.add(k)
             if k == "User" and v:
                 info["user"] = v
             elif k == "MainPID" and v.isdigit():
                 info["main_pid"] = int(v)
+            elif k == "ActiveState" and v:
+                info["active_state"] = v
+            elif k == "SubState" and v:
+                info["sub_state"] = v
+            elif k == "Environment" and v:
+                try:
+                    env_tokens = shlex.split(v)
+                except ValueError:
+                    env_tokens = v.split()
+                for tok in env_tokens:
+                    if tok.startswith("PASEO_HOME="):
+                        info["paseo_home"] = tok[len("PASEO_HOME="):].strip() or None
         return info
-    # `--value` format: User on line 1, MainPID on line 2 (or MainPID alone)
-    for ln in lines:
-        if ln.isdigit() and info["main_pid"] is None:
-            info["main_pid"] = int(ln)
-        elif info["user"] is None and not ln.isdigit():
-            info["user"] = ln
-    return info
+    raise ValueError("paseo.service inspection must emit key=value lines")
+
+
+def _validate_supervisor_binding(
+    *,
+    svc_info: dict[str, Any],
+    paseo_home: Path,
+    supervisor_pid: int | None,
+) -> tuple[str, int]:
+    user = svc_info.get("user")
+    main_pid = svc_info.get("main_pid")
+    active_state = svc_info.get("active_state")
+    sub_state = svc_info.get("sub_state")
+    svc_home = svc_info.get("paseo_home")
+    if not isinstance(user, str) or not user.strip():
+        raise ValueError("paseo.service missing required non-empty User")
+    if active_state != "active" or sub_state != "running":
+        raise ValueError(
+            f"paseo.service must be active/running (ActiveState={active_state!r}, SubState={sub_state!r})"
+        )
+    if type(main_pid) is not int or main_pid <= 1:
+        raise ValueError(f"paseo.service MainPID must be > 1, got {main_pid!r}")
+    if not isinstance(svc_home, str) or not svc_home.strip():
+        raise ValueError("paseo.service Environment missing required PASEO_HOME")
+    if Path(svc_home).resolve() != paseo_home.resolve():
+        raise ValueError(
+            f"paseo.service PASEO_HOME {Path(svc_home).resolve()!r} != supplied {paseo_home.resolve()!r}"
+        )
+    if supervisor_pid is None or supervisor_pid != main_pid:
+        raise ValueError(
+            f"paseo.service MainPID {main_pid} != daemon/paseo.pid supervisor pid {supervisor_pid!r}"
+        )
+    return user.strip(), main_pid
 
 
 def _parse_feature_spec(spec: str) -> tuple[str, bool]:
@@ -238,7 +297,7 @@ def capture_linux_state(
     paseo_home: Path,
     paseo_cli: Path,
     revision_cmd: str = "nixos-version --configuration-revision",
-    service_info_cmd: str = "systemctl show -p User -p MainPID paseo.service",
+    service_info_cmd: str = DEFAULT_SERVICE_INFO_CMD,
     runner=_run_cmd,
 ) -> dict[str, Any]:
     if not isinstance(host, str) or not host.strip():
@@ -277,13 +336,17 @@ def capture_linux_state(
     if pid_sid != server_id:
         raise ValueError(f"daemon status serverId {server_id!r} disagrees with paseo.pid {pid_sid!r}")
     pid_num = pid_data.get("pid")
-    if type(pid_num) is int and pid_num > 1:
-        if supervisor_pid is not None and pid_num != supervisor_pid:
-            raise ValueError(f"daemon status pid {supervisor_pid} disagrees with paseo.pid {pid_num}")
-        supervisor_pid = pid_num
+    if type(pid_num) is not int or pid_num <= 1:
+        raise ValueError(f"local paseo.pid missing valid integer pid > 1, got {pid_num!r}")
+    if supervisor_pid is not None and pid_num != supervisor_pid:
+        raise ValueError(f"daemon status pid {supervisor_pid} disagrees with paseo.pid {pid_num}")
+    supervisor_pid = pid_num
 
     svc_proc = runner(shlex.split(service_info_cmd), label="inspect paseo.service User/MainPID", env=env)
     svc_info = _parse_service_info(svc_proc.stdout or "")
+    service_user, main_pid = _validate_supervisor_binding(
+        svc_info=svc_info, paseo_home=paseo_home, supervisor_pid=supervisor_pid
+    )
 
     ls_proc = runner(
         [str(paseo_cli), "ls", "-a", "-g", "--background", "--json"],
@@ -293,6 +356,24 @@ def capture_linux_state(
     agent_ids = _parse_agent_ids(ls_proc.stdout or "")
     identity_hashes = _hash_identity_files(paseo_home)
     sqlite_checks = _check_sqlite_databases(paseo_home)
+
+    # Post-collection supervisor stability check: the same supervisor stayed active throughout.
+    svc_after_proc = runner(shlex.split(service_info_cmd), label="inspect paseo.service User/MainPID", env=env)
+    svc_after = _parse_service_info(svc_after_proc.stdout or "")
+    pid_after, _ = mcr._read_regular_json(paseo_home / "paseo.pid", "local paseo.pid")
+    pid_after_num = pid_after.get("pid")
+    if (pid_after.get("serverId") or pid_after.get("server_id")) != server_id or pid_after_num != supervisor_pid:
+        raise ValueError(
+            f"paseo.pid changed during evidence collection (before={supervisor_pid}, after={pid_after_num!r})"
+        )
+    user_after, main_pid_after = _validate_supervisor_binding(
+        svc_info=svc_after, paseo_home=paseo_home, supervisor_pid=pid_after_num
+    )
+    if main_pid_after != main_pid or user_after != service_user:
+        raise ValueError(
+            f"paseo.service supervisor changed during evidence collection "
+            f"(before={service_user}/{main_pid}, after={user_after}/{main_pid_after})"
+        )
 
     features = status.get("features") if isinstance(status.get("features"), dict) else {}
     return {
@@ -306,8 +387,8 @@ def capture_linux_state(
         "daemon_version": status.get("daemonVersion"),
         "fork_build": status.get("forkBuild"),
         "features": features,
-        "service_user": svc_info["user"],
-        "service_main_pid": svc_info["main_pid"],
+        "service_user": service_user,
+        "service_main_pid": main_pid,
         "relay": _safe_relay_summary(status.get("relay")),
         "identity_file_hashes": identity_hashes,
         "sqlite_quick_check": sqlite_checks,
@@ -337,19 +418,27 @@ def verify_linux_state(
     expect_features: dict[str, bool] | None = None,
     rollback: bool = False,
     revision_cmd: str = "nixos-version --configuration-revision",
-    service_info_cmd: str = "systemctl show -p User -p MainPID paseo.service",
+    service_info_cmd: str = DEFAULT_SERVICE_INFO_CMD,
     runner=_run_cmd,
 ) -> dict[str, Any]:
     if not REV_HEX_RE.fullmatch(expect_revision.strip()):
         raise ValueError(f"--expect-revision must be a hex commit SHA/prefix, got {expect_revision!r}")
     before, before_sha = mcr._read_regular_json(before_path, "linux baseline")
-    sidecar = before_path.with_name(before_path.name + ".sha256")
-    if sidecar.exists() or sidecar.is_symlink():
-        mcr._verify_mandatory_sidecar(before_path, before_sha, "linux baseline")
+    mcr._verify_mandatory_sidecar(before_path, before_sha, "linux baseline")
     if before.get("schema") != SCHEMA:
         raise ValueError(f"unsupported linux baseline schema: {before.get('schema')!r}")
     if before.get("host") != host:
         raise ValueError(f"linux baseline host {before.get('host')!r} != target host {host!r}")
+    before_home = before.get("paseo_home")
+    if not isinstance(before_home, str) or not before_home.strip():
+        raise ValueError("linux baseline missing non-empty paseo_home")
+    if Path(before_home).resolve() != paseo_home.resolve():
+        raise ValueError(
+            f"linux baseline paseo_home {Path(before_home).resolve()!r} != supplied {paseo_home.resolve()!r}"
+        )
+    before_user = before.get("service_user")
+    if not isinstance(before_user, str) or not before_user.strip():
+        raise ValueError("linux baseline missing non-empty service_user")
 
     after = capture_linux_state(
         host=host,
@@ -367,27 +456,42 @@ def verify_linux_state(
         )
     if after["server_id"] != before.get("server_id"):
         failures.append(f"server_id changed: before={before.get('server_id')!r}, after={after['server_id']!r}")
-    if before.get("service_user") is not None and after["service_user"] != before.get("service_user"):
+    if after["service_user"] != before_user.strip():
         failures.append(
-            f"paseo.service User changed: before={before.get('service_user')!r}, after={after['service_user']!r}"
+            f"paseo.service User changed: before={before_user!r}, after={after['service_user']!r}"
         )
 
     before_hashes = before.get("identity_file_hashes")
-    if not isinstance(before_hashes, dict):
-        failures.append("linux baseline missing identity_file_hashes map")
+    if not isinstance(before_hashes, dict) or any(
+        not isinstance(k, str) or not isinstance(v, str) for k, v in before_hashes.items()
+    ):
+        failures.append("linux baseline identity_file_hashes must be a map of string paths to string hashes")
     else:
         for rel, exp_hash in sorted(before_hashes.items()):
             act_hash = after["identity_file_hashes"].get(rel)
             if act_hash != exp_hash:
                 failures.append(f"persisted identity file changed: {rel} (before={exp_hash!r}, after={act_hash!r})")
 
+    before_sqlite = before.get("sqlite_quick_check")
+    if not isinstance(before_sqlite, dict) or not before_sqlite or "paseo.db" not in before_sqlite or any(
+        not isinstance(k, str) or v != "ok" for k, v in before_sqlite.items()
+    ):
+        failures.append("linux baseline sqlite_quick_check must be a non-empty ok map containing 'paseo.db'")
+    else:
+        for db_rel in sorted(before_sqlite.keys()):
+            if after["sqlite_quick_check"].get(db_rel) != "ok":
+                failures.append(
+                    f"SQLite database {db_rel!r} missing or not ok after activation "
+                    f"(observed={after['sqlite_quick_check'].get(db_rel)!r})"
+                )
+
     before_relay = before.get("relay")
     if isinstance(before_relay, dict) and before_relay != after["relay"]:
         failures.append(f"relay continuity changed: before={before_relay!r}, after={after['relay']!r}")
 
     before_agents = before.get("agent_ids")
-    if not isinstance(before_agents, list):
-        failures.append("linux baseline missing agent_ids list")
+    if not isinstance(before_agents, list) or any(not isinstance(aid, str) or not aid.strip() for aid in before_agents):
+        failures.append("linux baseline agent_ids must be a list of non-empty strings")
     else:
         missing_agents = sorted(set(before_agents) - set(after["agent_ids"]))
         if missing_agents:
@@ -456,7 +560,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--expect-feature", action="append", default=[], metavar="KEY=true|false")
     parser.add_argument("--rollback", action="store_true", default=False)
     parser.add_argument("--revision-cmd", default="nixos-version --configuration-revision")
-    parser.add_argument("--service-info-cmd", default="systemctl show -p User -p MainPID paseo.service")
+    parser.add_argument("--service-info-cmd", default=DEFAULT_SERVICE_INFO_CMD)
     return parser
 
 

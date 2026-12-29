@@ -21,6 +21,7 @@ Design invariants:
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import datetime as dt
 import fcntl
@@ -294,6 +295,97 @@ def _control_lock(control_dir: Path):
             os.close(fd)
 
 
+RELEASE_RECORD_REL = "docs/rollout/fork15-release-record.json"
+RELEASE_RECORD_REQUIRED_STR = (
+    "source_sha",
+    "tree_sha",
+    "new_version",
+    "new_fork_build",
+    "paseo_nix_rev",
+    "paseo_nix_nar_hash",
+    "paseo_nix_release_tag",
+    "paseo_nix_tarball_url",
+    "paseo_nix_tarball_sri",
+    "paseo_nix_tarball_sha256",
+)
+
+
+def _validate_dict_map(value: Any, label: str) -> dict[str, dict[str, Any]]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} must be an object")
+    for k, v in value.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError(f"{label} contains non-string or empty key {k!r}")
+        if not isinstance(v, dict):
+            raise ValueError(f"{label}[{k!r}] must be an object, got {type(v).__name__}")
+    return value
+
+
+def _validate_completed_list(value: Any, label: str) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise ValueError(f"{label} must be a list")
+    for idx, item in enumerate(value):
+        if not isinstance(item, dict):
+            raise ValueError(f"{label}[{idx}] must be an object, got {type(item).__name__}")
+    return value
+
+
+def load_release_record(repo_root: Path) -> dict[str, Any]:
+    path = repo_root.resolve() / RELEASE_RECORD_REL
+    record, digest = _read_regular_json(path, "reviewed release record")
+    if record.get("schema") != SCHEMA:
+        raise ValueError(f"unsupported release record schema: {record.get('schema')!r}")
+    for key in RELEASE_RECORD_REQUIRED_STR:
+        val = record.get(key)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"release record missing non-empty string key {key!r}")
+    for key in ("source_sha", "tree_sha", "paseo_nix_rev"):
+        if not SHA1_HEX40_RE.fullmatch(record[key]):
+            raise ValueError(f"release record key {key!r} must be 40-char lowercase hex")
+    if not SRI_SHA256_RE.fullmatch(record["paseo_nix_nar_hash"]):
+        raise ValueError("release record key 'paseo_nix_nar_hash' must be SRI sha256-<43 b64 chars>=")
+    if not SRI_SHA256_RE.fullmatch(record["paseo_nix_tarball_sri"]):
+        raise ValueError("release record key 'paseo_nix_tarball_sri' must be SRI sha256-<43 b64 chars>=")
+    if not SHA256_RE.fullmatch(record["paseo_nix_tarball_sha256"]):
+        raise ValueError("release record key 'paseo_nix_tarball_sha256' must be 64-char lowercase hex")
+    try:
+        decoded_hex = base64.b64decode(record["paseo_nix_tarball_sri"][len("sha256-"):], validate=True).hex()
+    except (ValueError, Exception) as exc:
+        raise ValueError(f"release record paseo_nix_tarball_sri is invalid base64: {exc}") from exc
+    if decoded_hex != record["paseo_nix_tarball_sha256"]:
+        raise ValueError(
+            f"release record paseo_nix_tarball_sri decodes to {decoded_hex!r} != "
+            f"paseo_nix_tarball_sha256 {record['paseo_nix_tarball_sha256']!r}"
+        )
+    if _parse_semver(record["new_version"]) is None:
+        raise ValueError(f"release record new_version must be valid semver, got {record['new_version']!r}")
+    if not FORK_BUILD_RE.fullmatch(record["new_fork_build"]):
+        raise ValueError(f"release record new_fork_build must match 'djbclark fork <N>'")
+    return {**record, "_sha256": digest}
+
+
+def verify_pins_against_release_record(pins: dict[str, Any], repo_root: Path) -> dict[str, Any]:
+    record = load_release_record(repo_root)
+    for key in ("source_sha", "tree_sha", "new_version", "new_fork_build", "paseo_nix_rev", "paseo_nix_tarball_sha256"):
+        if pins.get(key) != record[key]:
+            raise ValueError(
+                f"pins key {key!r} ({pins.get(key)!r}) != reviewed release record ({record[key]!r})"
+            )
+    targets = pins.get("linux_deploy_targets")
+    if isinstance(targets, dict):
+        for host in LINUX_HOSTS:
+            entry = targets.get(host)
+            if not isinstance(entry, dict):
+                raise ValueError(f"pins linux_deploy_targets[{host!r}] must be an object")
+            for key in ("paseo_nix_rev", "paseo_nix_nar_hash", "paseo_nix_tarball_sha256"):
+                if entry.get(key) != record[key]:
+                    raise ValueError(
+                        f"pins linux_deploy_targets[{host!r}].{key} ({entry.get(key)!r}) != "
+                        f"reviewed release record ({record[key]!r})"
+                    )
+    return record
+
+
 def _kit_file_map(repo_root: Path) -> dict[str, str]:
     root = repo_root.resolve()
     files: dict[str, str] = {}
@@ -304,9 +396,12 @@ def _kit_file_map(repo_root: Path) -> dict[str, str]:
     docs_dir = root / "docs" / "rollout"
     if not docs_dir.is_dir():
         raise ValueError(f"docs/rollout directory missing under {root}")
-    for path in sorted(docs_dir.glob("*.md")):
-        rel = path.relative_to(root).as_posix()
-        files[rel] = _sha256_bytes(_read_regular_bytes(path, rel))
+    for pattern in ("*.md", "*.toml", "*.json"):
+        for path in sorted(docs_dir.glob(pattern)):
+            if path.is_dir():
+                continue
+            rel = path.relative_to(root).as_posix()
+            files[rel] = _sha256_bytes(_read_regular_bytes(path, rel))
 
     scripts_dir = root / "scripts" / "rollout"
     if not scripts_dir.is_dir():
@@ -1194,12 +1289,9 @@ def verify_control_state(
         raise ValueError(f"controller state generation must be an int >= 1, got {state.get('generation')!r}")
     if type(state.get("revoked")) is not bool:
         raise ValueError(f"controller state revoked must be a bool, got {state.get('revoked')!r}")
-    if not isinstance(state.get("grants"), dict):
-        raise ValueError("controller state grants must be an object")
-    if not isinstance(state.get("in_flight"), dict):
-        raise ValueError("controller state in_flight must be an object")
-    if not isinstance(state.get("completed_operations"), list):
-        raise ValueError("controller state completed_operations must be a list")
+    _validate_dict_map(state.get("grants"), "controller state grants")
+    _validate_dict_map(state.get("in_flight"), "controller state in_flight")
+    _validate_completed_list(state.get("completed_operations"), "controller state completed_operations")
 
     if state["revoked"] is True or state.get("status") != "ADMITTED":
         who = state.get("revoked_by_host") or "controller"
@@ -1318,6 +1410,7 @@ def verify_linux_admission(
         manifest_path=kit_manifest_path,
         expect_sha256=pins["kit_manifest_sha256"],
     )
+    release_rec = verify_pins_against_release_record(pins, effective_root)
     ctrl_info = verify_control_state(
         control_state_path=control_state_path,
         pins=pins,
@@ -1338,6 +1431,7 @@ def verify_linux_admission(
         "rollout_id": pins["rollout_id"],
         "pins": pins,
         "pins_sha256": pins_sha,
+        "release_record_sha256": release_rec["_sha256"],
         **ctrl_info,
         **kit_info,
     }
@@ -1516,6 +1610,7 @@ def write_control_state(
     admitted_hosts: list[str],
     offline_handoff_approved_hosts: list[str] | None = None,
     expected_canary_run_dir: str | None = None,
+    repo_root: Path | None = None,
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
@@ -1531,6 +1626,8 @@ def write_control_state(
     is_linux_only = pins.get("rollout_scope") == "linux-only"
     handoff = list(offline_handoff_approved_hosts or [])
     if is_linux_only:
+        if repo_root is not None:
+            verify_pins_against_release_record(pins, repo_root)
         if not admitted_hosts or any(host not in LINUX_HOSTS for host in admitted_hosts):
             raise ValueError(f"linux-only admit requires non-empty subset of {LINUX_HOSTS}, got {admitted_hosts!r}")
         if handoff:
@@ -1631,6 +1728,7 @@ def readmit_control_state(
     admitted_hosts: list[str],
     offline_handoff_approved_hosts: list[str] | None = None,
     expected_canary_run_dir: str | None = None,
+    repo_root: Path | None = None,
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
@@ -1641,6 +1739,8 @@ def readmit_control_state(
     is_linux_only = pins.get("rollout_scope") == "linux-only"
     handoff = list(offline_handoff_approved_hosts or [])
     if is_linux_only:
+        if repo_root is not None:
+            verify_pins_against_release_record(pins, repo_root)
         if not admitted_hosts or any(host not in LINUX_HOSTS for host in admitted_hosts):
             raise ValueError(
                 f"linux-only controller-readmit requires non-empty subset of {LINUX_HOSTS}, got {admitted_hosts!r}"
@@ -1785,11 +1885,11 @@ def complete_controller_operation(
     with _control_lock(control_dir):
         state, digest = _read_regular_json(cs_path, "controller state")
         _verify_mandatory_sidecar(cs_path, digest, "controller state")
-        in_flight = state.get("in_flight")
-        if not isinstance(in_flight, dict) or host not in in_flight:
+        in_flight = _validate_dict_map(state.get("in_flight"), "controller state in_flight")
+        if host not in in_flight:
             raise ValueError(f"no active in_flight operation for host {host!r}")
         entry = in_flight[host]
-        if not isinstance(entry, dict) or entry.get("grant_id") != grant_id or entry.get("phase") != phase:
+        if entry.get("grant_id") != grant_id or entry.get("phase") != phase:
             raise ValueError(
                 f"in_flight entry for {host!r} ({entry!r}) does not match grant_id={grant_id!r}, phase={phase!r}"
             )
@@ -1797,7 +1897,7 @@ def complete_controller_operation(
         now_str = _format_utc(current)
         in_flight.pop(host)
         state["in_flight"] = in_flight
-        completed = list(state.get("completed_operations") or [])
+        completed = list(_validate_completed_list(state.get("completed_operations"), "controller state completed_operations"))
         record = {
             "host": host,
             "phase": phase,
@@ -1970,8 +2070,8 @@ def issue_controller_grant(
                     f"target_sha {target_sha!r} != pinned linux_deploy_targets[{host!r}].target_sha {targets[host]['target_sha']!r}"
                 )
         state, _ = _read_regular_json(cs_path, "controller state")
-        in_flight = state.get("in_flight")
-        if isinstance(in_flight, dict) and host in in_flight:
+        in_flight = _validate_dict_map(state.get("in_flight"), "controller state in_flight")
+        if host in in_flight:
             raise ValueError(
                 f"host {host!r} already has an unresolved in_flight operation "
                 f"(grant_id={in_flight[host].get('grant_id')!r}, phase={in_flight[host].get('phase')!r}); "
@@ -1998,9 +2098,7 @@ def issue_controller_grant(
             "consumed": False,
             "consumed_at": None,
         }
-        grants = state.get("grants")
-        if not isinstance(grants, dict):
-            grants = {}
+        grants = _validate_dict_map(state.get("grants"), "controller state grants")
         grants[grant_id] = grant
         state["grants"] = grants
         _write_json_with_sidecar(cs_path, state)
@@ -2079,12 +2177,10 @@ def consume_controller_grant(
                     f"target_sha {target_sha!r} != pinned linux_deploy_targets[{host!r}].target_sha {targets[host]['target_sha']!r}"
                 )
         state, cs_digest = _read_regular_json(cs_path, "controller state")
-        grants = state.get("grants")
-        if not isinstance(grants, dict) or grant_id not in grants:
+        grants = _validate_dict_map(state.get("grants"), "controller state grants")
+        if grant_id not in grants:
             raise ValueError(f"grant {grant_id!r} not found or invalidated in authoritative controller state")
         grant = grants[grant_id]
-        if not isinstance(grant, dict):
-            raise ValueError(f"malformed grant {grant_id!r}")
         if grant.get("generation") != state.get("generation"):
             raise ValueError(
                 f"grant generation {grant.get('generation')!r} != current controller generation {state.get('generation')!r}"
@@ -2114,14 +2210,11 @@ def consume_controller_grant(
         # Check existing in_flight[host] BEFORE consumed check:
         # - Exact same grant_id/phase/target_sha/generation already in_flight -> safe idempotent retry
         # - Any other unresolved slot for this host -> FAIL CLOSED (never overwrite in_flight[host]!)
-        in_flight = state.get("in_flight")
-        if not isinstance(in_flight, dict):
-            in_flight = {}
+        in_flight = _validate_dict_map(state.get("in_flight"), "controller state in_flight")
         if host in in_flight:
             existing = in_flight[host]
             if (
-                isinstance(existing, dict)
-                and existing.get("grant_id") == grant_id
+                existing.get("grant_id") == grant_id
                 and existing.get("phase") == phase
                 and existing.get("generation") == state.get("generation")
                 and existing.get("target_sha") == target_sha
@@ -2206,6 +2299,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_adm.add_argument("--admit-host", action="append", required=True, choices=DOWNSTREAM_HOSTS)
     p_adm.add_argument("--approve-offline-handoff", action="append", default=[], choices=DOWNSTREAM_HOSTS)
     p_adm.add_argument("--expected-canary-run-dir", default=None)
+    p_adm.add_argument("--repo-root", type=Path, default=None)
 
     p_radm = sub.add_parser("controller-readmit", help="Explicit operator recovery re-admitting a REVOKED controller after reconciling in_flight ops.")
     p_radm.add_argument("--control-state", required=True, type=Path)
@@ -2215,6 +2309,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_radm.add_argument("--admit-host", action="append", required=True, choices=DOWNSTREAM_HOSTS)
     p_radm.add_argument("--approve-offline-handoff", action="append", default=[], choices=DOWNSTREAM_HOSTS)
     p_radm.add_argument("--expected-canary-run-dir", default=None)
+    p_radm.add_argument("--repo-root", type=Path, default=None)
 
     p_apr = sub.add_parser("issue-approval", help="Issue controller-signed question-card approval receipt + .sha256.")
     p_apr.add_argument("--out", required=True, type=Path)
@@ -2362,6 +2457,7 @@ def main(argv: list[str] | None = None) -> int:
                 admitted_hosts=args.admit_host,
                 offline_handoff_approved_hosts=args.approve_offline_handoff,
                 expected_canary_run_dir=args.expected_canary_run_dir,
+                repo_root=args.repo_root,
             )
         elif args.cmd == "controller-readmit":
             result = readmit_control_state(
@@ -2372,6 +2468,7 @@ def main(argv: list[str] | None = None) -> int:
                 admitted_hosts=args.admit_host,
                 offline_handoff_approved_hosts=args.approve_offline_handoff,
                 expected_canary_run_dir=args.expected_canary_run_dir,
+                repo_root=args.repo_root,
             )
         elif args.cmd == "issue-approval":
             result = issue_approval_receipt(

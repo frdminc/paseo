@@ -678,12 +678,28 @@ class MacCanaryReceiptTests(unittest.TestCase):
             )
 
     def test_linux_only_admission_and_guards(self) -> None:
+        import base64
         linux_ctrl = self.tmp / "linux-ctrl"
         linux_ctrl.mkdir(mode=0o700)
-        km = mcr.build_kit_manifest(repo_root=self.repo, out_path=linux_ctrl / "kit-manifest.json")
-        linux_pins_path = linux_ctrl / "pins.json"
         sha = _hex("e", 40)
         nar_hash = "sha256-" + ("A" * 43) + "="
+        tb_hex = _hex("d", 64)
+        tb_sri = "sha256-" + base64.b64encode(bytes.fromhex(tb_hex)).decode("ascii")
+        (self.repo / "docs" / "rollout" / "fork15-release-record.json").write_text(json.dumps({
+            "schema": 1,
+            "source_sha": _hex("a", 40),
+            "tree_sha": _hex("b", 40),
+            "new_version": "0.21.1",
+            "new_fork_build": "djbclark fork 15",
+            "paseo_nix_rev": _hex("c", 40),
+            "paseo_nix_nar_hash": nar_hash,
+            "paseo_nix_release_tag": "paseo-0.21.1-fork15-r5",
+            "paseo_nix_tarball_url": "https://example.invalid/paseo.tar.gz",
+            "paseo_nix_tarball_sri": tb_sri,
+            "paseo_nix_tarball_sha256": tb_hex,
+        }), encoding="utf-8")
+        km = mcr.build_kit_manifest(repo_root=self.repo, out_path=linux_ctrl / "kit-manifest.json")
+        linux_pins_path = linux_ctrl / "pins.json"
         linux_pins = {
             "rollout_scope": "linux-only",
             "rollout_id": "paseo-v0.21.1-fork15-linux",
@@ -692,7 +708,7 @@ class MacCanaryReceiptTests(unittest.TestCase):
             "new_version": "0.21.1",
             "new_fork_build": "djbclark fork 15",
             "paseo_nix_rev": _hex("c", 40),
-            "paseo_nix_tarball_sha256": _hex("d", 64),
+            "paseo_nix_tarball_sha256": tb_hex,
             "kit_manifest_sha256": km["kit_manifest_sha256"],
             "linux_deploy_remotes": {
                 "vps-hub": "https://github.com/djbclark/site-djbclark.git",
@@ -706,7 +722,7 @@ class MacCanaryReceiptTests(unittest.TestCase):
                     "flake_lock_path": "nixos/flake.lock",
                     "paseo_nix_rev": _hex("c", 40),
                     "paseo_nix_nar_hash": nar_hash,
-                    "paseo_nix_tarball_sha256": _hex("d", 64),
+                    "paseo_nix_tarball_sha256": tb_hex,
                 },
                 "dann": {
                     "deploy_remote_url": "https://github.com/djbclark/site-dann.git",
@@ -715,7 +731,7 @@ class MacCanaryReceiptTests(unittest.TestCase):
                     "flake_lock_path": "nixos/flake.lock",
                     "paseo_nix_rev": _hex("c", 40),
                     "paseo_nix_nar_hash": nar_hash,
-                    "paseo_nix_tarball_sha256": _hex("d", 64),
+                    "paseo_nix_tarball_sha256": tb_hex,
                 },
             },
         }
@@ -879,6 +895,29 @@ class MacCanaryReceiptTests(unittest.TestCase):
             ])
         self.assertEqual(rc_miss, 1)
         self.assertFalse(json.loads(err_buf.getvalue())["ok"])
+
+        # R2-L1: scalar inside in_flight[host] emits structured JSON stderr + exit 1 (no AttributeError)
+        bad_if = linux_ctrl / "bad-if.json"
+        cs_bad_if = json.loads(linux_cs.read_text(encoding="utf-8"))
+        cs_bad_if["in_flight"] = {"vps-hub": "scalar-not-object"}
+        mcr._write_json_with_sidecar(bad_if, cs_bad_if)
+        err_if = io.StringIO()
+        with contextlib.redirect_stderr(err_if):
+            rc_if = mcr.main([
+                "verify-linux", "--host", "vps-hub",
+                "--pins-file", str(linux_pins_path),
+                "--control-state", str(bad_if),
+                "--kit-manifest", str(linux_ctrl / "kit-manifest.json"),
+                "--repo-root", str(self.repo),
+            ])
+        self.assertEqual(rc_if, 1)
+        self.assertIn("must be an object", json.loads(err_if.getvalue())["error"])
+
+        # R2-H1: mismatched source_sha against reviewed release record fails closed
+        bad_rr_pins = linux_ctrl / "bad-rr-pins.json"
+        bad_rr_pins.write_text(json.dumps({**linux_pins, "source_sha": _hex("1", 40)}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "reviewed release record"):
+            mcr.verify_pins_against_release_record(json.loads(bad_rr_pins.read_text(encoding="utf-8")), self.repo)
 
         # Revoked state fails closed
         mcr.revoke_admission(

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,25 @@ class LinuxRollbackTests(unittest.TestCase):
         (self.home / "paseo.pid").write_text(
             json.dumps({"pid": 1111, "serverId": "srv_N-kMZYxz7uv1"}), encoding="utf-8"
         )
+        (self.home / "server-id").write_text("srv_N-kMZYxz7uv1\n", encoding="utf-8")
+        conn = sqlite3.connect(str(self.home / "paseo.db"))
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        conn.commit()
+        conn.close()
+        self.ctrl_dir = self.tmp / "auth-ctrl"
+        self.ctrl_dir.mkdir(mode=0o700)
+        self.ctrl_state = self.ctrl_dir / "control_state.json"
+        mcr._write_json_with_sidecar(self.ctrl_state, {
+            "schema": 1, "generation": 1, "rollout_id": self.rollout_id,
+            "status": "ADMITTED", "revoked": False, "updated_at": mcr._format_utc(self.now),
+            "admitted_hosts": ["vps-hub"], "offline_handoff_approved_hosts": [],
+            "expected_canary_run_dir": None, "grants": {}, "in_flight": {}, "completed_operations": [],
+        })
+        self.unit_script = self.tmp / "nixos-upgrade-start"
+        self.unit_script.write_text(
+            f"#!/bin/sh\nnixos-rebuild switch --flake 'git+file://{self.bare}?ref=deploy-vps-hub#vps-hub'\n",
+            encoding="utf-8",
+        )
         self.cli = self.tmp / "fake-paseo"
         self.cli.write_text("#!/bin/sh\n", encoding="utf-8")
         self.cli.chmod(0o755)
@@ -101,7 +121,7 @@ class LinuxRollbackTests(unittest.TestCase):
             "service_main_pid": 1111,
             "relay": {"present": False},
             "identity_file_hashes": {},
-            "sqlite_quick_check": {},
+            "sqlite_quick_check": {"paseo.db": "ok"},
             "agent_count": 1,
             "agent_ids": ["agt_1"],
         })
@@ -127,15 +147,35 @@ class LinuxRollbackTests(unittest.TestCase):
         )
         return p
 
-    def _runner(self, *, calls: list[str], fail_label: str | None = None, svc_state: str = "ActiveState=inactive\nSubState=dead\nLoadState=loaded\n", rev_seq: list[str] | None = None):
+    def _runner(
+        self,
+        *,
+        calls: list[str],
+        fail_label: str | None = None,
+        svc_state: str = "ActiveState=inactive\nSubState=dead\nLoadState=loaded\nInvocationID=inv0\n",
+        rev_seq: list[str] | None = None,
+        restored_timer: str | None = None,
+        quiesce_exc: BaseException | None = None,
+    ):
         revs = list(rev_seq or [self.promoted_sha, self.prev_sha])
+        good_restored = restored_timer or (
+            "LoadState=loaded\nActiveState=active\nSubState=waiting\nUnitFileState=enabled\n"
+            "DropInPaths=\nTimersCalendar={ OnCalendar=*-*-* 04:00:00 ; next_elapse=Wed 2026-12-30 04:00:00 UTC }\n"
+            "NextElapseUSecRealtime=Wed 2026-12-30 04:00:00 UTC\nNextElapseUSecMonotonic=0\n"
+        )
 
         def run(argv, *, label, capture=True, timeout=360, env=None):
             calls.append(label)
+            if quiesce_exc is not None and label == "rollback nix_timer_hold quiesce":
+                raise quiesce_exc
             if fail_label and label == fail_label:
                 raise RuntimeError(f"injected failure at {label}")
             if argv[0] == "git":
                 return lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+            if label == "authoritative controller-revoke":
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"status": "REVOKED", "revoked": True}), "")
+            if label == "inspect nixos-upgrade unit":
+                return subprocess.CompletedProcess(argv, 0, f"[Service]\nExecStart={self.unit_script}\n", "")
             if label == "check nixos-upgrade.service inactive":
                 return subprocess.CompletedProcess(argv, 0, svc_state, "")
             if label == "check no queued nixos-upgrade jobs":
@@ -147,12 +187,12 @@ class LinuxRollbackTests(unittest.TestCase):
                     "",
                 )
             if label == "verify nixos-upgrade.timer restored":
-                return subprocess.CompletedProcess(argv, 0, "ActiveState=active\nSubState=waiting\n", "")
+                return subprocess.CompletedProcess(argv, 0, good_restored, "")
             if label == "check pre-rollback configuration-revision":
                 return subprocess.CompletedProcess(argv, 0, revs[0] + "\n", "")
             if label == "nixos-version --configuration-revision":
                 return subprocess.CompletedProcess(argv, 0, revs[-1] + "\n", "")
-            if label == "paseo daemon status":
+            if label in ("paseo daemon status", "verify local daemon server_id"):
                 return subprocess.CompletedProcess(
                     argv, 0,
                     json.dumps({
@@ -164,26 +204,52 @@ class LinuxRollbackTests(unittest.TestCase):
                     "",
                 )
             if label == "inspect paseo.service User/MainPID":
-                return subprocess.CompletedProcess(argv, 0, "User=djbclark\nMainPID=1111\n", "")
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    f"User=djbclark\nMainPID=1111\nActiveState=active\nSubState=running\n"
+                    f"Environment=PASEO_HOME={self.home.resolve()}\n",
+                    "",
+                )
             if label == "paseo ls -a -g --background --json":
                 return subprocess.CompletedProcess(argv, 0, json.dumps([{"id": "agt_1"}]), "")
             return subprocess.CompletedProcess(argv, 0, '{"ok": true}', "")
 
         return run
 
+    def _common_kwargs(self, *, calls, **overrides):
+        kw = {
+            "host": "vps-hub",
+            "run_dir": self.run_dir,
+            "kit_manifest_path": self.km,
+            "approval_file": self._make_approval(self.prev_sha),
+            "pre_promote_file": self.pre_file,
+            "baseline_file": self.baseline,
+            "paseo_home": self.home,
+            "paseo_cli": self.cli,
+            "deploy_repo": self.deploy,
+            "deploy_branch": "deploy-vps-hub",
+            "mode": "full",
+            "revert_strategy": "cas",
+            "controller_cmd": "echo ctrl",
+            "controller_dir": str(self.ctrl_dir),
+            "control_state_path": self.ctrl_state,
+            "repo_root": self.repo,
+            "upgrade_cmd": "echo rb-upgrade",
+            "timer_hold_quiesce_cmd": "echo quiesce",
+            "timer_hold_restore_cmd": "echo restore",
+            "runner": self._runner(calls=calls),
+            "hostname_fn": lambda: "vps-hub",
+            "script_reader": lambda p: Path(p).read_text(encoding="utf-8"),
+            "dropin_reader": lambda _p: self.valid_dropin,
+            "stat_fn": lambda _p: (_ for _ in ()).throw(FileNotFoundError(2, "no such file")),
+            "now": self.now,
+        }
+        kw.update(overrides)
+        return kw
+
     def test_cas_rollback_and_finally_restore_on_failure(self) -> None:
         calls: list[str] = []
-        res = lr.run_linux_rollback(
-            host="vps-hub", run_dir=self.run_dir, kit_manifest_path=self.km,
-            approval_file=self._make_approval(self.prev_sha), pre_promote_file=self.pre_file,
-            baseline_file=self.baseline, paseo_home=self.home, paseo_cli=self.cli,
-            deploy_repo=self.deploy, deploy_branch="deploy-vps-hub",
-            mode="full", revert_strategy="cas", repo_root=self.repo,
-            upgrade_cmd="echo rb-upgrade", timer_hold_quiesce_cmd="echo quiesce", timer_hold_restore_cmd="echo restore",
-            runner=self._runner(calls=calls), dropin_reader=lambda _p: self.valid_dropin,
-            stat_fn=lambda _p: (_ for _ in ()).throw(FileNotFoundError(2, "no such file")),
-            now=self.now,
-        )
+        res = lr.run_linux_rollback(**self._common_kwargs(calls=calls))
         self.assertTrue(res["ok"])
         self.assertTrue(res["timer_restored"])
         self.assertIn("rollback nix_timer_hold restore", calls)
@@ -191,16 +257,10 @@ class LinuxRollbackTests(unittest.TestCase):
         # Pre-mutation hold: remote and host already at previous_deploy_sha -> refuse without rollback
         calls2: list[str] = []
         with self.assertRaisesRegex(ValueError, "pre-mutation hold"):
-            lr.run_linux_rollback(
-                host="vps-hub", run_dir=self.run_dir, kit_manifest_path=self.km,
-                approval_file=self._make_approval(self.prev_sha), pre_promote_file=self.pre_file,
-                baseline_file=self.baseline, paseo_home=self.home, paseo_cli=self.cli,
-                deploy_repo=self.deploy, deploy_branch="deploy-vps-hub",
-                mode="full", revert_strategy="cas", repo_root=self.repo,
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=calls2,
                 runner=self._runner(calls=calls2, rev_seq=[self.prev_sha, self.prev_sha]),
-                dropin_reader=lambda _p: self.valid_dropin,
-                now=self.now,
-            )
+            ))
         self.assertNotIn("rollback nix_timer_hold quiesce", calls2)
 
         # Failure during rollback activation MUST STILL restore timer in finally:
@@ -208,21 +268,26 @@ class LinuxRollbackTests(unittest.TestCase):
             ["git", "-C", str(self.deploy), "push", "--force", "-q", "origin", f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
             check=True,
         )
+        (self.run_dir / "rollback-state.json").unlink(missing_ok=True)
+        (self.run_dir / "rollback-state.json.sha256").unlink(missing_ok=True)
         calls3: list[str] = []
         with self.assertRaisesRegex(RuntimeError, "injected failure at rollback nixos-upgrade activation"):
-            lr.run_linux_rollback(
-                host="vps-hub", run_dir=self.run_dir, kit_manifest_path=self.km,
-                approval_file=self._make_approval(self.prev_sha), pre_promote_file=self.pre_file,
-                baseline_file=self.baseline, paseo_home=self.home, paseo_cli=self.cli,
-                deploy_repo=self.deploy, deploy_branch="deploy-vps-hub",
-                mode="full", revert_strategy="cas", repo_root=self.repo,
-                timer_hold_quiesce_cmd="echo quiesce", timer_hold_restore_cmd="echo restore",
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=calls3,
                 runner=self._runner(calls=calls3, fail_label="rollback nixos-upgrade activation"),
-                dropin_reader=lambda _p: self.valid_dropin,
-                stat_fn=lambda _p: (_ for _ in ()).throw(FileNotFoundError(2, "no such file")),
-                now=self.now,
-            )
+            ))
         self.assertIn("rollback nix_timer_hold restore", calls3)
+
+        # Failure/timeout DURING quiesce itself MUST STILL restore timer in finally: (R2-H3)
+        calls4: list[str] = []
+        with self.assertRaisesRegex(subprocess.TimeoutExpired, "timed out"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=calls4,
+                runner=self._runner(calls=calls4, quiesce_exc=subprocess.TimeoutExpired("quiesce", 30)),
+            ))
+        self.assertIn("rollback nix_timer_hold restore", calls4)
+        # Resumable checkpoint skipped re-pushing branch on calls4!
+        self.assertNotIn("CAS rollback push", calls4)
 
     def test_revert_commit_and_active_service_refusal_and_shell_helper(self) -> None:
         # Create a revert commit with identical tree to prev_sha descending from promoted_sha
@@ -232,24 +297,69 @@ class LinuxRollbackTests(unittest.TestCase):
         ).stdout.strip()
         calls: list[str] = []
         with self.assertRaisesRegex(ValueError, "refusing rollback timer hold"):
-            lr.run_linux_rollback(
-                host="vps-hub", run_dir=self.run_dir, kit_manifest_path=self.km,
-                approval_file=self._make_approval(rev_sha), pre_promote_file=self.pre_file,
-                baseline_file=self.baseline, paseo_home=self.home, paseo_cli=self.cli,
-                deploy_repo=self.deploy, deploy_branch="deploy-vps-hub",
-                mode="full", revert_strategy="revert-commit", revert_commit_sha=rev_sha,
-                repo_root=self.repo,
-                runner=self._runner(calls=calls, svc_state="ActiveState=activating\nSubState=start\nLoadState=loaded\n", rev_seq=[self.promoted_sha, rev_sha]),
-                dropin_reader=lambda _p: self.valid_dropin,
-                now=self.now,
-            )
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=calls,
+                approval_file=self._make_approval(rev_sha),
+                revert_strategy="revert-commit",
+                revert_commit_sha=rev_sha,
+                runner=self._runner(
+                    calls=calls,
+                    svc_state="ActiveState=activating\nSubState=start\nLoadState=loaded\nInvocationID=inv1\n",
+                    rev_seq=[self.promoted_sha, rev_sha],
+                ),
+            ))
         self.assertNotIn("rollback nix_timer_hold quiesce", calls)
+        # R2-H3: remote branch MUST NOT have been mutated when service is active!
+        remote_head = lr._query_remote_head(self.deploy, str(self.bare), "deploy-vps-hub", lp._run_cmd)
+        self.assertEqual(remote_head, self.promoted_sha)
 
+        # R2-H5: wrong hostname & empty controller flags refused BEFORE any mutation
+        calls_h: list[str] = []
+        with self.assertRaisesRegex(ValueError, "executing hostname"):
+            lr.run_linux_rollback(**self._common_kwargs(calls=calls_h, hostname_fn=lambda: "dann"))
+        self.assertNotIn("CAS rollback push", calls_h)
+        with self.assertRaisesRegex(ValueError, "mandatory rollback revocation"):
+            lr.run_linux_rollback(**self._common_kwargs(calls=[], controller_cmd="", controller_dir=""))
+
+        # R2-H3: split revert-only -> activate-only requires revert-receipt.json
+        split_run = self.tmp / "split-rb-run"
+        split_run.mkdir(mode=0o700)
+        rcpt = split_run / "revert-receipt.json"
+        ap = self._make_approval(self.prev_sha)
+        rv = lr.run_linux_rollback(**self._common_kwargs(
+            calls=[], run_dir=split_run, mode="revert-only",
+            approval_file=ap, revert_receipt_path=rcpt,
+        ))
+        self.assertTrue(rcpt.is_file())
+        self.assertEqual(rv["revert_receipt"], str(rcpt))
+        with self.assertRaisesRegex(ValueError, "revert receipt"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=[], run_dir=split_run, mode="activate-only",
+                approval_file=ap, revert_receipt_path=split_run / "missing-revert.json",
+            ))
+
+        # R2-H3: nix_timer_hold.sh fails loudly when systemctl list-jobs exits non-zero
         helper = Path(__file__).resolve().parent / "nix_timer_hold.sh"
         self.assertEqual(subprocess.run(["/bin/sh", "-n", str(helper)], capture_output=True).returncode, 0)
         h = subprocess.run(["/bin/sh", str(helper), "--help"], capture_output=True, text=True)
         self.assertEqual(h.returncode, 0)
         self.assertIn("status", h.stdout)
+        fake_bin = self.tmp / "fake-systemctl-bin"
+        fake_bin.mkdir()
+        fake_sc = fake_bin / "systemctl"
+        fake_sc.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"show\" ] && [ \"$4\" = \"ActiveState\" ]; then echo inactive; exit 0; fi\n"
+            "if [ \"$1\" = \"show\" ] && [ \"$4\" = \"SubState\" ]; then echo dead; exit 0; fi\n"
+            "if [ \"$1\" = \"list-jobs\" ]; then echo 'systemctl boom' >&2; exit 1; fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_sc.chmod(0o755)
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        q_res = subprocess.run(["/bin/sh", str(helper), "quiesce"], capture_output=True, text=True, env=env)
+        self.assertNotEqual(q_res.returncode, 0, "nix_timer_hold.sh must NOT mask systemctl list-jobs failure")
 
 
 if __name__ == "__main__":

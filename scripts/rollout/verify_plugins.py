@@ -200,24 +200,45 @@ def _source_kind(ls_item: dict[str, Any] | None, citem: dict[str, Any] | None) -
     return "unknown"
 
 
-def _extract_revision(ls_item: dict[str, Any] | None, check_item: dict[str, Any] | None) -> str | None:
-    for obj in (check_item, ls_item):
-        if not isinstance(obj, dict):
-            continue
-        cur = obj.get("current")
-        if isinstance(cur, dict) and isinstance(cur.get("currentRevision"), str) and cur["currentRevision"].strip():
-            return cur["currentRevision"].strip()
-        inst = obj.get("installation")
-        if isinstance(inst, dict) and isinstance(inst.get("currentRevision"), str) and inst["currentRevision"].strip():
-            return inst["currentRevision"].strip()
-        for key in ("commit", "currentRevision"):
-            val = obj.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-        npm = obj.get("npm")
-        if isinstance(npm, dict) and isinstance(npm.get("version"), str) and npm["version"].strip():
-            return npm["version"].strip()
+def _extract_item_revision(obj: dict[str, Any] | None) -> str | None:
+    if not isinstance(obj, dict):
+        return None
+    cur = obj.get("current")
+    if isinstance(cur, dict) and isinstance(cur.get("currentRevision"), str) and cur["currentRevision"].strip():
+        return cur["currentRevision"].strip()
+    inst = obj.get("installation")
+    if isinstance(inst, dict) and isinstance(inst.get("currentRevision"), str) and inst["currentRevision"].strip():
+        return inst["currentRevision"].strip()
+    for key in ("commit", "currentRevision"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    npm = obj.get("npm")
+    if isinstance(npm, dict) and isinstance(npm.get("version"), str) and npm["version"].strip():
+        return npm["version"].strip()
     return None
+
+
+def _extract_agreeing_revision(
+    ls_item: dict[str, Any] | None,
+    check_item: dict[str, Any] | None,
+    pid: str,
+) -> tuple[str | None, str | None]:
+    ls_rev = _extract_item_revision(ls_item)
+    check_rev = _extract_item_revision(check_item)
+    if ls_rev and check_rev and ls_rev != check_rev:
+        return None, (
+            f"plugin {pid!r} live revision mismatch: plugin ls reports {ls_rev!r} "
+            f"while plugin update --check reports {check_rev!r}"
+        )
+    return ls_rev or check_rev, None
+
+
+def _extract_revision(ls_item: dict[str, Any] | None, check_item: dict[str, Any] | None) -> str | None:
+    rev, err = _extract_agreeing_revision(ls_item, check_item, "?")
+    if err:
+        raise ValueError(err)
+    return rev
 
 
 def _read_disk_manifest_version(plugin_dir: Path) -> str | None:
@@ -796,7 +817,9 @@ def verify_plugins(
         outcome = citem.get("outcome")
         err = citem.get("error")
         kind = _source_kind(ls_item, citem)
-        rev = _extract_revision(ls_item, citem)
+        rev, rev_err = _extract_agreeing_revision(ls_item, citem, pid)
+        if rev_err:
+            failures.append(rev_err)
         auth_ver = _extract_authoritative_version(ls_item, citem, kind)
         dir_proof: dict[str, Any] | None = None
 
@@ -895,22 +918,35 @@ def verify_plugins(
                 pin_failures.append(f"required plugin {pid!r} is disabled (expected enabled at {expected_sha})")
             if str(ls_item.get("status") or "").lower() in BAD_PLUGIN_STATUSES:
                 pin_failures.append(f"required plugin {pid!r} has failing status {ls_item.get('status')!r}")
-            observed_rev = _extract_revision(ls_item, citem)
-            if observed_rev != expected_sha:
+            ls_rev = _extract_item_revision(ls_item)
+            check_rev = _extract_item_revision(citem)
+            if ls_rev != expected_sha:
                 pin_failures.append(
-                    f"required plugin {pid!r} live revision {observed_rev!r} != required commit {expected_sha!r}"
+                    f"required plugin {pid!r} plugin ls revision {ls_rev!r} != required commit {expected_sha!r}"
+                )
+            if check_rev is not None and check_rev != expected_sha:
+                pin_failures.append(
+                    f"required plugin {pid!r} update --check revision {check_rev!r} != required commit {expected_sha!r}"
                 )
             src_rec = sources_records.get(pid)
-            if isinstance(src_rec, dict):
+            if not isinstance(src_rec, dict):
+                pin_failures.append(
+                    f"required plugin {pid!r} missing from plugins/sources.json (expected commit {expected_sha!r})"
+                )
+            else:
                 src_rev = src_rec.get("commit") or src_rec.get("currentRevision") or src_rec.get("revision")
-                if src_rev is not None and src_rev != expected_sha:
+                if src_rev != expected_sha:
                     pin_failures.append(
                         f"required plugin {pid!r} sources.json revision {src_rev!r} != required commit {expected_sha!r}"
                     )
-            frow = fleet_rows_by_id.get(pid)
-            if isinstance(frow, dict) and isinstance(frow.get("actual"), dict):
-                actual_commit = frow["actual"].get("commit")
-                if actual_commit is not None and actual_commit != expected_sha:
+            if fleet_proof is not None:
+                frow = fleet_rows_by_id.get(pid)
+                actual_commit = (
+                    frow["actual"].get("commit")
+                    if isinstance(frow, dict) and isinstance(frow.get("actual"), dict)
+                    else None
+                )
+                if actual_commit != expected_sha:
                     pin_failures.append(
                         f"required plugin {pid!r} fleet receipt commit {actual_commit!r} != required commit {expected_sha!r}"
                     )

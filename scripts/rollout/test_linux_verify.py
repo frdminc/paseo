@@ -9,9 +9,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+import io
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import linux_verify as lv  # noqa: E402
+import mac_canary_receipt as mcr  # noqa: E402
 
 
 class LinuxVerifyTests(unittest.TestCase):
@@ -48,8 +51,14 @@ class LinuxVerifyTests(unittest.TestCase):
         agents: list[str] | None = None,
         connected: str = "reachable",
         service_user: str = "djbclark",
+        service_home: str | None = None,
+        main_pid: int = 1234,
+        main_pid_seq: list[int] | None = None,
     ):
         agent_list = agents if agents is not None else ["agt_1", "agt_2"]
+        pid_seq = list(main_pid_seq) if main_pid_seq is not None else [main_pid]
+        pid_idx = {"i": 0}
+        eff_home = str(self.home.resolve()) if service_home is None else service_home
         status_obj = {
             "localDaemon": "running",
             "connectedDaemon": connected,
@@ -67,7 +76,15 @@ class LinuxVerifyTests(unittest.TestCase):
             if label == "paseo daemon status":
                 return subprocess.CompletedProcess(argv, 0, json.dumps(status_obj), "")
             if label == "inspect paseo.service User/MainPID":
-                return subprocess.CompletedProcess(argv, 0, f"User={service_user}\nMainPID=1234\n", "")
+                mp = pid_seq[min(pid_idx["i"], len(pid_seq) - 1)]
+                pid_idx["i"] += 1
+                user_line = f"User={service_user}\n" if service_user is not None else ""
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    f"{user_line}MainPID={mp}\nActiveState=active\nSubState=running\n"
+                    f"Environment=PASEO_HOME={eff_home} PATH=/usr/bin\n",
+                    "",
+                )
             if label == "paseo ls -a -g --background --json":
                 return subprocess.CompletedProcess(
                     argv, 0, json.dumps([{"id": aid} for aid in agent_list]), ""
@@ -86,7 +103,7 @@ class LinuxVerifyTests(unittest.TestCase):
         self.assertNotIn("secret-key-material-never-printed", json.dumps(snap))
         self.assertIn("identity.key", snap["identity_file_hashes"])
         self.assertEqual(snap["sqlite_quick_check"], {"paseo.db": "ok"})
-        baseline.write_text(json.dumps(snap), encoding="utf-8")
+        mcr._write_json_with_sidecar(baseline, snap)
 
         # Forward verify passes with Fork 15 features and new agent added (subset OK)
         out_fwd = self.tmp / "after.json"
@@ -120,7 +137,7 @@ class LinuxVerifyTests(unittest.TestCase):
             host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
             runner=self._runner(rev=self.old_rev),
         )
-        baseline.write_text(json.dumps(snap), encoding="utf-8")
+        mcr._write_json_with_sidecar(baseline, snap)
 
         with self.assertRaisesRegex(ValueError, "not running/reachable"):
             lv.verify_linux_state(
@@ -151,6 +168,85 @@ class LinuxVerifyTests(unittest.TestCase):
                 expect_revision=self.new_rev, out_path=self.tmp / "x.json",
                 runner=self._runner(rev=self.new_rev),
             )
+
+    def test_r2_m4_and_l1_mandatory_sidecar_supervisor_home_sqlite_and_nested_agent_ids(self) -> None:
+        baseline = self.tmp / "baseline.json"
+        snap = lv.capture_linux_state(
+            host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
+            runner=self._runner(rev=self.old_rev),
+        )
+        # Missing sidecar MUST fail closed
+        baseline.write_text(json.dumps(snap), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "sidecar"):
+            lv.verify_linux_state(
+                before_path=baseline, host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
+                expect_revision=self.new_rev, out_path=self.tmp / "x.json",
+                runner=self._runner(rev=self.new_rev),
+            )
+        mcr._write_json_with_sidecar(baseline, snap)
+
+        # Missing User, wrong service PASEO_HOME, MainPID mismatch, MainPID changing mid-collection
+        with self.assertRaisesRegex(ValueError, "missing required non-empty User"):
+            lv.capture_linux_state(
+                host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
+                runner=self._runner(rev=self.new_rev, service_user=""),
+            )
+        with self.assertRaisesRegex(ValueError, "PASEO_HOME"):
+            lv.capture_linux_state(
+                host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
+                runner=self._runner(rev=self.new_rev, service_home=str(self.tmp / "other-home")),
+            )
+        with self.assertRaisesRegex(ValueError, "MainPID"):
+            lv.capture_linux_state(
+                host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
+                runner=self._runner(rev=self.new_rev, main_pid=9999),
+            )
+        with self.assertRaisesRegex(ValueError, "MainPID 5678 != daemon/paseo.pid supervisor pid 1234"):
+            lv.capture_linux_state(
+                host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
+                runner=self._runner(rev=self.new_rev, main_pid_seq=[1234, 5678]),
+            )
+
+        # Malformed baseline agent_ids containing non-hashable object -> JSON stderr + exit 1 (no traceback!)
+        bad_agents_base = self.tmp / "bad-agents.json"
+        mcr._write_json_with_sidecar(bad_agents_base, {**snap, "agent_ids": [{"nested": 1}]})
+        with self.assertRaisesRegex(ValueError, "agent_ids must be a list of non-empty strings"):
+            lv.verify_linux_state(
+                before_path=bad_agents_base, host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
+                expect_revision=self.new_rev, out_path=self.tmp / "x.json",
+                runner=self._runner(rev=self.new_rev),
+            )
+
+        # Missing or symlinked paseo.db MUST fail closed
+        db_file = self.home / "paseo.db"
+        db_copy = self.tmp / "paseo-moved.db"
+        db_file.rename(db_copy)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            lv.capture_linux_state(
+                host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
+                runner=self._runner(rev=self.new_rev),
+            )
+        db_file.symlink_to(db_copy)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            lv.capture_linux_state(
+                host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
+                runner=self._runner(rev=self.new_rev),
+            )
+        db_file.unlink()
+        db_copy.rename(db_file)
+
+        # CLI JSON error contract when sidecar missing
+        no_side = self.tmp / "no-side.json"
+        no_side.write_text(json.dumps(snap), encoding="utf-8")
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc = lv.main([
+                "--verify", "--before", str(no_side), "--host", "vps-hub",
+                "--paseo-home", str(self.home), "--paseo-cli", str(self.cli),
+                "--expect-revision", self.new_rev, "--out", str(self.tmp / "out.json"),
+            ])
+        self.assertEqual(rc, 1)
+        self.assertFalse(json.loads(err_buf.getvalue())["ok"])
 
 
 if __name__ == "__main__":
