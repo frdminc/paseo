@@ -189,6 +189,23 @@ class UncertainConsumeError(RuntimeError):
     """Raised when controller-consume fails ambiguously or loses its reply after possible commit."""
 
 
+UNRESOLVED_CONSUME_INTENT_STATES = frozenset({
+    "consume_pending",
+    "consumed",
+    "complete_pending",
+    "reconciliation_incomplete",
+})
+TERMINAL_CONSUME_INTENT_STATES = frozenset({
+    "completed",
+    "consume_refused",
+    "reconciled_revoked",
+})
+
+
+class ExistingConsumeIntentError(ValueError):
+    """Raised when a consume-intent journal already exists for a grant and must be preserved/reconciled."""
+
+
 def _normalize_git_url(url: str) -> str:
     s = url.strip()
     while s.endswith("/"):
@@ -2118,6 +2135,21 @@ def _consume_intent_path(run_dir: Path, phase: str, grant_id: str) -> Path:
     return run_dir / f"consume-intent-{phase}-{grant_id}.json"
 
 
+@contextlib.contextmanager
+def _consume_intent_lock(run_dir: Path):
+    run_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = run_dir / ".consume-intent.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _reconcile_authoritative_failure(
     *,
     controller_cmd: str,
@@ -2223,57 +2255,75 @@ def reconcile_consume_intent_file(
     control_state_path: Path | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Replay authoritative failure reconciliation from a preserved pre-consume intent artifact."""
-    intent, digest = mcr._read_regular_json(intent_path, "consume intent receipt")
-    mcr._verify_mandatory_sidecar(intent_path, digest, "consume intent receipt")
-    if intent.get("schema") != 1:
-        raise ValueError(f"unsupported consume intent schema: {intent.get('schema')!r}")
-    host = intent.get("host")
-    if host not in NIX_HOSTS:
-        raise ValueError(f"consume intent host must be one of {NIX_HOSTS!r}, got {host!r}")
-    phase = intent.get("phase")
-    if phase not in ("pre-promote", "pre-activate"):
-        raise ValueError(f"consume intent phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
-    for key in ("rollout_id", "grant_id", "controller_dir"):
-        val = intent.get(key)
-        if not isinstance(val, str) or not val.strip():
-            raise ValueError(f"consume intent missing non-empty {key!r}")
-    gen = intent.get("generation")
-    if isinstance(gen, bool) or type(gen) is not int or gen < 1:
-        raise ValueError(f"consume intent missing valid positive generation: {gen!r}")
-    if intent.get("state") == "consume_refused":
-        raise ValueError(
-            f"consume intent {intent_path} records definitive consume_refused; refusing reconciliation"
-        )
+    """Replay authoritative failure reconciliation from a preserved generation-atomic intent journal."""
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("reason must be a non-empty string")
+    with _consume_intent_lock(intent_path.parent):
+        intent = mcr._read_atomic_journal(intent_path, "consume intent receipt")
+        if intent.get("schema") != 1:
+            raise ValueError(f"unsupported consume intent schema: {intent.get('schema')!r}")
+        host = intent.get("host")
+        if host not in NIX_HOSTS:
+            raise ValueError(f"consume intent host must be one of {NIX_HOSTS!r}, got {host!r}")
+        phase = intent.get("phase")
+        if phase not in ("pre-promote", "pre-activate"):
+            raise ValueError(f"consume intent phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
+        for key in ("rollout_id", "grant_id", "controller_dir"):
+            val = intent.get(key)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"consume intent missing non-empty {key!r}")
+        grant_id = intent["grant_id"].strip()
+        if not CONSUME_INTENT_ID_RE.fullmatch(grant_id):
+            raise ValueError(f"consume intent has invalid grant_id: {grant_id!r}")
+        ctrl_gen = intent.get("controller_generation")
+        if isinstance(ctrl_gen, bool) or type(ctrl_gen) is not int or ctrl_gen < 1:
+            raise ValueError(f"consume intent missing valid positive controller_generation: {ctrl_gen!r}")
+        consume_uncertain = intent.get("consume_uncertain")
+        if not isinstance(consume_uncertain, bool):
+            raise ValueError(f"consume intent consume_uncertain must be a bool, got {consume_uncertain!r}")
+        state = intent.get("state")
+        if state in TERMINAL_CONSUME_INTENT_STATES:
+            raise ValueError(
+                f"consume intent {intent_path} is in terminal state {state!r}; refusing replay reconciliation"
+            )
+        if state not in UNRESOLVED_CONSUME_INTENT_STATES:
+            raise ValueError(
+                f"consume intent {intent_path} has unrecognized state {state!r}; refusing replay reconciliation"
+            )
+        if state == "consume_pending" and consume_uncertain is not True:
+            raise ValueError("consume_pending intent must have consume_uncertain=true")
+        if state in ("consumed", "complete_pending") and consume_uncertain is not False:
+            raise ValueError(f"{state} intent must have consume_uncertain=false")
 
-    rollout_id = intent["rollout_id"].strip()
-    grant_id = intent["grant_id"].strip()
-    controller_dir = intent["controller_dir"].strip()
-    auth_errors, rec_meta = _reconcile_authoritative_failure(
-        controller_cmd=controller_cmd,
-        controller_dir=controller_dir,
-        host=host,
-        rollout_id=rollout_id,
-        phase_name=phase,
-        gid=grant_id,
-        revoke_gen=gen,
-        consume_uncertain=bool(intent.get("consume_uncertain", True)),
-        reason=reason.strip(),
-        runner=runner,
-    )
-    updated: dict[str, Any] = {
-        **intent,
-        **rec_meta,
-        "state": "reconciled_revoked" if not auth_errors else "reconciliation_incomplete",
-        "updated_at": mcr._format_utc(now or mcr._utc_now()),
-    }
-    if auth_errors:
-        updated["reconciliation_errors"] = list(auth_errors)
-    else:
-        updated.pop("reconciliation_errors", None)
-    mcr._write_json_with_sidecar(intent_path, updated)
+        rollout_id = intent["rollout_id"].strip()
+        controller_dir = intent["controller_dir"].strip()
+        auth_errors, rec_meta = _reconcile_authoritative_failure(
+            controller_cmd=controller_cmd,
+            controller_dir=controller_dir,
+            host=host,
+            rollout_id=rollout_id,
+            phase_name=phase,
+            gid=grant_id,
+            revoke_gen=ctrl_gen,
+            consume_uncertain=consume_uncertain,
+            reason=reason.strip(),
+            runner=runner,
+        )
+        base_payload = {
+            k: v for k, v in intent.items() if k not in ("generation", *mcr._JOURNAL_ENVELOPE_KEYS)
+        }
+        updated: dict[str, Any] = {
+            **base_payload,
+            **rec_meta,
+            "controller_generation": ctrl_gen,
+            "state": "reconciled_revoked" if not auth_errors else "reconciliation_incomplete",
+            "updated_at": mcr._format_utc(now or mcr._utc_now()),
+        }
+        if auth_errors:
+            updated["reconciliation_errors"] = list(auth_errors)
+        else:
+            updated.pop("reconciliation_errors", None)
+        committed = mcr._write_atomic_journal(intent_path, updated)
 
     local_err: Exception | None = None
     if control_state_path is not None:
@@ -2292,7 +2342,7 @@ def reconcile_consume_intent_file(
         if local_err is not None:
             parts.append(f"local detached snapshot revoke failed: {local_err}")
         raise RuntimeError(f"consume intent reconciliation incomplete for {intent_path}: " + "; ".join(parts))
-    return {"ok": True, **updated}
+    return {"ok": True, **committed}
 
 
 @contextlib.contextmanager
@@ -2947,16 +2997,17 @@ def run_linux_promote(
     post_svc_info: dict[str, Any] | None = None
     active_in_flight: tuple[str, str, int] | None = None
     consume_uncertain = False
+    current_intent_created = False
     authoritative_generation: int = admission["control_generation"]
     consume_intent_files: dict[str, str] = {}
     race_acc = approval["mutable_branch_race_acceptance"]
 
-    def _write_consume_intent(
+    def _write_consume_intent_locked(
         phase: str,
         *,
         state: str,
         grant_id: str,
-        generation: int,
+        controller_generation: int,
         consume_uncertain_flag: bool,
         **extra: Any,
     ) -> Path:
@@ -2968,7 +3019,7 @@ def run_linux_promote(
             "rollout_id": admission["rollout_id"],
             "phase": phase,
             "grant_id": grant_id,
-            "generation": generation,
+            "controller_generation": controller_generation,
             "consume_uncertain": consume_uncertain_flag,
             "target_sha": target_sha,
             "pins_sha256": admitted_pins_sha,
@@ -2978,23 +3029,58 @@ def run_linux_promote(
             "updated_at": mcr._format_utc(now or mcr._utc_now()),
             **extra,
         }
-        mcr._write_json_with_sidecar(path, payload)
+        mcr._write_atomic_journal(path, payload)
         consume_intent_files[phase] = str(path)
         return path
 
+    def _write_consume_intent(
+        phase: str,
+        *,
+        state: str,
+        grant_id: str,
+        controller_generation: int,
+        consume_uncertain_flag: bool,
+        **extra: Any,
+    ) -> Path:
+        with _consume_intent_lock(run_dir):
+            return _write_consume_intent_locked(
+                phase,
+                state=state,
+                grant_id=grant_id,
+                controller_generation=controller_generation,
+                consume_uncertain_flag=consume_uncertain_flag,
+                **extra,
+            )
+
     def _on_before_consume(phase: str, grant_id: str, grant_gen: int | None) -> None:
-        nonlocal active_in_flight, consume_uncertain, authoritative_generation
+        nonlocal active_in_flight, consume_uncertain, authoritative_generation, current_intent_created
         eff_gen = grant_gen if grant_gen is not None else authoritative_generation
-        authoritative_generation = eff_gen
-        _write_consume_intent(
-            phase,
-            state="consume_pending",
-            grant_id=grant_id,
-            generation=eff_gen,
-            consume_uncertain_flag=True,
-        )
+        path = _consume_intent_path(run_dir, phase, grant_id)
+        gen_dir = path.parent / f".{path.name}.generations"
+        with _consume_intent_lock(run_dir):
+            if path.exists() or path.is_symlink() or gen_dir.exists() or gen_dir.is_symlink():
+                existing_state = "unreadable"
+                try:
+                    existing_rec = mcr._read_atomic_journal(path, "existing consume intent")
+                    existing_state = repr(existing_rec.get("state"))
+                except Exception:
+                    pass
+                raise ExistingConsumeIntentError(
+                    f"refusing to reuse grant {grant_id!r} for phase {phase!r}: "
+                    f"existing consume intent {path} (state={existing_state}) "
+                    "must be preserved and reconciled before reusing this grant"
+                )
+            authoritative_generation = eff_gen
+            _write_consume_intent_locked(
+                phase,
+                state="consume_pending",
+                grant_id=grant_id,
+                controller_generation=eff_gen,
+                consume_uncertain_flag=True,
+            )
         active_in_flight = (phase, grant_id, eff_gen)
         consume_uncertain = True
+        current_intent_created = True
 
     def _write_promote_intent(phase: str, **extra: Any) -> None:
         payload = {
@@ -3100,13 +3186,14 @@ def run_linux_promote(
                 now=now,
             )
             consume_uncertain = False
+            current_intent_created = False
             authoritative_generation = pre_promote_consumed["generation"]
             active_in_flight = ("pre-promote", pre_promote_consumed["grant_id"], pre_promote_consumed["generation"])
             _write_consume_intent(
                 "pre-promote",
                 state="consumed",
                 grant_id=pre_promote_consumed["grant_id"],
-                generation=pre_promote_consumed["generation"],
+                controller_generation=pre_promote_consumed["generation"],
                 consume_uncertain_flag=False,
             )
             if (time.monotonic() - t_ctrl) > DEFAULT_MAX_CONTROLLER_ROUNDTRIP_SECONDS:
@@ -3259,7 +3346,7 @@ def run_linux_promote(
                 "pre-promote",
                 state="complete_pending",
                 grant_id=pre_promote_consumed["grant_id"],
-                generation=pre_promote_consumed["generation"],
+                controller_generation=pre_promote_consumed["generation"],
                 consume_uncertain_flag=False,
                 expected_outcome="succeeded",
                 observed_revision=verified_sha,
@@ -3277,11 +3364,12 @@ def run_linux_promote(
                 runner=runner,
             )
             active_in_flight = None
+            current_intent_created = False
             _write_consume_intent(
                 "pre-promote",
                 state="completed",
                 grant_id=pre_promote_consumed["grant_id"],
-                generation=pre_promote_consumed["generation"],
+                controller_generation=pre_promote_consumed["generation"],
                 consume_uncertain_flag=False,
                 outcome="succeeded",
                 observed_revision=verified_sha,
@@ -3432,13 +3520,14 @@ def run_linux_promote(
             now=now,
         )
         consume_uncertain = False
+        current_intent_created = False
         authoritative_generation = pre_activate_consumed["generation"]
         active_in_flight = ("pre-activate", pre_activate_consumed["grant_id"], pre_activate_consumed["generation"])
         _write_consume_intent(
             "pre-activate",
             state="consumed",
             grant_id=pre_activate_consumed["grant_id"],
-            generation=pre_activate_consumed["generation"],
+            controller_generation=pre_activate_consumed["generation"],
             consume_uncertain_flag=False,
         )
         if (time.monotonic() - t_ctrl) > DEFAULT_MAX_CONTROLLER_ROUNDTRIP_SECONDS:
@@ -3553,7 +3642,7 @@ def run_linux_promote(
             "pre-activate",
             state="complete_pending",
             grant_id=pre_activate_consumed["grant_id"],
-            generation=pre_activate_consumed["generation"],
+            controller_generation=pre_activate_consumed["generation"],
             consume_uncertain_flag=False,
             expected_outcome="succeeded",
             observed_revision=activated_rev,
@@ -3571,30 +3660,39 @@ def run_linux_promote(
             runner=runner,
         )
         active_in_flight = None
+        current_intent_created = False
         _write_consume_intent(
             "pre-activate",
             state="completed",
             grant_id=pre_activate_consumed["grant_id"],
-            generation=pre_activate_consumed["generation"],
+            controller_generation=pre_activate_consumed["generation"],
             consume_uncertain_flag=False,
             outcome="succeeded",
             observed_revision=activated_rev,
         )
+    except ExistingConsumeIntentError:
+        raise
     except ControllerRefusedError as exc:
-        if active_in_flight is not None:
+        if active_in_flight is not None and current_intent_created:
             try:
-                _write_consume_intent(
-                    active_in_flight[0],
-                    state="consume_refused",
-                    grant_id=active_in_flight[1],
-                    generation=active_in_flight[2],
-                    consume_uncertain_flag=False,
-                    error=str(exc)[:400],
-                )
+                refused_phase, refused_gid, refused_ctrl_gen = active_in_flight
+                refused_path = _consume_intent_path(run_dir, refused_phase, refused_gid)
+                with _consume_intent_lock(run_dir):
+                    cur = mcr._read_atomic_journal(refused_path, "consume intent")
+                    if cur.get("state") == "consume_pending" and cur.get("generation") == 1:
+                        _write_consume_intent_locked(
+                            refused_phase,
+                            state="consume_refused",
+                            grant_id=refused_gid,
+                            controller_generation=refused_ctrl_gen,
+                            consume_uncertain_flag=False,
+                            error=str(exc)[:400],
+                        )
             except Exception:
                 pass
-            active_in_flight = None
-            consume_uncertain = False
+        active_in_flight = None
+        consume_uncertain = False
+        current_intent_created = False
         try:
             mcr.revoke_detached_control_state_snapshot(
                 control_state_path=control_state_path,
@@ -3615,7 +3713,7 @@ def run_linux_promote(
         gid_arg = active_in_flight[1] if active_in_flight is not None else None
         revoke_gen = active_in_flight[2] if active_in_flight is not None else authoritative_generation
         local_err: Exception | None = None
-        # R12/R13 H1: reconcile an active or uncertain slot (including lost grant-consume replies)
+        # R12/R13/R14 H1: reconcile an active or uncertain slot (including lost grant-consume replies)
         # by exact (rollout_id, host, phase, grant_id), preserving any committed outcome, and fall
         # back to a rollout/generation-guarded revoke independently of the local detached snapshot.
         auth_errors, rec_meta = _reconcile_authoritative_failure(
@@ -3639,12 +3737,13 @@ def run_linux_promote(
                     active_in_flight[0],
                     state="reconciled_revoked" if not auth_errors else "reconciliation_incomplete",
                     grant_id=active_in_flight[1],
-                    generation=active_in_flight[2],
+                    controller_generation=active_in_flight[2],
                     consume_uncertain_flag=consume_uncertain,
                     **intent_extra,
                 )
             except Exception:
                 pass
+            current_intent_created = False
         try:
             mcr.revoke_detached_control_state_snapshot(
                 control_state_path=control_state_path,

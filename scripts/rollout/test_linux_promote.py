@@ -3163,8 +3163,8 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertEqual(rb_a["status"], "REVOKED")
         self.assertEqual(rb_a["rollback_owner"]["host"], "vps-hub")
         intent_a_path = run_a / f"consume-intent-pre-activate-{gid_a[0]}.json"
-        intent_a, intent_a_sha = mcr._read_regular_json(intent_a_path, "intent-a")
-        mcr._verify_mandatory_sidecar(intent_a_path, intent_a_sha, "intent-a")
+        intent_a = mcr._read_atomic_journal(intent_a_path, "intent-a")
+        self.assertEqual(intent_a["controller_generation"], 1)
         self.assertEqual(intent_a["state"], "reconciled_revoked")
         self.assertEqual(intent_a["reconciled_action"], "completed_failed")
         self.assertEqual(
@@ -3289,8 +3289,8 @@ class LinuxPromoteTests(unittest.TestCase):
             )
         intent_files_d = sorted(run_d.glob("consume-intent-pre-activate-*.json"))
         self.assertEqual(len(intent_files_d), 1)
-        intent_d_pre, intent_d_sha = mcr._read_regular_json(intent_files_d[0], "intent-d")
-        mcr._verify_mandatory_sidecar(intent_files_d[0], intent_d_sha, "intent-d")
+        intent_d_pre = mcr._read_atomic_journal(intent_files_d[0], "intent-d")
+        self.assertEqual(intent_d_pre["controller_generation"], 1)
         self.assertEqual(intent_d_pre["state"], "consume_pending")
         self.assertIs(intent_d_pre["consume_uncertain"], True)
         auth_d_pre = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
@@ -3381,6 +3381,282 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertTrue(rb_e["ok"])
         self.assertEqual(rb_e["status"], "REVOKED")
         self.assertEqual(rb_e["rollback_owner"]["host"], "vps-hub")
+
+    def test_r14_h1_h2_m1_intent_journal_atomicity_reuse_guard_and_terminal_replay(self) -> None:
+        from unittest import mock
+
+        class _HardCrash(BaseException):
+            pass
+
+        def _snap_auth(name: str) -> Path:
+            dest = self.tmp / f"r14-snap-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(self.auth_ctrl / "control_state.json", dest / "control_state.json")
+            shutil.copy2(self.auth_ctrl / "control_state.json.sha256", dest / "control_state.json.sha256")
+            if (self.auth_ctrl / ".control_state.json.generations").exists():
+                shutil.copytree(
+                    self.auth_ctrl / ".control_state.json.generations",
+                    dest / ".control_state.json.generations",
+                )
+            return dest
+
+        def _reset_state(snap: Path) -> None:
+            shutil.copy2(snap / "control_state.json", self.auth_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.auth_ctrl / "control_state.json.sha256")
+            gen_dst = self.auth_ctrl / ".control_state.json.generations"
+            if gen_dst.exists():
+                shutil.rmtree(gen_dst)
+            if (snap / ".control_state.json.generations").exists():
+                shutil.copytree(snap / ".control_state.json.generations", gen_dst)
+            shutil.copy2(snap / "control_state.json", self.vps_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.vps_ctrl / "control_state.json.sha256")
+            vps_gen = self.vps_ctrl / ".control_state.json.generations"
+            if vps_gen.exists():
+                shutil.rmtree(vps_gen)
+            subprocess.run(
+                ["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+                check=True,
+            )
+
+        snap = _snap_auth("base")
+        real_atomic_write = mcr._atomic_write_0600
+
+        # ---- R14 H1a: crash between gen-000002.json and gen-000002.json.sha256 (consume_pending -> consumed) ----
+        _reset_state(snap)
+        run_h1a = self.tmp / "r14-h1a"
+        run_h1a.mkdir(mode=0o700)
+
+        def _crash_gen2_sidecar(path: Path, payload: bytes) -> None:
+            if "consume-intent-pre-activate-" in str(path) and path.name == "gen-000002.json.sha256":
+                raise _HardCrash("simulated crash between gen-2 record and sidecar")
+            return real_atomic_write(path, payload)
+
+        with mock.patch.object(mcr, "_atomic_write_0600", side_effect=_crash_gen2_sidecar):
+            with self.assertRaises(_HardCrash):
+                lp.run_linux_promote(
+                    host="vps-hub", run_dir=run_h1a, paseo_home=self.vps_home,
+                    paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                    deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                    target_sha=self.target_sha, approval_file=self.vps_approval,
+                    receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                    pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                    kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                    controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                    repo_root=self.repo, apply=True, runner=self._hybrid_runner(host="vps-hub"),
+                    hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+                )
+        intents_h1a = sorted(run_h1a.glob("consume-intent-pre-activate-*.json"))
+        self.assertEqual(len(intents_h1a), 1)
+        loaded_h1a = mcr._read_atomic_journal(intents_h1a[0], "h1a")
+        self.assertEqual(loaded_h1a["generation"], 1)
+        self.assertEqual(loaded_h1a["state"], "consume_pending")
+        self.assertEqual(loaded_h1a["controller_generation"], 1)
+        rec_h1a = lp.reconcile_consume_intent_file(
+            intents_h1a[0], controller_cmd=self.controller_cmd,
+            reason="recover torn gen-2 consume_pending->consumed",
+            runner=self._hybrid_runner(host="vps-hub"),
+            control_state_path=self.vps_ctrl / "control_state.json", now=self.now,
+        )
+        self.assertTrue(rec_h1a["ok"])
+        self.assertEqual(rec_h1a["state"], "reconciled_revoked")
+        auth_h1a = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_h1a["status"], "REVOKED")
+        self.assertEqual(auth_h1a["in_flight"], {})
+        self.assertEqual(
+            [(op["phase"], op["outcome"]) for op in auth_h1a["completed_operations"]],
+            [("pre-promote", "succeeded"), ("pre-activate", "failed")],
+        )
+        rb_h1a = mcr.claim_controller_rollback(
+            control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+            approval_sha256="1" * 64, reason="rollback after h1a", now=self.now,
+        )
+        self.assertTrue(rb_h1a["ok"])
+        self.assertEqual(rb_h1a["status"], "REVOKED")
+
+        # ---- R14 H1b: crash between gen-000003.json and gen-000003.json.sha256 (consumed -> complete_pending) ----
+        _reset_state(snap)
+        run_h1b = self.tmp / "r14-h1b"
+        run_h1b.mkdir(mode=0o700)
+
+        def _crash_gen3_sidecar(path: Path, payload: bytes) -> None:
+            if "consume-intent-pre-activate-" in str(path) and path.name == "gen-000003.json.sha256":
+                raise _HardCrash("simulated crash between gen-3 record and sidecar")
+            return real_atomic_write(path, payload)
+
+        with mock.patch.object(mcr, "_atomic_write_0600", side_effect=_crash_gen3_sidecar):
+            with self.assertRaises(_HardCrash):
+                lp.run_linux_promote(
+                    host="vps-hub", run_dir=run_h1b, paseo_home=self.vps_home,
+                    paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                    deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                    target_sha=self.target_sha, approval_file=self.vps_approval,
+                    receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                    pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                    kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                    controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                    repo_root=self.repo, apply=True, runner=self._hybrid_runner(host="vps-hub"),
+                    hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+                )
+        intents_h1b = sorted(run_h1b.glob("consume-intent-pre-activate-*.json"))
+        self.assertEqual(len(intents_h1b), 1)
+        loaded_h1b = mcr._read_atomic_journal(intents_h1b[0], "h1b")
+        self.assertEqual(loaded_h1b["generation"], 2)
+        self.assertEqual(loaded_h1b["state"], "consumed")
+        self.assertEqual(loaded_h1b["controller_generation"], 1)
+        rec_h1b = lp.reconcile_consume_intent_file(
+            intents_h1b[0], controller_cmd=self.controller_cmd,
+            reason="recover torn gen-3 consumed->complete_pending",
+            runner=self._hybrid_runner(host="vps-hub"),
+            control_state_path=self.vps_ctrl / "control_state.json", now=self.now,
+        )
+        self.assertTrue(rec_h1b["ok"])
+        self.assertEqual(rec_h1b["state"], "reconciled_revoked")
+        auth_h1b = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_h1b["status"], "REVOKED")
+        self.assertEqual(auth_h1b["in_flight"], {})
+        rb_h1b = mcr.claim_controller_rollback(
+            control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+            approval_sha256="2" * 64, reason="rollback after h1b", now=self.now,
+        )
+        self.assertTrue(rb_h1b["ok"])
+        self.assertEqual(rb_h1b["status"], "REVOKED")
+
+        # ---- R14 H2: same-grant retry after interrupted commit + sibling revoke preserves consume_pending ----
+        _reset_state(snap)
+        run_h2 = self.tmp / "r14-h2"
+        run_h2.mkdir(mode=0o700)
+        g_prom = mcr.issue_controller_grant(
+            control_dir=self.auth_ctrl, host="vps-hub", target_sha=self.target_sha,
+            phase="pre-promote", repo_root=self.repo, now=self.now,
+        )
+        base_h2 = self._hybrid_runner(host="vps-hub")
+
+        def _crash_after_pre_promote_consume(argv, *, label, **kw):
+            res = base_h2(argv, label=label, **kw)
+            if label == "authoritative controller-consume (pre-promote)":
+                raise _HardCrash("crash after pre-promote consume commit")
+            return res
+
+        with self.assertRaises(_HardCrash):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_h2, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=_crash_after_pre_promote_consume,
+                pre_held_grants={"pre-promote": g_prom["grant_id"]},
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        # Sibling dann revokes gen 1 -> gen 2 while retaining vps-hub's in_flight slot; vps_ctrl stays stale ADMITTED.
+        mcr.revoke_admission(
+            control_state_path=self.auth_ctrl / "control_state.json",
+            host="dann", reason="sibling revoked during retry window",
+            rollout_id=self.rollout_id, now=self.now,
+        )
+        calls_retry: list[str] = []
+        with self.assertRaisesRegex(lp.ExistingConsumeIntentError, "must be preserved and reconciled"):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_h2, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=self._hybrid_runner(host="vps-hub", calls=calls_retry),
+                pre_held_grants={"pre-promote": g_prom["grant_id"]},
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        self.assertFalse(any("controller-" in c for c in calls_retry), calls_retry)
+        intent_h2_path = run_h2 / f"consume-intent-pre-promote-{g_prom['grant_id']}.json"
+        self.assertEqual(mcr._read_atomic_journal(intent_h2_path, "h2")["state"], "consume_pending")
+        with self.assertRaisesRegex(ValueError, "in_flight"):
+            mcr.claim_controller_rollback(
+                control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+                approval_sha256="3" * 64, reason="still blocked before replay", now=self.now,
+            )
+        rec_h2 = lp.reconcile_consume_intent_file(
+            intent_h2_path, controller_cmd=self.controller_cmd,
+            reason="reconcile stranded pre-promote slot after retry guard",
+            runner=self._hybrid_runner(host="vps-hub"),
+            control_state_path=self.vps_ctrl / "control_state.json", now=self.now,
+        )
+        self.assertTrue(rec_h2["ok"])
+        self.assertEqual(rec_h2["state"], "reconciled_revoked")
+        rb_h2 = mcr.claim_controller_rollback(
+            control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+            approval_sha256="3" * 64, reason="unblocked after h2 replay", now=self.now,
+        )
+        self.assertTrue(rb_h2["ok"])
+        self.assertEqual(rb_h2["status"], "REVOKED")
+
+        # ---- R14 M1: replaying terminal or unknown intent states issues zero controller commands ----
+        _reset_state(snap)
+        run_m1 = self.tmp / "r14-m1"
+        run_m1.mkdir(mode=0o700)
+        res_m1 = lp.run_linux_promote(
+            host="vps-hub", run_dir=run_m1, paseo_home=self.vps_home,
+            paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+            deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+            target_sha=self.target_sha, approval_file=self.vps_approval,
+            receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+            pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+            kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+            controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+            repo_root=self.repo, mode="promote-only", apply=True,
+            runner=self._hybrid_runner(host="vps-hub"),
+            hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+        )
+        self.assertTrue(res_m1["ok"])
+        completed_intent = Path(res_m1["consume_intent_files"]["pre-promote"])
+        self.assertEqual(mcr._read_atomic_journal(completed_intent, "m1")["state"], "completed")
+        m1_calls: list[str] = []
+
+        def _forbid_runner(argv, *, label, **kw):
+            m1_calls.append(label)
+            raise AssertionError(f"unexpected controller command on terminal replay: {label} {argv}")
+
+        with self.assertRaisesRegex(ValueError, "terminal state 'completed'"):
+            lp.reconcile_consume_intent_file(
+                completed_intent, controller_cmd=self.controller_cmd,
+                reason="accidental replay of completed pre-promote",
+                runner=_forbid_runner, now=self.now,
+            )
+        self.assertEqual(m1_calls, [])
+        auth_m1 = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_m1["status"], "ADMITTED")
+        self.assertEqual(auth_m1["generation"], 1)
+
+        for bad_state, regex in (
+            ("reconciled_revoked", "terminal state 'reconciled_revoked'"),
+            ("consume_refused", "terminal state 'consume_refused'"),
+            ("bogus", "unrecognized state 'bogus'"),
+        ):
+            bad_path = run_m1 / f"consume-intent-pre-promote-grt_{bad_state}.json"
+            mcr._write_atomic_journal(bad_path, {
+                "schema": 1,
+                "state": bad_state,
+                "host": "vps-hub",
+                "rollout_id": self.rollout_id,
+                "phase": "pre-promote",
+                "grant_id": f"grt_{bad_state}",
+                "controller_generation": 1,
+                "consume_uncertain": False,
+                "controller_dir": str(self.auth_ctrl),
+            })
+            with self.assertRaisesRegex(ValueError, regex):
+                lp.reconcile_consume_intent_file(
+                    bad_path, controller_cmd=self.controller_cmd,
+                    reason=f"reject {bad_state}", runner=_forbid_runner, now=self.now,
+                )
+        self.assertEqual(m1_calls, [])
 
 
 if __name__ == "__main__":
