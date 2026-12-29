@@ -9289,6 +9289,579 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertEqual(cli_res["state"], "reconciled_revoked")
         self.assertEqual(cli_res["switch_exit_resolution"]["live_observed_revision"], short_live)
 
+    def test_r26_m1_m2_legacy_revoke_recovery_and_r23_verified_adoption(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        class _HardCrash(BaseException):
+            pass
+
+        def _write_pair(path: Path, data_bytes: bytes) -> Path:
+            sha_p = path.with_name(path.name + ".sha256")
+            mcr._atomic_write_0600(path, data_bytes)
+            mcr._atomic_write_0600(
+                sha_p,
+                f"{mcr._sha256_bytes(data_bytes)}  {path.name}\n".encode("utf-8"),
+            )
+            return sha_p
+
+        def _write_marker(
+            dest_cs: Path,
+            *,
+            op: str,
+            rollout_id: str,
+            generation: int,
+            status: str,
+            target_sha: str,
+            prior_json_sha256: str | None = None,
+            prior_sidecar_sha256: str | None = None,
+            include_prior: bool = False,
+        ) -> tuple[Path, bytes]:
+            body: dict[str, object] = {
+                "schema": mcr.SCHEMA,
+                "kind": "detached_snapshot_write_intent",
+                "op": op,
+                "target_name": dest_cs.name,
+                "target_sha256": target_sha,
+                "rollout_id": rollout_id,
+                "generation": generation,
+                "status": status,
+            }
+            if include_prior:
+                body["prior_json_sha256"] = prior_json_sha256
+                body["prior_sidecar_sha256"] = prior_sidecar_sha256
+            env = {**body, "record_sha256": mcr._sha256_bytes(mcr._canonical_json_bytes(body))}
+            raw = mcr._canonical_json_bytes(env)
+            wp = mcr._detached_write_intent_path(dest_cs)
+            mcr._atomic_write_0600(wp, raw)
+            return wp, raw
+
+        base_vps = self._hybrid_runner(host="vps-hub")
+        run_dir = self.tmp / "r26"
+        run_dir.mkdir(mode=0o700)
+
+        def _crash_runner(argv, *, label, **kw):
+            if label == "pinned nixos-rebuild switch activation":
+                raise _HardCrash("simulated crash")
+            return base_vps(argv, label=label, **kw)
+
+        with self.assertRaises(_HardCrash):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_dir, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=_crash_runner,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        intent_path = sorted(run_dir.glob("consume-intent-pre-activate-*.json"))[0]
+        intent = mcr._read_atomic_journal(intent_path, "r26-intent")
+        sw_unit = intent["switch_unit"]
+        grant_id = intent["grant_id"]
+        agent_id = "01e043c2-daa2-4bcf-b66f-3cad14f88df5"
+        res_file = run_dir / "switch-exit-resolution.json"
+        mcr._atomic_write_0600(
+            run_dir / f".promote-switch-{sw_unit}.json",
+            (json.dumps({
+                "schema": 1,
+                "host": "vps-hub",
+                "rollout_id": self.rollout_id,
+                "grant_id": grant_id,
+                "switch_unit": sw_unit,
+                "state": "exited_nonzero",
+                "returncode": 1,
+                "launcher_pid": os.getpid(),
+                "updated_at": mcr._format_utc(mcr._utc_now()),
+            }, sort_keys=True) + "\n").encode("utf-8"),
+        )
+        dec = self._ingest_signed_switch_card(
+            run_dir, question_card_id="qc-r26", host="vps-hub", grant_id=grant_id, switch_unit=sw_unit
+        )
+        issued = mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+            question_card_id="qc-r26", issued_by=agent_id,
+            observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha, summary="testing R26 legacy revoke recovery and R23 adoption",
+            journal_checked=True, process_tree_checked=True,
+        )
+        short_live = self.prev_sha[:12]
+
+        def _drop_after_commit(argv, *, label, **kw):
+            if label == "verify promote switch target revision":
+                return subprocess.CompletedProcess(argv, 0, short_live + "\n", "")
+            out = base_vps(argv, label=label, **kw)
+            if label.startswith("authoritative controller-complete"):
+                raise _HardCrash("drop reply after commit")
+            return out
+
+        with self.assertRaises(_HardCrash):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="r26 trigger revoked controller state",
+                runner=_drop_after_commit,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub", cgroup_probe=lambda _cg: {"status": "absent"},
+                resolution_receipt_path=res_file,
+            )
+
+        stale_bytes = (self.vps_ctrl / "control_state.json").read_bytes()
+        stale_sha_bytes = (self.vps_ctrl / "control_state.json.sha256").read_bytes()
+        stale_obj = json.loads(stale_bytes.decode("utf-8"))
+        corrupt_sha_bytes = f"{'e' * 64}  control_state.json\n".encode("utf-8")
+        rev_bytes = (self.auth_ctrl / "control_state.json").read_bytes()
+        rev_obj = json.loads(rev_bytes.decode("utf-8"))
+        rev_gen = int(rev_obj["generation"])
+        self.assertEqual(rev_obj["status"], "REVOKED")
+        self.assertLess(stale_obj["generation"], rev_gen)
+
+        rev_src = run_dir / "incoming-rev.json"
+        _write_pair(rev_src, rev_bytes)
+        older_src = run_dir / "incoming-older.json"
+        _write_pair(older_src, stale_bytes)
+        same_gen_adm_obj = {**stale_obj, "generation": rev_gen, "status": "ADMITTED", "revoked": False}
+        same_gen_adm_src = run_dir / "incoming-same-gen-adm.json"
+        _write_pair(same_gen_adm_src, mcr._canonical_json_bytes(same_gen_adm_obj))
+        intact_ind_obj = {
+            **rev_obj,
+            "generation": rev_gen,
+            "status": "REVOKED_INDETERMINATE",
+            "authoritative_state_indeterminate": True,
+            "indeterminate_reason": "synthetic indeterminate baseline",
+        }
+        intact_ind_bytes = mcr._canonical_json_bytes(intact_ind_obj)
+
+        mcr.readmit_control_state(
+            control_state_path=self.auth_ctrl / "control_state.json",
+            pins_file=self.auth_ctrl / "pins.json",
+            from_revoked_generation=rev_gen,
+            recovery_reason="readmit for r26 tests",
+            admitted_hosts=["vps-hub"],
+            expected_canary_run_dir=self.pins["expected_canary_run_dir"],
+            repo_root=self.repo,
+        )
+        gen3_bytes = (self.auth_ctrl / "control_state.json").read_bytes()
+        gen3_obj = json.loads(gen3_bytes.decode("utf-8"))
+        gen3_num = int(gen3_obj["generation"])
+        gen3_digest = mcr._sha256_bytes(gen3_bytes)
+        self.assertGreater(gen3_num, rev_gen)
+        incoming_gen3 = run_dir / "incoming-gen3.json"
+        _write_pair(incoming_gen3, gen3_bytes)
+
+        # ---- M1: R24 legacy op="revoke" marker interruption & conflict preservation ----
+        dest_cs = self.vps_ctrl / "control_state.json"
+        dest_sha = dest_cs.with_name(dest_cs.name + ".sha256")
+        wi_path = mcr._detached_write_intent_path(dest_cs)
+        fake_rev_target = "f" * 64
+
+        def _assert_preserved(expected_cs: bytes, expected_sha: bytes, expected_wi: bytes | None) -> None:
+            self.assertEqual(dest_cs.read_bytes(), expected_cs)
+            self.assertEqual(dest_sha.read_bytes(), expected_sha)
+            if expected_wi is None:
+                self.assertFalse(wi_path.exists())
+            else:
+                self.assertEqual(wi_path.read_bytes(), expected_wi)
+
+        for baseline_name, baseline_bytes in (
+            ("corrupt-sidecar-stale-json", stale_bytes),
+            ("truncated-non-json", b"{broken"),
+        ):
+            with self.subTest(m1_baseline=baseline_name):
+                dest_cs.write_bytes(baseline_bytes)
+                dest_sha.write_bytes(corrupt_sha_bytes)
+                _, wi_bytes = _write_marker(
+                    dest_cs, op="revoke", rollout_id=self.rollout_id,
+                    generation=rev_gen, status="REVOKED_INDETERMINATE", target_sha=fake_rev_target,
+                )
+                with self.assertRaisesRegex(ValueError, "corrupt and does not match write intent"):
+                    mcr.revoke_detached_control_state_snapshot(
+                        control_state_path=dest_cs, host="vps-hub", reason="retry revoke",
+                        rollout_id=self.rollout_id, detached_only=True,
+                        authoritative_control_dir=self.auth_ctrl,
+                    )
+                _assert_preserved(baseline_bytes, corrupt_sha_bytes, wi_bytes)
+                with self.assertRaisesRegex(ValueError, "--recover-legacy-revoke-intent"):
+                    mcr.install_detached_control_state_snapshot(
+                        source_path=incoming_gen3, dest_path=dest_cs,
+                        expect_rollout_id=self.rollout_id,
+                    )
+                _assert_preserved(baseline_bytes, corrupt_sha_bytes, wi_bytes)
+                with self.assertRaisesRegex(ValueError, "requires --expect-rollout-id"):
+                    mcr.install_detached_control_state_snapshot(
+                        source_path=incoming_gen3, dest_path=dest_cs,
+                        recover_legacy_revoke_intent=True,
+                    )
+                _assert_preserved(baseline_bytes, corrupt_sha_bytes, wi_bytes)
+                with self.assertRaisesRegex(ValueError, "cannot be combined with --allow-older-generation"):
+                    mcr.install_detached_control_state_snapshot(
+                        source_path=incoming_gen3, dest_path=dest_cs,
+                        expect_rollout_id=self.rollout_id,
+                        allow_older_generation=True,
+                        recover_legacy_revoke_intent=True,
+                    )
+                _assert_preserved(baseline_bytes, corrupt_sha_bytes, wi_bytes)
+
+        # Conflict matrix: every refusal must preserve marker and corrupt pair bit-for-bit.
+        dest_cs.write_bytes(stale_bytes)
+        dest_sha.write_bytes(corrupt_sha_bytes)
+        for bad_rid in ("other-rollout", "unknown"):
+            _, bad_wi = _write_marker(
+                dest_cs, op="revoke", rollout_id=bad_rid,
+                generation=rev_gen, status="REVOKED_INDETERMINATE", target_sha=fake_rev_target,
+            )
+            with self.assertRaises(ValueError):
+                mcr.install_detached_control_state_snapshot(
+                    source_path=incoming_gen3, dest_path=dest_cs,
+                    expect_rollout_id=self.rollout_id, recover_legacy_revoke_intent=True,
+                )
+            _assert_preserved(stale_bytes, corrupt_sha_bytes, bad_wi)
+
+        _, wi_bytes = _write_marker(
+            dest_cs, op="revoke", rollout_id=self.rollout_id,
+            generation=rev_gen, status="REVOKED_INDETERMINATE", target_sha=fake_rev_target,
+        )
+        with self.assertRaisesRegex(ValueError, "older generation"):
+            mcr.install_detached_control_state_snapshot(
+                source_path=older_src, dest_path=dest_cs,
+                expect_rollout_id=self.rollout_id, recover_legacy_revoke_intent=True,
+            )
+        _assert_preserved(stale_bytes, corrupt_sha_bytes, wi_bytes)
+        with self.assertRaisesRegex(ValueError, "same-generation ADMITTED"):
+            mcr.install_detached_control_state_snapshot(
+                source_path=same_gen_adm_src, dest_path=dest_cs,
+                expect_rollout_id=self.rollout_id, recover_legacy_revoke_intent=True,
+            )
+        _assert_preserved(stale_bytes, corrupt_sha_bytes, wi_bytes)
+
+        # Corrupt-sidecar JSON with another rollout_id or newer generation blocks recovery.
+        other_rid_bytes = mcr._canonical_json_bytes({**stale_obj, "rollout_id": "other-rollout"})
+        dest_cs.write_bytes(other_rid_bytes)
+        with self.assertRaisesRegex(ValueError, "rollout_id='other-rollout'"):
+            mcr.install_detached_control_state_snapshot(
+                source_path=incoming_gen3, dest_path=dest_cs,
+                expect_rollout_id=self.rollout_id, recover_legacy_revoke_intent=True,
+            )
+        _assert_preserved(other_rid_bytes, corrupt_sha_bytes, wi_bytes)
+        newer_gen_bytes = mcr._canonical_json_bytes({**stale_obj, "generation": gen3_num + 5})
+        dest_cs.write_bytes(newer_gen_bytes)
+        with self.assertRaisesRegex(ValueError, "older detached snapshot generation"):
+            mcr.install_detached_control_state_snapshot(
+                source_path=incoming_gen3, dest_path=dest_cs,
+                expect_rollout_id=self.rollout_id, recover_legacy_revoke_intent=True,
+            )
+        _assert_preserved(newer_gen_bytes, corrupt_sha_bytes, wi_bytes)
+
+        # Missing marker, R25 10-key marker (with tampered baseline), and legacy install marker refuse.
+        dest_cs.write_bytes(stale_bytes)
+        dest_sha.write_bytes(corrupt_sha_bytes)
+        wi_path.unlink()
+        with self.assertRaisesRegex(ValueError, "no detached snapshot write-intent marker present"):
+            mcr.install_detached_control_state_snapshot(
+                source_path=incoming_gen3, dest_path=dest_cs,
+                expect_rollout_id=self.rollout_id, recover_legacy_revoke_intent=True,
+            )
+        _assert_preserved(stale_bytes, corrupt_sha_bytes, None)
+        _, r25_wi = _write_marker(
+            dest_cs, op="revoke", rollout_id=self.rollout_id,
+            generation=rev_gen, status="REVOKED_INDETERMINATE", target_sha=fake_rev_target,
+            prior_json_sha256="1" * 64, prior_sidecar_sha256="2" * 64, include_prior=True,
+        )
+        with self.assertRaisesRegex(ValueError, "not a legacy R24 8-key marker"):
+            mcr.install_detached_control_state_snapshot(
+                source_path=incoming_gen3, dest_path=dest_cs,
+                expect_rollout_id=self.rollout_id, recover_legacy_revoke_intent=True,
+            )
+        _assert_preserved(stale_bytes, corrupt_sha_bytes, r25_wi)
+        _, inst_wi = _write_marker(
+            dest_cs, op="install", rollout_id=self.rollout_id,
+            generation=gen3_num, status="ADMITTED", target_sha=gen3_digest,
+        )
+        with self.assertRaisesRegex(ValueError, "not 'revoke'"):
+            mcr.install_detached_control_state_snapshot(
+                source_path=incoming_gen3, dest_path=dest_cs,
+                expect_rollout_id=self.rollout_id, recover_legacy_revoke_intent=True,
+            )
+        _assert_preserved(stale_bytes, corrupt_sha_bytes, inst_wi)
+
+        # Same-gen ADMITTED is also rejected over an intact REVOKED_INDETERMINATE snapshot.
+        wi_path.unlink()
+        _write_pair(dest_cs, intact_ind_bytes)
+        with self.assertRaisesRegex(ValueError, "REVOKED_INDETERMINATE detached snapshot"):
+            mcr.install_detached_control_state_snapshot(
+                source_path=same_gen_adm_src, dest_path=dest_cs,
+                expect_rollout_id=self.rollout_id,
+            )
+
+        # Valid recovery with authoritative gen-rev REVOKED snapshot (API).
+        dest_cs.write_bytes(stale_bytes)
+        dest_sha.write_bytes(corrupt_sha_bytes)
+        _write_marker(
+            dest_cs, op="revoke", rollout_id=self.rollout_id,
+            generation=rev_gen, status="REVOKED_INDETERMINATE", target_sha=fake_rev_target,
+        )
+        rec_rev = mcr.install_detached_control_state_snapshot(
+            source_path=rev_src, dest_path=dest_cs,
+            expect_rollout_id=self.rollout_id, recover_legacy_revoke_intent=True,
+        )
+        self.assertEqual(rec_rev["reconciled_write_intent"], "recovered_legacy_revoke_intent")
+        self.assertFalse(wi_path.exists())
+        parsed_rev, sha_rev = mcr._read_regular_json(dest_cs, "r26 recovered rev")
+        mcr._verify_mandatory_sidecar(dest_cs, sha_rev, "r26 recovered rev")
+        self.assertEqual(parsed_rev["status"], "REVOKED")
+        self.assertEqual(parsed_rev["generation"], rev_gen)
+
+        # Valid recovery with authoritative readmitted gen3 ADMITTED snapshot (CLI) over truncated non-JSON.
+        dest_cs.write_bytes(b"{broken")
+        dest_sha.write_bytes(corrupt_sha_bytes)
+        _write_marker(
+            dest_cs, op="revoke", rollout_id=self.rollout_id,
+            generation=rev_gen, status="REVOKED_INDETERMINATE", target_sha=fake_rev_target,
+        )
+        out_idcs, err_idcs = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_idcs), contextlib.redirect_stderr(err_idcs):
+            rc_idcs = mcr.main([
+                "install-detached-control-state",
+                "--source", str(incoming_gen3),
+                "--dest", str(dest_cs),
+                "--expect-rollout-id", self.rollout_id,
+                "--recover-legacy-revoke-intent",
+            ])
+        self.assertEqual(rc_idcs, 0, err_idcs.getvalue())
+        idcs_res = json.loads(out_idcs.getvalue())
+        self.assertEqual(idcs_res["reconciled_write_intent"], "recovered_legacy_revoke_intent")
+        self.assertFalse(wi_path.exists())
+        self.assertEqual(dest_cs.read_bytes(), gen3_bytes)
+        mcr._verify_mandatory_sidecar(dest_cs, gen3_digest, "r26 recovered gen3")
+
+        # Interrupted recovery crash after marker replace writes a 10-key R25 install marker;
+        # ordinary install retries cleanly without --recover-legacy-revoke-intent.
+        orig_inst_hook = mcr._DETACHED_INSTALL_LOCK_HOOK
+        try:
+            dest_cs.write_bytes(stale_bytes)
+            dest_sha.write_bytes(corrupt_sha_bytes)
+            _write_marker(
+                dest_cs, op="revoke", rollout_id=self.rollout_id,
+                generation=rev_gen, status="REVOKED_INDETERMINATE", target_sha=fake_rev_target,
+            )
+
+            def _crash_after_intent(stage: str, p: Path) -> None:
+                if stage == "after_intent_before_json" and p == dest_cs:
+                    raise _HardCrash("crash after marker replace")
+
+            mcr._DETACHED_INSTALL_LOCK_HOOK = _crash_after_intent
+            with self.assertRaises(_HardCrash):
+                mcr.install_detached_control_state_snapshot(
+                    source_path=incoming_gen3, dest_path=dest_cs,
+                    expect_rollout_id=self.rollout_id, recover_legacy_revoke_intent=True,
+                )
+            mcr._DETACHED_INSTALL_LOCK_HOOK = None
+            new_marker = json.loads(wi_path.read_text(encoding="utf-8"))
+            self.assertEqual(new_marker["op"], "install")
+            self.assertEqual(new_marker["prior_json_sha256"], mcr._sha256_bytes(stale_bytes))
+            self.assertEqual(new_marker["prior_sidecar_sha256"], mcr._sha256_bytes(corrupt_sha_bytes))
+            mcr.install_detached_control_state_snapshot(
+                source_path=incoming_gen3, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+            )
+            self.assertFalse(wi_path.exists())
+            self.assertEqual(dest_cs.read_bytes(), gen3_bytes)
+        finally:
+            mcr._DETACHED_INSTALL_LOCK_HOOK = orig_inst_hook
+
+        # ---- M2: unbound R23 first adoption verification + corrected retry + verified-absent closure ----
+        def _forbid_all(argv, *, label, **kw):
+            raise AssertionError(f"forbidden call during R23 adoption: {label}")
+
+        r26_det_dir = self.tmp / "r26-det"
+        r26_det_dir.mkdir(mode=0o700)
+        shutil.copy2(self.vps_ctrl / "pins.json", r26_det_dir / "pins.json")
+        shutil.copy2(self.vps_ctrl / "kit-manifest.json", r26_det_dir / "kit-manifest.json")
+        r26_cs = r26_det_dir / "control_state.json"
+        r26_sha = r26_cs.with_name(r26_cs.name + ".sha256")
+        r26_cs.write_bytes(stale_bytes)
+        r26_sha.write_bytes(stale_sha_bytes)
+        other_rid_snap = r26_det_dir / "other_rollout_state.json"
+        _write_pair(other_rid_snap, mcr._canonical_json_bytes({**stale_obj, "rollout_id": "other-rollout"}))
+
+        r23_swr = {
+            "resolution_id": issued["resolution_id"],
+            "question_card_id": "qc-r26",
+            "authorized_by": "djbclark",
+            "decision_sha256": dec["decision_sha256"],
+            "switch_unit": sw_unit,
+            "disposition": "unsubmitted_pre_launch_refusal",
+            "observed_fence_state": "exited_nonzero",
+            "approved_observed_revision": self.prev_sha,
+            "live_observed_revision": short_live,
+            "resolution_sha256": issued["resolution_sha256"],
+        }
+        r23_payload = {
+            k: v for k, v in intent.items() if k not in ("generation", *mcr._JOURNAL_ENVELOPE_KEYS)
+        }
+        r23_payload.update({
+            "state": "local_cleanup_pending",
+            "reconciled_action": "recovered_committed_completion",
+            "controller_status": "ADMITTED",
+            "reconciled_generation": gen3_num,
+            "switch_launched": False,
+            "switch_exited": True,
+            "switch_unit": sw_unit,
+            "switch_exit_resolution": r23_swr,
+            "reconciliation_errors": ["local detached snapshot revoke failed: disk full"],
+            "updated_at": mcr._format_utc(mcr._utc_now()),
+        })
+        r23_payload.pop("local_cleanup_control_state_path", None)
+        r23_path = run_dir / f"consume-intent-pre-activate-{grant_id}.r26.json"
+        mcr._write_atomic_journal(r23_path, r23_payload)
+
+        def _assert_unbound() -> None:
+            cp_now = mcr._read_atomic_journal(r23_path, "r26-still-unbound")
+            self.assertEqual(cp_now["state"], "local_cleanup_pending")
+            self.assertNotIn("local_cleanup_control_state_path", cp_now)
+
+        # Mistyped filename leaves checkpoint unbound and real snapshot untouched.
+        typo_cs = r26_det_dir / "typo_control_state.json"
+        with self.assertRaisesRegex(ValueError, "no detached snapshot found"):
+            lp.reconcile_consume_intent_file(
+                r23_path, controller_cmd=self.controller_cmd,
+                reason="r26 m2 typo filename", runner=_forbid_all,
+                control_state_path=typo_cs, resolution_receipt_path=res_file,
+                adopt_r23_local_cleanup_target=True,
+            )
+        _assert_unbound()
+        self.assertEqual(r26_cs.read_bytes(), stale_bytes)
+
+        # Nonexistent parent directory fails without creating it.
+        missing_dir = self.tmp / "r26-no-such-dir"
+        with self.assertRaisesRegex(ValueError, "directory does not exist"):
+            lp.reconcile_consume_intent_file(
+                r23_path, controller_cmd=self.controller_cmd,
+                reason="r26 m2 missing parent", runner=_forbid_all,
+                control_state_path=missing_dir / "control_state.json", resolution_receipt_path=res_file,
+                adopt_r23_local_cleanup_target=True,
+            )
+        self.assertFalse(missing_dir.exists())
+        _assert_unbound()
+
+        # Authoritative controller path, unrelated JSON, and other-rollout snapshot all fail closed.
+        for bad_target in (
+            self.auth_ctrl / "control_state.json",
+            r26_det_dir / "pins.json",
+            other_rid_snap,
+        ):
+            with self.subTest(m2_bad_target=bad_target.name):
+                with self.assertRaises(ValueError):
+                    lp.reconcile_consume_intent_file(
+                        r23_path, controller_cmd=self.controller_cmd,
+                        reason="r26 m2 invalid target", runner=_forbid_all,
+                        control_state_path=bad_target, resolution_receipt_path=res_file,
+                        adopt_r23_local_cleanup_target=True,
+                    )
+                _assert_unbound()
+
+        # Corrected retry with real detached snapshot completes with zero controller/target calls.
+        rec_ok = lp.reconcile_consume_intent_file(
+            r23_path, controller_cmd=self.controller_cmd,
+            reason="r26 m2 corrected retry", runner=_forbid_all,
+            control_state_path=r26_cs, resolution_receipt_path=res_file,
+            adopt_r23_local_cleanup_target=True,
+        )
+        self.assertTrue(rec_ok["ok"])
+        self.assertEqual(rec_ok["state"], "reconciled_revoked")
+        self.assertEqual(rec_ok["switch_exit_resolution"]["live_observed_revision"], short_live)
+        self.assertEqual(json.loads(r26_cs.read_text(encoding="utf-8"))["status"], "REVOKED")
+
+        # require_existing_snapshot rejects absent snapshot.
+        absent_dir = self.tmp / "r26-absent"
+        absent_dir.mkdir(mode=0o700)
+        shutil.copy2(self.vps_ctrl / "pins.json", absent_dir / "pins.json")
+        shutil.copy2(self.vps_ctrl / "kit-manifest.json", absent_dir / "kit-manifest.json")
+        absent_cs = absent_dir / "control_state.json"
+        with self.assertRaisesRegex(ValueError, "refusing silent skip"):
+            mcr.revoke_detached_control_state_snapshot(
+                control_state_path=absent_cs, host="vps-hub", reason="must not skip",
+                rollout_id=self.rollout_id, detached_only=True,
+                authoritative_control_dir=self.auth_ctrl, require_existing_snapshot=True,
+            )
+
+        # Verified-absent disposition validation & closure.
+        mcr._write_atomic_journal(r23_path, r23_payload)
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            lp.reconcile_consume_intent_file(
+                r23_path, controller_cmd=self.controller_cmd,
+                reason="r26 mutex", runner=_forbid_all,
+                control_state_path=absent_cs,
+                adopt_r23_local_cleanup_target=True,
+                adopt_r23_local_cleanup_absent=True,
+                r23_absent_evidence="verified removed earlier on host",
+            )
+        with self.assertRaisesRegex(ValueError, "at least 10 characters"):
+            lp.reconcile_consume_intent_file(
+                r23_path, controller_cmd=self.controller_cmd,
+                reason="r26 short evidence", runner=_forbid_all,
+                control_state_path=absent_cs,
+                adopt_r23_local_cleanup_absent=True,
+                r23_absent_evidence="short",
+            )
+        bound_r24_path = run_dir / f"consume-intent-pre-activate-{grant_id}.r26bound.json"
+        mcr._write_atomic_journal(
+            bound_r24_path,
+            {**r23_payload, "local_cleanup_control_state_path": str(absent_cs.resolve())},
+        )
+        with self.assertRaisesRegex(ValueError, "unbound legacy R23"):
+            lp.reconcile_consume_intent_file(
+                bound_r24_path, controller_cmd=self.controller_cmd,
+                reason="r26 bound reject absent", runner=_forbid_all,
+                control_state_path=absent_cs,
+                adopt_r23_local_cleanup_absent=True,
+                r23_absent_evidence="verified removed earlier on host",
+            )
+        # Mistyped filename in dir holding real control_state.json rejects verified-absent.
+        with self.assertRaisesRegex(ValueError, "still present"):
+            lp.reconcile_consume_intent_file(
+                r23_path, controller_cmd=self.controller_cmd,
+                reason="r26 typo absent while real exists", runner=_forbid_all,
+                control_state_path=r26_det_dir / "typo_control_state.json",
+                adopt_r23_local_cleanup_absent=True,
+                r23_absent_evidence="verified removed earlier on host",
+            )
+        _assert_unbound()
+        # Renamed snapshot for same rollout_id in absent_dir rejects verified-absent.
+        renamed_snap = absent_dir / "renamed_snapshot.json"
+        mcr._atomic_write_0600(renamed_snap, stale_bytes)
+        with self.assertRaisesRegex(ValueError, "still present"):
+            lp.reconcile_consume_intent_file(
+                r23_path, controller_cmd=self.controller_cmd,
+                reason="r26 renamed still present", runner=_forbid_all,
+                control_state_path=absent_cs,
+                adopt_r23_local_cleanup_absent=True,
+                r23_absent_evidence="verified removed earlier on host",
+            )
+        _assert_unbound()
+        # Removing snapshot artifacts (while pins.json & kit-manifest.json remain) closes cleanly via CLI.
+        renamed_snap.unlink()
+        out_abs, err_abs = io.StringIO(), io.StringIO()
+        evidence_text = "verified removed snapshot and sidecar from vps-hub directory"
+        with contextlib.redirect_stdout(out_abs), contextlib.redirect_stderr(err_abs):
+            rc_abs = lp.main([
+                "--reconcile-intent-file", str(r23_path),
+                "--controller-cmd", self.controller_cmd,
+                "--reason", "r26 m2 verified absent closure",
+                "--control-state", str(absent_cs),
+                "--adopt-r23-local-cleanup-absent",
+                "--r23-absent-evidence", evidence_text,
+            ])
+        self.assertEqual(rc_abs, 0, err_abs.getvalue())
+        abs_res = json.loads(out_abs.getvalue())
+        self.assertEqual(abs_res["state"], "reconciled_revoked")
+        self.assertEqual(abs_res["local_cleanup_disposition"], "r23_verified_absent")
+        self.assertEqual(abs_res["local_cleanup_verified_absent_path"], str(absent_cs.resolve()))
+        self.assertEqual(abs_res["local_cleanup_absent_evidence"], evidence_text)
+        self.assertEqual(abs_res["switch_exit_resolution"]["live_observed_revision"], short_live)
+
 
 if __name__ == "__main__":
     unittest.main()
