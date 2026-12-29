@@ -3362,6 +3362,16 @@ def _reconcile_authoritative_failure(
                         "reconciled_generation": comp_res.get("generation"),
                     },
                 )
+            if comp_res.get("idempotent_retry") is True:
+                need_guarded_revoke = False
+                return (
+                    [],
+                    {
+                        "reconciled_action": "recovered_committed_completion",
+                        "controller_status": comp_res.get("controller_status"),
+                        "reconciled_generation": comp_res.get("generation"),
+                    },
+                )
         except Exception as err:
             completed_failure_err = err
     if need_guarded_revoke:
@@ -3513,6 +3523,41 @@ def _check_switch_exit_resolution_freshness(
         raise ValueError(
             f"switch exit resolution expired: age {age_s / 60.0:.2f}m exceeds {max_age_minutes:g}m"
         )
+
+
+def _should_revoke_detached_snapshot_after_historical_recovery(
+    *,
+    control_state_path: Path,
+    controller_dir: str,
+    rollout_id: str,
+    ctrl_gen: int,
+    controller_status: str | None,
+) -> bool:
+    """Only revoke a detached pre-failure ADMITTED snapshot; never touch authoritative or readmitted state."""
+    try:
+        if control_state_path.parent.resolve() == Path(controller_dir).resolve():
+            return False
+    except OSError:
+        return False
+    gen_dir = control_state_path.parent / f".{control_state_path.name}.generations"
+    if gen_dir.exists() or gen_dir.is_symlink():
+        return False
+    if not control_state_path.exists() and not control_state_path.is_symlink():
+        return False
+    if control_state_path.is_symlink():
+        return False
+    try:
+        det_data, det_sha = mcr._read_regular_json(control_state_path, "detached controller state")
+        mcr._verify_mandatory_sidecar(control_state_path, det_sha, "detached controller state")
+    except Exception:
+        return controller_status == "REVOKED"
+    det_gen = det_data.get("generation")
+    return (
+        det_data.get("rollout_id") == rollout_id
+        and det_data.get("status") == "ADMITTED"
+        and type(det_gen) is int
+        and det_gen <= ctrl_gen
+    )
 
 
 def _lookup_authoritative_completion(
@@ -3862,7 +3907,12 @@ def reconcile_consume_intent_file(
                         if (
                             hist.get("conflict") is True
                             or hist.get("matched_resolution") is not True
-                            or hist.get("controller_status") != "REVOKED"
+                            or not isinstance(hist_rec, dict)
+                            or hist_rec.get("host") != host
+                            or hist_rec.get("rollout_id") != rollout_id
+                            or hist_rec.get("phase") != phase
+                            or hist_rec.get("grant_id") != grant_id
+                            or hist_rec.get("outcome") != "failed"
                             or not isinstance(hist_swr, dict)
                             or not isinstance(hist_swr.get("live_observed_revision"), str)
                             or not REV_HEX_RE.fullmatch(hist_swr["live_observed_revision"])
@@ -3870,10 +3920,11 @@ def reconcile_consume_intent_file(
                             raise ValueError(
                                 f"authoritative historical completion conflicts with switch exit resolution: {hist!r}"
                             )
+                        hist_status = hist.get("controller_status")
                         updated_hist: dict[str, Any] = {
                             **base_payload,
                             "reconciled_action": "recovered_committed_completion",
-                            "controller_status": "REVOKED",
+                            "controller_status": hist_status,
                             "reconciled_generation": hist.get("generation"),
                             "controller_generation": ctrl_gen,
                             "switch_launched": False,
@@ -3893,7 +3944,13 @@ def reconcile_consume_intent_file(
                         updated_hist.pop("last_fence_error", None)
                         updated_hist.pop("reconciliation_errors", None)
                         committed_hist = mcr._write_atomic_journal(intent_path, updated_hist)
-                        if control_state_path is not None:
+                        if control_state_path is not None and _should_revoke_detached_snapshot_after_historical_recovery(
+                            control_state_path=control_state_path,
+                            controller_dir=controller_dir,
+                            rollout_id=rollout_id,
+                            ctrl_gen=ctrl_gen,
+                            controller_status=hist_status,
+                        ):
                             mcr.revoke_detached_control_state_snapshot(
                                 control_state_path=control_state_path,
                                 host=host,
@@ -4047,16 +4104,26 @@ def reconcile_consume_intent_file(
 
         local_err: Exception | None = None
         if control_state_path is not None:
-            try:
-                mcr.revoke_detached_control_state_snapshot(
+            should_revoke_local = True
+            if updated.get("reconciled_action") == "recovered_committed_completion":
+                should_revoke_local = _should_revoke_detached_snapshot_after_historical_recovery(
                     control_state_path=control_state_path,
-                    host=host,
-                    reason=reason.strip(),
+                    controller_dir=controller_dir,
                     rollout_id=rollout_id,
-                    now=now,
+                    ctrl_gen=ctrl_gen,
+                    controller_status=updated.get("controller_status"),
                 )
-            except Exception as err:
-                local_err = err
+            if should_revoke_local:
+                try:
+                    mcr.revoke_detached_control_state_snapshot(
+                        control_state_path=control_state_path,
+                        host=host,
+                        reason=reason.strip(),
+                        rollout_id=rollout_id,
+                        now=now,
+                    )
+                except Exception as err:
+                    local_err = err
         if auth_errors or local_err is not None:
             parts = list(auth_errors)
             if local_err is not None:

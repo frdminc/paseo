@@ -6790,7 +6790,11 @@ class LinuxPromoteTests(unittest.TestCase):
             journal_checked=True,
             process_tree_checked=True,
         )
-        self.assertTrue((self.auth_ctrl / "switch-resolutions" / f"{grant_id}.required.json").is_file())
+        req_file = self.auth_ctrl / "switch-resolutions" / f"{grant_id}.required.json"
+        self.assertTrue(req_file.is_file())
+        self.assertFalse(req_file.with_name(req_file.name + ".sha256").exists())
+        req_env = json.loads(req_file.read_text(encoding="utf-8"))
+        self.assertIn("record_sha256", req_env)
         mcr.revoke_switch_approval(
             control_dir=self.auth_ctrl, question_card_id="qc-r21-req", reason="revoke after issuing"
         )
@@ -6830,27 +6834,32 @@ class LinuxPromoteTests(unittest.TestCase):
                 settled_cgroup_status="absent",
                 settled_fence_rc=1,
             )
-        settled_ok = mcr.complete_controller_operation(
-            control_dir=self.auth_ctrl,
-            host="vps-hub",
-            grant_id=grant_id,
-            phase="pre-activate",
-            outcome="failed",
-            observed_revision="failed",
-            reason="manager-backed settled failure",
-            rollout_id=self.rollout_id,
-            settled_switch_unit=sw_unit,
-            settled_fence_state="exited_nonzero",
-            settled_load_state="loaded",
-            settled_active_state="failed",
-            settled_sub_state="failed",
-            settled_invocation_id="inv-settled-123",
-            settled_cgroup_status="absent",
-            settled_fence_rc=1,
-        )
-        self.assertTrue(settled_ok["ok"])
-        self.assertEqual(settled_ok["record"]["settled_switch_evidence"]["invocation_id"], "inv-settled-123")
-        self.assertEqual(json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"], {})
+        # R22 H1: even well-formed caller-supplied settled evidence CANNOT clear a protected grant.
+        with self.assertRaisesRegex(mcr.DefinitivePreCommitRefusal, "unverified caller-supplied settled-switch evidence"):
+            mcr.complete_controller_operation(
+                control_dir=self.auth_ctrl,
+                host="vps-hub",
+                grant_id=grant_id,
+                phase="pre-activate",
+                outcome="failed",
+                observed_revision="failed",
+                reason="manager-backed settled failure",
+                rollout_id=self.rollout_id,
+                settled_switch_unit=sw_unit,
+                settled_fence_state="exited_nonzero",
+                settled_load_state="loaded",
+                settled_active_state="failed",
+                settled_sub_state="failed",
+                settled_invocation_id="inv-settled-123",
+                settled_cgroup_status="absent",
+                settled_fence_rc=1,
+            )
+        self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
+        with self.assertRaises(ValueError):
+            mcr.claim_controller_rollback(
+                control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+                approval_sha256="5" * 64, reason="still blocked after unverified settled evidence", now=self.now,
+            )
 
         # ---- M1: lost controller-complete reply recovers after revocation & expiry preserving live_observed_revision ----
         _reset_state(snap)
@@ -7298,6 +7307,690 @@ class LinuxPromoteTests(unittest.TestCase):
             )
         self.assertTrue(comp_b["ok"])
         self.assertEqual(comp_b["record"]["completed_at"], mcr._format_utc(t1_b))
+
+    def test_r22_h1_m1_m2_m3_l1_protected_settled_atomic_req_claude_plaintext_readmit_and_fences(self) -> None:
+        import contextlib
+        import io
+        import sqlite3
+
+        class _HardCrash(BaseException):
+            pass
+
+        def _snap_auth(name: str) -> Path:
+            dest = self.tmp / f"r22-snap-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(self.auth_ctrl / "control_state.json", dest / "control_state.json")
+            shutil.copy2(self.auth_ctrl / "control_state.json.sha256", dest / "control_state.json.sha256")
+            if (self.auth_ctrl / ".control_state.json.generations").exists():
+                shutil.copytree(
+                    self.auth_ctrl / ".control_state.json.generations",
+                    dest / ".control_state.json.generations",
+                )
+            return dest
+
+        def _reset_state(snap: Path) -> None:
+            shutil.copy2(snap / "control_state.json", self.auth_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.auth_ctrl / "control_state.json.sha256")
+            gen_dst = self.auth_ctrl / ".control_state.json.generations"
+            if gen_dst.exists():
+                shutil.rmtree(gen_dst)
+            if (snap / ".control_state.json.generations").exists():
+                shutil.copytree(snap / ".control_state.json.generations", gen_dst)
+            shutil.copy2(snap / "control_state.json", self.vps_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.vps_ctrl / "control_state.json.sha256")
+            g = self.vps_ctrl / ".control_state.json.generations"
+            if g.exists():
+                shutil.rmtree(g)
+            for sub in ("approvals", "switch-resolutions"):
+                p = self.auth_ctrl / sub
+                if p.exists():
+                    shutil.rmtree(p)
+            subprocess.run(
+                ["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+                check=True,
+            )
+
+        def _snap_intent(intent_path: Path, name: str) -> Path:
+            dest = self.tmp / f"r22-intent-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(intent_path, dest / intent_path.name)
+            gdir = intent_path.parent / f".{intent_path.name}.generations"
+            if gdir.exists():
+                shutil.copytree(gdir, dest / gdir.name)
+            return dest
+
+        def _restore_intent(intent_path: Path, snap_dir: Path) -> None:
+            shutil.copy2(snap_dir / intent_path.name, intent_path)
+            gdir = intent_path.parent / f".{intent_path.name}.generations"
+            if gdir.exists():
+                shutil.rmtree(gdir)
+            src_g = snap_dir / gdir.name
+            if src_g.exists():
+                shutil.copytree(src_g, gdir)
+
+        base_vps = self._hybrid_runner(host="vps-hub")
+        run_dir = self.tmp / "r22"
+        run_dir.mkdir(mode=0o700)
+
+        def _crash_runner(argv, *, label, **kw):
+            if label == "pinned nixos-rebuild switch activation":
+                raise _HardCrash("simulated crash")
+            return base_vps(argv, label=label, **kw)
+
+        with self.assertRaises(_HardCrash):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_dir, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=_crash_runner,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        intent_path = sorted(run_dir.glob("consume-intent-pre-activate-*.json"))[0]
+        intent = mcr._read_atomic_journal(intent_path, "r22-intent")
+        sw_unit = intent["switch_unit"]
+        grant_id = intent["grant_id"]
+        agent_id = "01e043c2-daa2-4bcf-b66f-3cad14f88df5"
+        res_file = run_dir / "switch-exit-resolution.json"
+        mcr._atomic_write_0600(
+            run_dir / f".promote-switch-{sw_unit}.json",
+            (json.dumps({
+                "schema": 1,
+                "host": "vps-hub",
+                "rollout_id": self.rollout_id,
+                "grant_id": grant_id,
+                "switch_unit": sw_unit,
+                "state": "exited_nonzero",
+                "returncode": 1,
+                "launcher_pid": os.getpid(),
+                "updated_at": mcr._format_utc(mcr._utc_now()),
+            }, sort_keys=True) + "\n").encode("utf-8"),
+        )
+        snap = _snap_auth("in-flight")
+        intent_snap = _snap_intent(intent_path, "pre-replay")
+
+        # ---- H1: protected grant rejects unverified settled evidence (controller & worker replay); unprotected keeps it ----
+        _reset_state(snap)
+        unprot_settled = mcr.complete_controller_operation(
+            control_dir=self.auth_ctrl,
+            host="vps-hub",
+            grant_id=grant_id,
+            phase="pre-activate",
+            outcome="failed",
+            observed_revision="failed",
+            reason="unprotected settled failure",
+            rollout_id=self.rollout_id,
+            settled_switch_unit=sw_unit,
+            settled_fence_state="exited_nonzero",
+            settled_load_state="loaded",
+            settled_active_state="failed",
+            settled_sub_state="failed",
+            settled_invocation_id="inv-unprot-1",
+            settled_cgroup_status="absent",
+            settled_fence_rc=1,
+        )
+        self.assertTrue(unprot_settled["ok"])
+        self.assertEqual(unprot_settled["record"]["settled_switch_evidence"]["invocation_id"], "inv-unprot-1")
+
+        _reset_state(snap)
+        unprot_generic = mcr.complete_controller_operation(
+            control_dir=self.auth_ctrl,
+            host="vps-hub",
+            grant_id=grant_id,
+            phase="pre-activate",
+            outcome="failed",
+            observed_revision="failed",
+            reason="unprotected generic failure",
+            rollout_id=self.rollout_id,
+        )
+        self.assertTrue(unprot_generic["ok"])
+
+        _reset_state(snap)
+        _restore_intent(intent_path, intent_snap)
+        self._ingest_signed_switch_card(
+            run_dir, question_card_id="qc-r22-h1", host="vps-hub", grant_id=grant_id, switch_unit=sw_unit
+        )
+        mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl,
+            out_path=res_file,
+            intent_path=intent_path,
+            question_card_id="qc-r22-h1",
+            issued_by=agent_id,
+            observed_fence_state="exited_nonzero",
+            disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha,
+            summary="protect grant against unverified settled evidence",
+            journal_checked=True,
+            process_tree_checked=True,
+        )
+
+        def _settled_target_runner(argv, *, label, **kw):
+            if label == "check promote switch unit exited":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    "LoadState=loaded\nActiveState=failed\nSubState=failed\n"
+                    "MainPID=0\nControlPID=0\nControlGroup=\nResult=exit-code\nInvocationID=inv-target-9\n",
+                    "",
+                )
+            return base_vps(argv, label=label, **kw)
+
+        with self.assertRaisesRegex(RuntimeError, "reconciliation incomplete"):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="replay without resolution on protected grant",
+                runner=_settled_target_runner,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub",
+                cgroup_probe=lambda _cg: {"status": "absent"},
+            )
+        self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
+        self.assertEqual(mcr._read_atomic_journal(intent_path, "r22-h1-incomplete")["state"], "reconciliation_incomplete")
+        # Now replaying WITH the verified signed resolution clears the protected slot cleanly.
+        rec_h1_ok = lp.reconcile_consume_intent_file(
+            intent_path, controller_cmd=self.controller_cmd,
+            reason="replay with verified resolution clears protected grant",
+            runner=base_vps,
+            control_state_path=self.vps_ctrl / "control_state.json",
+            hostname_fn=lambda: "vps-hub",
+            cgroup_probe=lambda _cg: {"status": "absent"},
+            resolution_receipt_path=res_file,
+        )
+        self.assertTrue(rec_h1_ok["ok"])
+        self.assertEqual(json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"], {})
+
+        # ---- M1: atomic single-envelope requirement write-boundary & legacy interrupted-pair recovery ----
+        _reset_state(snap)
+        _restore_intent(intent_path, intent_snap)
+        self._ingest_signed_switch_card(
+            run_dir, question_card_id="qc-r22-m1", host="vps-hub", grant_id=grant_id, switch_unit=sw_unit
+        )
+        req_path = self.auth_ctrl / "switch-resolutions" / f"{grant_id}.required.json"
+        req_sc = req_path.with_name(req_path.name + ".sha256")
+        orig_hook = mcr._SWITCH_REQUIREMENT_WRITE_HOOK
+        try:
+            def _fail_before(stage: str, _p: Path) -> None:
+                if stage == "before_replace":
+                    raise OSError("simulated power loss before_replace")
+
+            mcr._SWITCH_REQUIREMENT_WRITE_HOOK = _fail_before
+            with self.assertRaisesRegex(OSError, "before_replace"):
+                mcr.authorize_switch_exit_resolution(
+                    control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+                    question_card_id="qc-r22-m1", issued_by=agent_id,
+                    observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+                    observed_revision=self.prev_sha, summary="testing before_replace power loss boundary",
+                    journal_checked=True, process_tree_checked=True,
+                )
+            self.assertFalse(req_path.exists())
+            self.assertFalse(req_sc.exists())
+
+            def _fail_after(stage: str, _p: Path) -> None:
+                if stage == "after_replace":
+                    raise OSError("simulated power loss after_replace")
+
+            mcr._SWITCH_REQUIREMENT_WRITE_HOOK = _fail_after
+            with self.assertRaisesRegex(OSError, "after_replace"):
+                mcr.authorize_switch_exit_resolution(
+                    control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+                    question_card_id="qc-r22-m1", issued_by=agent_id,
+                    observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+                    observed_revision=self.prev_sha, summary="testing after_replace power loss boundary",
+                    journal_checked=True, process_tree_checked=True,
+                )
+            self.assertTrue(req_path.is_file())
+            self.assertFalse(req_sc.exists())
+            self.assertIn("record_sha256", json.loads(req_path.read_text(encoding="utf-8")))
+            with self.assertRaises(mcr.DefinitivePreCommitRefusal):
+                mcr.complete_controller_operation(
+                    control_dir=self.auth_ctrl, host="vps-hub", grant_id=grant_id,
+                    phase="pre-activate", outcome="failed", observed_revision="failed",
+                    reason="blocked after atomic requirement commit", rollout_id=self.rollout_id,
+                )
+
+            mcr._SWITCH_REQUIREMENT_WRITE_HOOK = None
+            mcr.authorize_switch_exit_resolution(
+                control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+                question_card_id="qc-r22-m1", issued_by=agent_id,
+                observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+                observed_revision=self.prev_sha, summary="retry succeeds cleanly after committed envelope",
+                journal_checked=True, process_tree_checked=True,
+            )
+
+            # Tampered committed envelope fails both complete and authorize.
+            env_obj = json.loads(req_path.read_text(encoding="utf-8"))
+            bad_env = {**env_obj, "record_sha256": "0" * 64}
+            mcr._atomic_write_0600(req_path, mcr._canonical_json_bytes(bad_env))
+            with self.assertRaises(mcr.DefinitivePreCommitRefusal):
+                mcr.complete_controller_operation(
+                    control_dir=self.auth_ctrl, host="vps-hub", grant_id=grant_id,
+                    phase="pre-activate", outcome="failed", observed_revision="failed",
+                    reason="must reject tampered envelope", rollout_id=self.rollout_id,
+                )
+            with self.assertRaisesRegex(ValueError, "record_sha256 mismatch"):
+                mcr.authorize_switch_exit_resolution(
+                    control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+                    question_card_id="qc-r22-m1", issued_by=agent_id,
+                    observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+                    observed_revision=self.prev_sha, summary="authorize must reject tampered envelope",
+                    journal_checked=True, process_tree_checked=True,
+                )
+
+            # Legacy interrupted R21 pair (no .sha256 sidecar, no record_sha256):
+            orig_req_at = "2026-12-29T18:00:00Z"
+            legacy_body = {
+                "schema": 1,
+                "kind": "switch_recovery_requirement",
+                "rollout_id": self.rollout_id,
+                "host": "vps-hub",
+                "expected_server_id": "srv_N-kMZYxz7uv1",
+                "phase": "pre-activate",
+                "grant_id": grant_id,
+                "switch_unit": sw_unit,
+                "required_at": orig_req_at,
+            }
+            # Tampered legacy (wrong switch_unit) refused by both complete and authorize.
+            mcr._atomic_write_0600(req_path, mcr._canonical_json_bytes({**legacy_body, "switch_unit": "paseo-promote-vps-hub-other-000000.service"}))
+            with self.assertRaises(mcr.DefinitivePreCommitRefusal):
+                mcr.complete_controller_operation(
+                    control_dir=self.auth_ctrl, host="vps-hub", grant_id=grant_id,
+                    phase="pre-activate", outcome="failed", observed_revision="failed",
+                    reason="tampered legacy pair", rollout_id=self.rollout_id,
+                )
+            with self.assertRaises(ValueError):
+                mcr.authorize_switch_exit_resolution(
+                    control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+                    question_card_id="qc-r22-m1", issued_by=agent_id,
+                    observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+                    observed_revision=self.prev_sha, summary="authorize rejects tampered legacy switch_unit",
+                    journal_checked=True, process_tree_checked=True,
+                )
+
+            # Mismatched .sha256 sidecar refused by both complete and authorize.
+            mcr._atomic_write_0600(req_path, mcr._canonical_json_bytes(legacy_body))
+            mcr._atomic_write_0600(req_sc, f"{'f' * 64}  {req_path.name}\n".encode("utf-8"))
+            with self.assertRaises(mcr.DefinitivePreCommitRefusal):
+                mcr.complete_controller_operation(
+                    control_dir=self.auth_ctrl, host="vps-hub", grant_id=grant_id,
+                    phase="pre-activate", outcome="failed", observed_revision="failed",
+                    reason="mismatched legacy sidecar", rollout_id=self.rollout_id,
+                )
+            with self.assertRaises(ValueError):
+                mcr.authorize_switch_exit_resolution(
+                    control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+                    question_card_id="qc-r22-m1", issued_by=agent_id,
+                    observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+                    observed_revision=self.prev_sha, summary="authorize rejects mismatched legacy sidecar",
+                    journal_checked=True, process_tree_checked=True,
+                )
+
+            # Intact interrupted legacy pair (no .sha256 sidecar) blocks complete, heals into envelope on authorize.
+            req_sc.unlink()
+            with self.assertRaises(mcr.DefinitivePreCommitRefusal):
+                mcr.complete_controller_operation(
+                    control_dir=self.auth_ctrl, host="vps-hub", grant_id=grant_id,
+                    phase="pre-activate", outcome="failed", observed_revision="failed",
+                    reason="interrupted legacy pair blocks complete", rollout_id=self.rollout_id,
+                )
+            mcr.authorize_switch_exit_resolution(
+                control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+                question_card_id="qc-r22-m1", issued_by=agent_id,
+                observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+                observed_revision=self.prev_sha, summary="heals intact interrupted legacy requirement pair",
+                journal_checked=True, process_tree_checked=True,
+            )
+            healed = json.loads(req_path.read_text(encoding="utf-8"))
+            self.assertIn("record_sha256", healed)
+            self.assertEqual(healed["required_at"], orig_req_at)
+            self.assertFalse(req_sc.exists())
+        finally:
+            mcr._SWITCH_REQUIREMENT_WRITE_HOOK = orig_hook
+
+        # ---- M2: real Paseo-serialized Claude AskUserQuestion plain_text row + linked transcript JSONL ----
+        paseo_home_m2 = self.tmp / "r22-paseo-claude-home"
+        paseo_home_m2.mkdir(mode=0o700)
+        (paseo_home_m2 / "server-id").write_text("srv_Tx7RCZhoP1fs\n", encoding="utf-8")
+        claude_cfg = self.tmp / "r22-claude-config"
+        agent_cwd = str(self.repo)
+        claude_sid = "a4580917-8480-4867-8448-3d8ee9c34eda"
+        agents_sub = paseo_home_m2 / "agents" / "Users-test-repo"
+        agents_sub.mkdir(parents=True, mode=0o700)
+        agent_meta = {
+            "id": agent_id,
+            "provider": "claude",
+            "cwd": agent_cwd,
+            "runtimeInfo": {"provider": "claude", "sessionId": claude_sid},
+            "persistence": {"provider": "claude", "sessionId": claude_sid, "metadata": {"cwd": agent_cwd}},
+        }
+        (agents_sub / f"{agent_id}.json").write_text(json.dumps(agent_meta), encoding="utf-8")
+        proj_dir = claude_cfg / "projects" / mcr._claude_project_dir_encode(agent_cwd)
+        proj_dir.mkdir(parents=True, mode=0o700)
+        transcript_file = proj_dir / f"{claude_sid}.jsonl"
+
+        scope_str = (
+            f"host=vps-hub expected_server_id=srv_N-kMZYxz7uv1 rollout_id={self.rollout_id} "
+            f"grant_id={grant_id} switch_unit={sw_unit} "
+            f"observed_fence_state=exited_nonzero disposition=unsubmitted_pre_launch_refusal "
+            f"observed_revision={self.prev_sha}"
+        )
+        q_text = f"Authorize switch-exit resolution? {scope_str}"
+        opt_approve = f"APPROVE switch_exit_resolution {scope_str}"
+        opt_deny = "DENY — keep controller slot fenced"
+        opt_freetext = "Custom free text not in card options"
+        ts_now = mcr._format_utc(mcr._utc_now())
+
+        def _tx_pair(qcid: str, chosen: str, *, tur_answer: str | None = None) -> list[str]:
+            qs = [{"question": q_text, "header": "Rollout", "multiSelect": False, "options": [{"label": opt_approve, "description": "Approve"}, {"label": opt_deny, "description": "Deny"}]}]
+            ans = tur_answer if tur_answer is not None else chosen
+            use_rec = {
+                "type": "assistant",
+                "message": {"content": [{"type": "tool_use", "id": qcid, "name": "AskUserQuestion", "input": {"questions": qs}}]},
+            }
+            res_rec = {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": qcid,
+                        "content": f'Your questions have been answered: "{q_text}"="{ans}". You can now continue with these answers in mind.',
+                    }],
+                },
+                "toolUseResult": {"questions": qs, "answers": {q_text: ans}},
+            }
+            return [json.dumps(use_rec), json.dumps(res_rec)]
+
+        tx_lines = (
+            _tx_pair("qc-pt-approve", opt_approve)
+            + _tx_pair("qc-pt-deny", opt_deny)
+            + _tx_pair("qc-pt-mismatch", opt_approve, tur_answer=opt_deny)
+            + _tx_pair("qc-pt-freetext", opt_freetext)
+        )
+        transcript_file.write_text("\n".join(tx_lines) + "\n", encoding="utf-8")
+
+        def _paseo_plain_row(qcid: str, chosen: str, seq_start: int, seq_end: int) -> tuple:
+            return (
+                1, seq_start, seq_end, None, "tool_call",
+                json.dumps({
+                    "item": {
+                        "type": "tool_call",
+                        "callId": qcid,
+                        "name": "AskUserQuestion",
+                        "detail": {"type": "plain_text", "label": q_text, "text": f"{q_text}\n{chosen}"},
+                        "status": "completed",
+                        "error": None,
+                    },
+                    "timestamp": ts_now,
+                    "provider": "claude",
+                    "turnId": f"foreground-turn-{qcid}",
+                    "seqStart": seq_start,
+                    "seqEnd": seq_end,
+                    "sourceSeqRanges": [{"startSeq": seq_start, "endSeq": seq_start + 1}, {"startSeq": seq_end, "endSeq": seq_end}],
+                    "collapsed": ["tool_lifecycle"],
+                    "seq": seq_end,
+                }),
+            )
+
+        db_m2 = paseo_home_m2 / "paseo.db"
+        conn = sqlite3.connect(str(db_m2))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE timeline_scopes (id INTEGER PRIMARY KEY, agent_id TEXT NOT NULL, subagent_id TEXT);
+                CREATE TABLE timeline_rows (
+                  scope_id INTEGER NOT NULL REFERENCES timeline_scopes (id),
+                  seq_start INTEGER NOT NULL, seq_end INTEGER NOT NULL,
+                  retired_by INTEGER, item_type TEXT NOT NULL, row TEXT NOT NULL,
+                  PRIMARY KEY (scope_id, seq_start)
+                );
+                """
+            )
+            conn.execute("INSERT INTO timeline_scopes (id, agent_id, subagent_id) VALUES (1, ?, NULL)", (agent_id,))
+            conn.executemany(
+                "INSERT INTO timeline_rows (scope_id, seq_start, seq_end, retired_by, item_type, row) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    _paseo_plain_row("qc-pt-approve", opt_approve, 10, 15),
+                    _paseo_plain_row("qc-pt-deny", opt_deny, 20, 25),
+                    _paseo_plain_row("qc-pt-mismatch", opt_approve, 30, 35),
+                    _paseo_plain_row("qc-pt-freetext", opt_freetext, 40, 45),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        def _exp_sign_ingest_pt(qcid: str, *, cfg: Path | None = claude_cfg, home: Path = paseo_home_m2) -> tuple[int, str]:
+            ev_out = run_dir / f"{qcid}-pt.json"
+            sig_out = ev_out.with_name(ev_out.name + ".sig")
+            if sig_out.exists():
+                sig_out.unlink()
+            exp_argv = [
+                "controller-export-switch-approval",
+                "--paseo-home", str(home),
+                "--agent-id", agent_id,
+                "--question-card-id", qcid,
+                "--out", str(ev_out),
+            ]
+            if cfg is not None:
+                exp_argv.extend(["--claude-config-dir", str(cfg)])
+            ebuf, eerr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(ebuf), contextlib.redirect_stderr(eerr):
+                erc = mcr.main(exp_argv)
+            if erc != 0:
+                return erc, eerr.getvalue()
+            subprocess.run(
+                ["/usr/bin/ssh-keygen", "-q", "-Y", "sign", "-f", str(self.op_key), "-n", mcr.SWITCH_APPROVAL_NAMESPACE, str(ev_out)],
+                check=True,
+            )
+            ibuf, ierr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(ibuf), contextlib.redirect_stderr(ierr):
+                irc = mcr.main([
+                    "controller-ingest-switch-approval",
+                    "--control-dir", str(self.auth_ctrl),
+                    "--event-file", str(ev_out),
+                    "--sig-file", str(sig_out),
+                ])
+            return irc, ierr.getvalue() if irc != 0 else ibuf.getvalue()
+
+        _reset_state(snap)
+        _restore_intent(intent_path, intent_snap)
+        rc_pt_ok, msg_pt_ok = _exp_sign_ingest_pt("qc-pt-approve")
+        self.assertEqual(rc_pt_ok, 0, msg_pt_ok)
+        exported_ok = json.loads((run_dir / "qc-pt-approve-pt.json").read_text(encoding="utf-8"))
+        self.assertEqual(exported_ok["answer_source"], "paseo_db_plain_text_and_claude_transcript")
+        self.assertEqual(exported_ok["claude_session_id"], claude_sid)
+        mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+            question_card_id="qc-pt-approve", issued_by=agent_id,
+            observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha, summary="exported real Claude plain_text row + transcript JSONL",
+            journal_checked=True, process_tree_checked=True,
+        )
+        rec_pt_ok = lp.reconcile_consume_intent_file(
+            intent_path, controller_cmd=self.controller_cmd,
+            reason="end-to-end Claude plain_text approval",
+            runner=base_vps, control_state_path=self.vps_ctrl / "control_state.json",
+            hostname_fn=lambda: "vps-hub", cgroup_probe=lambda _cg: {"status": "absent"},
+            resolution_receipt_path=res_file,
+        )
+        self.assertTrue(rec_pt_ok["ok"])
+        self.assertEqual(rec_pt_ok["state"], "reconciled_revoked")
+
+        # Negative M2 cases: denied, transcript mismatch, free-text outside options, missing transcript, missing agent metadata.
+        _reset_state(snap)
+        rc_pt_deny, msg_pt_deny = _exp_sign_ingest_pt("qc-pt-deny")
+        self.assertEqual(rc_pt_deny, 1)
+        self.assertIn("not approved", msg_pt_deny)
+        self.assertEqual(json.loads((run_dir / "qc-pt-deny-pt.json").read_text(encoding="utf-8"))["selected_option"], opt_deny)
+
+        rc_pt_mm, msg_pt_mm = _exp_sign_ingest_pt("qc-pt-mismatch")
+        self.assertEqual(rc_pt_mm, 1)
+        self.assertIn("disagrees", msg_pt_mm)
+
+        rc_pt_ft, msg_pt_ft = _exp_sign_ingest_pt("qc-pt-freetext")
+        self.assertEqual(rc_pt_ft, 1)
+        self.assertIn("option", msg_pt_ft)
+
+        missing_cfg = self.tmp / "r22-missing-claude-cfg"
+        (missing_cfg / "projects").mkdir(parents=True)
+        rc_no_tx, msg_no_tx = _exp_sign_ingest_pt("qc-pt-approve", cfg=missing_cfg)
+        self.assertEqual(rc_no_tx, 1)
+        self.assertIn("transcript", msg_no_tx)
+
+        meta_file = agents_sub / f"{agent_id}.json"
+        meta_bak = meta_file.read_text(encoding="utf-8")
+        meta_file.unlink()
+        try:
+            rc_no_meta, msg_no_meta = _exp_sign_ingest_pt("qc-pt-approve")
+            self.assertEqual(rc_no_meta, 1)
+            self.assertIn("metadata", msg_no_meta)
+        finally:
+            meta_file.write_text(meta_bak, encoding="utf-8")
+
+        # ---- M3: lost completion reply -> readmission to ADMITTED -> replay recovers without touching newer state ----
+        _reset_state(snap)
+        _restore_intent(intent_path, intent_snap)
+        self._ingest_signed_switch_card(
+            run_dir, question_card_id="qc-r22-m3", host="vps-hub", grant_id=grant_id, switch_unit=sw_unit
+        )
+        mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+            question_card_id="qc-r22-m3", issued_by=agent_id,
+            observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha, summary="testing historical recovery after controller readmission",
+            journal_checked=True, process_tree_checked=True,
+        )
+        short_live_m3 = self.prev_sha[:12]
+
+        def _drop_after_commit(argv, *, label, **kw):
+            if label == "verify promote switch target revision":
+                return subprocess.CompletedProcess(argv, 0, short_live_m3 + "\n", "")
+            out = base_vps(argv, label=label, **kw)
+            if label.startswith("authoritative controller-complete"):
+                raise _HardCrash("drop reply after commit before intent update")
+            return out
+
+        with self.assertRaises(_HardCrash):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="lost completion reply before readmit",
+                runner=_drop_after_commit,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub", cgroup_probe=lambda _cg: {"status": "absent"},
+                resolution_receipt_path=res_file,
+            )
+        revoked_state = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(revoked_state["status"], "REVOKED")
+        revoked_gen = revoked_state["generation"]
+        stale_vps_bytes = (self.vps_ctrl / "control_state.json").read_bytes()
+        stale_vps_sha_bytes = (self.vps_ctrl / "control_state.json.sha256").read_bytes()
+
+        readmitted = mcr.readmit_control_state(
+            control_state_path=self.auth_ctrl / "control_state.json",
+            pins_file=self.auth_ctrl / "pins.json",
+            from_revoked_generation=revoked_gen,
+            recovery_reason="readmit after committed slot cleared",
+            admitted_hosts=["vps-hub"],
+            expected_canary_run_dir=self.pins["expected_canary_run_dir"],
+            repo_root=self.repo,
+        )
+        self.assertEqual(readmitted["status"], "ADMITTED")
+        readmit_gen = readmitted["generation"]
+        auth_bytes_before = (self.auth_ctrl / "control_state.json").read_bytes()
+        auth_sha_before = (self.auth_ctrl / "control_state.json.sha256").read_bytes()
+
+        # Revoke approval & jump clock +2h to confirm historical lookup still recovers after readmission.
+        mcr.revoke_switch_approval(
+            control_dir=self.auth_ctrl, question_card_id="qc-r22-m3", reason="revoked after readmit"
+        )
+        lookup_calls: list[str] = []
+
+        def _lookup_only(argv, *, label, **kw):
+            lookup_calls.append(label)
+            if label == "authoritative controller-lookup-completion":
+                return lp._run_cmd(argv, label=label, **kw)
+            raise AssertionError(f"forbidden call during readmitted historical recovery: {label}")
+
+        # Subcase A: newer detached snapshot (ADMITTED gen == readmit_gen) stays byte-for-byte unchanged.
+        newer_vps_bytes = (self.auth_ctrl / "control_state.json").read_bytes()
+        newer_vps_sha_bytes = (self.auth_ctrl / "control_state.json.sha256").read_bytes()
+        (self.vps_ctrl / "control_state.json").write_bytes(newer_vps_bytes)
+        (self.vps_ctrl / "control_state.json.sha256").write_bytes(newer_vps_sha_bytes)
+        rec_m3a = lp.reconcile_consume_intent_file(
+            intent_path, controller_cmd=self.controller_cmd,
+            reason="recover committed completion after readmission (newer detached)",
+            runner=_lookup_only,
+            control_state_path=self.vps_ctrl / "control_state.json",
+            resolution_receipt_path=res_file,
+            now=mcr._utc_now() + dt.timedelta(hours=2),
+        )
+        self.assertTrue(rec_m3a["ok"])
+        self.assertEqual(rec_m3a["state"], "reconciled_revoked")
+        self.assertEqual(rec_m3a["reconciled_action"], "recovered_committed_completion")
+        self.assertEqual(rec_m3a["controller_status"], "ADMITTED")
+        self.assertEqual(rec_m3a["reconciled_generation"], readmit_gen)
+        self.assertEqual(rec_m3a["switch_exit_resolution"]["live_observed_revision"], short_live_m3)
+        self.assertEqual(lookup_calls, ["authoritative controller-lookup-completion"])
+        self.assertEqual((self.auth_ctrl / "control_state.json").read_bytes(), auth_bytes_before)
+        self.assertEqual((self.auth_ctrl / "control_state.json.sha256").read_bytes(), auth_sha_before)
+        self.assertEqual((self.vps_ctrl / "control_state.json").read_bytes(), newer_vps_bytes)
+        self.assertEqual((self.vps_ctrl / "control_state.json.sha256").read_bytes(), newer_vps_sha_bytes)
+
+        # Subcase B: stale pre-failure detached snapshot (ADMITTED gen <= ctrl_gen) IS revoked; auth stays unchanged.
+        _restore_intent(intent_path, intent_snap)
+        (self.vps_ctrl / "control_state.json").write_bytes(stale_vps_bytes)
+        (self.vps_ctrl / "control_state.json.sha256").write_bytes(stale_vps_sha_bytes)
+        lookup_calls.clear()
+        rec_m3b = lp.reconcile_consume_intent_file(
+            intent_path, controller_cmd=self.controller_cmd,
+            reason="recover committed completion after readmission (stale detached)",
+            runner=_lookup_only,
+            control_state_path=self.vps_ctrl / "control_state.json",
+            resolution_receipt_path=res_file,
+            now=mcr._utc_now() + dt.timedelta(hours=2),
+        )
+        self.assertTrue(rec_m3b["ok"])
+        self.assertEqual(rec_m3b["controller_status"], "ADMITTED")
+        self.assertEqual((self.auth_ctrl / "control_state.json").read_bytes(), auth_bytes_before)
+        self.assertEqual(json.loads((self.vps_ctrl / "control_state.json").read_text(encoding="utf-8"))["status"], "REVOKED")
+
+        # Subcase C: passing authoritative controller path never revokes authoritative state.
+        _restore_intent(intent_path, intent_snap)
+        lookup_calls.clear()
+        rec_m3c = lp.reconcile_consume_intent_file(
+            intent_path, controller_cmd=self.controller_cmd,
+            reason="recover committed completion after readmission (auth path)",
+            runner=_lookup_only,
+            control_state_path=self.auth_ctrl / "control_state.json",
+            resolution_receipt_path=res_file,
+            now=mcr._utc_now() + dt.timedelta(hours=2),
+        )
+        self.assertTrue(rec_m3c["ok"])
+        self.assertEqual((self.auth_ctrl / "control_state.json").read_bytes(), auth_bytes_before)
+        self.assertEqual((self.auth_ctrl / "control_state.json.sha256").read_bytes(), auth_sha_before)
+
+        # ---- L1: RUNBOOK.md Markdown fences close cleanly with zero trailing prose ----
+        runbook_text = (Path(__file__).resolve().parents[2] / "docs" / "rollout" / "RUNBOOK.md").read_text(encoding="utf-8")
+        in_fence = False
+        bad_fences: list[tuple[int, str]] = []
+        for lineno, line in enumerate(runbook_text.splitlines(), 1):
+            stripped = line.lstrip()
+            if stripped.startswith("```"):
+                if not in_fence:
+                    in_fence = True
+                else:
+                    if stripped[3:].strip():
+                        bad_fences.append((lineno, line))
+                    in_fence = False
+        self.assertFalse(in_fence, "unclosed fenced code block in docs/rollout/RUNBOOK.md")
+        self.assertEqual(bad_fences, [], f"closing fence with trailing text in docs/rollout/RUNBOOK.md: {bad_fences}")
 
 
 if __name__ == "__main__":

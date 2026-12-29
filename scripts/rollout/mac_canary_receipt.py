@@ -40,6 +40,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Any, Callable
+import unicodedata
 
 SCHEMA = 1
 CANARY_HOST = "mac"
@@ -3710,6 +3711,154 @@ def _validate_settled_switch_evidence(
     }
 
 
+_SWITCH_REQ_BODY_KEYS = frozenset({
+    "schema",
+    "kind",
+    "rollout_id",
+    "host",
+    "expected_server_id",
+    "phase",
+    "grant_id",
+    "switch_unit",
+    "required_at",
+})
+_SWITCH_REQUIREMENT_WRITE_HOOK: Callable[[str, Path], None] | None = None
+
+
+def _validate_switch_recovery_requirement_body(data: dict[str, Any], clean_grant: str) -> dict[str, Any]:
+    if data.get("schema") != SCHEMA or data.get("kind") != "switch_recovery_requirement":
+        raise ValueError(f"invalid switch recovery requirement schema/kind: {data!r}")
+    if data.get("phase") != "pre-activate":
+        raise ValueError(f"invalid switch recovery requirement phase: {data.get('phase')!r}")
+    if data.get("grant_id") != clean_grant:
+        raise ValueError(
+            f"switch recovery requirement grant_id {data.get('grant_id')!r} != {clean_grant!r}"
+        )
+    req_host = data.get("host")
+    if req_host not in HOST_EXPECTED_SERVER_ID:
+        raise ValueError(f"invalid switch recovery requirement host: {req_host!r}")
+    if data.get("expected_server_id") != HOST_EXPECTED_SERVER_ID[req_host]:
+        raise ValueError(
+            f"switch recovery requirement expected_server_id {data.get('expected_server_id')!r} "
+            f"!= {HOST_EXPECTED_SERVER_ID[req_host]!r}"
+        )
+    req_rollout = data.get("rollout_id")
+    if not isinstance(req_rollout, str) or not req_rollout.strip():
+        raise ValueError(f"invalid switch recovery requirement rollout_id: {req_rollout!r}")
+    req_unit = data.get("switch_unit")
+    if (
+        not isinstance(req_unit, str)
+        or not SWITCH_UNIT_RE.fullmatch(req_unit)
+        or not req_unit.startswith(f"paseo-promote-{req_host}-")
+    ):
+        raise ValueError(f"invalid switch recovery requirement switch_unit for {req_host!r}: {req_unit!r}")
+    _parse_utc(data.get("required_at"), "switch recovery requirement required_at")
+    return data
+
+
+def _write_switch_recovery_requirement(req_path: Path, body: dict[str, Any]) -> str:
+    """Atomically publish `<grant_id>.required.json` as a single self-verifying envelope."""
+    legacy_sc = req_path.with_name(req_path.name + ".sha256")
+    if req_path.is_symlink():
+        raise ValueError(f"switch recovery requirement path must not be a symlink: {req_path}")
+    if legacy_sc.is_symlink():
+        raise ValueError(f"switch recovery requirement sidecar must not be a symlink: {legacy_sc}")
+    if set(body.keys()) != _SWITCH_REQ_BODY_KEYS:
+        raise ValueError(
+            f"switch recovery requirement body keys mismatch: {sorted(body.keys())!r}"
+        )
+    _validate_switch_recovery_requirement_body(body, body["grant_id"])
+    rec_sha = _sha256_bytes(_canonical_json_bytes(body))
+    envelope = {**body, "record_sha256": rec_sha}
+    payload = _canonical_json_bytes(envelope)
+    req_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{req_path.name}.", suffix=".tmp", dir=str(req_path.parent))
+    tmp_path = Path(tmp_name)
+    replaced = False
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if _SWITCH_REQUIREMENT_WRITE_HOOK is not None:
+            _SWITCH_REQUIREMENT_WRITE_HOOK("before_replace", req_path)
+        os.replace(tmp_path, req_path)
+        replaced = True
+        _fsync_dir(req_path.parent)
+        if _SWITCH_REQUIREMENT_WRITE_HOOK is not None:
+            _SWITCH_REQUIREMENT_WRITE_HOOK("after_replace", req_path)
+    except BaseException:
+        if not replaced:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+    if legacy_sc.exists() and not legacy_sc.is_symlink():
+        try:
+            legacy_sc.unlink()
+            _fsync_dir(req_path.parent)
+        except OSError:
+            pass
+    return rec_sha
+
+
+def _read_switch_recovery_requirement_file(req_path: Path, clean_grant: str) -> tuple[dict[str, Any], bool]:
+    """Validate self-verifying envelope or legacy R21 two-file pair; returns (body, is_legacy)."""
+    _require_private_dir(req_path.parent, "controller switch-resolutions directory")
+    _require_private_regular_file(req_path, "switch recovery requirement")
+    legacy_sc = req_path.with_name(req_path.name + ".sha256")
+    if legacy_sc.is_symlink():
+        raise ValueError(f"switch recovery requirement sidecar must not be a symlink: {legacy_sc}")
+    data, digest = _read_regular_json(req_path, "switch recovery requirement")
+    if "record_sha256" in data:
+        if set(data.keys()) != _SWITCH_REQ_BODY_KEYS | {"record_sha256"}:
+            raise ValueError(
+                f"invalid switch recovery requirement envelope keys: {sorted(data.keys())!r}"
+            )
+        rec_sha = data.get("record_sha256")
+        if not isinstance(rec_sha, str) or not SHA256_RE.fullmatch(rec_sha):
+            raise ValueError(f"invalid switch recovery requirement record_sha256: {rec_sha!r}")
+        body = {k: v for k, v in data.items() if k != "record_sha256"}
+        if _sha256_bytes(_canonical_json_bytes(body)) != rec_sha:
+            raise ValueError("switch recovery requirement record_sha256 mismatch")
+        _validate_switch_recovery_requirement_body(body, clean_grant)
+        return body, False
+    _require_private_regular_file(legacy_sc, "switch recovery requirement sidecar")
+    _verify_mandatory_sidecar(req_path, digest, "switch recovery requirement")
+    if set(data.keys()) != _SWITCH_REQ_BODY_KEYS:
+        raise ValueError(
+            f"invalid legacy switch recovery requirement keys: {sorted(data.keys())!r}"
+        )
+    _validate_switch_recovery_requirement_body(data, clean_grant)
+    return data, True
+
+
+def _try_recover_interrupted_legacy_requirement(
+    req_path: Path,
+    *,
+    expected_fields: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Return verified body iff req_path is an exact interrupted R21 pair missing its .sha256 sidecar."""
+    legacy_sc = req_path.with_name(req_path.name + ".sha256")
+    if legacy_sc.exists() or legacy_sc.is_symlink():
+        return None
+    try:
+        _require_private_dir(req_path.parent, "controller switch-resolutions directory")
+        _require_private_regular_file(req_path, "interrupted switch recovery requirement")
+        data, _digest = _read_regular_json(req_path, "interrupted switch recovery requirement")
+        if set(data.keys()) != _SWITCH_REQ_BODY_KEYS:
+            return None
+        for key, expected in expected_fields.items():
+            if data.get(key) != expected:
+                return None
+        _parse_utc(data.get("required_at"), "interrupted switch recovery requirement required_at")
+        return data
+    except ValueError:
+        return None
+
+
 def _load_switch_recovery_requirement(control_dir: Path, grant_id: str) -> dict[str, Any] | None:
     clean_grant = _validate_grant_id_safe(grant_id)
     reg_dir = control_dir / "switch-resolutions"
@@ -3718,24 +3867,26 @@ def _load_switch_recovery_requirement(control_dir: Path, grant_id: str) -> dict[
     if reg_dir.is_symlink():
         raise DefinitivePreCommitRefusal(f"switch recovery requirement directory must not be a symlink: {reg_dir}")
     req_path = reg_dir / f"{clean_grant}.required.json"
+    legacy_sc = req_path.with_name(req_path.name + ".sha256")
     reg_path = reg_dir / f"{clean_grant}.json"
     if req_path.is_symlink():
         raise DefinitivePreCommitRefusal(f"switch recovery requirement path must not be a symlink: {req_path}")
+    if legacy_sc.is_symlink():
+        raise DefinitivePreCommitRefusal(
+            f"switch recovery requirement sidecar must not be a symlink: {legacy_sc}"
+        )
     if reg_path.is_symlink():
         raise DefinitivePreCommitRefusal(f"switch resolution registry path must not be a symlink: {reg_path}")
     if req_path.exists():
         try:
-            _require_private_dir(reg_dir, "controller switch-resolutions directory")
-            _require_private_regular_file(req_path, "switch recovery requirement")
-            sidecar_path = req_path.with_name(req_path.name + ".sha256")
-            _require_private_regular_file(sidecar_path, "switch recovery requirement sidecar")
-            data, digest = _read_regular_json(req_path, "switch recovery requirement")
-            _verify_mandatory_sidecar(req_path, digest, "switch recovery requirement")
-            if data.get("schema") != SCHEMA or data.get("kind") != "switch_recovery_requirement":
-                raise ValueError(f"invalid switch recovery requirement schema/kind: {data!r}")
-            return data
+            body, _is_legacy = _read_switch_recovery_requirement_file(req_path, clean_grant)
+            return body
         except ValueError as exc:
             raise DefinitivePreCommitRefusal(f"invalid switch recovery requirement for {clean_grant!r}: {exc}") from exc
+    if legacy_sc.exists():
+        raise DefinitivePreCommitRefusal(
+            f"orphan switch recovery requirement sidecar without requirement file: {legacy_sc}"
+        )
     if reg_path.exists():
         try:
             _require_private_dir(reg_dir, "controller switch-resolutions directory")
@@ -3912,9 +4063,11 @@ def complete_controller_operation(
     retries against `completed_operations` by exact `(rollout_id, host, phase, grant_id)`
     without overwriting committed outcomes. Enforces any controller-owned switch
     recovery requirement (`<grant_id>.required.json` or registered resolution),
-    requiring either verified switch-exit resolution fields (revalidated under
-    `.control.lock` with a fresh post-signature clock check before popping
-    `in_flight`) or distinct validated settled-switch evidence.
+    requiring a verified switch-exit resolution (revalidated under `.control.lock`
+    with a fresh post-signature clock check before popping `in_flight`) and refusing
+    both generic and unverified caller-supplied settled-switch evidence on protected
+    grants. Unprotected grants without a recovery requirement keep ordinary failure
+    completion (generic or with validated settled-switch evidence).
     If outcome != 'succeeded', atomically transitions the controller to REVOKED and
     increments generation.
     """
@@ -4024,28 +4177,41 @@ def complete_controller_operation(
                     raise ValueError(
                         f"controller state rollout_id={state.get('rollout_id')!r} != requested {clean_rollout!r}"
                     )
-            if phase == "pre-activate":
-                req = _load_switch_recovery_requirement(control_dir, clean_grant)
+            req = _load_switch_recovery_requirement(control_dir, clean_grant)
+            if req is not None:
+                expected_sid = HOST_EXPECTED_SERVER_ID.get(host)
                 if (
-                    req is not None
-                    and req.get("host") == host
-                    and req.get("rollout_id") == entry_rollout_id
+                    phase != "pre-activate"
+                    or req.get("phase") != "pre-activate"
+                    or req.get("host") != host
+                    or req.get("rollout_id") != entry_rollout_id
+                    or (expected_sid is not None and req.get("expected_server_id") != expected_sid)
                 ):
-                    if outcome != "failed":
+                    raise DefinitivePreCommitRefusal(
+                        f"grant {clean_grant!r} switch recovery requirement binding mismatch: "
+                        f"req={req!r}, slot=(rollout_id={entry_rollout_id!r}, host={host!r}, phase={phase!r})"
+                    )
+                if outcome != "failed":
+                    raise DefinitivePreCommitRefusal(
+                        f"grant {clean_grant!r} has a registered switch recovery requirement; "
+                        f"refusing outcome={outcome!r}"
+                    )
+                if expected_swr_record is None:
+                    if expected_settled_record is not None:
                         raise DefinitivePreCommitRefusal(
                             f"grant {clean_grant!r} has a registered switch recovery requirement; "
-                            f"refusing outcome={outcome!r}"
+                            "refusing unverified caller-supplied settled-switch evidence without a "
+                            "verified switch-exit resolution"
                         )
-                    if expected_swr_record is None and expected_settled_record is None:
-                        raise DefinitivePreCommitRefusal(
-                            f"grant {clean_grant!r} has a registered switch recovery requirement; "
-                            "refusing generic failure completion without verified resolution or settled-switch evidence"
-                        )
-                    if expected_settled_record is not None and expected_settled_record["switch_unit"] != req.get("switch_unit"):
-                        raise DefinitivePreCommitRefusal(
-                            f"settled_switch_unit {expected_settled_record['switch_unit']!r} != "
-                            f"required switch_unit {req.get('switch_unit')!r}"
-                        )
+                    raise DefinitivePreCommitRefusal(
+                        f"grant {clean_grant!r} has a registered switch recovery requirement; "
+                        "refusing generic failure completion without a verified switch-exit resolution"
+                    )
+                if expected_swr_record["switch_unit"] != req.get("switch_unit"):
+                    raise DefinitivePreCommitRefusal(
+                        f"switch_unit {expected_swr_record['switch_unit']!r} != "
+                        f"required switch_unit {req.get('switch_unit')!r}"
+                    )
             if expected_swr_record is not None:
                 if not isinstance(entry_rollout_id, str) or not entry_rollout_id.strip():
                     raise DefinitivePreCommitRefusal(
@@ -4541,6 +4707,265 @@ def _extract_paseo_recorded_answer(output_obj: Any, question_text: str, options:
     raise ValueError("recorded Paseo question card output answer does not match any card option")
 
 
+_SAFE_ID_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _int_to_base36(value: int) -> str:
+    alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+    n = abs(value)
+    if n == 0:
+        return "0"
+    digits: list[str] = []
+    while n:
+        n, rem = divmod(n, 36)
+        digits.append(alphabet[rem])
+    return "".join(reversed(digits))
+
+
+def _claude_project_dir_encode(cwd: str) -> str:
+    """Port of packages/server/src/server/agent/providers/claude/project-dir.ts encode()."""
+    try:
+        canonical = os.path.realpath(cwd)
+    except OSError:
+        canonical = cwd
+    if sys.platform == "darwin":
+        canonical = unicodedata.normalize("NFC", canonical)
+    replaced = re.sub(r"[^a-zA-Z0-9]", "-", canonical)
+    if len(replaced) <= 200:
+        return replaced
+    raw_u16 = canonical.encode("utf-16-le")
+    h = 0
+    for i in range(0, len(raw_u16), 2):
+        code_unit = int.from_bytes(raw_u16[i:i + 2], "little")
+        h = ((h << 5) - h + code_unit) & 0xFFFFFFFF
+    if h >= 0x80000000:
+        h -= 0x100000000
+    return f"{replaced[:200]}-{_int_to_base36(h)}"
+
+
+def _resolve_claude_transcript_for_agent(
+    paseo_home: Path,
+    clean_agent: str,
+    claude_config_dir: Path | None,
+) -> tuple[Path, str]:
+    if not _SAFE_ID_TOKEN_RE.fullmatch(clean_agent) or ".." in clean_agent:
+        raise ValueError(f"invalid agent_id for Claude transcript lookup: {clean_agent!r}")
+    agents_dir = paseo_home / "agents"
+    if agents_dir.is_symlink() or not agents_dir.is_dir():
+        raise ValueError(f"missing or non-directory Paseo agents dir: {agents_dir}")
+    meta_name = f"{clean_agent}.json"
+    matches: list[Path] = []
+    direct = agents_dir / meta_name
+    if direct.is_symlink():
+        raise ValueError(f"Paseo agent metadata must not be a symlink: {direct}")
+    if direct.exists():
+        if not direct.is_file():
+            raise ValueError(f"Paseo agent metadata is not a regular file: {direct}")
+        matches.append(direct)
+    for entry in sorted(agents_dir.iterdir()):
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        cand = entry / meta_name
+        if cand.is_symlink():
+            raise ValueError(f"Paseo agent metadata must not be a symlink: {cand}")
+        if cand.exists():
+            if not cand.is_file():
+                raise ValueError(f"Paseo agent metadata is not a regular file: {cand}")
+            matches.append(cand)
+    if len(matches) != 1:
+        raise ValueError(
+            f"expected exactly 1 Paseo agent metadata file for {clean_agent!r}, found {len(matches)}"
+        )
+    meta, _meta_sha = _read_regular_json(matches[0], "Paseo agent metadata")
+    if meta.get("id") != clean_agent:
+        raise ValueError(f"Paseo agent metadata id {meta.get('id')!r} != {clean_agent!r}")
+    if meta.get("provider") != "claude":
+        raise ValueError(f"Paseo agent {clean_agent!r} provider must be 'claude', got {meta.get('provider')!r}")
+    persistence = meta.get("persistence") if isinstance(meta.get("persistence"), dict) else {}
+    runtime_info = meta.get("runtimeInfo") if isinstance(meta.get("runtimeInfo"), dict) else {}
+    p_sid = persistence.get("sessionId")
+    r_sid = runtime_info.get("sessionId")
+    p_sid_s = p_sid.strip() if isinstance(p_sid, str) and p_sid.strip() else None
+    r_sid_s = r_sid.strip() if isinstance(r_sid, str) and r_sid.strip() else None
+    if p_sid_s is not None and r_sid_s is not None and p_sid_s != r_sid_s:
+        raise ValueError(
+            f"Paseo agent {clean_agent!r} sessionId mismatch between persistence ({p_sid_s!r}) "
+            f"and runtimeInfo ({r_sid_s!r})"
+        )
+    session_id = p_sid_s or r_sid_s
+    if not session_id or not _SAFE_ID_TOKEN_RE.fullmatch(session_id) or ".." in session_id:
+        raise ValueError(f"Paseo agent {clean_agent!r} missing valid Claude sessionId: {session_id!r}")
+    p_meta = persistence.get("metadata") if isinstance(persistence.get("metadata"), dict) else {}
+    cwd_raw = meta.get("cwd") if isinstance(meta.get("cwd"), str) and meta.get("cwd").strip() else p_meta.get("cwd")
+    cwd = cwd_raw.strip() if isinstance(cwd_raw, str) and cwd_raw.strip() else None
+
+    if claude_config_dir is not None:
+        eff_claude_dir = claude_config_dir
+    elif os.environ.get("CLAUDE_CONFIG_DIR"):
+        eff_claude_dir = Path(os.environ["CLAUDE_CONFIG_DIR"])
+    else:
+        eff_claude_dir = Path.home() / ".claude"
+    projects_root = eff_claude_dir / "projects"
+    if projects_root.is_symlink() or not projects_root.is_dir():
+        raise ValueError(f"missing or non-directory Claude projects dir: {projects_root}")
+    jsonl_name = f"{session_id}.jsonl"
+    if cwd is not None:
+        expected = projects_root / _claude_project_dir_encode(cwd) / jsonl_name
+        if expected.is_symlink():
+            raise ValueError(f"Claude transcript must not be a symlink: {expected}")
+        if expected.exists():
+            if not expected.is_file():
+                raise ValueError(f"Claude transcript is not a regular file: {expected}")
+            return expected, session_id
+    found: list[Path] = []
+    for entry in sorted(projects_root.iterdir()):
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        cand = entry / jsonl_name
+        if cand.is_symlink():
+            raise ValueError(f"Claude transcript must not be a symlink: {cand}")
+        if cand.exists():
+            if not cand.is_file():
+                raise ValueError(f"Claude transcript is not a regular file: {cand}")
+            found.append(cand)
+    if len(found) != 1:
+        raise ValueError(
+            f"expected exactly 1 Claude transcript for sessionId={session_id!r} under {projects_root}, "
+            f"found {len(found)}"
+        )
+    return found[0], session_id
+
+
+def _extract_claude_transcript_question_and_answer(
+    transcript_path: Path,
+    qcid: str,
+) -> tuple[str, list[str], str]:
+    """Read original AskUserQuestion question, options, and recorded answer from a Claude JSONL transcript."""
+    if transcript_path.is_symlink() or not transcript_path.is_file():
+        raise ValueError(f"missing or non-regular Claude transcript: {transcript_path}")
+    raw_text = transcript_path.read_text(encoding="utf-8")
+    tool_uses: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    tool_results: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for lineno, raw_line in enumerate(raw_text.splitlines(), 1):
+        if not raw_line.strip():
+            continue
+        try:
+            rec = json.loads(raw_line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"invalid JSON in Claude transcript {transcript_path} at line {lineno}: {exc}"
+            ) from exc
+        if not isinstance(rec, dict):
+            raise ValueError(
+                f"Claude transcript {transcript_path} line {lineno} must be a JSON object"
+            )
+        msg = rec.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        for blk in content:
+            if not isinstance(blk, dict):
+                continue
+            btype = blk.get("type")
+            if btype == "tool_use" and blk.get("id") == qcid:
+                tool_uses.append((rec, blk))
+            elif btype == "tool_result" and blk.get("tool_use_id") == qcid:
+                tool_results.append((rec, blk))
+
+    if len(tool_uses) != 1:
+        raise ValueError(
+            f"expected exactly 1 Claude transcript tool_use for {qcid!r} in {transcript_path}, "
+            f"found {len(tool_uses)}"
+        )
+    use_blk = tool_uses[0][1]
+    if use_blk.get("name") != "AskUserQuestion":
+        raise ValueError(
+            f"Claude transcript tool_use {qcid!r} name must be 'AskUserQuestion', got {use_blk.get('name')!r}"
+        )
+    use_input = use_blk.get("input")
+    if not isinstance(use_input, dict):
+        raise ValueError(f"Claude transcript tool_use {qcid!r} missing input object")
+    questions = use_input.get("questions")
+    if not isinstance(questions, list) or len(questions) != 1 or not isinstance(questions[0], dict):
+        raise ValueError(f"Claude transcript tool_use {qcid!r} must contain exactly 1 question object")
+    q0 = questions[0]
+    q_text = q0.get("question")
+    if not isinstance(q_text, str) or not q_text.strip():
+        raise ValueError(f"Claude transcript tool_use {qcid!r} missing non-empty question text")
+    options = _extract_paseo_card_options(q0.get("options"))
+
+    if len(tool_results) != 1:
+        raise ValueError(
+            f"expected exactly 1 Claude transcript tool_result for {qcid!r} in {transcript_path}, "
+            f"found {len(tool_results)}"
+        )
+    res_rec, res_blk = tool_results[0]
+    tur = res_rec.get("toolUseResult")
+    if tur is None:
+        tur = res_rec.get("tool_use_result")
+    ans_from_result: str | None = None
+    if tur is not None:
+        if not isinstance(tur, dict):
+            raise ValueError(f"Claude transcript tool_result {qcid!r} toolUseResult must be an object")
+        if "questions" in tur:
+            tqs = tur.get("questions")
+            if not isinstance(tqs, list) or len(tqs) != 1 or not isinstance(tqs[0], dict):
+                raise ValueError(
+                    f"Claude transcript tool_result {qcid!r} toolUseResult.questions must have 1 question"
+                )
+            if tqs[0].get("question") != q_text:
+                raise ValueError(
+                    f"Claude transcript tool_result {qcid!r} question disagrees with tool_use question"
+                )
+            if "options" in tqs[0] and tqs[0]["options"] is not None:
+                if _extract_paseo_card_options(tqs[0]["options"]) != options:
+                    raise ValueError(
+                        f"Claude transcript tool_result {qcid!r} options disagree with tool_use options"
+                    )
+        answers = tur.get("answers")
+        if answers is not None:
+            if not isinstance(answers, dict) or len(answers) != 1 or q_text not in answers:
+                raise ValueError(
+                    f"Claude transcript tool_result {qcid!r} toolUseResult.answers must match exact question"
+                )
+            val = answers[q_text]
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(
+                    f"Claude transcript tool_result {qcid!r} toolUseResult answer must be a non-empty string"
+                )
+            ans_from_result = val
+
+    raw_content = res_blk.get("content")
+    if isinstance(raw_content, str):
+        content_text = raw_content
+    elif isinstance(raw_content, list):
+        content_text = "".join(
+            b["text"]
+            for b in raw_content
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+        )
+    else:
+        content_text = ""
+
+    ans_from_content: str | None = None
+    if content_text.strip() and (ans_from_result is None or f'"{q_text}"="' in content_text):
+        ans_from_content = _extract_paseo_recorded_answer(content_text, q_text, options)
+
+    if ans_from_result is not None and ans_from_content is not None and ans_from_result != ans_from_content:
+        raise ValueError(
+            f"Claude transcript tool_result {qcid!r} content answer {ans_from_content!r} "
+            f"disagrees with toolUseResult answer {ans_from_result!r}"
+        )
+    final_answer = ans_from_result if ans_from_result is not None else ans_from_content
+    if not isinstance(final_answer, str) or not final_answer.strip():
+        raise ValueError(f"Claude transcript tool_result {qcid!r} missing recorded answer")
+    if final_answer not in options:
+        raise ValueError(
+            f"Claude transcript tool_result {qcid!r} answer {final_answer!r} is not one of the card's options"
+        )
+    return q_text, options, final_answer
+
+
 def export_switch_approval_event(
     *,
     paseo_home: Path,
@@ -4548,6 +4973,7 @@ def export_switch_approval_event(
     question_card_id: str,
     out_path: Path,
     attest_selected_option: str | None = None,
+    claude_config_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Read an answered Paseo question card from paseo.db (read-only) and emit a signable event JSON."""
     if not isinstance(agent_id, str) or not agent_id.strip():
@@ -4600,50 +5026,97 @@ def export_switch_approval_event(
             f"Paseo tool_call {qcid!r} name must be one of {sorted(ALLOWED_QUESTION_TOOL_NAMES)}, got {tool_name!r}"
         )
     detail = item.get("detail")
-    if not isinstance(detail, dict) or not isinstance(detail.get("input"), dict):
-        raise ValueError(f"Paseo question card {qcid!r} missing detail.input")
-    questions = detail["input"].get("questions")
-    if not isinstance(questions, list) or len(questions) != 1 or not isinstance(questions[0], dict):
-        raise ValueError(f"Paseo question card {qcid!r} must contain exactly 1 question object")
-    q_obj = questions[0]
-    q_text = q_obj.get("question")
-    if not isinstance(q_text, str) or not q_text.strip():
-        raise ValueError(f"Paseo question card {qcid!r} missing non-empty question text")
-    options = _extract_paseo_card_options(q_obj.get("options"))
     call_status = item.get("status")
     timestamp = row_obj.get("timestamp")
     _parse_utc(timestamp, "Paseo question card timestamp")
     provider = str(row_obj.get("provider") or "unknown")
+    claude_session_id: str | None = None
 
-    selected_option: str | None = None
-    answer_source: str
-    if call_status == "completed":
-        recorded = _extract_paseo_recorded_answer(detail.get("output"), q_text, options)
-        if recorded is not None:
-            if attest_selected_option is not None and attest_selected_option != recorded:
-                raise ValueError(
-                    f"attested selected_option {attest_selected_option!r} disagrees with "
-                    f"recorded Paseo card answer {recorded!r}"
-                )
-            selected_option = recorded
-            answer_source = "paseo_db_tool_output"
-        elif attest_selected_option is not None:
-            if attest_selected_option not in options:
-                raise ValueError(
-                    f"attested selected_option {attest_selected_option!r} is not one of the card's options"
-                )
-            selected_option = attest_selected_option
-            answer_source = "operator_attested_for_null_provider_output"
-        else:
-            selected_option = None
-            answer_source = "unanswered_or_missing_output"
-    else:
-        if attest_selected_option is not None:
+    if isinstance(detail, dict) and detail.get("type") == "plain_text":
+        if tool_name != "AskUserQuestion" or call_status != "completed":
             raise ValueError(
-                f"cannot attest selected_option for non-completed card status={call_status!r}"
+                f"Paseo plain_text question card {qcid!r} requires AskUserQuestion completed row, "
+                f"got tool={tool_name!r}, status={call_status!r}"
             )
+        label = detail.get("label")
+        text = detail.get("text")
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError(f"Paseo plain_text question card {qcid!r} missing non-empty detail.label")
+        if not isinstance(text, str) or not text.startswith(label + "\n"):
+            raise ValueError(
+                f"Paseo plain_text question card {qcid!r} detail.text does not begin with detail.label + newline"
+            )
+        plain_answer = text[len(label) + 1:]
+        if not plain_answer.strip():
+            raise ValueError(f"Paseo plain_text question card {qcid!r} missing non-empty answer in detail.text")
+        transcript_path, claude_session_id = _resolve_claude_transcript_for_agent(
+            paseo_home, clean_agent, claude_config_dir
+        )
+        t_q_text, t_options, t_answer = _extract_claude_transcript_question_and_answer(
+            transcript_path, qcid
+        )
+        if label != t_q_text:
+            raise ValueError(
+                f"Paseo plain_text question card {qcid!r} label disagrees with Claude transcript question"
+            )
+        if plain_answer != t_answer:
+            raise ValueError(
+                f"Paseo plain_text question card {qcid!r} answer {plain_answer!r} disagrees with "
+                f"Claude transcript answer {t_answer!r}"
+            )
+        if text != f"{t_q_text}\n{t_answer}":
+            raise ValueError(
+                f"Paseo plain_text question card {qcid!r} detail.text disagrees with Claude transcript question/answer"
+            )
+        if attest_selected_option is not None and attest_selected_option != plain_answer:
+            raise ValueError(
+                f"attested selected_option {attest_selected_option!r} disagrees with "
+                f"recorded Paseo card answer {plain_answer!r}"
+            )
+        q_text = t_q_text
+        options = t_options
+        selected_option = plain_answer
+        answer_source = "paseo_db_plain_text_and_claude_transcript"
+    else:
+        if not isinstance(detail, dict) or not isinstance(detail.get("input"), dict):
+            raise ValueError(f"Paseo question card {qcid!r} missing detail.input")
+        questions = detail["input"].get("questions")
+        if not isinstance(questions, list) or len(questions) != 1 or not isinstance(questions[0], dict):
+            raise ValueError(f"Paseo question card {qcid!r} must contain exactly 1 question object")
+        q_obj = questions[0]
+        q_text = q_obj.get("question")
+        if not isinstance(q_text, str) or not q_text.strip():
+            raise ValueError(f"Paseo question card {qcid!r} missing non-empty question text")
+        options = _extract_paseo_card_options(q_obj.get("options"))
+
         selected_option = None
-        answer_source = "card_not_completed"
+        if call_status == "completed":
+            recorded = _extract_paseo_recorded_answer(detail.get("output"), q_text, options)
+            if recorded is not None:
+                if attest_selected_option is not None and attest_selected_option != recorded:
+                    raise ValueError(
+                        f"attested selected_option {attest_selected_option!r} disagrees with "
+                        f"recorded Paseo card answer {recorded!r}"
+                    )
+                selected_option = recorded
+                answer_source = "paseo_db_tool_output"
+            elif attest_selected_option is not None:
+                if attest_selected_option not in options:
+                    raise ValueError(
+                        f"attested selected_option {attest_selected_option!r} is not one of the card's options"
+                    )
+                selected_option = attest_selected_option
+                answer_source = "operator_attested_for_null_provider_output"
+            else:
+                selected_option = None
+                answer_source = "unanswered_or_missing_output"
+        else:
+            if attest_selected_option is not None:
+                raise ValueError(
+                    f"cannot attest selected_option for non-completed card status={call_status!r}"
+                )
+            selected_option = None
+            answer_source = "card_not_completed"
 
     event: dict[str, Any] = {
         "schema": SCHEMA,
@@ -4663,6 +5136,8 @@ def export_switch_approval_event(
         "selected_option": selected_option,
         "answered_at": timestamp,
     }
+    if claude_session_id is not None:
+        event["claude_session_id"] = claude_session_id
     raw = (json.dumps(event, indent=2, sort_keys=True) + "\n").encode("utf-8")
     if out_path.is_symlink():
         raise ValueError(f"event export path must not be a symlink: {out_path}")
@@ -4995,40 +5470,48 @@ def authorize_switch_exit_resolution(
         )
         reg_dir = control_dir / "switch-resolutions"
         _ensure_private_dir(reg_dir, "controller switch-resolutions directory")
-        # H1: persist controller-owned recovery requirement BEFORE issuing or registering receipt.
+        # H1/M1: atomically persist single self-verifying recovery requirement BEFORE issuing or registering receipt.
         req_path = reg_dir / f"{grant_id}.required.json"
+        legacy_sc = req_path.with_name(req_path.name + ".sha256")
         if req_path.is_symlink():
             raise ValueError(f"switch recovery requirement path must not be a symlink: {req_path}")
+        if legacy_sc.is_symlink():
+            raise ValueError(f"switch recovery requirement sidecar must not be a symlink: {legacy_sc}")
+        expected_req_fields = {
+            "schema": SCHEMA,
+            "kind": "switch_recovery_requirement",
+            "rollout_id": rollout_id,
+            "host": host,
+            "expected_server_id": expected_sid,
+            "phase": "pre-activate",
+            "grant_id": grant_id,
+            "switch_unit": switch_unit,
+        }
         if req_path.exists():
-            _require_private_regular_file(req_path, "switch recovery requirement")
-            req_sc = req_path.with_name(req_path.name + ".sha256")
-            _require_private_regular_file(req_sc, "switch recovery requirement sidecar")
-            existing_req, existing_req_sha = _read_regular_json(req_path, "switch recovery requirement")
-            _verify_mandatory_sidecar(req_path, existing_req_sha, "switch recovery requirement")
-            for k, exp in (
-                ("schema", SCHEMA),
-                ("kind", "switch_recovery_requirement"),
-                ("rollout_id", rollout_id),
-                ("host", host),
-                ("expected_server_id", expected_sid),
-                ("phase", "pre-activate"),
-                ("grant_id", grant_id),
-                ("switch_unit", switch_unit),
-            ):
-                if existing_req.get(k) != exp:
-                    raise ValueError(
-                        f"existing switch recovery requirement {k} {existing_req.get(k)!r} != {exp!r}"
-                    )
+            try:
+                existing_req, is_legacy_req = _read_switch_recovery_requirement_file(req_path, grant_id)
+            except ValueError as orig_exc:
+                recovered_req = _try_recover_interrupted_legacy_requirement(
+                    req_path, expected_fields=expected_req_fields
+                )
+                if recovered_req is None:
+                    raise orig_exc
+                _write_switch_recovery_requirement(req_path, recovered_req)
+            else:
+                for k, exp in expected_req_fields.items():
+                    if existing_req.get(k) != exp:
+                        raise ValueError(
+                            f"existing switch recovery requirement {k} {existing_req.get(k)!r} != {exp!r}"
+                        )
+                if is_legacy_req or legacy_sc.exists():
+                    _write_switch_recovery_requirement(req_path, existing_req)
         else:
-            _write_json_with_sidecar(req_path, {
-                "schema": SCHEMA,
-                "kind": "switch_recovery_requirement",
-                "rollout_id": rollout_id,
-                "host": host,
-                "expected_server_id": expected_sid,
-                "phase": "pre-activate",
-                "grant_id": grant_id,
-                "switch_unit": switch_unit,
+            if legacy_sc.exists():
+                raise ValueError(
+                    f"orphan switch recovery requirement sidecar without requirement file: {legacy_sc}"
+                )
+            _write_switch_recovery_requirement(req_path, {
+                **expected_req_fields,
                 "required_at": _format_utc(current),
             })
         payload: dict[str, Any] = {
@@ -5914,6 +6397,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_esa.add_argument("--question-card-id", required=True)
     p_esa.add_argument("--out", required=True, type=Path)
     p_esa.add_argument("--attest-selected-option", default=None)
+    p_esa.add_argument("--claude-config-dir", default=None, type=Path)
 
     p_rsa = sub.add_parser(
         "controller-revoke-switch-approval",
@@ -6239,6 +6723,7 @@ def main(argv: list[str] | None = None) -> int:
                 question_card_id=args.question_card_id,
                 out_path=args.out,
                 attest_selected_option=args.attest_selected_option,
+                claude_config_dir=args.claude_config_dir,
             )
         elif args.cmd == "controller-revoke-switch-approval":
             result = revoke_switch_approval(
