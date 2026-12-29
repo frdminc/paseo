@@ -642,8 +642,15 @@ _TARGET_SWITCH_LAUNCHER_CODE = (
     "    if hasattr(signal, 'SIGHUP'):\n"
     "        signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
     "    proc = subprocess.run(cmd, check=False)\n"
-    "    _write_state({**base, 'state': 'exited', 'returncode': int(proc.returncode), 'updated_at': _utc()})\n"
-    "    sys.exit(int(proc.returncode))\n"
+    "    rc = int(proc.returncode)\n"
+    "    if rc == 0:\n"
+    "        _write_state({**base, 'state': 'exited', 'returncode': 0, 'updated_at': _utc()})\n"
+    "        sys.exit(0)\n"
+    "    if rc < 0:\n"
+    "        _write_state({**base, 'state': 'interrupted', 'returncode': rc, 'updated_at': _utc()})\n"
+    "        sys.exit(128 + abs(rc))\n"
+    "    _write_state({**base, 'state': 'exited_nonzero', 'returncode': rc, 'updated_at': _utc()})\n"
+    "    sys.exit(rc)\n"
     "finally:\n"
     "    try: fcntl.flock(lock_fd, fcntl.LOCK_UN)\n"
     "    finally: os.close(lock_fd)\n"
@@ -810,6 +817,16 @@ def _local_probe_or_cancel_switch_fence(
                 if type(rc) is not int:
                     return {"status": "probe_error", "error": f"switch fence exited missing int returncode: {rc!r}"}
                 return {"status": "exited", "state": "exited", "returncode": rc}
+            if st == "exited_nonzero":
+                rc = data.get("returncode")
+                if type(rc) is not int or rc <= 0:
+                    return {"status": "probe_error", "error": f"switch fence exited_nonzero invalid returncode: {rc!r}"}
+                return {"status": "exited_nonzero", "state": "exited_nonzero", "returncode": rc}
+            if st == "interrupted":
+                rc = data.get("returncode")
+                if type(rc) is not int or rc >= 0:
+                    return {"status": "probe_error", "error": f"switch fence interrupted invalid returncode: {rc!r}"}
+                return {"status": "interrupted", "state": "interrupted", "returncode": rc}
             if st == "cancelled":
                 return {"status": "cancelled", "state": "cancelled"}
             if st == "submitting":
@@ -876,9 +893,10 @@ _TARGET_SWITCH_FENCE_PROBE_CODE = (
     "    _emit({'status': 'identity_mismatch', 'error': f'cannot read server-id {sid_path}: {exc}'})\n"
     "if obs_sid != expected_sid:\n"
     "    _emit({'status': 'identity_mismatch', 'error': f'server-id {obs_sid!r} != expected {expected_sid!r}'})\n"
+    "def _emit_bound(obj): _emit({**obj, 'hostname': obs_host, 'server_id': obs_sid})\n"
     "fence_path = pathlib.Path(fence_dir)\n"
     "if fence_path.is_symlink() or not fence_path.is_dir():\n"
-    "    _emit({'status': 'probe_error', 'error': f'invalid switch fence dir: {fence_dir!r}'})\n"
+    "    _emit_bound({'status': 'probe_error', 'error': f'invalid switch fence dir: {fence_dir!r}'})\n"
     "lock_path = fence_path / f'.promote-switch-{switch_unit}.lock'\n"
     "state_path = fence_path / f'.promote-switch-{switch_unit}.json'\n"
     "flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)\n"
@@ -886,23 +904,23 @@ _TARGET_SWITCH_FENCE_PROBE_CODE = (
     "    lock_fd = os.open(str(lock_path), flags, 0o600)\n"
     "    if not stat.S_ISREG(os.fstat(lock_fd).st_mode):\n"
     "        os.close(lock_fd)\n"
-    "        _emit({'status': 'probe_error', 'error': f'switch fence lock is not a regular file: {lock_path}'})\n"
+    "        _emit_bound({'status': 'probe_error', 'error': f'switch fence lock is not a regular file: {lock_path}'})\n"
     "except OSError as exc:\n"
-    "    _emit({'status': 'probe_error', 'error': f'cannot open switch fence lock {lock_path}: {exc}'})\n"
+    "    _emit_bound({'status': 'probe_error', 'error': f'cannot open switch fence lock {lock_path}: {exc}'})\n"
     "try:\n"
     "    try:\n"
     "        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
     "    except BlockingIOError:\n"
-    "        _emit({'status': 'locked_active', 'error': 'target-side switch launcher holds active fence lock'})\n"
+    "        _emit_bound({'status': 'locked_active', 'error': 'target-side switch launcher holds active fence lock'})\n"
     "    if state_path.is_symlink():\n"
-    "        _emit({'status': 'probe_error', 'error': f'switch fence state is a symlink: {state_path}'})\n"
+    "        _emit_bound({'status': 'probe_error', 'error': f'switch fence state is a symlink: {state_path}'})\n"
     "    if state_path.exists():\n"
     "        if not state_path.is_file():\n"
-    "            _emit({'status': 'probe_error', 'error': f'switch fence state is not a regular file: {state_path}'})\n"
+    "            _emit_bound({'status': 'probe_error', 'error': f'switch fence state is not a regular file: {state_path}'})\n"
     "        try:\n"
     "            data = json.loads(state_path.read_text(encoding='utf-8'))\n"
     "        except Exception as exc:\n"
-    "            _emit({'status': 'probe_error', 'error': f'invalid switch fence JSON {state_path}: {exc}'})\n"
+    "            _emit_bound({'status': 'probe_error', 'error': f'invalid switch fence JSON {state_path}: {exc}'})\n"
     "        if (\n"
     "            not isinstance(data, dict)\n"
     "            or data.get('schema') != 1\n"
@@ -911,20 +929,30 @@ _TARGET_SWITCH_FENCE_PROBE_CODE = (
     "            or data.get('grant_id') != grant_id\n"
     "            or data.get('switch_unit') != switch_unit\n"
     "        ):\n"
-    "            _emit({'status': 'probe_error', 'error': f'switch fence binding mismatch: {data!r}'})\n"
+    "            _emit_bound({'status': 'probe_error', 'error': f'switch fence binding mismatch: {data!r}'})\n"
     "        st = data.get('state')\n"
     "        if st == 'exited':\n"
     "            rc = data.get('returncode')\n"
     "            if type(rc) is not int:\n"
-    "                _emit({'status': 'probe_error', 'error': f'switch fence exited missing int returncode: {rc!r}'})\n"
-    "            _emit({'status': 'exited', 'state': 'exited', 'returncode': rc})\n"
+    "                _emit_bound({'status': 'probe_error', 'error': f'switch fence exited missing int returncode: {rc!r}'})\n"
+    "            _emit_bound({'status': 'exited', 'state': 'exited', 'returncode': rc})\n"
+    "        if st == 'exited_nonzero':\n"
+    "            rc = data.get('returncode')\n"
+    "            if type(rc) is not int or rc <= 0:\n"
+    "                _emit_bound({'status': 'probe_error', 'error': f'switch fence exited_nonzero invalid returncode: {rc!r}'})\n"
+    "            _emit_bound({'status': 'exited_nonzero', 'state': 'exited_nonzero', 'returncode': rc})\n"
+    "        if st == 'interrupted':\n"
+    "            rc = data.get('returncode')\n"
+    "            if type(rc) is not int or rc >= 0:\n"
+    "                _emit_bound({'status': 'probe_error', 'error': f'switch fence interrupted invalid returncode: {rc!r}'})\n"
+    "            _emit_bound({'status': 'interrupted', 'state': 'interrupted', 'returncode': rc})\n"
     "        if st == 'cancelled':\n"
-    "            _emit({'status': 'cancelled', 'state': 'cancelled'})\n"
+    "            _emit_bound({'status': 'cancelled', 'state': 'cancelled'})\n"
     "        if st == 'submitting':\n"
-    "            _emit({'status': 'submitting', 'state': 'submitting', 'launcher_pid': data.get('launcher_pid')})\n"
-    "        _emit({'status': 'probe_error', 'error': f'unexpected switch fence state: {st!r}'})\n"
+    "            _emit_bound({'status': 'submitting', 'state': 'submitting', 'launcher_pid': data.get('launcher_pid')})\n"
+    "        _emit_bound({'status': 'probe_error', 'error': f'unexpected switch fence state: {st!r}'})\n"
     "    if not allow_cancel:\n"
-    "        _emit({'status': 'missing', 'error': 'switch fence state absent after switch invocation'})\n"
+    "        _emit_bound({'status': 'missing', 'error': 'switch fence state absent after switch invocation'})\n"
     "    payload = {\n"
     "        'schema': 1,\n"
     "        'host': expected_host,\n"
@@ -953,9 +981,9 @@ _TARGET_SWITCH_FENCE_PROBE_CODE = (
     "        try: os.unlink(tmp_name)\n"
     "        except OSError: pass\n"
     "        raise\n"
-    "    _emit({'status': 'cancelled', 'state': 'cancelled', 'newly_cancelled': True})\n"
+    "    _emit_bound({'status': 'cancelled', 'state': 'cancelled', 'newly_cancelled': True})\n"
     "except OSError as exc:\n"
-    "    _emit({'status': 'probe_error', 'error': f'switch fence probe OS error: {exc}'})\n"
+    "    _emit_bound({'status': 'probe_error', 'error': f'switch fence probe OS error: {exc}'})\n"
     "finally:\n"
     "    try: fcntl.flock(lock_fd, fcntl.LOCK_UN)\n"
     "    finally: os.close(lock_fd)\n"
@@ -994,6 +1022,8 @@ def _probe_or_cancel_switch_fence(
             data = json.loads(proc.stdout or "")
             if not isinstance(data, dict):
                 raise ValueError(f"unexpected remote fence probe output: {data!r}")
+            if data.get("hostname") != host or data.get("server_id") != expected_sid:
+                raise ValueError(f"remote fence probe identity mismatch for {host!r}: {data!r}")
             return data
         return _local_probe_or_cancel_switch_fence(
             fence_dir=fence_dir,
@@ -1014,50 +1044,118 @@ def _probe_or_cancel_switch_fence(
         ) from exc
 
 
+_TARGET_SWITCH_SYSTEMCTL_PROBE_CODE = (
+    "import json, pathlib, socket, subprocess, sys\n"
+    "paseo_home, expected_host, expected_sid = sys.argv[1:4]\n"
+    "cmd = sys.argv[4:]\n"
+    "obs_host = (socket.gethostname() or '').strip().split('.', 1)[0]\n"
+    "if obs_host != expected_host:\n"
+    "    print(json.dumps({'ok': False, 'status': 'identity_mismatch', 'hostname': obs_host, "
+    "'error': f'hostname {obs_host!r} != expected {expected_host!r}'})); sys.exit(0)\n"
+    "sid_path = pathlib.Path(paseo_home) / 'server-id'\n"
+    "try:\n"
+    "    if sid_path.is_symlink() or not sid_path.is_file():\n"
+    "        raise ValueError(f'missing or non-regular server-id: {sid_path}')\n"
+    "    obs_sid = sid_path.read_text(encoding='utf-8').strip()\n"
+    "except Exception as exc:\n"
+    "    print(json.dumps({'ok': False, 'status': 'identity_mismatch', 'hostname': obs_host, 'error': str(exc)})); sys.exit(0)\n"
+    "if obs_sid != expected_sid:\n"
+    "    print(json.dumps({'ok': False, 'status': 'identity_mismatch', 'hostname': obs_host, 'server_id': obs_sid, "
+    "'error': f'server-id {obs_sid!r} != expected {expected_sid!r}'})); sys.exit(0)\n"
+    "try:\n"
+    "    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)\n"
+    "except Exception as exc:\n"
+    "    print(json.dumps({'ok': False, 'status': 'cmd_error', 'hostname': obs_host, 'server_id': obs_sid, 'error': str(exc)})); sys.exit(0)\n"
+    "if proc.returncode != 0:\n"
+    "    detail = ((proc.stderr or '') + '\\n' + (proc.stdout or '')).strip()[:400]\n"
+    "    print(json.dumps({'ok': False, 'status': 'cmd_failed', 'hostname': obs_host, 'server_id': obs_sid, "
+    "'returncode': int(proc.returncode), 'error': detail})); sys.exit(0)\n"
+    "print(json.dumps({'ok': True, 'hostname': obs_host, 'server_id': obs_sid, 'stdout': proc.stdout or ''}))\n"
+)
+
+
+def _extract_bound_remote_stdout(
+    raw_stdout: str,
+    *,
+    host: str,
+    expected_sid: str,
+    stage_label: str,
+) -> str:
+    data = json.loads(raw_stdout or "")
+    if (
+        not isinstance(data, dict)
+        or data.get("ok") is not True
+        or data.get("hostname") != host
+        or data.get("server_id") != expected_sid
+        or not isinstance(data.get("stdout"), str)
+    ):
+        raise ValueError(f"{stage_label} identity/response invalid for {host!r}: {data!r}")
+    return data["stdout"]
+
+
 def _make_remote_cgroup_probe(
     target_ssh: str,
     runner,
     *,
     expected_host: str | None = None,
+    paseo_home: str | None = None,
+    expected_server_id: str | None = None,
 ) -> Callable[[str], dict[str, Any]]:
-    host_check = ""
-    if expected_host:
-        host_check = (
-            "import socket\n"
-            f"obs_host = (socket.gethostname() or '').strip().split('.', 1)[0]\n"
-            f"if obs_host != {expected_host!r}:\n"
-            f"    print(json.dumps({{'status': 'probe_error', 'error': f'wrong host {{obs_host!r}} != {expected_host!r}'}})); sys.exit(0)\n"
-        )
+    check_host = bool(expected_host)
+    check_sid = bool(paseo_home and expected_server_id)
+    prelude_lines = ["import errno, json, os, pathlib, socket, sys"]
+    bound_fields: list[str] = []
+    if check_host:
+        prelude_lines.extend([
+            "obs_host = (socket.gethostname() or '').strip().split('.', 1)[0]",
+            f"if obs_host != {expected_host!r}:",
+            f"    print(json.dumps({{'status': 'probe_error', 'hostname': obs_host, 'error': f'wrong host {{obs_host!r}} != {expected_host!r}'}})); sys.exit(0)",
+        ])
+        bound_fields.append("'hostname': obs_host")
+    if check_sid:
+        prelude_lines.extend([
+            f"sid_path = pathlib.Path({paseo_home!r}) / 'server-id'",
+            "try:",
+            "    if sid_path.is_symlink() or not sid_path.is_file():",
+            "        raise ValueError(f'missing or non-regular server-id: {sid_path}')",
+            "    obs_sid = sid_path.read_text(encoding='utf-8').strip()",
+            "except Exception as exc:",
+            "    print(json.dumps({'status': 'probe_error', 'error': f'server-id probe failed: {exc}'})); sys.exit(0)",
+            f"if obs_sid != {expected_server_id!r}:",
+            f"    print(json.dumps({{'status': 'probe_error', 'server_id': obs_sid, 'error': f'wrong server-id {{obs_sid!r}} != {expected_server_id!r}'}})); sys.exit(0)",
+        ])
+        bound_fields.append("'server_id': obs_sid")
+    bound_dict = "{" + ", ".join(bound_fields) + "}"
+    prelude_lines.append(f"def _emit_cg(obj): print(json.dumps({{**obj, **{bound_dict}}})); sys.exit(0)")
     remote_code = (
-        "import errno, json, os, pathlib, sys\n"
-        + host_check
-        + "cg_root = pathlib.Path('/sys/fs/cgroup')\n"
+        "\n".join(prelude_lines) + "\n"
+        "cg_root = pathlib.Path('/sys/fs/cgroup')\n"
         "if not cg_root.is_dir() or not os.access(cg_root, os.R_OK | os.X_OK):\n"
-        "    print(json.dumps({'status': 'probe_error', 'error': 'cgroup root inaccessible'})); sys.exit(0)\n"
+        "    _emit_cg({'status': 'probe_error', 'error': 'cgroup root inaccessible'})\n"
         "rel = (sys.argv[1].strip() or '/system.slice/nixos-upgrade.service').lstrip('/')\n"
         "cg_dir = cg_root / rel\n"
         "try:\n"
         "    os.lstat(cg_dir)\n"
         "except OSError as exc:\n"
         "    if exc.errno == errno.ENOENT and os.access(cg_dir.parent, os.R_OK | os.X_OK):\n"
-        "        print(json.dumps({'status': 'absent'})); sys.exit(0)\n"
-        "    print(json.dumps({'status': 'probe_error', 'error': str(exc)})); sys.exit(0)\n"
+        "        _emit_cg({'status': 'absent'})\n"
+        "    _emit_cg({'status': 'probe_error', 'error': str(exc)})\n"
         "try:\n"
         "    ev_txt = (cg_dir / 'cgroup.events').read_text(encoding='utf-8')\n"
         "except OSError as exc:\n"
-        "    print(json.dumps({'status': 'probe_error', 'error': f'cgroup.events: {exc}'})); sys.exit(0)\n"
+        "    _emit_cg({'status': 'probe_error', 'error': f'cgroup.events: {exc}'})\n"
         "pop_vals = [l.split()[1] for l in ev_txt.splitlines() if len(l.split()) == 2 and l.split()[0] == 'populated']\n"
         "if len(pop_vals) != 1 or not pop_vals[0].isdigit():\n"
-        "    print(json.dumps({'status': 'probe_error', 'error': f'invalid populated={pop_vals!r}'})); sys.exit(0)\n"
+        "    _emit_cg({'status': 'probe_error', 'error': f'invalid populated={pop_vals!r}'})\n"
         "if int(pop_vals[0]) != 0:\n"
-        "    print(json.dumps({'status': 'populated', 'populated': int(pop_vals[0])})); sys.exit(0)\n"
+        "    _emit_cg({'status': 'populated', 'populated': int(pop_vals[0])})\n"
         "try:\n"
         "    procs = (cg_dir / 'cgroup.procs').read_text(encoding='utf-8').split()\n"
         "except OSError as exc:\n"
-        "    print(json.dumps({'status': 'probe_error', 'error': f'cgroup.procs: {exc}'})); sys.exit(0)\n"
+        "    _emit_cg({'status': 'probe_error', 'error': f'cgroup.procs: {exc}'})\n"
         "if procs:\n"
-        "    print(json.dumps({'status': 'populated', 'populated': 1, 'procs': procs})); sys.exit(0)\n"
-        "print(json.dumps({'status': 'unpopulated', 'populated': 0, 'procs': []}))\n"
+        "    _emit_cg({'status': 'populated', 'populated': 1, 'procs': procs})\n"
+        "_emit_cg({'status': 'unpopulated', 'populated': 0, 'procs': []})\n"
     )
 
     def _probe(control_group: str) -> dict[str, Any]:
@@ -1088,6 +1186,9 @@ def _verify_promote_switch_exited(
 ) -> dict[str, Any]:
     # Stage 0: validate identifiers and target paths
     try:
+        if host not in HOST_DEPLOY_CONTRACTS:
+            raise ValueError(f"unknown NixOS host {host!r}")
+        expected_sid = HOST_DEPLOY_CONTRACTS[host]["expected_server_id"]
         if not SWITCH_UNIT_RE.fullmatch(switch_unit) or not switch_unit.startswith(f"paseo-promote-{host}-"):
             raise ValueError(f"invalid promote switch unit {switch_unit!r} for host {host!r}")
         clean_fence_dir = _validate_target_abs_path(switch_target_run_dir, "switch_target_run_dir")
@@ -1118,25 +1219,49 @@ def _verify_promote_switch_exited(
         allow_cancel=allow_cancel_fence,
     )
     fence_status = fence_res.get("status")
-    if fence_status not in ("exited", "cancelled", "submitting"):
+    fence_rc = fence_res.get("returncode")
+    if fence_status not in ("exited", "exited_nonzero", "interrupted", "cancelled", "submitting"):
         raise SwitchStillActiveError(
             f"switch launch fence not settled for {switch_unit!r}: {fence_res!r}"
         )
-    if not allow_cancel_fence and (fence_status != "exited" or fence_res.get("returncode") != 0):
+    if not allow_cancel_fence and (fence_status != "exited" or fence_rc != 0):
         raise SwitchStillActiveError(
             f"switch launch fence did not confirm clean exit for {switch_unit!r}: {fence_res!r}"
         )
 
-    # Stage 3 (M1): inspect systemd unit and parse strictly inside SwitchStillActiveError normalization
-    show_cmd = (
-        "systemctl show -p LoadState -p ActiveState -p SubState -p MainPID -p ControlPID "
-        f"-p ControlGroup -p Result -p InvocationID {shlex.quote(switch_unit)}"
-    )
+    # Stage 3 (M1): inspect systemd unit (identity-bound on SSH) and parse strictly inside SwitchStillActiveError normalization
+    show_argv = [
+        "systemctl", "show",
+        "-p", "LoadState", "-p", "ActiveState", "-p", "SubState",
+        "-p", "MainPID", "-p", "ControlPID", "-p", "ControlGroup",
+        "-p", "Result", "-p", "InvocationID",
+        switch_unit,
+    ]
     if target_ssh:
-        show_cmd = _wrap_ssh_cmd(target_ssh, show_cmd)
+        show_inner = " ".join([
+            "python3 -I -B -c",
+            shlex.quote(_TARGET_SWITCH_SYSTEMCTL_PROBE_CODE),
+            shlex.quote(clean_home),
+            shlex.quote(host),
+            shlex.quote(expected_sid),
+            *[shlex.quote(a) for a in show_argv],
+        ])
+        show_cmd = _wrap_ssh_cmd(target_ssh, show_inner)
+    else:
+        show_cmd = shlex.join(show_argv)
     try:
         svc_proc = runner(shlex.split(show_cmd), label="check promote switch unit exited")
-        svc_kv = _parse_systemd_kv(svc_proc.stdout or "")
+        show_stdout = (
+            _extract_bound_remote_stdout(
+                svc_proc.stdout or "",
+                host=host,
+                expected_sid=expected_sid,
+                stage_label="check promote switch unit exited",
+            )
+            if target_ssh
+            else (svc_proc.stdout or "")
+        )
+        svc_kv = _parse_systemd_kv(show_stdout)
         _require_keys(
             svc_kv,
             ("LoadState", "ActiveState", "SubState", "MainPID", "ControlPID", "ControlGroup"),
@@ -1165,13 +1290,7 @@ def _verify_promote_switch_exited(
                 f"cancelled promote switch unit {switch_unit!r} unexpectedly observed in systemd: "
                 f"triple={triple!r}, ControlGroup={cg!r}"
             )
-    elif fence_status == "submitting":
-        if triple not in (("loaded", "inactive", "dead"), ("loaded", "failed", "failed")) or not inv_id:
-            raise SwitchStillActiveError(
-                f"promote switch unit {switch_unit!r} launch is indeterminate while fence is 'submitting': "
-                f"triple={triple!r}, InvocationID={inv_id!r}"
-            )
-    else:
+    elif fence_status == "exited" and fence_rc == 0:
         if triple not in (
             ("not-found", "inactive", "dead"),
             ("loaded", "inactive", "dead"),
@@ -1181,12 +1300,26 @@ def _verify_promote_switch_exited(
                 f"promote switch unit {switch_unit!r} is still active or unsettled: "
                 f"LoadState={triple[0]!r}, ActiveState={triple[1]!r}, SubState={triple[2]!r}"
             )
+    else:
+        # submitting, interrupted, exited_nonzero, or exited with non-zero rc:
+        # require manager-backed settled unit with non-empty InvocationID.
+        if triple not in (("loaded", "inactive", "dead"), ("loaded", "failed", "failed")) or not inv_id:
+            raise SwitchStillActiveError(
+                f"promote switch unit {switch_unit!r} launch is indeterminate while fence is "
+                f"{fence_status!r} (returncode={fence_rc!r}): triple={triple!r}, InvocationID={inv_id!r}"
+            )
 
-    # Stage 4 (M1): normalize all cgroup probe operational errors to SwitchStillActiveError
+    # Stage 4 (M1): normalize all cgroup probe operational errors to SwitchStillActiveError (identity-bound on SSH)
     settled_failed = triple[1] == "failed" and triple[2] == "failed"
     if settled_failed or cg or cgroup_probe is not None or target_ssh is not None or sys.platform.startswith("linux"):
         probe_fn = cgroup_probe or (
-            _make_remote_cgroup_probe(target_ssh, runner, expected_host=host)
+            _make_remote_cgroup_probe(
+                target_ssh,
+                runner,
+                expected_host=host,
+                paseo_home=clean_home,
+                expected_server_id=expected_sid,
+            )
             if target_ssh
             else _default_cgroup_probe
         )
@@ -1199,6 +1332,16 @@ def _verify_promote_switch_exited(
             raise SwitchStillActiveError(
                 f"cgroup probe failed for promote switch unit {switch_unit!r} ({target_cg!r}): {exc}"
             ) from exc
+        if target_ssh is not None and cgroup_probe is None:
+            if (
+                not isinstance(probe_res, dict)
+                or probe_res.get("hostname") != host
+                or probe_res.get("server_id") != expected_sid
+            ):
+                raise SwitchStillActiveError(
+                    f"remote cgroup probe identity mismatch for promote switch unit {switch_unit!r} "
+                    f"on {host!r}: {probe_res!r}"
+                )
         status = probe_res.get("status") if isinstance(probe_res, dict) else "probe_error"
         if status == "populated":
             raise SwitchStillActiveError(
@@ -1210,13 +1353,33 @@ def _verify_promote_switch_exited(
                 f"cgroup probe failed for promote switch unit {switch_unit!r} ({target_cg!r}): {probe_res!r}"
             )
 
-    # Stage 5 (M1): inspect queued systemd jobs
-    jobs_cmd = "systemctl list-jobs --no-legend"
+    # Stage 5 (M1): inspect queued systemd jobs (identity-bound on SSH)
+    jobs_argv = ["systemctl", "list-jobs", "--no-legend"]
     if target_ssh:
-        jobs_cmd = _wrap_ssh_cmd(target_ssh, jobs_cmd)
+        jobs_inner = " ".join([
+            "python3 -I -B -c",
+            shlex.quote(_TARGET_SWITCH_SYSTEMCTL_PROBE_CODE),
+            shlex.quote(clean_home),
+            shlex.quote(host),
+            shlex.quote(expected_sid),
+            *[shlex.quote(a) for a in jobs_argv],
+        ])
+        jobs_cmd = _wrap_ssh_cmd(target_ssh, jobs_inner)
+    else:
+        jobs_cmd = shlex.join(jobs_argv)
     try:
         jobs_proc = runner(shlex.split(jobs_cmd), label="check no queued promote switch jobs")
-        for line in (jobs_proc.stdout or "").splitlines():
+        jobs_stdout = (
+            _extract_bound_remote_stdout(
+                jobs_proc.stdout or "",
+                host=host,
+                expected_sid=expected_sid,
+                stage_label="check no queued promote switch jobs",
+            )
+            if target_ssh
+            else (jobs_proc.stdout or "")
+        )
+        for line in jobs_stdout.splitlines():
             text = line.strip()
             if not text:
                 continue

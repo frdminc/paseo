@@ -422,7 +422,10 @@ class LinuxPromoteTests(unittest.TestCase):
             if label == "fence promote switch launch":
                 return subprocess.CompletedProcess(
                     argv, 0,
-                    json.dumps({"status": "exited", "state": "exited", "returncode": 0}),
+                    json.dumps({
+                        "status": "exited", "state": "exited", "returncode": 0,
+                        "hostname": host, "server_id": expected_sid,
+                    }),
                     "",
                 )
             if label == "pinned nixos-rebuild switch activation":
@@ -445,16 +448,31 @@ class LinuxPromoteTests(unittest.TestCase):
                     mcr._atomic_write_0600(state_path, (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
                 return subprocess.CompletedProcess(argv, 0, '{"status":"ready"}', "")
             if label == "check promote switch unit exited":
-                return subprocess.CompletedProcess(
-                    argv, 0,
+                show_text = (
                     "LoadState=not-found\nActiveState=inactive\nSubState=dead\n"
-                    "MainPID=0\nControlPID=0\nControlGroup=\nResult=\nInvocationID=\n",
-                    "",
+                    "MainPID=0\nControlPID=0\nControlGroup=\nResult=\nInvocationID=\n"
                 )
+                if argv and argv[0] == "ssh":
+                    return subprocess.CompletedProcess(
+                        argv, 0,
+                        json.dumps({"ok": True, "hostname": host, "server_id": expected_sid, "stdout": show_text}),
+                        "",
+                    )
+                return subprocess.CompletedProcess(argv, 0, show_text, "")
             if label == "check no queued promote switch jobs":
+                if argv and argv[0] == "ssh":
+                    return subprocess.CompletedProcess(
+                        argv, 0,
+                        json.dumps({"ok": True, "hostname": host, "server_id": expected_sid, "stdout": ""}),
+                        "",
+                    )
                 return subprocess.CompletedProcess(argv, 0, "", "")
             if label == "probe remote cgroup v2":
-                return subprocess.CompletedProcess(argv, 0, json.dumps({"status": "absent"}), "")
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"status": "absent", "hostname": host, "server_id": expected_sid}),
+                    "",
+                )
             if label == "check not already activated":
                 return subprocess.CompletedProcess(argv, 0, effective_pre_rev + "\n", "")
             if label == "verify activated configuration-revision":
@@ -3970,26 +3988,42 @@ class LinuxPromoteTests(unittest.TestCase):
             )
         intent_h1c = sorted(run_h1c.glob("consume-intent-pre-activate-*.json"))[0]
         rec_h1c_pre = mcr._read_atomic_journal(intent_h1c, "h1c-pre")
+        sw_unit_h1c = rec_h1c_pre["switch_unit"]
         mcr._atomic_write_0600(
-            run_h1c / f".promote-switch-{rec_h1c_pre['switch_unit']}.json",
+            run_h1c / f".promote-switch-{sw_unit_h1c}.json",
             (json.dumps({
                 "schema": 1,
                 "host": "vps-hub",
                 "rollout_id": self.rollout_id,
                 "grant_id": rec_h1c_pre["grant_id"],
-                "switch_unit": rec_h1c_pre["switch_unit"],
-                "state": "exited",
+                "switch_unit": sw_unit_h1c,
+                "state": "exited_nonzero",
                 "returncode": 1,
                 "launcher_pid": os.getpid(),
                 "updated_at": mcr._format_utc(self.now),
             }, sort_keys=True) + "\n").encode("utf-8"),
         )
+        base_h1c_replay = self._hybrid_runner(host="vps-hub")
+
+        def _h1c_settled_runner(argv, *, label, **kw):
+            if label == "check promote switch unit exited":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    f"LoadState=loaded\nActiveState=failed\nSubState=failed\n"
+                    f"MainPID=0\nControlPID=0\nControlGroup=/system.slice/{sw_unit_h1c}\n"
+                    f"Result=exit-code\nInvocationID=sw2\n",
+                    "",
+                )
+            if label == "check no queued promote switch jobs":
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return base_h1c_replay(argv, label=label, **kw)
+
         rec_h1c = lp.reconcile_consume_intent_file(
             intent_h1c, controller_cmd=self.controller_cmd,
             reason="replay after timed-out switch exited",
-            runner=self._hybrid_runner(host="vps-hub"),
+            runner=_h1c_settled_runner,
             control_state_path=self.vps_ctrl / "control_state.json",
-            cgroup_probe=lambda _cg: {"status": "absent"},
+            cgroup_probe=lambda _cg: {"status": "unpopulated", "populated": 0, "procs": []},
             hostname_fn=lambda: "vps-hub",
             now=self.now,
         )
@@ -4279,7 +4313,10 @@ class LinuxPromoteTests(unittest.TestCase):
             if label == "fence promote switch launch":
                 return subprocess.CompletedProcess(
                     argv, 0,
-                    json.dumps({"status": "cancelled", "state": "cancelled", "newly_cancelled": True}),
+                    json.dumps({
+                        "status": "cancelled", "state": "cancelled", "newly_cancelled": True,
+                        "hostname": "vps-hub", "server_id": "srv_N-kMZYxz7uv1",
+                    }),
                     "",
                 )
             return base_vps(argv, label=label, **kw)
@@ -4648,7 +4685,10 @@ class LinuxPromoteTests(unittest.TestCase):
             if label == "fence promote switch launch":
                 return subprocess.CompletedProcess(
                     argv, 0,
-                    json.dumps({"status": "cancelled", "state": "cancelled"}),
+                    json.dumps({
+                        "status": "cancelled", "state": "cancelled",
+                        "hostname": "vps-hub", "server_id": "srv_N-kMZYxz7uv1",
+                    }),
                     "",
                 )
             if label == "probe remote cgroup v2":
@@ -4800,6 +4840,302 @@ class LinuxPromoteTests(unittest.TestCase):
                 control_dir=self.auth_ctrl, host="vps-hub", target_sha=self.target_sha,
                 phase="pre-promote", repo_root=self.repo, now=self.now,
             )
+
+    def test_r17_h1_m1_interrupted_client_and_per_connection_remote_identity(self) -> None:
+        import signal
+
+        class _HardCrash(BaseException):
+            pass
+
+        def _snap_auth(name: str) -> Path:
+            dest = self.tmp / f"r17-snap-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(self.auth_ctrl / "control_state.json", dest / "control_state.json")
+            shutil.copy2(self.auth_ctrl / "control_state.json.sha256", dest / "control_state.json.sha256")
+            if (self.auth_ctrl / ".control_state.json.generations").exists():
+                shutil.copytree(
+                    self.auth_ctrl / ".control_state.json.generations",
+                    dest / ".control_state.json.generations",
+                )
+            return dest
+
+        def _reset_state(snap: Path) -> None:
+            shutil.copy2(snap / "control_state.json", self.auth_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.auth_ctrl / "control_state.json.sha256")
+            gen_dst = self.auth_ctrl / ".control_state.json.generations"
+            if gen_dst.exists():
+                shutil.rmtree(gen_dst)
+            if (snap / ".control_state.json.generations").exists():
+                shutil.copytree(snap / ".control_state.json.generations", gen_dst)
+            shutil.copy2(snap / "control_state.json", self.vps_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.vps_ctrl / "control_state.json.sha256")
+            g = self.vps_ctrl / ".control_state.json.generations"
+            if g.exists():
+                shutil.rmtree(g)
+            subprocess.run(
+                ["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+                check=True,
+            )
+
+        def _crash_at_vps_switch(run_dir: Path) -> Path:
+            base_r = self._hybrid_runner(host="vps-hub")
+
+            def _r(argv, *, label, **kw):
+                if label == "pinned nixos-rebuild switch activation":
+                    raise _HardCrash("simulated crash before client disposition")
+                return base_r(argv, label=label, **kw)
+
+            with self.assertRaises(_HardCrash):
+                lp.run_linux_promote(
+                    host="vps-hub", run_dir=run_dir, paseo_home=self.vps_home,
+                    paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                    deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                    target_sha=self.target_sha, approval_file=self.vps_approval,
+                    receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                    pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                    kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                    controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                    repo_root=self.repo, apply=True, runner=_r,
+                    hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+                )
+            return sorted(run_dir.glob("consume-intent-pre-activate-*.json"))[0]
+
+        launcher_wrapper = (
+            "import socket, sys\n"
+            "code = sys.argv[1]\n"
+            "rest = sys.argv[2:]\n"
+            "socket.gethostname = lambda: 'vps-hub'\n"
+            "sys.argv = ['launcher', *rest]\n"
+            "exec(compile(code, 'launcher', 'exec'), {'__name__': '__main__'})\n"
+        )
+        snap = _snap_auth("base")
+        base_vps = self._hybrid_runner(host="vps-hub")
+
+        # ---- H1a: REAL launcher whose client is killed by SIGKILL records 'interrupted' and stays fenced on not-found ----
+        _reset_state(snap)
+        run_h1a = self.tmp / "r17-h1a"
+        run_h1a.mkdir(mode=0o700)
+        intent_h1a = _crash_at_vps_switch(run_h1a)
+        pre_h1a = mcr._read_atomic_journal(intent_h1a, "r17-h1a-pre")
+        sw_unit_h1a = pre_h1a["switch_unit"]
+        kill_inner = [sys.executable, "-I", "-B", "-c", "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n"]
+        fenced_h1a = lp._build_fenced_switch_argv(
+            python_bin=sys.executable,
+            fence_dir=str(run_h1a),
+            switch_unit=sw_unit_h1a,
+            host="vps-hub",
+            rollout_id=self.rollout_id,
+            grant_id=pre_h1a["grant_id"],
+            paseo_home=str(self.vps_home),
+            transient_switch_argv=kill_inner,
+        )
+        proc_h1a = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", launcher_wrapper, fenced_h1a[4], *fenced_h1a[5:]],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(proc_h1a.returncode, 128 + signal.SIGKILL, proc_h1a.stderr)
+        state_h1a = json.loads((run_h1a / f".promote-switch-{sw_unit_h1a}.json").read_text(encoding="utf-8"))
+        self.assertEqual(state_h1a["state"], "interrupted")
+        self.assertEqual(state_h1a["returncode"], -signal.SIGKILL)
+
+        with self.assertRaisesRegex(lp.SwitchStillActiveError, "indeterminate"):
+            lp.reconcile_consume_intent_file(
+                intent_h1a, controller_cmd=self.controller_cmd,
+                reason="replay after SIGKILL with not-found unit",
+                runner=self._hybrid_runner(host="vps-hub"),
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub",
+                cgroup_probe=lambda _cg: {"status": "absent"},
+                now=self.now,
+            )
+        auth_h1a = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_h1a["status"], "REVOKED")
+        self.assertIn("vps-hub", auth_h1a["in_flight"])
+        with self.assertRaisesRegex(ValueError, "in_flight"):
+            mcr.claim_controller_rollback(
+                control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+                approval_sha256="1" * 64, reason="blocked after SIGKILL not-found", now=self.now,
+            )
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            mcr.issue_controller_grant(
+                control_dir=self.auth_ctrl, host="dann", target_sha=self.target_sha,
+                phase="pre-promote", repo_root=self.repo, now=self.now,
+            )
+
+        def _settled_killed_runner(argv, *, label, **kw):
+            if label == "check promote switch unit exited":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    f"LoadState=loaded\nActiveState=failed\nSubState=failed\n"
+                    f"MainPID=0\nControlPID=0\nControlGroup=/system.slice/{sw_unit_h1a}\n"
+                    f"Result=signal\nInvocationID=sw-killed\n",
+                    "",
+                )
+            return base_vps(argv, label=label, **kw)
+
+        rec_h1a = lp.reconcile_consume_intent_file(
+            intent_h1a, controller_cmd=self.controller_cmd,
+            reason="replay after manager-backed settled unit",
+            runner=_settled_killed_runner,
+            control_state_path=self.vps_ctrl / "control_state.json",
+            hostname_fn=lambda: "vps-hub",
+            cgroup_probe=lambda _cg: {"status": "unpopulated", "populated": 0, "procs": []},
+            now=self.now,
+        )
+        self.assertTrue(rec_h1a["ok"])
+        self.assertEqual(rec_h1a["state"], "reconciled_revoked")
+        self.assertEqual(json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"], {})
+        rb_h1a = mcr.claim_controller_rollback(
+            control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+            approval_sha256="1" * 64, reason="unblocked after manager-backed exit", now=self.now,
+        )
+        self.assertTrue(rb_h1a["ok"])
+
+        # ---- H1b: REAL launcher nonzero exit -> 'exited_nonzero' AND legacy 'exited'/rc=1 both stay fenced on not-found ----
+        _reset_state(snap)
+        run_h1b = self.tmp / "r17-h1b"
+        run_h1b.mkdir(mode=0o700)
+        intent_h1b = _crash_at_vps_switch(run_h1b)
+        pre_h1b = mcr._read_atomic_journal(intent_h1b, "r17-h1b-pre")
+        sw_unit_h1b = pre_h1b["switch_unit"]
+        exit1_inner = [sys.executable, "-I", "-B", "-c", "import sys\nsys.exit(1)\n"]
+        fenced_h1b = lp._build_fenced_switch_argv(
+            python_bin=sys.executable,
+            fence_dir=str(run_h1b),
+            switch_unit=sw_unit_h1b,
+            host="vps-hub",
+            rollout_id=self.rollout_id,
+            grant_id=pre_h1b["grant_id"],
+            paseo_home=str(self.vps_home),
+            transient_switch_argv=exit1_inner,
+        )
+        proc_h1b = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", launcher_wrapper, fenced_h1b[4], *fenced_h1b[5:]],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(proc_h1b.returncode, 1, proc_h1b.stderr)
+        state_path_h1b = run_h1b / f".promote-switch-{sw_unit_h1b}.json"
+        state_h1b = json.loads(state_path_h1b.read_text(encoding="utf-8"))
+        self.assertEqual(state_h1b["state"], "exited_nonzero")
+        self.assertEqual(state_h1b["returncode"], 1)
+
+        with self.assertRaisesRegex(lp.SwitchStillActiveError, "indeterminate"):
+            lp.reconcile_consume_intent_file(
+                intent_h1b, controller_cmd=self.controller_cmd,
+                reason="replay after exited_nonzero with not-found unit",
+                runner=self._hybrid_runner(host="vps-hub"),
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub",
+                cgroup_probe=lambda _cg: {"status": "absent"},
+                now=self.now,
+            )
+        self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
+
+        # Legacy fence record with state='exited' and non-zero returncode=1 MUST also fail closed on not-found.
+        state_h1b["state"] = "exited"
+        mcr._atomic_write_0600(state_path_h1b, (json.dumps(state_h1b, sort_keys=True) + "\n").encode("utf-8"))
+        with self.assertRaisesRegex(lp.SwitchStillActiveError, "indeterminate"):
+            lp.reconcile_consume_intent_file(
+                intent_h1b, controller_cmd=self.controller_cmd,
+                reason="replay after legacy exited rc=1 with not-found unit",
+                runner=self._hybrid_runner(host="vps-hub"),
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub",
+                cgroup_probe=lambda _cg: {"status": "absent"},
+                now=self.now,
+            )
+        self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
+
+        # ---- M1a/M1b/M1c: endpoint flips after initial identity + fence checks MUST fence slot ----
+        m1_cases = (
+            ("show-flip", "check promote switch unit exited",
+             json.dumps({"ok": True, "hostname": "dann", "server_id": "srv_DIviLykMZPIM",
+                         "stdout": "LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\nControlPID=0\nControlGroup=\nResult=\nInvocationID=\n"})),
+            ("cgroup-wrong-sid", "probe remote cgroup v2",
+             json.dumps({"status": "absent", "hostname": "vps-hub", "server_id": "srv_DIviLykMZPIM"})),
+            ("cgroup-wrong-host", "probe remote cgroup v2",
+             json.dumps({"status": "absent", "hostname": "dann", "server_id": "srv_N-kMZYxz7uv1"})),
+            ("jobs-flip", "check no queued promote switch jobs",
+             json.dumps({"ok": True, "hostname": "dann", "server_id": "srv_DIviLykMZPIM", "stdout": ""})),
+        )
+        for case_name, flip_label, bad_payload in m1_cases:
+            _reset_state(snap)
+            run_m = self.tmp / f"r17-{case_name}"
+            run_m.mkdir(mode=0o700)
+            intent_m = _crash_at_vps_switch(run_m)
+
+            def _make_flip_runner(lbl: str, payload: str):
+                def _r(argv, *, label, **kw):
+                    if label == "verify promote switch target identity":
+                        return subprocess.CompletedProcess(
+                            argv, 0, json.dumps({"ok": True, "hostname": "vps-hub", "server_id": "srv_N-kMZYxz7uv1"}), ""
+                        )
+                    if label == "fence promote switch launch":
+                        return subprocess.CompletedProcess(
+                            argv, 0, json.dumps({
+                                "status": "cancelled", "state": "cancelled",
+                                "hostname": "vps-hub", "server_id": "srv_N-kMZYxz7uv1",
+                            }), ""
+                        )
+                    if label == lbl:
+                        return subprocess.CompletedProcess(argv, 0, payload, "")
+                    return base_vps(argv, label=label, **kw)
+                return _r
+
+            with self.assertRaises(lp.SwitchStillActiveError):
+                lp.reconcile_consume_intent_file(
+                    intent_m, controller_cmd=self.controller_cmd,
+                    reason=f"endpoint flip test {case_name}",
+                    runner=_make_flip_runner(flip_label, bad_payload),
+                    control_state_path=self.vps_ctrl / "control_state.json",
+                    target_ssh="vps-hub",
+                    now=self.now,
+                )
+            auth_m = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(auth_m["status"], "REVOKED", case_name)
+            self.assertIn("vps-hub", auth_m["in_flight"], case_name)
+            with self.assertRaisesRegex(ValueError, "in_flight"):
+                mcr.claim_controller_rollback(
+                    control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+                    approval_sha256="2" * 64, reason=f"blocked on {case_name}", now=self.now,
+                )
+
+        # ---- M1d: REAL _TARGET_SWITCH_SYSTEMCTL_PROBE_CODE refuses wrong server-id without executing command ----
+        run_m1d = self.tmp / "r17-m1d"
+        run_m1d.mkdir(mode=0o700)
+        wrong_home = run_m1d / "wrong-home"
+        wrong_home.mkdir()
+        (wrong_home / "server-id").write_text("srv_WRONG\n", encoding="utf-8")
+        sentinel_m1d = run_m1d / "should-not-run.flag"
+        probe_wrapper = (
+            "import socket, sys\n"
+            "code = sys.argv[1]\n"
+            "rest = sys.argv[2:]\n"
+            "socket.gethostname = lambda: 'vps-hub'\n"
+            "sys.argv = ['probe', *rest]\n"
+            "exec(compile(code, 'probe', 'exec'), {'__name__': '__main__'})\n"
+        )
+        inner_m1d = [
+            sys.executable, "-I", "-B", "-c",
+            "import pathlib, sys\npathlib.Path(sys.argv[1]).write_text('ran\\n', encoding='utf-8')\n",
+            str(sentinel_m1d),
+        ]
+        proc_m1d = subprocess.run(
+            [
+                sys.executable, "-I", "-B", "-c", probe_wrapper,
+                lp._TARGET_SWITCH_SYSTEMCTL_PROBE_CODE,
+                str(wrong_home), "vps-hub", "srv_N-kMZYxz7uv1",
+                *inner_m1d,
+            ],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(proc_m1d.returncode, 0, proc_m1d.stderr)
+        res_m1d = json.loads(proc_m1d.stdout)
+        self.assertIs(res_m1d["ok"], False)
+        self.assertEqual(res_m1d["status"], "identity_mismatch")
+        self.assertFalse(sentinel_m1d.exists())
 
 
 if __name__ == "__main__":
