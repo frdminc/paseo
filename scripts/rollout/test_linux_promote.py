@@ -8873,6 +8873,422 @@ class LinuxPromoteTests(unittest.TestCase):
             mcr._DETACHED_REVOKE_LOCK_HOOK = orig_rev_hook
             mcr._DETACHED_INSTALL_LOCK_HOOK = orig_inst_hook
 
+    def test_r25_m1_m2_corrupt_baseline_marker_interrupt_and_r23_pending_migration(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        class _HardCrash(BaseException):
+            pass
+
+        def _snap_auth(name: str) -> Path:
+            dest = self.tmp / f"r25-snap-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(self.auth_ctrl / "control_state.json", dest / "control_state.json")
+            shutil.copy2(self.auth_ctrl / "control_state.json.sha256", dest / "control_state.json.sha256")
+            if (self.auth_ctrl / ".control_state.json.generations").exists():
+                shutil.copytree(
+                    self.auth_ctrl / ".control_state.json.generations",
+                    dest / ".control_state.json.generations",
+                )
+            return dest
+
+        def _reset_state(snap: Path) -> None:
+            shutil.copy2(snap / "control_state.json", self.auth_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.auth_ctrl / "control_state.json.sha256")
+            gen_dst = self.auth_ctrl / ".control_state.json.generations"
+            if gen_dst.exists():
+                shutil.rmtree(gen_dst)
+            if (snap / ".control_state.json.generations").exists():
+                shutil.copytree(snap / ".control_state.json.generations", gen_dst)
+            shutil.copy2(snap / "control_state.json", self.vps_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.vps_ctrl / "control_state.json.sha256")
+            g = self.vps_ctrl / ".control_state.json.generations"
+            if g.exists():
+                shutil.rmtree(g)
+            wi = mcr._detached_write_intent_path(self.vps_ctrl / "control_state.json")
+            if wi.exists():
+                wi.unlink()
+            for sub in ("approvals", "switch-resolutions"):
+                p = self.auth_ctrl / sub
+                if p.exists():
+                    shutil.rmtree(p)
+            subprocess.run(
+                ["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+                check=True,
+            )
+
+        def _snap_intent(intent_path: Path, name: str) -> Path:
+            dest = self.tmp / f"r25-intent-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(intent_path, dest / intent_path.name)
+            gdir = intent_path.parent / f".{intent_path.name}.generations"
+            if gdir.exists():
+                shutil.copytree(gdir, dest / gdir.name)
+            return dest
+
+        def _restore_intent(intent_path: Path, snap_dir: Path) -> None:
+            shutil.copy2(snap_dir / intent_path.name, intent_path)
+            gdir = intent_path.parent / f".{intent_path.name}.generations"
+            if gdir.exists():
+                shutil.rmtree(gdir)
+            src_g = snap_dir / gdir.name
+            if src_g.exists():
+                shutil.copytree(src_g, gdir)
+
+        base_vps = self._hybrid_runner(host="vps-hub")
+        run_dir = self.tmp / "r25"
+        run_dir.mkdir(mode=0o700)
+
+        def _crash_runner(argv, *, label, **kw):
+            if label == "pinned nixos-rebuild switch activation":
+                raise _HardCrash("simulated crash")
+            return base_vps(argv, label=label, **kw)
+
+        with self.assertRaises(_HardCrash):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_dir, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=_crash_runner,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        intent_path = sorted(run_dir.glob("consume-intent-pre-activate-*.json"))[0]
+        intent = mcr._read_atomic_journal(intent_path, "r25-intent")
+        sw_unit = intent["switch_unit"]
+        grant_id = intent["grant_id"]
+        agent_id = "01e043c2-daa2-4bcf-b66f-3cad14f88df5"
+        res_file = run_dir / "switch-exit-resolution.json"
+        mcr._atomic_write_0600(
+            run_dir / f".promote-switch-{sw_unit}.json",
+            (json.dumps({
+                "schema": 1,
+                "host": "vps-hub",
+                "rollout_id": self.rollout_id,
+                "grant_id": grant_id,
+                "switch_unit": sw_unit,
+                "state": "exited_nonzero",
+                "returncode": 1,
+                "launcher_pid": os.getpid(),
+                "updated_at": mcr._format_utc(mcr._utc_now()),
+            }, sort_keys=True) + "\n").encode("utf-8"),
+        )
+        snap = _snap_auth("in-flight")
+        intent_snap = _snap_intent(intent_path, "pre-replay")
+        _reset_state(snap)
+        _restore_intent(intent_path, intent_snap)
+
+        dec = self._ingest_signed_switch_card(
+            run_dir, question_card_id="qc-r25", host="vps-hub", grant_id=grant_id, switch_unit=sw_unit
+        )
+        issued = mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+            question_card_id="qc-r25", issued_by=agent_id,
+            observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha, summary="testing R25 corrupt baseline marker and R23 migration",
+            journal_checked=True, process_tree_checked=True,
+        )
+        short_live = self.prev_sha[:12]
+
+        def _drop_after_commit(argv, *, label, **kw):
+            if label == "verify promote switch target revision":
+                return subprocess.CompletedProcess(argv, 0, short_live + "\n", "")
+            out = base_vps(argv, label=label, **kw)
+            if label.startswith("authoritative controller-complete"):
+                raise _HardCrash("drop reply after commit")
+            return out
+
+        with self.assertRaises(_HardCrash):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="lost completion reply for r25",
+                runner=_drop_after_commit,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub", cgroup_probe=lambda _cg: {"status": "absent"},
+                resolution_receipt_path=res_file,
+            )
+        stale_bytes = (self.vps_ctrl / "control_state.json").read_bytes()
+        stale_sha_bytes = (self.vps_ctrl / "control_state.json.sha256").read_bytes()
+        corrupt_sha_bytes = f"{'e' * 64}  control_state.json\n".encode("utf-8")
+        revoked_gen = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["generation"]
+        mcr.readmit_control_state(
+            control_state_path=self.auth_ctrl / "control_state.json",
+            pins_file=self.auth_ctrl / "pins.json",
+            from_revoked_generation=revoked_gen,
+            recovery_reason="readmit for r25 tests",
+            admitted_hosts=["vps-hub"],
+            expected_canary_run_dir=self.pins["expected_canary_run_dir"],
+            repo_root=self.repo,
+        )
+        incoming_gen3 = run_dir / "incoming-gen3.json"
+        gen3_bytes = (self.auth_ctrl / "control_state.json").read_bytes()
+        gen3_digest = mcr._sha256_bytes(gen3_bytes)
+        gen3_obj = json.loads(gen3_bytes.decode("utf-8"))
+        gen3_num = gen3_obj["generation"]
+        mcr._atomic_write_0600(incoming_gen3, gen3_bytes)
+        mcr._atomic_write_0600(incoming_gen3.with_name(incoming_gen3.name + ".sha256"), f"{gen3_digest}  {incoming_gen3.name}\n".encode("utf-8"))
+        diff_gen3 = run_dir / "diff-gen3.json"
+        diff_bytes = mcr._canonical_json_bytes({**gen3_obj, "recovery_reason": "different readmit snapshot"})
+        mcr._atomic_write_0600(diff_gen3, diff_bytes)
+        mcr._atomic_write_0600(diff_gen3.with_name(diff_gen3.name + ".sha256"), f"{mcr._sha256_bytes(diff_bytes)}  {diff_gen3.name}\n".encode("utf-8"))
+        mcr.revoke_switch_approval(
+            control_dir=self.auth_ctrl, question_card_id="qc-r25", reason="revoked post-readmit"
+        )
+
+        def _lookup_only(argv, *, label, **kw):
+            if label == "authoritative controller-lookup-completion":
+                return lp._run_cmd(argv, label=label, **kw)
+            raise AssertionError(f"forbidden call during historical recovery: {label}")
+
+        def _forbid_all(argv, *, label, **kw):
+            raise AssertionError(f"forbidden call during local_cleanup_pending retry: {label}")
+
+        dest_cs = self.vps_ctrl / "control_state.json"
+        dest_sha = dest_cs.with_name(dest_cs.name + ".sha256")
+        wi_path = mcr._detached_write_intent_path(dest_cs)
+        orig_inst_hook = mcr._DETACHED_INSTALL_LOCK_HOOK
+        try:
+            def _crash_after_intent(stage: str, p: Path) -> None:
+                if stage == "after_intent_before_json" and p == dest_cs:
+                    raise _HardCrash("simulated crash after marker before JSON")
+
+            # ---- M1a: R25 marker interrupted before JSON over unmanaged corrupt pair retries cleanly ----
+            dest_cs.write_bytes(stale_bytes)
+            dest_sha.write_bytes(corrupt_sha_bytes)
+            if wi_path.exists():
+                wi_path.unlink()
+            mcr._DETACHED_INSTALL_LOCK_HOOK = _crash_after_intent
+            with self.assertRaises(_HardCrash):
+                mcr.install_detached_control_state_snapshot(
+                    source_path=incoming_gen3, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+                )
+            mcr._DETACHED_INSTALL_LOCK_HOOK = None
+            marker = json.loads(wi_path.read_text(encoding="utf-8"))
+            self.assertEqual(marker["prior_json_sha256"], mcr._sha256_bytes(stale_bytes))
+            self.assertEqual(marker["prior_sidecar_sha256"], mcr._sha256_bytes(corrupt_sha_bytes))
+            self.assertEqual(dest_cs.read_bytes(), stale_bytes)
+
+            mcr.install_detached_control_state_snapshot(
+                source_path=incoming_gen3, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+            )
+            self.assertFalse(wi_path.exists())
+            repaired_a, sha_a = mcr._read_regular_json(dest_cs, "m1a installed")
+            mcr._verify_mandatory_sidecar(dest_cs, sha_a, "m1a installed")
+            self.assertEqual(repaired_a["status"], "ADMITTED")
+            self.assertEqual(repaired_a["generation"], gen3_num)
+            rec_m1a = lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="r25 m1a finish after recovered install", runner=_lookup_only,
+                control_state_path=dest_cs, resolution_receipt_path=res_file,
+                now=mcr._utc_now() + dt.timedelta(hours=2),
+            )
+            self.assertTrue(rec_m1a["ok"])
+            self.assertEqual(rec_m1a["state"], "reconciled_revoked")
+            self.assertEqual(dest_cs.read_bytes(), gen3_bytes)
+
+            # ---- M1b: interrupted marker followed by revoke clears aborted marker & surfaces refresh error ----
+            _restore_intent(intent_path, intent_snap)
+            dest_cs.write_bytes(stale_bytes)
+            dest_sha.write_bytes(corrupt_sha_bytes)
+            mcr._DETACHED_INSTALL_LOCK_HOOK = _crash_after_intent
+            with self.assertRaises(_HardCrash):
+                mcr.install_detached_control_state_snapshot(
+                    source_path=incoming_gen3, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+                )
+            mcr._DETACHED_INSTALL_LOCK_HOOK = None
+            self.assertTrue(wi_path.is_file())
+            with self.assertRaisesRegex(RuntimeError, "install-detached-control-state"):
+                lp.reconcile_consume_intent_file(
+                    intent_path, controller_cmd=self.controller_cmd,
+                    reason="r25 m1b revoke after aborted install marker", runner=_lookup_only,
+                    control_state_path=dest_cs, resolution_receipt_path=res_file,
+                    now=mcr._utc_now() + dt.timedelta(hours=2),
+                )
+            self.assertFalse(wi_path.exists())
+
+            # ---- M1c: external modification after marker publish fails closed for both writers ----
+            dest_cs.write_bytes(stale_bytes)
+            dest_sha.write_bytes(corrupt_sha_bytes)
+            mcr._DETACHED_INSTALL_LOCK_HOOK = _crash_after_intent
+            with self.assertRaises(_HardCrash):
+                mcr.install_detached_control_state_snapshot(
+                    source_path=incoming_gen3, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+                )
+            mcr._DETACHED_INSTALL_LOCK_HOOK = None
+            dest_cs.write_bytes(stale_bytes + b"\n")
+            with self.assertRaisesRegex(ValueError, "changed after aborted write intent"):
+                mcr.install_detached_control_state_snapshot(
+                    source_path=incoming_gen3, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+                )
+            with self.assertRaisesRegex(ValueError, "changed after aborted write intent"):
+                mcr.revoke_detached_control_state_snapshot(
+                    control_state_path=dest_cs, host="vps-hub", reason="must reject tampered baseline",
+                    rollout_id=self.rollout_id, detached_only=True,
+                    authoritative_control_dir=self.auth_ctrl, expect_rollout_id=self.rollout_id,
+                    max_generation=intent["controller_generation"],
+                    revoke_corrupt_only_if_revoked=True, authoritative_status="ADMITTED",
+                )
+            wi_path.unlink()
+
+            # ---- M1d: legacy R24 8-key install marker resumes exact match, refuses different snapshot ----
+            dest_cs.write_bytes(stale_bytes)
+            dest_sha.write_bytes(corrupt_sha_bytes)
+            leg_body = {
+                "schema": mcr.SCHEMA,
+                "kind": "detached_snapshot_write_intent",
+                "op": "install",
+                "target_name": dest_cs.name,
+                "target_sha256": gen3_digest,
+                "rollout_id": self.rollout_id,
+                "generation": gen3_num,
+                "status": "ADMITTED",
+            }
+            leg_env = {**leg_body, "record_sha256": mcr._sha256_bytes(mcr._canonical_json_bytes(leg_body))}
+            mcr._atomic_write_0600(wi_path, mcr._canonical_json_bytes(leg_env))
+            with self.assertRaisesRegex(ValueError, "corrupt and does not match write intent"):
+                mcr.install_detached_control_state_snapshot(
+                    source_path=diff_gen3, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+                )
+            mcr.install_detached_control_state_snapshot(
+                source_path=incoming_gen3, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+            )
+            self.assertFalse(wi_path.exists())
+            self.assertEqual(dest_cs.read_bytes(), gen3_bytes)
+        finally:
+            mcr._DETACHED_INSTALL_LOCK_HOOK = orig_inst_hook
+
+        # ---- M2: actual R23 local_cleanup_pending checkpoint fixture (no local_cleanup_control_state_path) ----
+        r23_swr = {
+            "resolution_id": issued["resolution_id"],
+            "question_card_id": "qc-r25",
+            "authorized_by": "djbclark",
+            "decision_sha256": dec["decision_sha256"],
+            "switch_unit": sw_unit,
+            "disposition": "unsubmitted_pre_launch_refusal",
+            "observed_fence_state": "exited_nonzero",
+            "approved_observed_revision": self.prev_sha,
+            "live_observed_revision": short_live,
+            "resolution_sha256": issued["resolution_sha256"],
+        }
+        r23_intent_payload = {
+            k: v for k, v in intent.items() if k not in ("generation", *mcr._JOURNAL_ENVELOPE_KEYS)
+        }
+        r23_intent_payload.update({
+            "state": "local_cleanup_pending",
+            "reconciled_action": "recovered_committed_completion",
+            "controller_status": "ADMITTED",
+            "reconciled_generation": gen3_num,
+            "switch_launched": False,
+            "switch_exited": True,
+            "switch_unit": sw_unit,
+            "switch_exit_resolution": r23_swr,
+            "reconciliation_errors": ["local detached snapshot revoke failed: disk full"],
+            "updated_at": mcr._format_utc(mcr._utc_now()),
+        })
+        r23_intent_payload.pop("local_cleanup_control_state_path", None)
+        r23_intent_path = run_dir / f"consume-intent-pre-activate-{grant_id}.r23.json"
+        mcr._write_atomic_journal(r23_intent_path, r23_intent_payload)
+        dest_cs.write_bytes(stale_bytes)
+        dest_sha.write_bytes(stale_sha_bytes)
+
+        # Normal replay without adoption flag rejects R23 checkpoint.
+        with self.assertRaisesRegex(ValueError, "--adopt-r23-local-cleanup-target"):
+            lp.reconcile_consume_intent_file(
+                r23_intent_path, controller_cmd=self.controller_cmd,
+                reason="r25 m2 missing adopt flag", runner=_forbid_all,
+                control_state_path=dest_cs, resolution_receipt_path=res_file,
+            )
+        # Adoption without --control-state rejects.
+        with self.assertRaisesRegex(ValueError, "requires explicit --control-state"):
+            lp.reconcile_consume_intent_file(
+                r23_intent_path, controller_cmd=self.controller_cmd,
+                reason="r25 m2 adopt without path", runner=_forbid_all,
+                control_state_path=None, resolution_receipt_path=res_file,
+                adopt_r23_local_cleanup_target=True,
+            )
+        # Adoption on non-local_cleanup_pending rejects.
+        _restore_intent(intent_path, intent_snap)
+        with self.assertRaisesRegex(ValueError, "only valid for state 'local_cleanup_pending'"):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="r25 m2 adopt wrong state", runner=_forbid_all,
+                control_state_path=dest_cs, adopt_r23_local_cleanup_target=True,
+            )
+
+        # Atomic binding before local write: transient failure binds target path permanently.
+        with mock.patch.object(
+            mcr, "revoke_detached_control_state_snapshot",
+            side_effect=OSError("r25 m2 transient write fail"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "r25 m2 transient write fail"):
+                lp.reconcile_consume_intent_file(
+                    r23_intent_path, controller_cmd=self.controller_cmd,
+                    reason="r25 m2 bind before local write", runner=_forbid_all,
+                    control_state_path=dest_cs, resolution_receipt_path=res_file,
+                    adopt_r23_local_cleanup_target=True,
+                )
+        bound_cp = mcr._read_atomic_journal(r23_intent_path, "r25-m2-bound")
+        self.assertEqual(bound_cp["state"], "local_cleanup_pending")
+        self.assertEqual(bound_cp["local_cleanup_control_state_path"], str(dest_cs.resolve()))
+        self.assertEqual(bound_cp["switch_exit_resolution"]["live_observed_revision"], short_live)
+
+        # Once bound, omitted or changed paths fail even WITH adopt_r23_local_cleanup_target=True.
+        other_cs = self.tmp / "r25-other" / "control_state.json"
+        other_cs.parent.mkdir(mode=0o700)
+        other_cs.write_bytes(stale_bytes)
+        other_cs.with_name(other_cs.name + ".sha256").write_bytes(stale_sha_bytes)
+        with self.assertRaisesRegex(ValueError, "requires --control-state"):
+            lp.reconcile_consume_intent_file(
+                r23_intent_path, controller_cmd=self.controller_cmd,
+                reason="r25 m2 omitted after bind", runner=_forbid_all,
+                control_state_path=None, adopt_r23_local_cleanup_target=True,
+            )
+        with self.assertRaisesRegex(ValueError, "disagrees with local_cleanup_pending target"):
+            lp.reconcile_consume_intent_file(
+                r23_intent_path, controller_cmd=self.controller_cmd,
+                reason="r25 m2 wrong path after bind", runner=_forbid_all,
+                control_state_path=other_cs, adopt_r23_local_cleanup_target=True,
+            )
+        # Normal retry (flag no longer needed) completes with zero controller/target calls.
+        rec_m2 = lp.reconcile_consume_intent_file(
+            r23_intent_path, controller_cmd=self.controller_cmd,
+            reason="r25 m2 retry after bind", runner=_forbid_all,
+            control_state_path=dest_cs, resolution_receipt_path=res_file,
+        )
+        self.assertTrue(rec_m2["ok"])
+        self.assertEqual(rec_m2["state"], "reconciled_revoked")
+        self.assertEqual(rec_m2["switch_exit_resolution"]["live_observed_revision"], short_live)
+        self.assertEqual(json.loads(dest_cs.read_text(encoding="utf-8"))["status"], "REVOKED")
+
+        # Direct one-shot CLI adoption of a fresh R23 fixture succeeds cleanly.
+        r23_cli_path = run_dir / f"consume-intent-pre-activate-{grant_id}.r23cli.json"
+        mcr._write_atomic_journal(r23_cli_path, r23_intent_payload)
+        dest_cs.write_bytes(stale_bytes)
+        dest_sha.write_bytes(stale_sha_bytes)
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc_cli = lp.main([
+                "--reconcile-intent-file", str(r23_cli_path),
+                "--controller-cmd", self.controller_cmd,
+                "--reason", "r25 m2 cli one-shot adopt",
+                "--control-state", str(dest_cs),
+                "--switch-exit-resolution", str(res_file),
+                "--adopt-r23-local-cleanup-target",
+            ])
+        self.assertEqual(rc_cli, 0, err_buf.getvalue())
+        cli_res = json.loads(out_buf.getvalue())
+        self.assertEqual(cli_res["state"], "reconciled_revoked")
+        self.assertEqual(cli_res["switch_exit_resolution"]["live_observed_revision"], short_live)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2687,7 +2687,7 @@ def revoke_admission(
 
 _DETACHED_REVOKE_LOCK_HOOK: Callable[[str, Path], None] | None = None
 _DETACHED_INSTALL_LOCK_HOOK: Callable[[str, Path], None] | None = None
-_DETACHED_WRITE_INTENT_KEYS = frozenset({
+_DETACHED_WRITE_INTENT_LEGACY_KEYS = frozenset({
     "schema",
     "kind",
     "op",
@@ -2697,13 +2697,34 @@ _DETACHED_WRITE_INTENT_KEYS = frozenset({
     "generation",
     "status",
 })
+_DETACHED_WRITE_INTENT_KEYS = _DETACHED_WRITE_INTENT_LEGACY_KEYS | frozenset({
+    "prior_json_sha256",
+    "prior_sidecar_sha256",
+})
+
+
+def _detached_file_sha256_or_none(path: Path, label: str) -> str | None:
+    if path.is_symlink():
+        raise ValueError(f"{label} must not be a symlink: {path}")
+    if not path.exists():
+        return None
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f"{label} is not a regular file: {path}")
+    return _sha256_bytes(path.read_bytes())
 
 
 def _detached_write_intent_path(cs_path: Path) -> Path:
     return cs_path.parent / f".{cs_path.name}.write-intent.json"
 
 
-def _reconcile_detached_write_intent_locked(cs_path: Path) -> str | None:
+def _reconcile_detached_write_intent_locked(
+    cs_path: Path,
+    *,
+    resume_install_sha256: str | None = None,
+    resume_install_rollout_id: str | None = None,
+    resume_install_generation: int | None = None,
+    resume_install_status: str | None = None,
+) -> str | None:
     """Repair an interrupted detached JSON/sidecar write under `_control_lock`."""
     intent_path = _detached_write_intent_path(cs_path)
     sha_path = cs_path.with_name(cs_path.name + ".sha256")
@@ -2717,7 +2738,11 @@ def _reconcile_detached_write_intent_locked(cs_path: Path) -> str | None:
         return None
     _require_private_regular_file(intent_path, "detached snapshot write-intent")
     data, _marker_sha = _read_regular_json(intent_path, "detached snapshot write-intent")
-    if set(data.keys()) != _DETACHED_WRITE_INTENT_KEYS | {"record_sha256"}:
+    data_keys = set(data.keys())
+    if data_keys not in (
+        _DETACHED_WRITE_INTENT_KEYS | {"record_sha256"},
+        _DETACHED_WRITE_INTENT_LEGACY_KEYS | {"record_sha256"},
+    ):
         raise ValueError(f"invalid detached snapshot write-intent keys: {sorted(data.keys())!r}")
     rec_sha = data.get("record_sha256")
     if not isinstance(rec_sha, str) or not SHA256_RE.fullmatch(rec_sha):
@@ -2736,29 +2761,55 @@ def _reconcile_detached_write_intent_locked(cs_path: Path) -> str | None:
     target_sha = body.get("target_sha256")
     if not isinstance(target_sha, str) or not SHA256_RE.fullmatch(target_sha):
         raise ValueError(f"invalid detached snapshot write-intent target_sha256: {target_sha!r}")
+    has_prior_baseline = "prior_json_sha256" in body
+    if has_prior_baseline:
+        for pk in ("prior_json_sha256", "prior_sidecar_sha256"):
+            pv = body.get(pk)
+            if pv is not None and (not isinstance(pv, str) or not SHA256_RE.fullmatch(pv)):
+                raise ValueError(f"invalid detached snapshot write-intent {pk}: {pv!r}")
 
-    if cs_path.exists():
-        if not stat.S_ISREG(cs_path.lstat().st_mode):
-            raise ValueError(f"controller state path is not a regular file: {cs_path}")
-        cur_sha = _sha256_bytes(cs_path.read_bytes())
-        if cur_sha == target_sha:
-            expected_sidecar = f"{target_sha}  {cs_path.name}\n".encode("utf-8")
-            needs_sidecar = True
-            if sha_path.exists() and stat.S_ISREG(sha_path.lstat().st_mode):
-                try:
-                    needs_sidecar = sha_path.read_bytes() != expected_sidecar
-                except OSError:
-                    needs_sidecar = True
-            if needs_sidecar:
-                _atomic_write_0600(sha_path, expected_sidecar)
+    cur_json_sha = _detached_file_sha256_or_none(cs_path, "controller state")
+    if cur_json_sha == target_sha:
+        expected_sidecar = f"{target_sha}  {cs_path.name}\n".encode("utf-8")
+        needs_sidecar = True
+        if sha_path.exists() and stat.S_ISREG(sha_path.lstat().st_mode):
+            try:
+                needs_sidecar = sha_path.read_bytes() != expected_sidecar
+            except OSError:
+                needs_sidecar = True
+        if needs_sidecar:
+            _atomic_write_0600(sha_path, expected_sidecar)
+        intent_path.unlink()
+        _fsync_dir(cs_path.parent)
+        return "repaired_sidecar"
+
+    cur_sidecar_sha = _detached_file_sha256_or_none(sha_path, "controller state sha256 sidecar")
+    if has_prior_baseline:
+        if cur_json_sha == body["prior_json_sha256"] and cur_sidecar_sha == body["prior_sidecar_sha256"]:
             intent_path.unlink()
             _fsync_dir(cs_path.parent)
-            return "repaired_sidecar"
+            return "cleaned_aborted_intent"
+        raise ValueError(
+            f"detached snapshot pair changed after aborted write intent {target_sha!r} "
+            f"(expected baseline json={body['prior_json_sha256']!r}, sidecar={body['prior_sidecar_sha256']!r}; "
+            f"found json={cur_json_sha!r}, sidecar={cur_sidecar_sha!r})"
+        )
 
-    if not cs_path.exists() and not sha_path.exists():
+    if cur_json_sha is None and cur_sidecar_sha is None:
         intent_path.unlink()
         _fsync_dir(cs_path.parent)
         return "cleaned_aborted_intent"
+    if (
+        body.get("op") == "install"
+        and resume_install_sha256 is not None
+        and body.get("target_sha256") == resume_install_sha256
+        and body.get("rollout_id") == resume_install_rollout_id
+        and body.get("generation") == resume_install_generation
+        and body.get("status") == resume_install_status
+    ):
+        intent_path.unlink()
+        _fsync_dir(cs_path.parent)
+        return "resumed_matching_install_intent"
     try:
         _prior_data, prior_sha = _read_regular_json(cs_path, "detached controller state")
         _verify_mandatory_sidecar(cs_path, prior_sha, "detached controller state")
@@ -2791,6 +2842,8 @@ def _write_detached_snapshot_pair_locked(
         raise ValueError(f"controller state sha256 sidecar must not be a symlink: {sha_path}")
     if intent_path.is_symlink():
         raise ValueError(f"detached snapshot write-intent must not be a symlink: {intent_path}")
+    prior_json_sha = _detached_file_sha256_or_none(cs_path, "controller state")
+    prior_sidecar_sha = _detached_file_sha256_or_none(sha_path, "controller state sha256 sidecar")
     body = {
         "schema": SCHEMA,
         "kind": "detached_snapshot_write_intent",
@@ -2800,9 +2853,13 @@ def _write_detached_snapshot_pair_locked(
         "rollout_id": rollout_id,
         "generation": generation,
         "status": status,
+        "prior_json_sha256": prior_json_sha,
+        "prior_sidecar_sha256": prior_sidecar_sha,
     }
     envelope = {**body, "record_sha256": _sha256_bytes(_canonical_json_bytes(body))}
     _atomic_write_0600(intent_path, _canonical_json_bytes(envelope))
+    if hook is not None:
+        hook("after_intent_before_json", cs_path)
     _atomic_write_0600(cs_path, raw_bytes)
     if hook is not None:
         hook("after_json_before_sha", cs_path)
@@ -2882,7 +2939,13 @@ def install_detached_control_state_snapshot(
             )
         if _DETACHED_INSTALL_LOCK_HOOK is not None:
             _DETACHED_INSTALL_LOCK_HOOK("inside_lock", dest_path)
-        _reconcile_detached_write_intent_locked(dest_path)
+        _reconcile_detached_write_intent_locked(
+            dest_path,
+            resume_install_sha256=src_digest,
+            resume_install_rollout_id=incoming_rollout,
+            resume_install_generation=incoming_gen,
+            resume_install_status=incoming_status,
+        )
         if not allow_older_generation and (dest_path.exists() or dest_sha.exists()):
             try:
                 existing_dest, existing_sha = _read_regular_json(dest_path, "existing detached controller state")

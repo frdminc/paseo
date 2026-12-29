@@ -3714,6 +3714,7 @@ def reconcile_consume_intent_file(
     resolution_receipt_path: Path | None = None,
     resolution_max_age_minutes: float = DEFAULT_APPROVAL_MAX_AGE_MINUTES,
     verify_revision_cmd: str = "nixos-version --configuration-revision",
+    adopt_r23_local_cleanup_target: bool = False,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Replay authoritative failure reconciliation from a preserved intent journal.
@@ -3763,6 +3764,10 @@ def reconcile_consume_intent_file(
             if state not in UNRESOLVED_CONSUME_INTENT_STATES:
                 raise ValueError(
                     f"consume intent {intent_path} has unrecognized state {state!r}; refusing replay reconciliation"
+                )
+            if adopt_r23_local_cleanup_target and state != "local_cleanup_pending":
+                raise ValueError(
+                    f"--adopt-r23-local-cleanup-target is only valid for state 'local_cleanup_pending', got {state!r}"
                 )
             if is_legacy_r13:
                 raw_gen = intent.get("generation")
@@ -3906,26 +3911,39 @@ def reconcile_consume_intent_file(
                 k: v for k, v in intent.items() if k not in ("generation", *mcr._JOURNAL_ENVELOPE_KEYS)
             }
             if state == "local_cleanup_pending":
-                recorded_cs_raw = intent.get("local_cleanup_control_state_path")
-                if (
-                    not isinstance(recorded_cs_raw, str)
-                    or not recorded_cs_raw.strip()
-                    or not Path(recorded_cs_raw.strip()).is_absolute()
-                ):
-                    raise ValueError(
-                        "local_cleanup_pending intent missing valid absolute local_cleanup_control_state_path"
-                    )
-                recorded_cs = Path(recorded_cs_raw.strip()).resolve()
-                if control_state_path is None:
-                    raise ValueError(
-                        f"local_cleanup_pending intent requires --control-state {str(recorded_cs)!r}; "
-                        "refusing to skip scheduled local cleanup"
-                    )
-                if control_state_path.resolve() != recorded_cs:
-                    raise ValueError(
-                        f"control_state_path {str(control_state_path.resolve())!r} disagrees with "
-                        f"local_cleanup_pending target {str(recorded_cs)!r}"
-                    )
+                if "local_cleanup_control_state_path" in intent:
+                    recorded_cs_raw = intent.get("local_cleanup_control_state_path")
+                    if (
+                        not isinstance(recorded_cs_raw, str)
+                        or not recorded_cs_raw.strip()
+                        or not Path(recorded_cs_raw.strip()).is_absolute()
+                    ):
+                        raise ValueError(
+                            "local_cleanup_pending intent missing valid absolute local_cleanup_control_state_path"
+                        )
+                    recorded_cs = Path(recorded_cs_raw.strip()).resolve()
+                    if control_state_path is None:
+                        raise ValueError(
+                            f"local_cleanup_pending intent requires --control-state {str(recorded_cs)!r}; "
+                            "refusing to skip scheduled local cleanup"
+                        )
+                    if control_state_path.resolve() != recorded_cs:
+                        raise ValueError(
+                            f"control_state_path {str(control_state_path.resolve())!r} disagrees with "
+                            f"local_cleanup_pending target {str(recorded_cs)!r}"
+                        )
+                else:
+                    if not adopt_r23_local_cleanup_target:
+                        raise ValueError(
+                            "legacy R23 local_cleanup_pending intent lacks local_cleanup_control_state_path; "
+                            "confirm the target snapshot path with --adopt-r23-local-cleanup-target and --control-state"
+                        )
+                    if control_state_path is None:
+                        raise ValueError(
+                            "--adopt-r23-local-cleanup-target requires explicit --control-state path"
+                        )
+                    if control_state_path.is_symlink():
+                        raise ValueError(f"controller state path must not be a symlink: {control_state_path}")
                 rec_action = intent.get("reconciled_action")
                 if rec_action not in (
                     "recovered_committed_completion",
@@ -5956,12 +5974,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reason", default=None)
     parser.add_argument("--switch-exit-resolution", default=None, type=Path)
     parser.add_argument("--resolution-max-age-minutes", type=float, default=DEFAULT_APPROVAL_MAX_AGE_MINUTES)
+    parser.add_argument(
+        "--adopt-r23-local-cleanup-target",
+        action="store_true",
+        help="Explicitly bind --control-state onto a legacy R23 local_cleanup_pending intent before running local cleanup.",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.adopt_r23_local_cleanup_target and args.reconcile_intent_file is None:
+            raise ValueError("--adopt-r23-local-cleanup-target requires --reconcile-intent-file")
         if args.reconcile_intent_file is not None:
             missing = [
                 flag for flag, val in (
@@ -5983,6 +6008,7 @@ def main(argv: list[str] | None = None) -> int:
                 resolution_receipt_path=args.switch_exit_resolution,
                 resolution_max_age_minutes=args.resolution_max_age_minutes,
                 verify_revision_cmd=args.verify_revision_cmd,
+                adopt_r23_local_cleanup_target=bool(args.adopt_r23_local_cleanup_target),
             )
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
