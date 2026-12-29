@@ -357,20 +357,19 @@ class T(unittest.TestCase):
         self.assertEqual(pins['new_signer_cn'], 'Apple Development: djbclark@gmail.com (R7NDWQV585)')
         self.assertEqual(pins['new_cert_sha256'], '7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150')
         self.assertEqual(pins['old_fork_build'], 'djbclark fork 13')
-        self.assertEqual(pins['new_fork_build'], 'djbclark fork 14')
+        self.assertEqual(pins['new_fork_build'], 'djbclark fork 15')
         self.assertFalse(pins['old_update_feed'])
         self.assertEqual(pins['shipit_state_sha'], '2bae296b3f81743826cfd94a0431314f1ceda576d1b9e49d96d91fa0ae5208b5')
-        self.assertEqual(pins['zip_sha'], '9c11343a09432946783ad5be76fa89f348fe9ff95d05b9af64cb8d22c8b9103b')
-        self.assertEqual(pins['zip_size'], 206674552)
-        self.assertEqual(pins['new_asar_sha'], '25ae79f79144b35395670452e0c957f805fc248811d35142fe914f1b38fb8abe')
-        self.assertEqual(pins['new_cdhash'], '26d5e290e044e038d463d5c09add8320f6f9d299')
+        # Fork 15 macOS r8 artifact pins are intentionally unset while Actions is disabled (Option 1)
+        self.assertIsNone(pins['zip_sha'])
+        self.assertIsNone(pins['zip_size'])
+        self.assertIsNone(pins['new_asar_sha'])
+        self.assertIsNone(pins['new_cdhash'])
         self.assertEqual(pins['pending_names'], [])
         self.assertIsNone(pins['pending_sha'])
         self.assertIsNone(pins['pending_info_sha'])
         self.assertEqual(pins['pending_extra_sha256'], {})
         self.assertEqual(cs.ROLLBACK_COPY_REL, pathlib.Path('.local/state/paseo-rollback/20261218-fork13-0.21.1/Paseo.app'))
-        new_pins = [pins[key] for key in ('zip_sha', 'zip_size', 'new_cdhash', 'new_asar_sha')]
-        self.assertTrue(all(new_pins))
         self.assertNotIn(cs.sha_file(HERE / 'cutover_steps.py'), cs.RUNBOOK.read_text())
 
     def test_real_modes_bind_the_correct_vendor_and_rollback_copy(self):
@@ -3452,6 +3451,70 @@ class T(unittest.TestCase):
         self.assertTrue(done['quarantineWasPresent'])
         self.assertTrue(done['quarantineCleared'])
         self.assertFalse(done['quarantine'])
+
+    def test_bigmac_admission_refuses_linux_only_pins(self):
+        import mac_canary_receipt as mcr
+        ctrl = self.f.tmp / 'linux-only-ctrl'
+        ctrl.mkdir(mode=0o700)
+        km = ctrl / 'kit-manifest.json'
+        km_res = mcr.build_kit_manifest(repo_root=HERE.parents[1], out_path=km)
+        nar_hash = 'sha256-' + ('A' * 43) + '='
+        pins = ctrl / 'pins.json'
+        pins.write_text(json.dumps({
+            'rollout_scope': 'linux-only',
+            'rollout_id': 'paseo-fork15-lin',
+            'source_sha': 'a' * 40,
+            'tree_sha': 'b' * 40,
+            'new_version': '0.21.1',
+            'new_fork_build': 'djbclark fork 15',
+            'paseo_nix_rev': 'c' * 40,
+            'paseo_nix_tarball_sha256': 'd' * 64,
+            'kit_manifest_sha256': km_res['kit_manifest_sha256'],
+            'linux_deploy_remotes': {
+                'vps-hub': 'https://github.com/djbclark/site-djbclark.git',
+                'dann': 'https://github.com/djbclark/site-dann.git',
+            },
+            'linux_deploy_targets': {
+                'vps-hub': {
+                    'deploy_remote_url': 'https://github.com/djbclark/site-djbclark.git',
+                    'deploy_branch': 'deploy-vps-hub',
+                    'target_sha': 'e' * 40,
+                    'flake_lock_path': 'nixos/flake.lock',
+                    'paseo_nix_rev': 'c' * 40,
+                    'paseo_nix_nar_hash': nar_hash,
+                    'paseo_nix_tarball_sha256': 'd' * 64,
+                },
+                'dann': {
+                    'deploy_remote_url': 'https://github.com/djbclark/site-dann.git',
+                    'deploy_branch': 'deploy-dann',
+                    'target_sha': 'e' * 40,
+                    'flake_lock_path': 'nixos/flake.lock',
+                    'paseo_nix_rev': 'c' * 40,
+                    'paseo_nix_nar_hash': nar_hash,
+                    'paseo_nix_tarball_sha256': 'd' * 64,
+                },
+            },
+        }))
+        cs_file = ctrl / 'control_state.json'
+        mcr.write_control_state(control_state_path=cs_file, pins_file=pins, admitted_hosts=['vps-hub'])
+        rec = ctrl / 'rec.json'
+        mcr._write_json_with_sidecar(rec, {'schema': 1})
+
+        def attach(ctx):
+            ctx.enforce_admission = True
+            ctx.enforce_kit_manifest = True
+            ctx.admission_repo_root = HERE.parents[1]
+            ctx.environ.update({
+                'PASEO_ROLLOUT_CONTROL_STATE': str(cs_file),
+                'PASEO_ROLLOUT_CANARY_RECEIPT': str(rec),
+                'PASEO_ROLLOUT_PINS_FILE': str(pins),
+                'PASEO_ROLLOUT_KIT_MANIFEST': str(km),
+            })
+
+        rc, out = run(self.f, '--host', 'bigmac', 'snapshot', '--run-dir', str(self.run_dir), '--apply',
+                      operator=True, hook=attach)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("refuses rollout_scope='linux-only'", out)
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

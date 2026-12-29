@@ -26,6 +26,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -81,7 +82,38 @@ LINUX_PIN_KEYS = (
 LINUX_SHA256_PIN_KEYS = ("paseo_nix_tarball_sha256", "kit_manifest_sha256")
 LINUX_HEX40_PIN_KEYS = ("source_sha", "tree_sha", "paseo_nix_rev")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-HEX40_RE = re.compile(r"^[0-9a-f]{40,64}$")
+SHA1_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+CDHASH_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+SRI_SHA256_RE = re.compile(r"^sha256-[A-Za-z0-9+/]{43}=$")
+FORK_BUILD_RE = re.compile(r"^djbclark fork [1-9][0-9]*$")
+REMOTE_URL_RE = re.compile(r"^(?:https://|ssh://|git@|file://|/)[^\s\x00-\x1f\x7f]+$")
+HEX40_RE = SHA1_HEX40_RE
+HOST_DEPLOY_BRANCHES = {
+    "vps-hub": "deploy-vps-hub",
+    "dann": "deploy-dann",
+}
+LINUX_DEPLOY_TARGET_KEYS = (
+    "deploy_remote_url",
+    "deploy_branch",
+    "target_sha",
+    "flake_lock_path",
+    "paseo_nix_rev",
+    "paseo_nix_nar_hash",
+    "paseo_nix_tarball_sha256",
+)
+LINUX_ALLOWED_PIN_KEYS = frozenset(LINUX_PIN_KEYS) | frozenset(
+    {"rollout_scope", "linux_deploy_remotes", "linux_deploy_targets"}
+)
+FULL_ALLOWED_PIN_KEYS = frozenset(PIN_KEYS) | frozenset(
+    {
+        "rollout_scope",
+        "expected_canary_run_dir",
+        "linux_deploy_remotes",
+        "linux_deploy_targets",
+        "paseo_nix_rev",
+        "paseo_nix_tarball_sha256",
+    }
+)
 SEMVER_RE = re.compile(
     r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$"
 )
@@ -129,7 +161,7 @@ def _parse_semver(value: Any) -> tuple[int, int, int, tuple[tuple[int, int | str
     if not isinstance(value, str):
         return None
     raw = value.strip()
-    if HEX40_RE.match(raw):
+    if CDHASH_RE.match(raw):
         return None
     m = SEMVER_RE.match(raw)
     if not m:
@@ -167,29 +199,35 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _sha256_file(path: Path, label: str) -> str:
-    if not path.exists():
-        raise ValueError(f"{label} does not exist: {path}")
-    if path.is_symlink():
-        raise ValueError(f"{label} must not be a symlink: {path}")
-    st = path.lstat()
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"{label} must be a regular file: {path}")
-    h = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    try:
+        if not path.exists():
+            raise ValueError(f"{label} does not exist: {path}")
+        if path.is_symlink():
+            raise ValueError(f"{label} must not be a symlink: {path}")
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} must be a regular file: {path}")
+        h = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError as exc:
+        raise ValueError(f"cannot read {label} at {path}: {exc}") from exc
 
 
 def _read_regular_bytes(path: Path, label: str) -> bytes:
-    if not path.exists():
-        raise ValueError(f"{label} does not exist: {path}")
-    if path.is_symlink():
-        raise ValueError(f"{label} must not be a symlink: {path}")
-    st = path.lstat()
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"{label} must be a regular file: {path}")
-    return path.read_bytes()
+    try:
+        if not path.exists():
+            raise ValueError(f"{label} does not exist: {path}")
+        if path.is_symlink():
+            raise ValueError(f"{label} must not be a symlink: {path}")
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} must be a regular file: {path}")
+        return path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"cannot read {label} at {path}: {exc}") from exc
 
 
 def _read_regular_json(path: Path, label: str) -> tuple[dict[str, Any], str]:
@@ -334,38 +372,197 @@ def verify_kit_manifest(
     }
 
 
+def _validate_positive_finite(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite number > 0, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0:
+        raise ValueError(f"{label} must be a finite number > 0, got {value!r}")
+    return fval
+
+
+def _normalize_remote_url(url: str) -> str:
+    s = url.strip()
+    while s.endswith("/"):
+        s = s[:-1]
+    if s.endswith(".git"):
+        s = s[:-4]
+    return s
+
+
+def _validate_remote_url(url: Any, label: str) -> str:
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"{label} must be a non-empty remote URL")
+    cleaned = url.strip()
+    if not REMOTE_URL_RE.fullmatch(cleaned):
+        raise ValueError(f"{label} is not an allowed remote URL (https://, ssh://, git@, file://, or /path): {url!r}")
+    return cleaned
+
+
+def _validate_rel_file_path(raw: Any, label: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{label} must be a non-empty relative file path")
+    if raw != raw.strip() or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw):
+        raise ValueError(f"{label} must not contain whitespace or control chars: {raw!r}")
+    if raw.startswith("/") or "\\" in raw:
+        raise ValueError(f"{label} must be a POSIX relative path: {raw!r}")
+    parts = raw.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"{label} contains forbidden path segment: {raw!r}")
+    return raw
+
+
+def _validate_linux_deploy_remotes(remotes: Any, label: str) -> dict[str, str]:
+    if not isinstance(remotes, dict):
+        raise ValueError(f"{label} missing linux_deploy_remotes map")
+    if set(remotes.keys()) != set(LINUX_HOSTS):
+        raise ValueError(
+            f"{label} linux_deploy_remotes keys must be exactly {sorted(LINUX_HOSTS)}, got {sorted(remotes.keys())}"
+        )
+    out: dict[str, str] = {}
+    for host in LINUX_HOSTS:
+        out[host] = _validate_remote_url(remotes[host], f"{label} linux_deploy_remotes[{host!r}]")
+    return out
+
+
+def _validate_linux_deploy_targets(
+    targets: Any,
+    remotes: dict[str, str],
+    pins: dict[str, Any],
+    label: str,
+) -> dict[str, dict[str, str]]:
+    if not isinstance(targets, dict):
+        raise ValueError(f"{label} missing linux_deploy_targets map")
+    if set(targets.keys()) != set(LINUX_HOSTS):
+        raise ValueError(
+            f"{label} linux_deploy_targets keys must be exactly {sorted(LINUX_HOSTS)}, got {sorted(targets.keys())}"
+        )
+    validated: dict[str, dict[str, str]] = {}
+    for host in LINUX_HOSTS:
+        entry = targets[host]
+        if not isinstance(entry, dict):
+            raise ValueError(f"{label} linux_deploy_targets[{host!r}] must be an object")
+        if set(entry.keys()) != set(LINUX_DEPLOY_TARGET_KEYS):
+            raise ValueError(
+                f"{label} linux_deploy_targets[{host!r}] keys must be exactly {sorted(LINUX_DEPLOY_TARGET_KEYS)}, "
+                f"got {sorted(entry.keys())}"
+            )
+        remote_url = _validate_remote_url(entry["deploy_remote_url"], f"{label} linux_deploy_targets[{host!r}].deploy_remote_url")
+        if _normalize_remote_url(remote_url) != _normalize_remote_url(remotes[host]):
+            raise ValueError(
+                f"{label} linux_deploy_targets[{host!r}].deploy_remote_url {remote_url!r} != linux_deploy_remotes[{host!r}] {remotes[host]!r}"
+            )
+        branch = entry["deploy_branch"]
+        if branch != HOST_DEPLOY_BRANCHES[host]:
+            raise ValueError(
+                f"{label} linux_deploy_targets[{host!r}].deploy_branch {branch!r} != {HOST_DEPLOY_BRANCHES[host]!r}"
+            )
+        target_sha = entry["target_sha"]
+        if not isinstance(target_sha, str) or not SHA1_HEX40_RE.fullmatch(target_sha):
+            raise ValueError(f"{label} linux_deploy_targets[{host!r}].target_sha must be 40-char lowercase hex")
+        flake_lock_path = _validate_rel_file_path(
+            entry["flake_lock_path"], f"{label} linux_deploy_targets[{host!r}].flake_lock_path"
+        )
+        nix_rev = entry["paseo_nix_rev"]
+        if not isinstance(nix_rev, str) or not SHA1_HEX40_RE.fullmatch(nix_rev):
+            raise ValueError(f"{label} linux_deploy_targets[{host!r}].paseo_nix_rev must be 40-char lowercase hex")
+        if "paseo_nix_rev" in pins and nix_rev != pins["paseo_nix_rev"]:
+            raise ValueError(
+                f"{label} linux_deploy_targets[{host!r}].paseo_nix_rev {nix_rev!r} != pins paseo_nix_rev {pins['paseo_nix_rev']!r}"
+            )
+        nar_hash = entry["paseo_nix_nar_hash"]
+        if not isinstance(nar_hash, str) or not SRI_SHA256_RE.fullmatch(nar_hash):
+            raise ValueError(
+                f"{label} linux_deploy_targets[{host!r}].paseo_nix_nar_hash must be SRI sha256-<43 b64 chars>="
+            )
+        tarball_sha = entry["paseo_nix_tarball_sha256"]
+        if not isinstance(tarball_sha, str) or not SHA256_RE.fullmatch(tarball_sha):
+            raise ValueError(
+                f"{label} linux_deploy_targets[{host!r}].paseo_nix_tarball_sha256 must be 64-char lowercase hex"
+            )
+        if "paseo_nix_tarball_sha256" in pins and tarball_sha != pins["paseo_nix_tarball_sha256"]:
+            raise ValueError(
+                f"{label} linux_deploy_targets[{host!r}].paseo_nix_tarball_sha256 disagrees with pins"
+            )
+        validated[host] = {
+            "deploy_remote_url": remote_url,
+            "deploy_branch": branch,
+            "target_sha": target_sha,
+            "flake_lock_path": flake_lock_path,
+            "paseo_nix_rev": nix_rev,
+            "paseo_nix_nar_hash": nar_hash,
+            "paseo_nix_tarball_sha256": tarball_sha,
+        }
+    return validated
+
+
 def load_pins(pins_file: Path, *, linux_only: bool = False) -> tuple[dict[str, Any], str]:
     pins, digest = _read_regular_json(pins_file, "pins file")
-    is_linux_only = linux_only or (pins.get("rollout_scope") == "linux-only")
+    raw_scope = pins.get("rollout_scope")
+    is_linux_only = linux_only or (raw_scope == "linux-only")
     if is_linux_only:
-        if pins.get("rollout_scope") != "linux-only":
+        if raw_scope != "linux-only":
             raise ValueError(
-                f"linux-only admission requires pins rollout_scope='linux-only', got {pins.get('rollout_scope')!r}"
+                f"linux-only admission requires pins rollout_scope='linux-only', got {raw_scope!r}"
             )
+        extra_keys = sorted(set(pins.keys()) - LINUX_ALLOWED_PIN_KEYS)
+        if extra_keys:
+            raise ValueError(f"linux-only pins file contains unexpected keys: {extra_keys}")
         for key in LINUX_PIN_KEYS:
             val = pins.get(key)
             if not isinstance(val, str) or not val.strip():
                 raise ValueError(f"linux-only pins file missing non-empty string key {key!r}")
-            if key in LINUX_SHA256_PIN_KEYS and not SHA256_RE.match(val):
+            if key in LINUX_SHA256_PIN_KEYS and not SHA256_RE.fullmatch(val):
                 raise ValueError(f"linux-only pins file key {key!r} must be a 64-char lowercase hex SHA-256")
-            if key in LINUX_HEX40_PIN_KEYS and not HEX40_RE.match(val):
-                raise ValueError(f"linux-only pins file key {key!r} must be a 40..64-char lowercase hex digest")
-        remotes = pins.get("linux_deploy_remotes")
-        if not isinstance(remotes, dict):
-            raise ValueError("linux-only pins file missing linux_deploy_remotes map")
-        for host in LINUX_HOSTS:
-            url = remotes.get(host)
-            if not isinstance(url, str) or not url.strip():
-                raise ValueError(f"linux-only pins file missing non-empty linux_deploy_remotes[{host!r}]")
+            if key in LINUX_HEX40_PIN_KEYS and not SHA1_HEX40_RE.fullmatch(val):
+                raise ValueError(f"linux-only pins file key {key!r} must be a 40-char lowercase hex SHA-1 digest")
+        if _parse_semver(pins["new_version"]) is None:
+            raise ValueError(f"linux-only pins file key 'new_version' must be valid semver, got {pins['new_version']!r}")
+        if not FORK_BUILD_RE.fullmatch(pins["new_fork_build"]):
+            raise ValueError(
+                f"linux-only pins file key 'new_fork_build' must match 'djbclark fork <N>', got {pins['new_fork_build']!r}"
+            )
+        remotes = _validate_linux_deploy_remotes(pins.get("linux_deploy_remotes"), "linux-only pins file")
+        _validate_linux_deploy_targets(pins.get("linux_deploy_targets"), remotes, pins, "linux-only pins file")
         return pins, digest
+
+    if "rollout_scope" in pins and raw_scope != "full":
+        raise ValueError(f"full-wave pins file rollout_scope must be 'full' when present, got {raw_scope!r}")
+    extra_keys = sorted(set(pins.keys()) - FULL_ALLOWED_PIN_KEYS)
+    if extra_keys:
+        raise ValueError(f"pins file contains unexpected keys: {extra_keys}")
     for key in PIN_KEYS:
         val = pins.get(key)
         if not isinstance(val, str) or not val.strip():
             raise ValueError(f"pins file missing non-empty string key {key!r}")
-        if key in SHA256_PIN_KEYS and not SHA256_RE.match(val):
+        if key in SHA256_PIN_KEYS and not SHA256_RE.fullmatch(val):
             raise ValueError(f"pins file key {key!r} must be a 64-char lowercase hex SHA-256")
-        if key in HEX40_PIN_KEYS and not HEX40_RE.match(val):
-            raise ValueError(f"pins file key {key!r} must be a 40..64-char lowercase hex digest")
+        if key in ("source_sha", "tree_sha") and not SHA1_HEX40_RE.fullmatch(val):
+            raise ValueError(f"pins file key {key!r} must be a 40-char lowercase hex SHA-1 digest")
+        if key == "macos_cdhash" and not CDHASH_RE.fullmatch(val):
+            raise ValueError("pins file key 'macos_cdhash' must be a 40- or 64-char lowercase hex CDHash")
+    if _parse_semver(pins["new_version"]) is None:
+        raise ValueError(f"pins file key 'new_version' must be valid semver, got {pins['new_version']!r}")
+    if not FORK_BUILD_RE.fullmatch(pins["new_fork_build"]):
+        raise ValueError(
+            f"pins file key 'new_fork_build' must match 'djbclark fork <N>', got {pins['new_fork_build']!r}"
+        )
+    if "paseo_nix_rev" in pins and (not isinstance(pins["paseo_nix_rev"], str) or not SHA1_HEX40_RE.fullmatch(pins["paseo_nix_rev"])):
+        raise ValueError("pins file key 'paseo_nix_rev' must be a 40-char lowercase hex SHA-1 digest")
+    if "paseo_nix_tarball_sha256" in pins and (
+        not isinstance(pins["paseo_nix_tarball_sha256"], str) or not SHA256_RE.fullmatch(pins["paseo_nix_tarball_sha256"])
+    ):
+        raise ValueError("pins file key 'paseo_nix_tarball_sha256' must be a 64-char lowercase hex SHA-256")
+    if "expected_canary_run_dir" in pins and (
+        not isinstance(pins["expected_canary_run_dir"], str) or not pins["expected_canary_run_dir"].strip()
+    ):
+        raise ValueError("pins file key 'expected_canary_run_dir' must be a non-empty string")
+    if "linux_deploy_remotes" in pins:
+        remotes = _validate_linux_deploy_remotes(pins["linux_deploy_remotes"], "pins file")
+        if "linux_deploy_targets" in pins:
+            _validate_linux_deploy_targets(pins["linux_deploy_targets"], remotes, pins, "pins file")
+    elif "linux_deploy_targets" in pins:
+        raise ValueError("pins file linux_deploy_targets requires linux_deploy_remotes")
     return pins, digest
 
 
@@ -486,7 +683,7 @@ def inspect_updater_bundle(
             cdhash = line.split("=", 1)[1].strip()
         elif line.startswith("TeamIdentifier="):
             team_id = line.split("=", 1)[1].strip()
-    if not cdhash or not HEX40_RE.match(cdhash):
+    if not cdhash or not CDHASH_RE.fullmatch(cdhash):
         raise ValueError(f"codesign did not yield a valid CDHash: {cdhash!r}")
     if not team_id:
         raise ValueError("codesign did not yield a non-empty TeamIdentifier")
@@ -717,8 +914,7 @@ def produce_receipt(
         raise ValueError(f"canary receipt host must be {CANARY_HOST!r}, got {host!r}")
     if server_id != CANARY_SERVER_ID:
         raise ValueError(f"canary receipt server_id must be {CANARY_SERVER_ID!r}, got {server_id!r}")
-    if max_evidence_age_hours <= 0:
-        raise ValueError("max_evidence_age_hours must be > 0")
+    _validate_positive_finite(max_evidence_age_hours, "max_evidence_age_hours")
 
     pins, pins_sha = load_pins(pins_file)
     if pins["rollout_id"] != rollout_id:
@@ -985,8 +1181,7 @@ def verify_control_state(
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
-    if max_age_minutes <= 0:
-        raise ValueError("control_max_age_minutes must be > 0")
+    _validate_positive_finite(max_age_minutes, "control_max_age_minutes")
     if host not in DOWNSTREAM_HOSTS:
         raise ValueError(f"downstream host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
 
@@ -995,8 +1190,18 @@ def verify_control_state(
 
     if state.get("schema") != SCHEMA:
         raise ValueError(f"unsupported controller state schema: {state.get('schema')!r}")
+    if type(state.get("generation")) is not int or state["generation"] < 1:
+        raise ValueError(f"controller state generation must be an int >= 1, got {state.get('generation')!r}")
+    if type(state.get("revoked")) is not bool:
+        raise ValueError(f"controller state revoked must be a bool, got {state.get('revoked')!r}")
+    if not isinstance(state.get("grants"), dict):
+        raise ValueError("controller state grants must be an object")
+    if not isinstance(state.get("in_flight"), dict):
+        raise ValueError("controller state in_flight must be an object")
+    if not isinstance(state.get("completed_operations"), list):
+        raise ValueError("controller state completed_operations must be a list")
 
-    if state.get("revoked") is True or state.get("status") != "ADMITTED":
+    if state["revoked"] is True or state.get("status") != "ADMITTED":
         who = state.get("revoked_by_host") or "controller"
         why = state.get("revoked_reason") or f"status={state.get('status')!r}"
         raise ValueError(f"downstream admission revoked by {who} at {state.get('updated_at')}: {why}")
@@ -1011,6 +1216,24 @@ def verify_control_state(
     if state.get("kit_manifest_sha256") != pins["kit_manifest_sha256"]:
         raise ValueError("controller kit_manifest_sha256 disagrees with pins")
 
+    admitted = state.get("admitted_hosts")
+    if (
+        not isinstance(admitted, list)
+        or not admitted
+        or any(not isinstance(h, str) or not h.strip() for h in admitted)
+        or len(set(admitted)) != len(admitted)
+    ):
+        raise ValueError(f"controller admitted_hosts must be a non-empty list of unique host strings, got {admitted!r}")
+    handoff = state.get("offline_handoff_approved_hosts")
+    if (
+        not isinstance(handoff, list)
+        or any(not isinstance(h, str) or not h.strip() for h in handoff)
+        or len(set(handoff)) != len(handoff)
+    ):
+        raise ValueError(
+            f"controller offline_handoff_approved_hosts must be a list of unique host strings, got {handoff!r}"
+        )
+
     is_linux_only = pins.get("rollout_scope") == "linux-only"
     if is_linux_only:
         if host not in LINUX_HOSTS:
@@ -1022,31 +1245,35 @@ def verify_control_state(
         if state.get("expected_canary_run_dir") is not None:
             raise ValueError("linux-only control state must have expected_canary_run_dir=null")
         expected_canary_run_dir = None
-        admitted = state.get("admitted_hosts")
-        if not isinstance(admitted, list) or not admitted or any(h not in LINUX_HOSTS for h in admitted):
+        if any(h not in LINUX_HOSTS for h in admitted):
             raise ValueError(f"linux-only admitted_hosts must be a non-empty subset of {LINUX_HOSTS}, got {admitted!r}")
         if host not in admitted:
             raise ValueError(f"host {host!r} is not in controller admitted_hosts {admitted!r}")
-        handoff = state.get("offline_handoff_approved_hosts")
         if handoff:
             raise ValueError(f"linux-only control state refuses offline_handoff_approved_hosts {handoff!r}")
         if require_offline_handoff:
             raise ValueError("offline handoff is not supported in linux-only rollout scope")
     else:
+        if "rollout_scope" in state and state.get("rollout_scope") != "full":
+            raise ValueError(
+                f"full-wave control state rollout_scope must be 'full' when present, got {state.get('rollout_scope')!r}"
+            )
         expected_canary_run_dir = state.get("expected_canary_run_dir")
         if not isinstance(expected_canary_run_dir, str) or not expected_canary_run_dir.strip():
             raise ValueError("controller state missing mandatory non-empty expected_canary_run_dir")
         expected_canary_run_dir = expected_canary_run_dir.strip()
 
-        admitted = state.get("admitted_hosts")
-        if not isinstance(admitted, list) or host not in admitted:
+        if any(h not in DOWNSTREAM_HOSTS for h in admitted):
+            raise ValueError(f"admitted_hosts must be a subset of {DOWNSTREAM_HOSTS}, got {admitted!r}")
+        if host not in admitted:
             raise ValueError(f"host {host!r} is not in controller admitted_hosts {admitted!r}")
+        if any(h not in admitted for h in handoff):
+            raise ValueError(f"offline_handoff_approved_hosts {handoff!r} must be a subset of admitted_hosts")
         if require_offline_handoff:
-            handoff = state.get("offline_handoff_approved_hosts")
-            if not isinstance(handoff, list) or host not in handoff:
+            if host not in handoff:
                 raise ValueError(f"host {host!r} is not in controller offline_handoff_approved_hosts {handoff!r}")
-            in_flight = state.get("in_flight")
-            if isinstance(in_flight, dict) and in_flight:
+            in_flight = state["in_flight"]
+            if in_flight:
                 raise ValueError(
                     f"cannot execute {host!r} offline handoff while hosts are in_flight: {sorted(in_flight.keys())}"
                 )
@@ -1106,8 +1333,10 @@ def verify_linux_admission(
         "ok": True,
         "status": "PASS",
         "scope": "linux-only",
+        "rollout_scope": "linux-only",
         "host": host,
         "rollout_id": pins["rollout_id"],
+        "pins": pins,
         "pins_sha256": pins_sha,
         **ctrl_info,
         **kit_info,
@@ -1130,10 +1359,12 @@ def verify_downstream_admission(
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
-    if max_age_hours <= 0:
-        raise ValueError("max_age_hours must be > 0")
+    _validate_positive_finite(max_age_hours, "max_age_hours")
+    _validate_positive_finite(control_max_age_minutes, "control_max_age_minutes")
 
     pins, pins_sha = load_pins(pins_file)
+    if pins.get("rollout_scope") == "linux-only":
+        raise ValueError("verify (mac canary receipt) refuses rollout_scope='linux-only'; use verify-linux")
     effective_root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
     kit_info = verify_kit_manifest(
         repo_root=effective_root,
@@ -1242,11 +1473,14 @@ def verify_downstream_admission(
     return {
         "ok": True,
         "status": "PASS",
+        "rollout_scope": "full",
         "host": host,
         "canary_host": CANARY_HOST,
         "canary_server_id": CANARY_SERVER_ID,
         "rollout_id": rollout_id,
         "canary_run_dir": receipt_run_dir,
+        "pins": pins,
+        "pins_sha256": pins_sha,
         "receipt_sha256": digest,
         "receipt_age_seconds": round(max(0.0, prod_age), 2),
         "final_observation_age_seconds": round(max(0.0, obs_age), 2),
@@ -1615,12 +1849,24 @@ def issue_approval_receipt(
     deploy_branch: str,
     target_sha: str,
     rollout_id: str,
+    pins_sha256: str | None = None,
+    action: str = "promote",
+    previous_deploy_sha: str | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     if host not in DOWNSTREAM_HOSTS:
         raise ValueError(f"approval host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
-    if not re.match(r"^[0-9a-f]{40}$", target_sha):
+    if action not in ("promote", "rollback"):
+        raise ValueError(f"approval action must be 'promote' or 'rollback', got {action!r}")
+    if not SHA1_HEX40_RE.fullmatch(target_sha):
         raise ValueError(f"target_sha must be 40-char lowercase hex, got {target_sha!r}")
+    if pins_sha256 is not None and not SHA256_RE.fullmatch(pins_sha256):
+        raise ValueError(f"pins_sha256 must be 64-char lowercase hex, got {pins_sha256!r}")
+    if action == "rollback":
+        if not previous_deploy_sha or not SHA1_HEX40_RE.fullmatch(previous_deploy_sha):
+            raise ValueError("rollback approval requires 40-char lowercase hex previous_deploy_sha")
+    elif previous_deploy_sha is not None and not SHA1_HEX40_RE.fullmatch(previous_deploy_sha):
+        raise ValueError("previous_deploy_sha must be 40-char lowercase hex")
     for name, val in (
         ("question_card_id", question_card_id),
         ("issued_by", issued_by),
@@ -1631,10 +1877,11 @@ def issue_approval_receipt(
         if not isinstance(val, str) or not val.strip():
             raise ValueError(f"{name} must be a non-empty string")
     ts = _format_utc(now or _utc_now())
-    receipt = {
+    receipt: dict[str, Any] = {
         "schema": SCHEMA,
         "approval_id": f"apr_{secrets.token_hex(8)}",
         "channel": "question-card",
+        "action": action,
         "question_card_id": question_card_id.strip(),
         "issued_by": issued_by.strip(),
         "approved_by": "djbclark",
@@ -1647,6 +1894,10 @@ def issue_approval_receipt(
         "issued_at": ts,
         "approved_at": ts,
     }
+    if pins_sha256 is not None:
+        receipt["pins_sha256"] = pins_sha256
+    if previous_deploy_sha is not None:
+        receipt["previous_deploy_sha"] = previous_deploy_sha
     digest = _write_json_with_sidecar(out_path, receipt)
     return {**receipt, "approval_sha256": digest}
 
@@ -1660,21 +1911,32 @@ def issue_controller_grant(
     repo_root: Path | None = None,
     ttl_seconds: int = 120,
     control_max_age_minutes: float = DEFAULT_CONTROL_MAX_AGE_MINUTES,
+    expect_pins_sha256: str | None = None,
+    expect_scope: str | None = None,
     out_path: Path | None = None,
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
     if phase not in ("pre-promote", "pre-activate"):
         raise ValueError(f"grant phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
-    if not re.match(r"^[0-9a-f]{40}$", target_sha):
+    if not SHA1_HEX40_RE.fullmatch(target_sha):
         raise ValueError(f"target_sha must be 40-char lowercase hex, got {target_sha!r}")
-    if ttl_seconds <= 0 or ttl_seconds > 600:
+    _validate_positive_finite(ttl_seconds, "ttl_seconds")
+    if isinstance(ttl_seconds, bool) or ttl_seconds > 600:
         raise ValueError("ttl_seconds must be in 1..600")
+    _validate_positive_finite(control_max_age_minutes, "control_max_age_minutes")
+    if expect_pins_sha256 is not None and not SHA256_RE.fullmatch(expect_pins_sha256):
+        raise ValueError(f"expect_pins_sha256 must be 64-char lowercase hex, got {expect_pins_sha256!r}")
+    if expect_scope is not None and expect_scope not in ("linux-only", "full"):
+        raise ValueError(f"expect_scope must be 'linux-only' or 'full', got {expect_scope!r}")
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
         pins_file = control_dir / "pins.json"
         pins, _ = load_pins(pins_file)
-        if pins.get("rollout_scope") == "linux-only":
+        actual_scope = "linux-only" if pins.get("rollout_scope") == "linux-only" else "full"
+        if expect_scope is not None and actual_scope != expect_scope:
+            raise ValueError(f"controller rollout_scope {actual_scope!r} != expected {expect_scope!r}")
+        if actual_scope == "linux-only":
             verdict = verify_linux_admission(
                 host=host,
                 pins_file=pins_file,
@@ -1697,6 +1959,16 @@ def issue_controller_grant(
                 now=now,
                 clock=clock,
             )
+        if expect_pins_sha256 is not None and verdict["pins_sha256"] != expect_pins_sha256:
+            raise ValueError(
+                f"controller pins_sha256 {verdict['pins_sha256']!r} != expected {expect_pins_sha256!r}"
+            )
+        targets = pins.get("linux_deploy_targets")
+        if isinstance(targets, dict) and host in targets:
+            if target_sha != targets[host]["target_sha"]:
+                raise ValueError(
+                    f"target_sha {target_sha!r} != pinned linux_deploy_targets[{host!r}].target_sha {targets[host]['target_sha']!r}"
+                )
         state, _ = _read_regular_json(cs_path, "controller state")
         in_flight = state.get("in_flight")
         if isinstance(in_flight, dict) and host in in_flight:
@@ -1714,6 +1986,8 @@ def issue_controller_grant(
             "grant_id": grant_id,
             "host": host,
             "rollout_id": verdict["rollout_id"],
+            "rollout_scope": actual_scope,
+            "pins_sha256": verdict["pins_sha256"],
             "target_sha": target_sha,
             "phase": phase,
             "generation": generation,
@@ -1744,6 +2018,8 @@ def consume_controller_grant(
     phase: str,
     repo_root: Path | None = None,
     control_max_age_minutes: float = DEFAULT_CONTROL_MAX_AGE_MINUTES,
+    expect_pins_sha256: str | None = None,
+    expect_scope: str | None = None,
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
@@ -1755,13 +2031,21 @@ def consume_controller_grant(
     """
     if phase not in ("pre-promote", "pre-activate"):
         raise ValueError(f"consume phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
-    if not re.match(r"^[0-9a-f]{40}$", target_sha):
+    if not SHA1_HEX40_RE.fullmatch(target_sha):
         raise ValueError(f"target_sha must be 40-char lowercase hex, got {target_sha!r}")
+    _validate_positive_finite(control_max_age_minutes, "control_max_age_minutes")
+    if expect_pins_sha256 is not None and not SHA256_RE.fullmatch(expect_pins_sha256):
+        raise ValueError(f"expect_pins_sha256 must be 64-char lowercase hex, got {expect_pins_sha256!r}")
+    if expect_scope is not None and expect_scope not in ("linux-only", "full"):
+        raise ValueError(f"expect_scope must be 'linux-only' or 'full', got {expect_scope!r}")
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
         pins_file = control_dir / "pins.json"
         pins, _ = load_pins(pins_file)
-        if pins.get("rollout_scope") == "linux-only":
+        actual_scope = "linux-only" if pins.get("rollout_scope") == "linux-only" else "full"
+        if expect_scope is not None and actual_scope != expect_scope:
+            raise ValueError(f"controller rollout_scope {actual_scope!r} != expected {expect_scope!r}")
+        if actual_scope == "linux-only":
             verdict = verify_linux_admission(
                 host=host,
                 pins_file=pins_file,
@@ -1784,6 +2068,16 @@ def consume_controller_grant(
                 now=now,
                 clock=clock,
             )
+        if expect_pins_sha256 is not None and verdict["pins_sha256"] != expect_pins_sha256:
+            raise ValueError(
+                f"controller pins_sha256 {verdict['pins_sha256']!r} != expected {expect_pins_sha256!r}"
+            )
+        targets = pins.get("linux_deploy_targets")
+        if isinstance(targets, dict) and host in targets:
+            if target_sha != targets[host]["target_sha"]:
+                raise ValueError(
+                    f"target_sha {target_sha!r} != pinned linux_deploy_targets[{host!r}].target_sha {targets[host]['target_sha']!r}"
+                )
         state, cs_digest = _read_regular_json(cs_path, "controller state")
         grants = state.get("grants")
         if not isinstance(grants, dict) or grant_id not in grants:
@@ -1799,6 +2093,14 @@ def consume_controller_grant(
             raise ValueError(f"grant {grant_id!r} binding mismatch")
         if grant.get("rollout_id") != verdict["rollout_id"]:
             raise ValueError("grant rollout_id mismatch")
+        if grant.get("pins_sha256") != verdict["pins_sha256"]:
+            raise ValueError(
+                f"grant pins_sha256 {grant.get('pins_sha256')!r} != current {verdict['pins_sha256']!r}"
+            )
+        if grant.get("rollout_scope") != actual_scope:
+            raise ValueError(
+                f"grant rollout_scope {grant.get('rollout_scope')!r} != current {actual_scope!r}"
+            )
 
         # Sample clock AFTER lock acquisition AND AFTER all validation!
         current = _now_utc(clock, now)
@@ -1835,6 +2137,8 @@ def consume_controller_grant(
                     "target_sha": target_sha,
                     "generation": state.get("generation"),
                     "rollout_id": verdict["rollout_id"],
+                    "rollout_scope": actual_scope,
+                    "pins_sha256": verdict["pins_sha256"],
                     "entered_at": existing["entered_at"],
                     "control_state_sha256": cs_digest,
                 }
@@ -1859,6 +2163,8 @@ def consume_controller_grant(
             "grant_id": grant_id,
             "generation": state.get("generation"),
             "target_sha": target_sha,
+            "pins_sha256": verdict["pins_sha256"],
+            "rollout_scope": actual_scope,
             "entered_at": now_str,
         }
         state["in_flight"] = in_flight
@@ -1874,6 +2180,8 @@ def consume_controller_grant(
         "target_sha": target_sha,
         "generation": state.get("generation"),
         "rollout_id": verdict["rollout_id"],
+        "rollout_scope": actual_scope,
+        "pins_sha256": verdict["pins_sha256"],
         "entered_at": now_str,
         "control_state_sha256": new_digest,
     }
@@ -1917,6 +2225,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_apr.add_argument("--deploy-branch", required=True)
     p_apr.add_argument("--target-sha", required=True)
     p_apr.add_argument("--rollout-id", required=True)
+    p_apr.add_argument("--pins-sha256", default=None)
+    p_apr.add_argument("--action", default="promote", choices=("promote", "rollback"))
+    p_apr.add_argument("--previous-deploy-sha", default=None)
 
     p_iub = sub.add_parser("inspect-updater-bundle", help="Host-common macOS Step 9b real bundle & updater-inert inspection.")
     p_iub.add_argument("--host", required=True, choices=MAC_HOSTS)
@@ -2000,6 +2311,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cg.add_argument("--repo-root", type=Path, default=None)
     p_cg.add_argument("--ttl-seconds", type=int, default=120)
     p_cg.add_argument("--control-max-age-minutes", type=float, default=DEFAULT_CONTROL_MAX_AGE_MINUTES)
+    p_cg.add_argument("--expect-pins-sha256", default=None)
+    p_cg.add_argument("--expect-scope", default=None, choices=("linux-only", "full"))
     p_cg.add_argument("--out", type=Path, default=None)
 
     p_cc = sub.add_parser("controller-consume", help="Serialized atomic grant consumption & IN_FLIGHT transition immediately before mutation.")
@@ -2010,6 +2323,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cc.add_argument("--phase", required=True, choices=("pre-promote", "pre-activate"))
     p_cc.add_argument("--repo-root", type=Path, default=None)
     p_cc.add_argument("--control-max-age-minutes", type=float, default=DEFAULT_CONTROL_MAX_AGE_MINUTES)
+    p_cc.add_argument("--expect-pins-sha256", default=None)
+    p_cc.add_argument("--expect-scope", default=None, choices=("linux-only", "full"))
 
     p_comp = sub.add_parser("controller-complete", help="Terminal reconciliation of an in_flight operation with observed outcome.")
     p_comp.add_argument("--control-dir", required=True, type=Path)
@@ -2068,6 +2383,9 @@ def main(argv: list[str] | None = None) -> int:
                 deploy_branch=args.deploy_branch,
                 target_sha=args.target_sha,
                 rollout_id=args.rollout_id,
+                pins_sha256=args.pins_sha256,
+                action=args.action,
+                previous_deploy_sha=args.previous_deploy_sha,
             )
         elif args.cmd == "inspect-updater-bundle":
             result = inspect_updater_bundle(
@@ -2159,6 +2477,8 @@ def main(argv: list[str] | None = None) -> int:
                 repo_root=args.repo_root,
                 ttl_seconds=args.ttl_seconds,
                 control_max_age_minutes=args.control_max_age_minutes,
+                expect_pins_sha256=args.expect_pins_sha256,
+                expect_scope=args.expect_scope,
                 out_path=args.out,
             )
         elif args.cmd == "controller-consume":
@@ -2170,6 +2490,8 @@ def main(argv: list[str] | None = None) -> int:
                 phase=args.phase,
                 repo_root=args.repo_root,
                 control_max_age_minutes=args.control_max_age_minutes,
+                expect_pins_sha256=args.expect_pins_sha256,
+                expect_scope=args.expect_scope,
             )
         elif args.cmd == "controller-complete":
             result = complete_controller_operation(
@@ -2192,7 +2514,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
-    except ValueError as exc:
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print(json.dumps({"ok": False, "status": "FAIL", "error": str(exc)}), file=sys.stderr)
         return 1
 

@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import errno
 import fcntl
 import hashlib
 import json
@@ -47,6 +48,7 @@ import subprocess
 import sys
 from typing import Any, Callable
 from urllib.parse import parse_qs
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -78,9 +80,16 @@ EMPTY_ELAPSE_VALUES = frozenset({"", "0", "n/a", "infinity"})
 REBOOT_GUARD_START_MIN = 2 * 60 + 30
 REBOOT_GUARD_END_MIN = 5 * 60 + 30
 DEFAULT_TIMER_STATE_CMD = (
-    "systemctl show -p ActiveState -p SubState -p LoadState -p UnitFileState "
+    "systemctl show --timestamp=utc -p ActiveState -p SubState -p LoadState -p UnitFileState "
     "-p DropInPaths -p TimersCalendar -p NextElapseUSecRealtime -p NextElapseUSecMonotonic "
     "nixos-upgrade.timer"
+)
+DEFAULT_HOST_TIMEZONE_CMD = "timedatectl show -p Timezone --value"
+DEFAULT_MIN_TIMER_MARGIN_SECONDS = 3600.0
+PROMOTE_MODES = ("full", "promote-only", "activate-only")
+SYSTEMD_JOB_LINE_RE = re.compile(r"^\d+\s+(\S+)\s+\S+\s+\S+$")
+SYSTEMD_UTC_RE = re.compile(
+    r"^(?:[A-Z][a-z]{2}\s+)?(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+UTC$"
 )
 
 
@@ -124,8 +133,7 @@ def _canonical_repo_identity(url: str) -> str:
     return norm
 
 
-def _expected_remote_url_from_pins(pins_file: Path, host: str) -> str:
-    pins, _ = mcr._read_regular_json(pins_file, "pins_file")
+def _expected_remote_url_from_pins_obj(pins: dict[str, Any], host: str) -> str:
     remotes = pins.get("linux_deploy_remotes")
     if not isinstance(remotes, dict):
         raise ValueError("pins_file missing linux_deploy_remotes map")
@@ -133,6 +141,68 @@ def _expected_remote_url_from_pins(pins_file: Path, host: str) -> str:
     if not isinstance(url, str) or not url.strip():
         raise ValueError(f"pins_file missing linux_deploy_remotes[{host!r}]")
     return url.strip()
+
+
+def _verify_target_commit_binding(
+    *,
+    deploy_repo: Path,
+    target_sha: str,
+    host: str,
+    deploy_branch: str,
+    expected_remote_url: str,
+    pins: dict[str, Any],
+    runner,
+) -> dict[str, str] | None:
+    targets = pins.get("linux_deploy_targets")
+    if targets is None:
+        return None
+    if not isinstance(targets, dict) or host not in targets:
+        raise ValueError(f"pins missing linux_deploy_targets[{host!r}]")
+    spec = targets[host]
+    if target_sha != spec["target_sha"]:
+        raise ValueError(
+            f"target_sha {target_sha!r} != pinned linux_deploy_targets[{host!r}].target_sha {spec['target_sha']!r}"
+        )
+    if deploy_branch != spec["deploy_branch"]:
+        raise ValueError(
+            f"deploy_branch {deploy_branch!r} != pinned linux_deploy_targets[{host!r}].deploy_branch {spec['deploy_branch']!r}"
+        )
+    if _normalize_git_url(spec["deploy_remote_url"]) != _normalize_git_url(expected_remote_url):
+        raise ValueError(
+            f"pinned deploy_remote_url {spec['deploy_remote_url']!r} != {expected_remote_url!r}"
+        )
+    lock_path = spec["flake_lock_path"]
+    proc = runner(
+        ["git", "-C", str(deploy_repo), "show", f"{target_sha}:{lock_path}"],
+        label=f"read {lock_path} at target_sha",
+    )
+    try:
+        lock_data = json.loads(proc.stdout or "")
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{lock_path} at {target_sha} is not valid JSON: {exc}") from exc
+    nodes = lock_data.get("nodes") if isinstance(lock_data, dict) else None
+    paseo_node = nodes.get("paseo-nix") if isinstance(nodes, dict) else None
+    locked = paseo_node.get("locked") if isinstance(paseo_node, dict) else None
+    if not isinstance(locked, dict):
+        raise ValueError(f"{lock_path} at {target_sha} missing nodes.paseo-nix.locked")
+    if locked.get("owner") != "frdminc" or locked.get("repo") != "paseo-nix":
+        raise ValueError(
+            f"{lock_path} at {target_sha} paseo-nix locked owner/repo mismatch: "
+            f"{locked.get('owner')!r}/{locked.get('repo')!r}"
+        )
+    if locked.get("rev") != spec["paseo_nix_rev"] or locked.get("rev") != pins.get("paseo_nix_rev", locked.get("rev")):
+        raise ValueError(
+            f"{lock_path} at {target_sha} paseo-nix rev {locked.get('rev')!r} != pinned {spec['paseo_nix_rev']!r}"
+        )
+    if locked.get("narHash") != spec["paseo_nix_nar_hash"]:
+        raise ValueError(
+            f"{lock_path} at {target_sha} paseo-nix narHash {locked.get('narHash')!r} != pinned {spec['paseo_nix_nar_hash']!r}"
+        )
+    return {
+        "flake_lock_path": lock_path,
+        "paseo_nix_rev": locked["rev"],
+        "paseo_nix_nar_hash": locked["narHash"],
+    }
 
 
 def verify_operator_approval(
@@ -143,9 +213,12 @@ def verify_operator_approval(
     deploy_branch: str,
     target_sha: str,
     rollout_id: str,
+    expected_pins_sha256: str | None = None,
+    require_pins_sha256: bool = False,
     max_age_minutes: float = DEFAULT_APPROVAL_MAX_AGE_MINUTES,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
+    mcr._validate_positive_finite(max_age_minutes, "approval_max_age_minutes")
     if not SHA40_RE.match(target_sha):
         raise ValueError(f"--target-sha must be a 40-char lowercase hex commit SHA, got {target_sha!r}")
     data, digest = mcr._read_regular_json(approval_file, "operator approval receipt")
@@ -154,6 +227,8 @@ def verify_operator_approval(
         raise ValueError(f"unsupported approval schema: {data.get('schema')!r}")
     if data.get("channel") != "question-card":
         raise ValueError(f"approval channel must be 'question-card', got {data.get('channel')!r}")
+    if data.get("action", "promote") != "promote":
+        raise ValueError(f"approval action must be 'promote', got {data.get('action')!r}")
     if data.get("approved") is not True:
         raise ValueError(f"approval receipt must assert approved=True, got {data.get('approved')!r}")
     for key in ("approval_id", "question_card_id", "issued_by"):
@@ -177,6 +252,11 @@ def verify_operator_approval(
         raise ValueError(f"approval target_sha {data.get('target_sha')!r} != {target_sha!r}")
     if data.get("rollout_id") != rollout_id:
         raise ValueError(f"approval rollout_id {data.get('rollout_id')!r} != {rollout_id!r}")
+    if require_pins_sha256 or "pins_sha256" in data:
+        if expected_pins_sha256 is None or data.get("pins_sha256") != expected_pins_sha256:
+            raise ValueError(
+                f"approval pins_sha256 {data.get('pins_sha256')!r} != admitted {expected_pins_sha256!r}"
+            )
     issued_at = mcr._parse_utc(data.get("issued_at") or data.get("approved_at"), "issued_at")
     current = (now or mcr._utc_now()).astimezone(dt.timezone.utc)
     age_seconds = (current - issued_at).total_seconds()
@@ -420,10 +500,46 @@ def _verify_upgrade_unit_target(
 def _parse_systemd_kv(stdout: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for line in (stdout or "").splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            out[k.strip()] = v.strip()
+        if not line.strip():
+            continue
+        if "=" not in line:
+            raise ValueError(f"malformed systemctl key=value line: {line!r}")
+        k, v = line.split("=", 1)
+        key = k.strip()
+        if not key:
+            raise ValueError(f"empty key in systemctl key=value line: {line!r}")
+        if key in out:
+            raise ValueError(f"duplicate key {key!r} in systemctl output")
+        out[key] = v.strip()
     return out
+
+
+def _strict_path_absent(path: str, label: str, stat_fn: Callable[[str], Any] = os.lstat) -> None:
+    try:
+        stat_fn(path)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return
+        raise ValueError(f"indeterminate {label} state at {path!r}: {exc}") from exc
+    raise ValueError(
+        f"unexpected {label} {path!r} exists outside a live rollback (2026-12-25 ruling #1935)"
+    )
+
+
+def _parse_systemd_utc_timestamp(raw: str) -> dt.datetime:
+    text = (raw or "").strip()
+    if text.lower() in EMPTY_ELAPSE_VALUES:
+        raise ValueError(f"missing or empty systemd UTC timestamp: {raw!r}")
+    if text.startswith("@") and text[1:].isdigit():
+        return dt.datetime.fromtimestamp(int(text[1:]), tz=dt.timezone.utc)
+    if text.isdigit():
+        return dt.datetime.fromtimestamp(int(text), tz=dt.timezone.utc)
+    m = SYSTEMD_UTC_RE.fullmatch(text)
+    if m:
+        return dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=dt.timezone.utc)
+    if text.endswith("Z") or "+00:00" in text:
+        return mcr._parse_utc(text, "NextElapseUSecRealtime")
+    raise ValueError(f"unparseable or non-UTC systemd timestamp: {raw!r}")
 
 
 def _default_dropin_reader(path: str) -> str:
@@ -461,16 +577,59 @@ def _verify_hold_dropin_contents(body: str) -> None:
 
 def _verify_outside_reboot_window(
     local_clock: Callable[[], dt.datetime] | None = None,
+    *,
+    host_timezone: str | None = None,
+    margin_seconds: float = DEFAULT_MIN_TIMER_MARGIN_SECONDS,
+    now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Fail closed if host local time is inside 02:30-05:30 (rebootWindow 03:00-05:00 +/- 30m)."""
-    local_now = local_clock() if local_clock is not None else dt.datetime.now().astimezone()
-    minutes = local_now.hour * 60 + local_now.minute
-    if REBOOT_GUARD_START_MIN <= minutes <= REBOOT_GUARD_END_MIN:
-        raise ValueError(
-            f"host local time {local_now.strftime('%H:%M')} falls inside the 02:30-05:30 no-reboot "
-            "guard window (rebootWindow 03:00-05:00 +/- 30m); a /run drop-in does not survive automatic reboot"
-        )
-    return {"local_time": local_now.strftime("%H:%M"), "outside_reboot_window": True}
+    """Fail closed if host local time (or any moment within `margin_seconds`) falls inside 02:30-05:30."""
+    margin_s = mcr._validate_positive_finite(margin_seconds, "min_timer_margin_seconds")
+    if local_clock is not None:
+        sampled = local_clock()
+        if sampled.tzinfo is None:
+            raise ValueError("local_clock must return a timezone-aware datetime")
+        if host_timezone is not None:
+            try:
+                tz = ZoneInfo(host_timezone)
+            except (ZoneInfoNotFoundError, ValueError) as exc:
+                raise ValueError(f"invalid host timezone {host_timezone!r}: {exc}") from exc
+            local_now = sampled.astimezone(tz)
+        else:
+            local_now = sampled
+    elif host_timezone is not None:
+        try:
+            tz = ZoneInfo(host_timezone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"invalid host timezone {host_timezone!r}: {exc}") from exc
+        base_utc = (now_utc or mcr._utc_now()).astimezone(dt.timezone.utc)
+        local_now = base_utc.astimezone(tz)
+    else:
+        base_utc = (now_utc or mcr._utc_now()).astimezone(dt.timezone.utc)
+        local_now = base_utc.astimezone()
+
+    start_utc = local_now.astimezone(dt.timezone.utc)
+    tzinfo = local_now.tzinfo
+    assert tzinfo is not None
+    step_s = 60.0
+    offset = 0.0
+    while True:
+        sample = (start_utc + dt.timedelta(seconds=offset)).astimezone(tzinfo)
+        minutes = sample.hour * 60 + sample.minute
+        if REBOOT_GUARD_START_MIN <= minutes <= REBOOT_GUARD_END_MIN:
+            raise ValueError(
+                f"host local time {local_now.strftime('%H:%M %Z')} (checking +{int(offset)}s -> "
+                f"{sample.strftime('%H:%M %Z')}) falls inside the 02:30-05:30 no-reboot guard window "
+                "(rebootWindow 03:00-05:00 +/- 30m)"
+            )
+        if offset >= margin_s:
+            break
+        offset = min(offset + step_s, margin_s)
+    return {
+        "local_time": local_now.strftime("%H:%M"),
+        "timezone": str(host_timezone or local_now.tzname() or "local"),
+        "margin_seconds": margin_s,
+        "outside_reboot_window": True,
+    }
 
 
 def _verify_scheduled_activation_excluded(
@@ -554,49 +713,151 @@ def _verify_no_upgrade_collision(
     *,
     service_state_cmd: str,
     list_jobs_cmd: str,
+    timer_state_cmd: str = DEFAULT_TIMER_STATE_CMD,
+    host_timezone_cmd: str = DEFAULT_HOST_TIMEZONE_CMD,
+    min_timer_margin_seconds: float = DEFAULT_MIN_TIMER_MARGIN_SECONDS,
     runner,
     upgrade_hold_path: str = UPGRADE_HOLD_PATH,
     hold_dropin_path: str = HOLD_DROPIN_PATH,
-    path_exists_fn: Callable[[str], bool] = os.path.lexists,
+    path_exists_fn: Callable[[str], bool] | None = None,
+    stat_fn: Callable[[str], Any] = os.lstat,
+    local_clock: Callable[[], dt.datetime] | None = None,
+    now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Forward-deploy collision guard compliant with 2026-12-25 ruling (#1935).
 
     NEVER stops `nixos-upgrade.timer`, installs a timer hold drop-in, or places
     `/var/lib/hermes-migration/upgrade.hold` outside a live rollback. Fails closed
-    if `nixos-upgrade.service` is active or queued, or if either hold artifact exists.
+    on indeterminate state, active/queued service or timer jobs, existing hold
+    artifacts, insufficient margin before `NextElapseUSecRealtime`, or any point
+    inside the 02:30-05:30 host-TZ reboot guard window.
     """
-    if path_exists_fn(upgrade_hold_path):
-        raise ValueError(
-            f"unexpected {upgrade_hold_path!r} exists outside a live rollback (2026-12-25 ruling #1935); "
-            "remove it before ordinary forward deployment"
-        )
-    if path_exists_fn(hold_dropin_path):
-        raise ValueError(
-            f"unexpected timer hold drop-in {hold_dropin_path!r} exists outside a live rollback "
-            "(2026-12-25 ruling #1935); restore nixos-upgrade.timer before ordinary forward deployment"
-        )
+    margin_s = mcr._validate_positive_finite(min_timer_margin_seconds, "min_timer_margin_seconds")
+    if path_exists_fn is not None:
+        if path_exists_fn(upgrade_hold_path):
+            raise ValueError(
+                f"unexpected {upgrade_hold_path!r} exists outside a live rollback (2026-12-25 ruling #1935); "
+                "remove it before ordinary forward deployment"
+            )
+        if path_exists_fn(hold_dropin_path):
+            raise ValueError(
+                f"unexpected timer hold drop-in {hold_dropin_path!r} exists outside a live rollback "
+                "(2026-12-25 ruling #1935); restore nixos-upgrade.timer before ordinary forward deployment"
+            )
+    else:
+        _strict_path_absent(upgrade_hold_path, "upgrade hold file", stat_fn=stat_fn)
+        _strict_path_absent(hold_dropin_path, "timer hold drop-in", stat_fn=stat_fn)
 
     svc_proc = runner(shlex.split(service_state_cmd), label="check nixos-upgrade.service inactive")
     svc_kv = _parse_systemd_kv(svc_proc.stdout or "")
+    s_load = svc_kv.get("LoadState", "")
     s_active = svc_kv.get("ActiveState", "")
-    if s_active != "inactive":
+    s_sub = svc_kv.get("SubState", "")
+    if s_load != "loaded" or s_active != "inactive" or s_sub != "dead":
         raise ValueError(
-            f"nixos-upgrade.service must be inactive before promotion/activation (ActiveState={s_active!r}); "
-            "wait for the in-flight upgrade to finish"
+            f"nixos-upgrade.service must be loaded/inactive/dead before promotion/activation "
+            f"(LoadState={s_load!r}, ActiveState={s_active!r}, SubState={s_sub!r})"
         )
 
     jobs_proc = runner(shlex.split(list_jobs_cmd), label="check no queued nixos-upgrade jobs")
     for line in (jobs_proc.stdout or "").splitlines():
-        if "nixos-upgrade.service" in line:
-            raise ValueError(f"queued systemd job conflicts with rollout boundary: {line.strip()!r}")
+        text = line.strip()
+        if not text:
+            continue
+        m = SYSTEMD_JOB_LINE_RE.fullmatch(text)
+        if not m:
+            raise ValueError(f"unparseable systemctl list-jobs output: {text!r}")
+        if m.group(1) in ("nixos-upgrade.service", "nixos-upgrade.timer"):
+            raise ValueError(f"queued systemd job conflicts with rollout boundary: {text!r}")
+
+    timer_proc = runner(shlex.split(timer_state_cmd), label="check nixos-upgrade.timer state")
+    timer_kv = _parse_systemd_kv(timer_proc.stdout or "")
+    t_load = timer_kv.get("LoadState", "")
+    t_active = timer_kv.get("ActiveState", "")
+    t_sub = timer_kv.get("SubState", "")
+    t_dropins = timer_kv.get("DropInPaths", "").split()
+    t_next_mono = timer_kv.get("NextElapseUSecMonotonic", "").strip().lower()
+    if t_load != "loaded" or t_active != "active" or t_sub != "waiting":
+        raise ValueError(
+            f"nixos-upgrade.timer must be loaded/active/waiting during forward deploy "
+            f"(LoadState={t_load!r}, ActiveState={t_active!r}, SubState={t_sub!r})"
+        )
+    if hold_dropin_path in t_dropins:
+        raise ValueError(
+            f"unexpected timer hold drop-in {hold_dropin_path!r} loaded in DropInPaths outside a live rollback"
+        )
+    if t_next_mono not in EMPTY_ELAPSE_VALUES:
+        raise ValueError(
+            f"unexpected non-empty NextElapseUSecMonotonic={timer_kv.get('NextElapseUSecMonotonic')!r}"
+        )
+    next_elapse_utc = _parse_systemd_utc_timestamp(timer_kv.get("NextElapseUSecRealtime", ""))
+
+    tz_proc = runner(shlex.split(host_timezone_cmd), label="read host timezone")
+    host_tz = (tz_proc.stdout or "").strip()
+    if not host_tz:
+        raise ValueError("host timezone probe returned empty value")
+
+    current_utc = (
+        local_clock().astimezone(dt.timezone.utc)
+        if local_clock is not None
+        else (now_utc or mcr._utc_now()).astimezone(dt.timezone.utc)
+    )
+    margin_remaining = (next_elapse_utc - current_utc).total_seconds()
+    if margin_remaining < margin_s:
+        raise ValueError(
+            f"nixos-upgrade.timer next elapse {mcr._format_utc(next_elapse_utc)} is only "
+            f"{margin_remaining:.0f}s away (minimum margin {margin_s:.0f}s)"
+        )
+
+    window_info = _verify_outside_reboot_window(
+        local_clock,
+        host_timezone=host_tz,
+        margin_seconds=margin_s,
+        now_utc=current_utc,
+    )
 
     return {
         "collision_guard": "no-timer-stop-1935",
+        "service_load_state": s_load,
         "service_active_state": s_active,
+        "service_sub_state": s_sub,
+        "timer_active_state": t_active,
+        "timer_sub_state": t_sub,
         "queued_upgrade_jobs": 0,
         "upgrade_hold_absent": True,
         "timer_dropin_absent": True,
+        "next_elapse_utc": mcr._format_utc(next_elapse_utc),
+        "margin_remaining_seconds": round(margin_remaining, 2),
+        "host_timezone": host_tz,
+        "reboot_window": window_info,
     }
+
+
+def _recheck_boundary_margin(
+    collision_info: dict[str, Any],
+    *,
+    min_timer_margin_seconds: float,
+    local_clock: Callable[[], dt.datetime] | None = None,
+    now_utc: dt.datetime | None = None,
+) -> None:
+    """In-process post-controller-roundtrip margin & reboot-window recheck right before mutation."""
+    current_utc = (
+        local_clock().astimezone(dt.timezone.utc)
+        if local_clock is not None
+        else (now_utc or mcr._utc_now()).astimezone(dt.timezone.utc)
+    )
+    next_elapse_utc = mcr._parse_utc(collision_info["next_elapse_utc"], "next_elapse_utc")
+    remaining = (next_elapse_utc - current_utc).total_seconds()
+    if remaining < min_timer_margin_seconds:
+        raise ValueError(
+            f"controller round-trip crossed into timer margin: {remaining:.0f}s < {min_timer_margin_seconds:.0f}s"
+        )
+    _verify_outside_reboot_window(
+        local_clock,
+        host_timezone=collision_info["host_timezone"],
+        margin_seconds=min_timer_margin_seconds,
+        now_utc=current_utc,
+    )
 
 
 def _verify_deploy_remote_url(
@@ -656,6 +917,17 @@ def _verify_local_host_identity(
     if not isinstance(status_data, dict):
         raise ValueError("paseo daemon status --json must return a JSON object")
     daemon_obj = status_data.get("daemon") if isinstance(status_data.get("daemon"), dict) else {}
+    if status_data.get("localDaemon") != "running" or status_data.get("connectedDaemon") != "reachable":
+        raise ValueError(
+            f"daemon not running/reachable on {host!r}: "
+            f"localDaemon={status_data.get('localDaemon')!r}, "
+            f"connectedDaemon={status_data.get('connectedDaemon')!r}"
+        )
+    status_pid = status_data.get("pid")
+    file_pid = pid_data.get("pid")
+    if type(status_pid) is int and status_pid > 1 and type(file_pid) is int and file_pid > 1:
+        if status_pid != file_pid:
+            raise ValueError(f"daemon status pid {status_pid} != paseo.pid pid {file_pid}")
     observed_sid = (
         status_data.get("serverId")
         or status_data.get("server_id")
@@ -692,6 +964,8 @@ def _request_authoritative_grant(
     target_sha: str,
     rollout_id: str,
     phase: str,
+    expect_pins_sha256: str,
+    expect_scope: str,
     repo_root: Path | None,
     runner,
     now: dt.datetime | None = None,
@@ -703,6 +977,8 @@ def _request_authoritative_grant(
         "--host", host,
         "--target-sha", target_sha,
         "--phase", phase,
+        "--expect-pins-sha256", expect_pins_sha256,
+        "--expect-scope", expect_scope,
     ]
     if repo_root is not None:
         argv.extend(["--repo-root", str(repo_root)])
@@ -720,6 +996,14 @@ def _request_authoritative_grant(
         raise ControllerRefusedError(f"authoritative grant binding mismatch: {grant!r}")
     if grant.get("rollout_id") != rollout_id:
         raise ControllerRefusedError(f"authoritative grant rollout_id {grant.get('rollout_id')!r} != {rollout_id!r}")
+    if grant.get("pins_sha256") != expect_pins_sha256:
+        raise ControllerRefusedError(
+            f"authoritative grant pins_sha256 {grant.get('pins_sha256')!r} != {expect_pins_sha256!r}"
+        )
+    if grant.get("rollout_scope") != expect_scope:
+        raise ControllerRefusedError(
+            f"authoritative grant rollout_scope {grant.get('rollout_scope')!r} != {expect_scope!r}"
+        )
     expires = mcr._parse_utc(grant.get("expires_at"), "grant.expires_at")
     current = (now or mcr._utc_now()).astimezone(dt.timezone.utc)
     if current > expires:
@@ -736,6 +1020,8 @@ def _consume_authoritative_grant(
     target_sha: str,
     rollout_id: str,
     phase: str,
+    expect_pins_sha256: str,
+    expect_scope: str,
     repo_root: Path | None,
     runner,
 ) -> dict[str, Any]:
@@ -747,6 +1033,8 @@ def _consume_authoritative_grant(
         "--grant-id", grant_id,
         "--target-sha", target_sha,
         "--phase", phase,
+        "--expect-pins-sha256", expect_pins_sha256,
+        "--expect-scope", expect_scope,
     ]
     if repo_root is not None:
         argv.extend(["--repo-root", str(repo_root)])
@@ -766,6 +1054,8 @@ def _consume_authoritative_grant(
         or consumed.get("target_sha") != target_sha
         or consumed.get("phase") != phase
         or consumed.get("rollout_id") != rollout_id
+        or consumed.get("pins_sha256") != expect_pins_sha256
+        or consumed.get("rollout_scope") != expect_scope
     ):
         raise ControllerRefusedError(f"authoritative consume binding mismatch: {consumed!r}")
     return consumed
@@ -779,6 +1069,8 @@ def _acquire_and_consume_grant(
     target_sha: str,
     rollout_id: str,
     phase: str,
+    expect_pins_sha256: str,
+    expect_scope: str,
     repo_root: Path | None,
     runner,
     pre_held_grants: dict[str, str] | None = None,
@@ -795,6 +1087,8 @@ def _acquire_and_consume_grant(
             target_sha=target_sha,
             rollout_id=rollout_id,
             phase=phase,
+            expect_pins_sha256=expect_pins_sha256,
+            expect_scope=expect_scope,
             repo_root=repo_root,
             runner=runner,
             now=now,
@@ -808,6 +1102,8 @@ def _acquire_and_consume_grant(
         target_sha=target_sha,
         rollout_id=rollout_id,
         phase=phase,
+        expect_pins_sha256=expect_pins_sha256,
+        expect_scope=expect_scope,
         repo_root=repo_root,
         runner=runner,
     )
@@ -987,17 +1283,18 @@ def _record_pre_promote_deploy_sha(
 
 def _verify_remote_deploy_sha(
     *,
-    deploy_repo: Path,
+    deploy_repo: Path | None,
     push_url: str,
     deploy_branch: str,
     expected_sha: str,
     runner,
 ) -> str:
     target_ref = f"refs/heads/{deploy_branch}"
-    proc = runner(
-        ["git", "-C", str(deploy_repo), "ls-remote", "--heads", push_url, target_ref],
-        label="verify promoted deploy branch SHA",
-    )
+    cmd = ["git"]
+    if deploy_repo is not None:
+        cmd.extend(["-C", str(deploy_repo)])
+    cmd.extend(["ls-remote", "--heads", push_url, target_ref])
+    proc = runner(cmd, label="verify promoted deploy branch SHA")
     observed: str | None = None
     for line in (proc.stdout or "").splitlines():
         parts = line.split()
@@ -1011,13 +1308,63 @@ def _verify_remote_deploy_sha(
     return observed
 
 
+def _verify_promote_receipt(
+    *,
+    receipt_path: Path,
+    host: str,
+    rollout_id: str,
+    deploy_remote_url: str,
+    deploy_branch: str,
+    target_sha: str,
+    pins_sha256: str,
+) -> dict[str, Any]:
+    data, digest = mcr._read_regular_json(receipt_path, "promote receipt")
+    mcr._verify_mandatory_sidecar(receipt_path, digest, "promote receipt")
+    if data.get("schema") != 1 or data.get("ok") is not True:
+        raise ValueError("promote receipt must have schema=1 and ok=True")
+    if data.get("host") != host:
+        raise ValueError(f"promote receipt host {data.get('host')!r} != {host!r}")
+    if data.get("rollout_id") != rollout_id:
+        raise ValueError(f"promote receipt rollout_id {data.get('rollout_id')!r} != {rollout_id!r}")
+    if _normalize_git_url(str(data.get("deploy_remote_url") or "")) != _normalize_git_url(deploy_remote_url):
+        raise ValueError("promote receipt deploy_remote_url mismatch")
+    if data.get("deploy_branch") != deploy_branch:
+        raise ValueError("promote receipt deploy_branch mismatch")
+    if data.get("promoted_sha") != target_sha:
+        raise ValueError("promote receipt promoted_sha mismatch")
+    if data.get("pins_sha256") != pins_sha256:
+        raise ValueError(f"promote receipt pins_sha256 {data.get('pins_sha256')!r} != {pins_sha256!r}")
+    return data
+
+
+def _wrap_ssh_cmd(target_ssh: str | None, cmd: str) -> str:
+    if not target_ssh:
+        return cmd
+    return f"ssh {shlex.quote(target_ssh)} {shlex.quote(cmd)}"
+
+
+def _check_not_unexpectedly_activated(
+    *,
+    target_sha: str,
+    verify_revision_cmd: str,
+    runner,
+) -> None:
+    proc = runner(shlex.split(verify_revision_cmd), label="check not already activated")
+    rev = (proc.stdout or "").strip().lower()
+    if REV_HEX_RE.fullmatch(rev) and target_sha.startswith(rev):
+        raise RuntimeError(
+            f"unexpected_activation: host configuration-revision {rev!r} already matches target_sha {target_sha!r}; "
+            "scheduled upgrade likely fired between promotion and activation — reconcile before starting unit"
+        )
+
+
 def run_linux_promote(
     *,
     host: str,
     run_dir: Path,
     paseo_home: Path,
     paseo_cli: Path,
-    deploy_repo: Path,
+    deploy_repo: Path | None,
     deploy_branch: str,
     deploy_remote: str,
     target_sha: str,
@@ -1029,11 +1376,16 @@ def run_linux_promote(
     controller_cmd: str,
     controller_dir: str,
     repo_root: Path | None = None,
+    mode: str = "full",
+    target_ssh: str | None = None,
+    promote_receipt_path: Path | None = None,
     upgrade_cmd: str = "systemctl start nixos-upgrade.service",
     upgrade_unit_inspect_cmd: str = "systemctl cat nixos-upgrade.service",
     timer_state_cmd: str = DEFAULT_TIMER_STATE_CMD,
     service_state_cmd: str = "systemctl show -p ActiveState -p SubState -p LoadState nixos-upgrade.service",
     list_jobs_cmd: str = "systemctl list-jobs --no-legend",
+    host_timezone_cmd: str = DEFAULT_HOST_TIMEZONE_CMD,
+    min_timer_margin_seconds: float = DEFAULT_MIN_TIMER_MARGIN_SECONDS,
     verify_revision_cmd: str = "nixos-version --configuration-revision",
     apply: bool = False,
     control_max_age_minutes: float = mcr.DEFAULT_CONTROL_MAX_AGE_MINUTES,
@@ -1045,13 +1397,16 @@ def run_linux_promote(
     dropin_reader: Callable[[str], str] = _default_dropin_reader,
     upgrade_hold_path: str = UPGRADE_HOLD_PATH,
     hold_dropin_path: str = HOLD_DROPIN_PATH,
-    path_exists_fn: Callable[[str], bool] = os.path.lexists,
+    path_exists_fn: Callable[[str], bool] | None = None,
+    stat_fn: Callable[[str], Any] = os.lstat,
     local_clock: Callable[[], dt.datetime] | None = None,
     pre_held_grants: dict[str, str] | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     if host not in HOST_DEPLOY_CONTRACTS:
         raise ValueError(f"host must be one of {NIX_HOSTS}, got {host!r}")
+    if mode not in PROMOTE_MODES:
+        raise ValueError(f"mode must be one of {PROMOTE_MODES}, got {mode!r}")
     expected_branch = HOST_DEPLOY_CONTRACTS[host]["deploy_branch"]
     if deploy_branch != expected_branch:
         raise ValueError(
@@ -1059,18 +1414,21 @@ def run_linux_promote(
         )
     if not run_dir.is_dir():
         raise ValueError(f"run_dir is not an existing directory: {run_dir}")
-    if not deploy_repo.is_dir():
-        raise ValueError(f"deploy_repo is not an existing directory: {deploy_repo}")
+    if mode in ("full", "promote-only") and (deploy_repo is None or not deploy_repo.is_dir()):
+        raise ValueError(f"--deploy-repo is required for mode {mode!r}")
     if not controller_cmd.strip() or not controller_dir.strip():
         raise ValueError("--controller-cmd and --controller-dir are required for authoritative controller checks")
+    mcr._validate_positive_finite(min_timer_margin_seconds, "min_timer_margin_seconds")
 
-    # Gate 1: Local external kit manifest + fresh local control_state (+ mac canary receipt unless linux-only)
-    if receipt_path is None:
-        pins_obj, _ = mcr.load_pins(pins_file)
-        if pins_obj.get("rollout_scope") != "linux-only":
-            raise ValueError(
-                "--receipt is required unless pins_file sets rollout_scope='linux-only'"
-            )
+    # Gate 1: Explicit scope/receipt contract; load pins ONCE through admission verifier (no disk re-read!)
+    raw_pins, _ = mcr.load_pins(pins_file)
+    is_linux_only = raw_pins.get("rollout_scope") == "linux-only"
+    if is_linux_only and receipt_path is not None:
+        raise ValueError("--receipt must be omitted when pins_file sets rollout_scope='linux-only'")
+    if not is_linux_only and receipt_path is None:
+        raise ValueError("--receipt is required unless pins_file sets rollout_scope='linux-only'")
+
+    if is_linux_only:
         admission = mcr.verify_linux_admission(
             host=host,
             pins_file=pins_file,
@@ -1081,6 +1439,7 @@ def run_linux_promote(
             now=now,
         )
     else:
+        assert receipt_path is not None
         admission = mcr.verify_downstream_admission(
             host=host,
             receipt_path=receipt_path,
@@ -1091,7 +1450,10 @@ def run_linux_promote(
             control_max_age_minutes=control_max_age_minutes,
             now=now,
         )
-    expected_remote_url = _expected_remote_url_from_pins(pins_file, host)
+    admitted_pins = admission["pins"]
+    admitted_pins_sha = admission["pins_sha256"]
+    admitted_scope = admission["rollout_scope"]
+    expected_remote_url = _expected_remote_url_from_pins_obj(admitted_pins, host)
 
     # Gate 2: Controller-issued question-card approval receipt (+ mandatory .sha256 sidecar)
     approval = verify_operator_approval(
@@ -1101,53 +1463,112 @@ def run_linux_promote(
         deploy_branch=deploy_branch,
         target_sha=target_sha,
         rollout_id=admission["rollout_id"],
+        expected_pins_sha256=admitted_pins_sha,
+        require_pins_sha256=is_linux_only,
         max_age_minutes=approval_max_age_minutes,
         now=now,
     )
 
-    # Gate 3: Verify exact target_sha commit AND push remote URL in deploy_repo
-    rev_proc = runner(
-        ["git", "-C", str(deploy_repo), "rev-parse", "--verify", f"{target_sha}^{{commit}}"],
-        label="verify target_sha in deploy_repo",
-    )
-    resolved_sha = (rev_proc.stdout or "").strip()
-    if resolved_sha != target_sha:
-        raise ValueError(f"deploy_repo commit {resolved_sha!r} != approved target_sha {target_sha!r}")
-    observed_remote_url = _verify_deploy_remote_url(
-        deploy_repo=deploy_repo,
-        deploy_remote=deploy_remote,
-        expected_remote_url=expected_remote_url,
-        runner=runner,
-    )
+    eff_promote_receipt = promote_receipt_path or (run_dir / "promote-receipt.json")
+    observed_remote_url = expected_remote_url
+    target_binding: dict[str, str] | None = None
 
-    # Gate 4: Verify executing host identity (hostname + paseo.pid + live daemon server_id)
-    observed_server_id = _verify_local_host_identity(
-        host=host,
-        paseo_cli=paseo_cli,
-        paseo_home=paseo_home,
-        runner=runner,
-        hostname_fn=hostname_fn,
-    )
+    # Gate 3: Commit, flake.lock binding, and push remote URL (full / promote-only) OR promote receipt (activate-only)
+    if mode in ("full", "promote-only"):
+        assert deploy_repo is not None
+        rev_proc = runner(
+            ["git", "-C", str(deploy_repo), "rev-parse", "--verify", f"{target_sha}^{{commit}}"],
+            label="verify target_sha in deploy_repo",
+        )
+        resolved_sha = (rev_proc.stdout or "").strip()
+        if resolved_sha != target_sha:
+            raise ValueError(f"deploy_repo commit {resolved_sha!r} != approved target_sha {target_sha!r}")
+        observed_remote_url = _verify_deploy_remote_url(
+            deploy_repo=deploy_repo,
+            deploy_remote=deploy_remote,
+            expected_remote_url=expected_remote_url,
+            runner=runner,
+        )
+        target_binding = _verify_target_commit_binding(
+            deploy_repo=deploy_repo,
+            target_sha=target_sha,
+            host=host,
+            deploy_branch=deploy_branch,
+            expected_remote_url=observed_remote_url,
+            pins=admitted_pins,
+            runner=runner,
+        )
+    else:
+        _verify_promote_receipt(
+            receipt_path=eff_promote_receipt,
+            host=host,
+            rollout_id=admission["rollout_id"],
+            deploy_remote_url=expected_remote_url,
+            deploy_branch=deploy_branch,
+            target_sha=target_sha,
+            pins_sha256=admitted_pins_sha,
+        )
+        _verify_remote_deploy_sha(
+            deploy_repo=deploy_repo,
+            push_url=expected_remote_url,
+            deploy_branch=deploy_branch,
+            expected_sha=target_sha,
+            runner=runner,
+        )
+
+    eff_unit_cmd = _wrap_ssh_cmd(target_ssh if mode == "promote-only" else None, upgrade_unit_inspect_cmd)
+    eff_svc_cmd = _wrap_ssh_cmd(target_ssh if mode == "promote-only" else None, service_state_cmd)
+    eff_jobs_cmd = _wrap_ssh_cmd(target_ssh if mode == "promote-only" else None, list_jobs_cmd)
+    eff_timer_cmd = _wrap_ssh_cmd(target_ssh if mode == "promote-only" else None, timer_state_cmd)
+    eff_tz_cmd = _wrap_ssh_cmd(target_ssh if mode == "promote-only" else None, host_timezone_cmd)
+    eff_rev_cmd = _wrap_ssh_cmd(target_ssh if mode == "promote-only" else None, verify_revision_cmd)
+
+    # Gate 4: Target host identity (local in full/activate-only; optional SSH probe in promote-only)
+    if mode == "promote-only" and target_ssh:
+        expected_sid = HOST_DEPLOY_CONTRACTS[host]["expected_server_id"]
+        id_proc = runner(
+            shlex.split(_wrap_ssh_cmd(target_ssh, f"{shlex.quote(str(paseo_cli))} daemon status --json")),
+            label="verify remote daemon server_id",
+        )
+        status_data = json.loads(id_proc.stdout or "")
+        if status_data.get("localDaemon") != "running" or status_data.get("connectedDaemon") != "reachable":
+            raise ValueError(f"remote daemon not running/reachable on {target_ssh!r}")
+        observed_server_id = status_data.get("serverId") or status_data.get("server_id")
+        if observed_server_id != expected_sid:
+            raise ValueError(f"remote daemon server_id {observed_server_id!r} != expected {expected_sid!r}")
+    else:
+        observed_server_id = _verify_local_host_identity(
+            host=host,
+            paseo_cli=paseo_cli,
+            paseo_home=paseo_home,
+            runner=runner,
+            hostname_fn=hostname_fn,
+        )
 
     # Gate 5: Inspect stock NixOS unit ExecStart store script --flake target
     unit_info = _verify_upgrade_unit_target(
         host=host,
         deploy_remote_url=expected_remote_url,
         deploy_branch=deploy_branch,
-        upgrade_unit_inspect_cmd=upgrade_unit_inspect_cmd,
+        upgrade_unit_inspect_cmd=eff_unit_cmd,
         runner=runner,
         script_reader=script_reader,
     )
 
-    # Gate 6: Enforce no-reboot window (outside 02:30-05:30 local) AND no active upgrade collision (#1935)
-    window_info = _verify_outside_reboot_window(local_clock)
+    # Gate 6: Strict #1935 collision guard + next-elapse margin + host-TZ 02:30-05:30 guard
     collision_info = _verify_no_upgrade_collision(
-        service_state_cmd=service_state_cmd,
-        list_jobs_cmd=list_jobs_cmd,
+        service_state_cmd=eff_svc_cmd,
+        list_jobs_cmd=eff_jobs_cmd,
+        timer_state_cmd=eff_timer_cmd,
+        host_timezone_cmd=eff_tz_cmd,
+        min_timer_margin_seconds=min_timer_margin_seconds,
         runner=runner,
         upgrade_hold_path=upgrade_hold_path,
         hold_dropin_path=hold_dropin_path,
         path_exists_fn=path_exists_fn,
+        stat_fn=stat_fn,
+        local_clock=local_clock,
+        now_utc=now,
     )
 
     # Gate 7: Fresh quiet-gate check BEFORE acquiring/consuming any grant
@@ -1161,13 +1582,16 @@ def run_linux_promote(
     runner(quiet_argv, label="fork10_quiet_gate --check")
 
     if not apply:
+        check_phase = "pre-activate" if mode == "activate-only" else "pre-promote"
         check_grant = _request_authoritative_grant(
             controller_cmd=controller_cmd,
             controller_dir=controller_dir,
             host=host,
             target_sha=target_sha,
             rollout_id=admission["rollout_id"],
-            phase="pre-promote",
+            phase=check_phase,
+            expect_pins_sha256=admitted_pins_sha,
+            expect_scope=admitted_scope,
             repo_root=repo_root,
             runner=runner,
             now=now,
@@ -1175,15 +1599,19 @@ def run_linux_promote(
         return {
             "ok": True,
             "mode": "check",
+            "promote_mode": mode,
             "host": host,
             "server_id": observed_server_id,
             "deploy_remote_url": observed_remote_url,
             "deploy_branch": deploy_branch,
             "flake_uri": unit_info["flake_uri"],
-            "reboot_window": window_info,
+            "target_binding": target_binding,
+            "reboot_window": collision_info["reboot_window"],
             "upgrade_collision_guard": collision_info,
             "target_sha": target_sha,
             "rollout_id": admission["rollout_id"],
+            "rollout_scope": admitted_scope,
+            "pins_sha256": admitted_pins_sha,
             "approval_id": approval["approval_id"],
             "question_card_id": approval["question_card_id"],
             "pre_promote_grant_id": check_grant["grant_id"],
@@ -1191,64 +1619,107 @@ def run_linux_promote(
 
     before_path = run_dir / "readiness-before.json"
     after_path = run_dir / "readiness-after.json"
+    pre_promote_sha_path: Path | None = None
+    pre_promote_consumed: dict[str, Any] | None = None
+    pre_activate_consumed: dict[str, Any] | None = None
+    verified_sha: str | None = None
+    activated_rev: str | None = None
     active_in_flight: tuple[str, str] | None = None
     try:
-        # Prepare/validate immutable push-URL-bound rollback SHA receipt INSIDE the guarded apply
-        # block (so any timeout/lookup failure revokes both local & authoritative controller) and
-        # BEFORE acquiring/consuming the final pre-promote grant (so controller-consume stays the
-        # literal last call before git push with zero intervening locks, ls-remote, or disk syncs).
-        pre_promote_sha_path = _record_pre_promote_deploy_sha(
-            host=host,
-            rollout_id=admission["rollout_id"],
-            run_dir=run_dir,
-            deploy_repo=deploy_repo,
-            deploy_remote=deploy_remote,
-            push_url=observed_remote_url,
-            deploy_branch=deploy_branch,
-            target_sha=target_sha,
-            runner=runner,
-            now=now,
-        )
-        # Step A: VERY LAST pre-push call -> serialized controller-consume (pre-promote)
-        pre_promote_consumed = _acquire_and_consume_grant(
-            controller_cmd=controller_cmd,
-            controller_dir=controller_dir,
-            host=host,
-            target_sha=target_sha,
-            rollout_id=admission["rollout_id"],
-            phase="pre-promote",
-            repo_root=repo_root,
-            runner=runner,
-            pre_held_grants=pre_held_grants,
-            now=now,
-        )
-        active_in_flight = ("pre-promote", pre_promote_consumed["grant_id"])
-        runner(
-            [
-                "git", "-C", str(deploy_repo), "push", observed_remote_url,
-                f"{target_sha}:refs/heads/{deploy_branch}",
-            ],
-            label="deploy branch promotion push",
-        )
-        verified_sha = _verify_remote_deploy_sha(
-            deploy_repo=deploy_repo,
-            push_url=observed_remote_url,
-            deploy_branch=deploy_branch,
-            expected_sha=target_sha,
-            runner=runner,
-        )
-        _complete_authoritative_operation(
-            controller_cmd=controller_cmd,
-            controller_dir=controller_dir,
-            host=host,
-            grant_id=pre_promote_consumed["grant_id"],
-            phase="pre-promote",
-            outcome="succeeded",
-            observed_revision=verified_sha,
-            reason=None,
-            runner=runner,
-        )
-        active_in_flight = None
+        if mode in ("full", "promote-only"):
+            assert deploy_repo is not None
+            pre_promote_sha_path = _record_pre_promote_deploy_sha(
+                host=host,
+                rollout_id=admission["rollout_id"],
+                run_dir=run_dir,
+                deploy_repo=deploy_repo,
+                deploy_remote=deploy_remote,
+                push_url=observed_remote_url,
+                deploy_branch=deploy_branch,
+                target_sha=target_sha,
+                runner=runner,
+                now=now,
+            )
+            # Re-verify collision + margin at exact pre-promote boundary
+            collision_info = _verify_no_upgrade_collision(
+                service_state_cmd=eff_svc_cmd,
+                list_jobs_cmd=eff_jobs_cmd,
+                timer_state_cmd=eff_timer_cmd,
+                host_timezone_cmd=eff_tz_cmd,
+                min_timer_margin_seconds=min_timer_margin_seconds,
+                runner=runner,
+                upgrade_hold_path=upgrade_hold_path,
+                hold_dropin_path=hold_dropin_path,
+                path_exists_fn=path_exists_fn,
+                stat_fn=stat_fn,
+                local_clock=local_clock,
+                now_utc=now,
+            )
+            pre_promote_consumed = _acquire_and_consume_grant(
+                controller_cmd=controller_cmd,
+                controller_dir=controller_dir,
+                host=host,
+                target_sha=target_sha,
+                rollout_id=admission["rollout_id"],
+                phase="pre-promote",
+                expect_pins_sha256=admitted_pins_sha,
+                expect_scope=admitted_scope,
+                repo_root=repo_root,
+                runner=runner,
+                pre_held_grants=pre_held_grants,
+                now=now,
+            )
+            active_in_flight = ("pre-promote", pre_promote_consumed["grant_id"])
+            _recheck_boundary_margin(
+                collision_info,
+                min_timer_margin_seconds=min_timer_margin_seconds,
+                local_clock=local_clock,
+                now_utc=now,
+            )
+            runner(
+                [
+                    "git", "-C", str(deploy_repo), "push", observed_remote_url,
+                    f"{target_sha}:refs/heads/{deploy_branch}",
+                ],
+                label="deploy branch promotion push",
+            )
+            verified_sha = _verify_remote_deploy_sha(
+                deploy_repo=deploy_repo,
+                push_url=observed_remote_url,
+                deploy_branch=deploy_branch,
+                expected_sha=target_sha,
+                runner=runner,
+            )
+            _complete_authoritative_operation(
+                controller_cmd=controller_cmd,
+                controller_dir=controller_dir,
+                host=host,
+                grant_id=pre_promote_consumed["grant_id"],
+                phase="pre-promote",
+                outcome="succeeded",
+                observed_revision=verified_sha,
+                reason=None,
+                runner=runner,
+            )
+            active_in_flight = None
+            if mode == "promote-only":
+                receipt_obj = {
+                    "schema": 1,
+                    "ok": True,
+                    "host": host,
+                    "server_id": observed_server_id,
+                    "rollout_id": admission["rollout_id"],
+                    "rollout_scope": admitted_scope,
+                    "pins_sha256": admitted_pins_sha,
+                    "deploy_remote_url": observed_remote_url,
+                    "deploy_branch": deploy_branch,
+                    "promoted_sha": verified_sha,
+                    "pre_promote_grant_id": pre_promote_consumed["grant_id"],
+                    "pre_promote_deploy_sha_file": str(pre_promote_sha_path),
+                    "recorded_at": mcr._format_utc(now or mcr._utc_now()),
+                }
+                mcr._write_json_with_sidecar(eff_promote_receipt, receipt_obj)
+                return {**receipt_obj, "mode": "promote-only", "promote_receipt": str(eff_promote_receipt)}
 
         # Step B: Pre-activation checks ALL complete BEFORE acquiring/consuming pre-activate grant
         _verify_local_host_identity(
@@ -1262,18 +1733,28 @@ def run_linux_promote(
             host=host,
             deploy_remote_url=expected_remote_url,
             deploy_branch=deploy_branch,
-            upgrade_unit_inspect_cmd=upgrade_unit_inspect_cmd,
+            upgrade_unit_inspect_cmd=eff_unit_cmd,
             runner=runner,
             script_reader=script_reader,
         )
-        _verify_outside_reboot_window(local_clock)
-        _verify_no_upgrade_collision(
-            service_state_cmd=service_state_cmd,
-            list_jobs_cmd=list_jobs_cmd,
+        _check_not_unexpectedly_activated(
+            target_sha=target_sha,
+            verify_revision_cmd=eff_rev_cmd,
+            runner=runner,
+        )
+        collision_info = _verify_no_upgrade_collision(
+            service_state_cmd=eff_svc_cmd,
+            list_jobs_cmd=eff_jobs_cmd,
+            timer_state_cmd=eff_timer_cmd,
+            host_timezone_cmd=eff_tz_cmd,
+            min_timer_margin_seconds=min_timer_margin_seconds,
             runner=runner,
             upgrade_hold_path=upgrade_hold_path,
             hold_dropin_path=hold_dropin_path,
             path_exists_fn=path_exists_fn,
+            stat_fn=stat_fn,
+            local_clock=local_clock,
+            now_utc=now,
         )
         runner(quiet_argv, label="fork10_quiet_gate --check (pre-upgrade)")
         cap_proc = runner(
@@ -1294,12 +1775,20 @@ def run_linux_promote(
             target_sha=target_sha,
             rollout_id=admission["rollout_id"],
             phase="pre-activate",
+            expect_pins_sha256=admitted_pins_sha,
+            expect_scope=admitted_scope,
             repo_root=repo_root,
             runner=runner,
             pre_held_grants=pre_held_grants,
             now=now,
         )
         active_in_flight = ("pre-activate", pre_activate_consumed["grant_id"])
+        _recheck_boundary_margin(
+            collision_info,
+            min_timer_margin_seconds=min_timer_margin_seconds,
+            local_clock=local_clock,
+            now_utc=now,
+        )
         runner(shlex.split(upgrade_cmd), label="nixos-upgrade activation")
 
         # Step D: Readiness wait + post-activation configuration-revision verification + terminal reconcile
@@ -1314,7 +1803,7 @@ def run_linux_promote(
         mcr._atomic_write_0600(after_path, (wait_proc.stdout or "").encode("utf-8"))
         activated_rev = _verify_activated_revision(
             target_sha=target_sha,
-            verify_revision_cmd=verify_revision_cmd,
+            verify_revision_cmd=eff_rev_cmd,
             runner=runner,
         )
         _complete_authoritative_operation(
@@ -1330,8 +1819,6 @@ def run_linux_promote(
         )
         active_in_flight = None
     except ControllerRefusedError as exc:
-        # Authoritative controller refused pre-mutation (already revoked, stale, or expired).
-        # Sync local copy to REVOKED without overwriting a sibling's authoritative revocation record.
         mcr.revoke_admission(
             control_state_path=control_state_path,
             host=host,
@@ -1375,20 +1862,23 @@ def run_linux_promote(
 
     return {
         "ok": True,
-        "mode": "apply",
+        "mode": mode if mode != "full" else "apply",
         "host": host,
         "server_id": observed_server_id,
         "deploy_remote_url": observed_remote_url,
         "deploy_branch": deploy_branch,
         "flake_uri": unit_info["flake_uri"],
-        "promoted_sha": verified_sha,
+        "target_binding": target_binding,
+        "promoted_sha": verified_sha or target_sha,
         "activated_revision": activated_rev,
         "rollout_id": admission["rollout_id"],
+        "rollout_scope": admitted_scope,
+        "pins_sha256": admitted_pins_sha,
         "approval_id": approval["approval_id"],
         "question_card_id": approval["question_card_id"],
-        "pre_promote_grant_id": pre_promote_consumed["grant_id"],
-        "pre_activate_grant_id": pre_activate_consumed["grant_id"],
-        "pre_promote_deploy_sha_file": str(pre_promote_sha_path),
+        "pre_promote_grant_id": pre_promote_consumed["grant_id"] if pre_promote_consumed else None,
+        "pre_activate_grant_id": pre_activate_consumed["grant_id"] if pre_activate_consumed else None,
+        "pre_promote_deploy_sha_file": str(pre_promote_sha_path) if pre_promote_sha_path else None,
         "readiness_before": str(before_path),
         "readiness_after": str(after_path),
     }
@@ -1400,7 +1890,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--paseo-home", required=True, type=Path)
     parser.add_argument("--paseo-cli", type=Path, default=Path("/run/current-system/sw/bin/paseo"))
-    parser.add_argument("--deploy-repo", required=True, type=Path)
+    parser.add_argument("--deploy-repo", type=Path, default=None)
     parser.add_argument("--deploy-branch", required=True)
     parser.add_argument("--deploy-remote", default="origin")
     parser.add_argument("--target-sha", required=True)
@@ -1412,6 +1902,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--controller-cmd", required=True)
     parser.add_argument("--controller-dir", required=True)
     parser.add_argument("--repo-root", type=Path, default=None)
+    parser.add_argument("--mode", default="full", choices=PROMOTE_MODES)
+    parser.add_argument("--target-ssh", default=None)
+    parser.add_argument("--promote-receipt", type=Path, default=None)
     parser.add_argument("--upgrade-cmd", default="systemctl start nixos-upgrade.service")
     parser.add_argument("--upgrade-unit-inspect-cmd", default="systemctl cat nixos-upgrade.service")
     parser.add_argument(
@@ -1423,6 +1916,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="systemctl show -p ActiveState -p SubState -p LoadState nixos-upgrade.service",
     )
     parser.add_argument("--list-jobs-cmd", default="systemctl list-jobs --no-legend")
+    parser.add_argument("--host-timezone-cmd", default=DEFAULT_HOST_TIMEZONE_CMD)
+    parser.add_argument("--min-timer-margin-seconds", type=float, default=DEFAULT_MIN_TIMER_MARGIN_SECONDS)
     parser.add_argument("--verify-revision-cmd", default="nixos-version --configuration-revision")
     parser.add_argument("--control-max-age-minutes", type=float, default=mcr.DEFAULT_CONTROL_MAX_AGE_MINUTES)
     parser.add_argument("--approval-max-age-minutes", type=float, default=DEFAULT_APPROVAL_MAX_AGE_MINUTES)
@@ -1450,11 +1945,16 @@ def main(argv: list[str] | None = None) -> int:
             controller_cmd=args.controller_cmd,
             controller_dir=args.controller_dir,
             repo_root=args.repo_root,
+            mode=args.mode,
+            target_ssh=args.target_ssh,
+            promote_receipt_path=args.promote_receipt,
             upgrade_cmd=args.upgrade_cmd,
             upgrade_unit_inspect_cmd=args.upgrade_unit_inspect_cmd,
             timer_state_cmd=args.timer_state_cmd,
             service_state_cmd=args.service_state_cmd,
             list_jobs_cmd=args.list_jobs_cmd,
+            host_timezone_cmd=args.host_timezone_cmd,
+            min_timer_margin_seconds=args.min_timer_margin_seconds,
             verify_revision_cmd=args.verify_revision_cmd,
             apply=args.apply,
             control_max_age_minutes=args.control_max_age_minutes,
@@ -1462,7 +1962,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print(json.dumps({"ok": False, "status": "FAIL", "error": str(exc)}), file=sys.stderr)
         return 1
 

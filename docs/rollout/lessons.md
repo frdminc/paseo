@@ -75,7 +75,7 @@ Project-specific lessons from Paseo fork cutovers (Forks 5–13) across macOS (`
 ## 15. Never Stop `nixos-upgrade.timer` Outside a Live Rollback (NixOS, Ruling 2026-12-25)
 
 - **What happened:** Stopping `nixos-upgrade.timer` or placing `/var/lib/hermes-migration/upgrade.hold` to protect one rollout paused every unrelated NixOS update on the host.
-- **Rule:** Under the 2026-12-25 operator ruling (`frdminc/djbclark-ade#1935`), forward deploys use `linux_promote.py`'s collision guard (outside `02:30–05:30` local time, `nixos-upgrade.service` inactive, zero queued `nixos-upgrade.service` jobs, hold artifacts absent). Use `nix_timer_hold.sh` strictly during a live rollback and restore the timer before leaving rollback.
+- **Rule:** Under the 2026-12-25 operator ruling (`frdminc/djbclark-ade#1935`), forward deploys use `linux_promote.py`'s collision guard (outside `02:30–05:30` host-TZ window across the full margin, `nixos-upgrade.service` `inactive`/`dead`, zero queued `nixos-upgrade.{service,timer}` jobs, hold artifacts absent, and `NextElapseUSecRealtime` >= `3600s` away; note that margin checks reduce race exposure without providing OS-level atomicity). Use `nix_timer_hold.sh` strictly during a live rollback via `linux_rollback.py` (which refuses to install the hold if `nixos-upgrade.service` is active/queued and restores the timer in a `finally:` block).
 
 ## 16. Per-Task Preservation Log and Recovery Confirmation (Fleet, PR #1988)
 
@@ -85,5 +85,4 @@ Project-specific lessons from Paseo fork cutovers (Forks 5–13) across macOS (`
 ## 17. Decoupling Linux `paseo-nix` Rollout When `frdminc/paseo` Actions Is Disabled (Fleet, Fork 15)
 
 - **What happened:** `frdminc/paseo` stopped starting GitHub Actions runs after 2026-12-19 and returned HTTP 422 `"Actions has been disabled for this repository."` on workflow dispatch despite REST permissions reporting `enabled: true`, blocking the tagged `fork-android-v0.21.1-r8` macOS ZIP and Android APK builds while non-fork `frdminc/paseo-nix` built `0.21.1-fork15` Linux x64 normally (`52521727833`).
-- **Rule:** Never force an unreviewed protected release tag onto a disabled Actions repo. Under Option 1 (2026-12-29), use `rollout_scope = "linux-only"` pins and `mac_canary_receipt.py verify-linux` to advance Linux hosts (`vps-hub` -> `dann`) safely while keeping `bigmac`, `mac`, and Android APK held on CI restoration.
-
+- **Rule:** Never force an unreviewed protected release tag onto a disabled Actions repo. Under Option 1 (2026-12-29), use `rollout_scope = "linux-only"` pins (binding per-host `linux_deploy_targets`, `target_sha`, `flake_lock_path`, `paseo_nix_rev`, `paseo_nix_nar_hash`, and `paseo_nix_tarball_sha256`) and `mac_canary_receipt.py verify-linux` to advance Linux hosts (`vps-hub` -> `dann`, using split `--mode promote-only` on the push origin + `--mode activate-only` on pushless hosts like `dann`) safely while keeping `bigmac`, `mac`, and Android APK held on CI restoration.

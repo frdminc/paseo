@@ -17,22 +17,22 @@ READY_HELPER_SHA256 = 'a1311799a10d4ee75a27ef8de87b1efdd4a729adf123e327bf351c59a
 OFFLINE_HELPER = HERE / 'mac_offline.py'
 OFFLINE_HELPER_SHA256 = '527222630269876fd38eab1b277391216287d2c659332a159423fdb9184c2d49'
 
-RUNBOOK_SHA256 = 'dc374dd4eedd1d5daa99d389f066f47b726fed1f7f4458978cc37c5e3d5e5d3c'  # refresh after artifact pin changes
+RUNBOOK_SHA256 = '5687cd3aff35de14db9e48727cf5faa21bb59ad3856382f444d95cd2aa07b2ca'  # refresh after artifact pin changes
 ZIP_REAL = pathlib.Path(
-    '/Users/djbclark/.local/state/paseo-staging/20261218-fork14-0.21.1-r7/paseo-fork-v0.21.1-r7-macos-arm64.zip'
+    '/Users/djbclark/.local/state/paseo-staging/20261229-fork15-0.21.1-r8/paseo-fork-v0.21.1-r8-macos-arm64.zip'
 )
 ROLLBACK_COPY_REL = pathlib.Path('.local/state/paseo-rollback/20261218-fork13-0.21.1/Paseo.app')
 BIGMAC_ROLLBACK_COPY_REL = pathlib.Path('.local/state/paseo-rollback/20261218-fork13-0.21.1/Paseo.app')
 PENDING_NAME = 'Paseo-0.19.3-arm64.zip'
 APP_SNAP_NAME = 'app-vendor-before'
 APP_ASIDE_NAME = 'Paseo-vendor-before.app'
-STAGE_ZIP_NAME = 'stage-v0211-fork14.zip'
+STAGE_ZIP_NAME = 'stage-v0211-fork15.zip'
 EXPECT_REAL = {
     'runbook_sha': RUNBOOK_SHA256,
-    'zip_sha': '9c11343a09432946783ad5be76fa89f348fe9ff95d05b9af64cb8d22c8b9103b',
-    'zip_size': 206674552,
-    'new_asar_sha': '25ae79f79144b35395670452e0c957f805fc248811d35142fe914f1b38fb8abe',
-    'new_cdhash': '26d5e290e044e038d463d5c09add8320f6f9d299',
+    'zip_sha': None,
+    'zip_size': None,
+    'new_asar_sha': None,
+    'new_cdhash': None,
     'new_team': 'XWZC8G497C',
     'new_signer_cn': 'Apple Development: djbclark@gmail.com (R7NDWQV585)',
     'new_cert_sha256': '7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150',
@@ -52,7 +52,7 @@ EXPECT_REAL = {
     'old_version': '0.21.1',
     'new_version': '0.21.1',
     'old_fork_build': 'djbclark fork 13',
-    'new_fork_build': 'djbclark fork 14',
+    'new_fork_build': 'djbclark fork 15',
     'verify_daemon_identity': True,
     'beta2_version': '0.16.0-beta.2',
     'bundle_id': 'sh.paseo.desktop',

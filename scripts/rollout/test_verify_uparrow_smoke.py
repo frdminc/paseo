@@ -82,19 +82,78 @@ raise SystemExit({rc})
         return rc, out_buf.getvalue(), err_buf.getvalue()
 
     def test_pass_full_and_cross_host_and_scrubs_env(self) -> None:
+        fake_paseo = self.tmp / "fake-paseo"
+        fake_paseo.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake_paseo.chmod(0o755)
         cli = self._make_smoke_cli(receipt=self._good_receipt(case_ids=("a", "b", "c", "d", "e", "f")))
-        rc, out, err = self._run_cli([
+
+        # --peer-host without --self-url MUST fail closed
+        rc_bad, _, err_bad = self._run_cli([
             "--ade-uparrow-smoke", str(cli), "--host", "vps-hub",
-            "--paseo-home", str(self.home), "--peer-host", "wss://bigmac.ts.net:7263",
+            "--paseo-home", str(self.home), "--paseo-cli", str(fake_paseo),
+            "--peer-host", "wss://bigmac.ts.net:7263",
             "--out", str(self.out),
         ])
+        self.assertNotEqual(rc_bad, 0)
+        self.assertIn("--self-url", err_bad)
+
+        # Both --peer-host and --self-url forwarded; --paseo and ADE_PASEO_BIN override inherited env
+        with mock.patch.dict(os.environ, {"ADE_PASEO_BIN": "/bad/paseo"}):
+            rc, out, err = self._run_cli([
+                "--ade-uparrow-smoke", str(cli), "--host", "vps-hub",
+                "--paseo-home", str(self.home), "--paseo-cli", str(fake_paseo),
+                "--peer-host", "wss://bigmac.ts.net:7263",
+                "--self-url", "wss://vps-hub.ts.net:6767",
+                "--out", str(self.out),
+            ])
         self.assertEqual(rc, 0, msg=err)
         self.assertTrue(json.loads(out)["ok"])
         logged = json.loads(self.env_log.read_text(encoding="utf-8"))
-        self.assertEqual(logged["argv"], ["run", "--host", "vps-hub", "--peer-host", "wss://bigmac.ts.net:7263", "--json"])
+        self.assertEqual(
+            logged["argv"],
+            [
+                "run", "--host", "vps-hub",
+                "--paseo", str(fake_paseo),
+                "--peer-host", "wss://bigmac.ts.net:7263",
+                "--self-url", "wss://vps-hub.ts.net:6767",
+                "--json",
+            ],
+        )
         self.assertEqual(logged["PASEO_HOME"], str(self.home))
         self.assertIsNone(logged["PASEO_HOST"])
         self.assertIsNone(logged["PASEO_AGENT_ID"])
+
+        # Real ade-uparrow-smoke receipt shape (result="pass", exit=0, cleanup, promoted, daemon.serverId)
+        real_receipt = {
+            "schema": "ade.uparrow-smoke.receipt/v1",
+            "host": "vps-hub",
+            "started_at": self._now_iso(-15),
+            "finished_at": self._now_iso(0),
+            "result": "pass",
+            "exit": 0,
+            "failed": [],
+            "daemon": {"serverId": "srv_N-kMZYxz7uv1"},
+            "cases": [
+                {"id": cid, "delivered": True, **({"promoted": True} if cid in ("b", "e") else {})}
+                for cid in ("a", "b", "c", "d", "e")
+            ],
+            "queue_age": {"ok": True, "held_idle": 0, "stuck_idle": 0},
+            "cleanup": [{"agent_archived": True, "workspace_archived": True, "scratch_dir": "/tmp/s"}],
+        }
+        rc_real, _, err_real = self._run_cli([
+            "--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=real_receipt)),
+            "--host", "vps-hub", "--expected-server-id", "srv_N-kMZYxz7uv1", "--out", str(self.out),
+        ])
+        self.assertEqual(rc_real, 0, msg=err_real)
+
+        # Wrong serverId or unpromoted case b fails closed
+        bad_sid = {**real_receipt, "daemon": {"serverId": "srv_DIviLykMZPIM"}}
+        rc_sid, _, err_sid = self._run_cli([
+            "--ade-uparrow-smoke", str(self._make_smoke_cli(receipt=bad_sid)),
+            "--host", "vps-hub", "--expected-server-id", "srv_N-kMZYxz7uv1", "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc_sid, 0)
+        self.assertIn("serverId", err_sid)
 
     def test_fail_closed_conditions(self) -> None:
         # 1. held_idle > 0

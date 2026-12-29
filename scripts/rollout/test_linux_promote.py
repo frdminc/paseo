@@ -287,9 +287,12 @@ class LinuxPromoteTests(unittest.TestCase):
         daemon_server_id: str | None = None,
         unit_text: str | None = None,
         timer_state: str | None = None,
+        timer_excluded_state: str | None = None,
+        host_tz: str = "UTC",
         service_state: str | None = None,
         list_jobs: str = "",
         activated_rev: str | None = None,
+        pre_activate_rev: str | None = None,
     ):
         """Runs REAL git & REAL authoritative controller cmds; stubs systemd with stock NixOS store-script layout."""
         expected_sid = daemon_server_id or lp.HOST_DEPLOY_CONTRACTS[host]["expected_server_id"]
@@ -301,7 +304,7 @@ class LinuxPromoteTests(unittest.TestCase):
             "[Service]\n"
             f"ExecStart={unit_script}\n"
         )
-        default_timer = (
+        default_timer_excluded = (
             "ActiveState=inactive\n"
             "SubState=dead\n"
             "LoadState=loaded\n"
@@ -311,11 +314,25 @@ class LinuxPromoteTests(unittest.TestCase):
             "NextElapseUSecRealtime=n/a\n"
             "NextElapseUSecMonotonic=n/a\n"
         )
+        default_timer_active = (
+            "ActiveState=active\n"
+            "SubState=waiting\n"
+            "LoadState=loaded\n"
+            "UnitFileState=enabled\n"
+            "DropInPaths=\n"
+            "TimersCalendar={ OnCalendar=*-*-* 04:00:00 }\n"
+            "NextElapseUSecRealtime=Fri 2026-12-11 20:00:00 UTC\n"
+            "NextElapseUSecMonotonic=0\n"
+        )
         default_service = "ActiveState=inactive\nSubState=dead\nLoadState=loaded\n"
         effective_unit = default_unit if unit_text is None else unit_text
-        effective_timer = default_timer if timer_state is None else timer_state
+        effective_timer_excl = default_timer_excluded if timer_state is None else timer_state
+        effective_timer_active = default_timer_active if timer_state is None else timer_state
+        if timer_excluded_state is not None:
+            effective_timer_excl = timer_excluded_state
         effective_service = default_service if service_state is None else service_state
         effective_rev = self.target_sha if activated_rev is None else activated_rev
+        effective_pre_rev = self.prev_sha if pre_activate_rev is None else pre_activate_rev
 
         def runner(argv, *, label, capture=True, timeout=360, env=None):
             if calls is not None:
@@ -326,16 +343,24 @@ class LinuxPromoteTests(unittest.TestCase):
                 return lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
             if label == "verify local daemon server_id":
                 return subprocess.CompletedProcess(
-                    argv, 0, json.dumps({"running": True, "serverId": expected_sid}), ""
+                    argv, 0,
+                    json.dumps({"localDaemon": "running", "connectedDaemon": "reachable", "serverId": expected_sid}),
+                    "",
                 )
             if label == "inspect nixos-upgrade unit":
                 return subprocess.CompletedProcess(argv, 0, effective_unit, "")
             if label == "check nixos-upgrade.timer excluded":
-                return subprocess.CompletedProcess(argv, 0, effective_timer, "")
+                return subprocess.CompletedProcess(argv, 0, effective_timer_excl, "")
+            if label == "check nixos-upgrade.timer state":
+                return subprocess.CompletedProcess(argv, 0, effective_timer_active, "")
+            if label == "read host timezone":
+                return subprocess.CompletedProcess(argv, 0, host_tz + "\n", "")
             if label == "check nixos-upgrade.service inactive":
                 return subprocess.CompletedProcess(argv, 0, effective_service, "")
             if label == "check no queued nixos-upgrade jobs":
                 return subprocess.CompletedProcess(argv, 0, list_jobs, "")
+            if label == "check not already activated":
+                return subprocess.CompletedProcess(argv, 0, effective_pre_rev + "\n", "")
             if label == "verify activated configuration-revision":
                 return subprocess.CompletedProcess(argv, 0, effective_rev + "\n", "")
             return subprocess.CompletedProcess(argv, 0, '{"status":"ready"}', "")
@@ -446,7 +471,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 {"service_state": "ActiveState=activating\nSubState=start\nLoadState=loaded\n"},
                 self.safe_local_clock,
                 lambda _p: False,
-                "nixos-upgrade.service must be inactive",
+                "loaded/inactive/dead",
             ),
             (
                 "queued upgrade job",
@@ -456,11 +481,64 @@ class LinuxPromoteTests(unittest.TestCase):
                 "queued systemd job conflicts",
             ),
             (
+                "queued timer job",
+                {"list_jobs": "43 nixos-upgrade.timer start waiting\n"},
+                self.safe_local_clock,
+                lambda _p: False,
+                "queued systemd job conflicts",
+            ),
+            (
+                "unparseable list-jobs line",
+                {"list_jobs": "garbage line\n"},
+                self.safe_local_clock,
+                lambda _p: False,
+                "unparseable systemctl list-jobs",
+            ),
+            (
+                "duplicate systemd KV key",
+                {"service_state": "ActiveState=inactive\nActiveState=inactive\nSubState=dead\nLoadState=loaded\n"},
+                self.safe_local_clock,
+                lambda _p: False,
+                "duplicate key",
+            ),
+            (
+                "contradictory SubState",
+                {"service_state": "ActiveState=inactive\nSubState=running\nLoadState=loaded\n"},
+                self.safe_local_clock,
+                lambda _p: False,
+                "loaded/inactive/dead",
+            ),
+            (
+                "timer too close (<3600s)",
+                {"timer_state": (
+                    "ActiveState=active\nSubState=waiting\nLoadState=loaded\nUnitFileState=enabled\n"
+                    "DropInPaths=\nTimersCalendar={ OnCalendar=*-*-* 14:30:00 }\n"
+                    "NextElapseUSecRealtime=Fri 2026-12-11 14:30:00 UTC\nNextElapseUSecMonotonic=0\n"
+                )},
+                self.safe_local_clock,
+                lambda _p: False,
+                "minimum margin",
+            ),
+            (
                 "local time inside 02:30-05:30 reboot guard window",
                 {},
                 lambda: dt.datetime(2026, 12, 11, 3, 15, 0, tzinfo=dt.timezone.utc),
                 lambda _p: False,
                 "02:30-05:30 no-reboot guard window",
+            ),
+            (
+                "local time within margin before 02:30 window",
+                {},
+                lambda: dt.datetime(2026, 12, 11, 2, 0, 0, tzinfo=dt.timezone.utc),
+                lambda _p: False,
+                "02:30-05:30 no-reboot guard window",
+            ),
+            (
+                "invalid host timezone",
+                {"host_tz": "No/Such_Zone"},
+                self.safe_local_clock,
+                lambda _p: False,
+                "invalid host timezone",
             ),
             (
                 "existing /var/lib/hermes-migration/upgrade.hold outside live rollback",
@@ -536,7 +614,30 @@ class LinuxPromoteTests(unittest.TestCase):
                 now=self.now,
             )
 
-        # Configure linux-only pins + control_state in authoritative + host-local dirs
+        # Configure linux-only pins + flake.lock commit + control_state
+        nar_hash = "sha256-" + ("B" * 43) + "="
+        nix_rev = _hex("c", 40)
+        lin_repo = self.tmp / "linux-deploy-repo"
+        shutil.copytree(self.deploy_repo, lin_repo)
+        (lin_repo / "nixos").mkdir(exist_ok=True)
+        (lin_repo / "nixos" / "flake.lock").write_text(json.dumps({
+            "nodes": {
+                "paseo-nix": {
+                    "locked": {
+                        "owner": "frdminc",
+                        "repo": "paseo-nix",
+                        "rev": nix_rev,
+                        "narHash": nar_hash,
+                    }
+                }
+            }
+        }), encoding="utf-8")
+        subprocess.run(["git", "-C", str(lin_repo), "add", "nixos/flake.lock"], check=True)
+        subprocess.run(["git", "-C", str(lin_repo), "commit", "-q", "-m", "lock paseo-nix"], check=True)
+        lin_sha = subprocess.run(
+            ["git", "-C", str(lin_repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
         linux_auth = self.tmp / "linux-auth-ctrl"
         linux_auth.mkdir(mode=0o700)
         km = mcr.build_kit_manifest(repo_root=self.repo, out_path=linux_auth / "kit-manifest.json")
@@ -546,32 +647,93 @@ class LinuxPromoteTests(unittest.TestCase):
             "source_sha": _hex("a", 40),
             "tree_sha": _hex("b", 40),
             "new_version": "0.21.1",
-            "new_fork_build": "15",
-            "paseo_nix_rev": _hex("c", 40),
+            "new_fork_build": "djbclark fork 15",
+            "paseo_nix_rev": nix_rev,
             "paseo_nix_tarball_sha256": _hex("d", 64),
             "kit_manifest_sha256": km["kit_manifest_sha256"],
             "linux_deploy_remotes": {
                 "vps-hub": str(self.bare_vps),
                 "dann": str(self.bare_dann),
             },
+            "linux_deploy_targets": {
+                "vps-hub": {
+                    "deploy_remote_url": str(self.bare_vps),
+                    "deploy_branch": "deploy-vps-hub",
+                    "target_sha": lin_sha,
+                    "flake_lock_path": "nixos/flake.lock",
+                    "paseo_nix_rev": nix_rev,
+                    "paseo_nix_nar_hash": nar_hash,
+                    "paseo_nix_tarball_sha256": _hex("d", 64),
+                },
+                "dann": {
+                    "deploy_remote_url": str(self.bare_dann),
+                    "deploy_branch": "deploy-dann",
+                    "target_sha": lin_sha,
+                    "flake_lock_path": "nixos/flake.lock",
+                    "paseo_nix_rev": nix_rev,
+                    "paseo_nix_nar_hash": nar_hash,
+                    "paseo_nix_tarball_sha256": _hex("d", 64),
+                },
+            },
         }
         (linux_auth / "pins.json").write_text(json.dumps(linux_pins), encoding="utf-8")
+        _, linux_pins_sha = mcr.load_pins(linux_auth / "pins.json", linux_only=True)
         mcr.write_control_state(
             control_state_path=linux_auth / "control_state.json",
             pins_file=linux_auth / "pins.json",
             admitted_hosts=["vps-hub", "dann"],
             now=self.now,
         )
+        lin_approval = self.vps_run / "linux-approval.json"
+        mcr.issue_approval_receipt(
+            out_path=lin_approval,
+            question_card_id="qc-linux-01",
+            issued_by="mac-lead",
+            host="vps-hub",
+            deploy_remote_url=str(self.bare_vps),
+            deploy_branch="deploy-vps-hub",
+            target_sha=lin_sha,
+            rollout_id=self.rollout_id,
+            pins_sha256=linux_pins_sha,
+            now=self.now,
+        )
+        # Supplying --receipt with linux-only pins MUST fail closed
+        with self.assertRaisesRegex(ValueError, "--receipt must be omitted"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=lin_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=lin_sha,
+                approval_file=lin_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=linux_auth / "pins.json",
+                control_state_path=linux_auth / "control_state.json",
+                kit_manifest_path=linux_auth / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(linux_auth),
+                repo_root=self.repo,
+                apply=False,
+                runner=self._hybrid_runner(host="vps-hub"),
+                hostname_fn=lambda: "vps-hub",
+                path_exists_fn=lambda _p: False,
+                local_clock=self.safe_local_clock,
+                now=self.now,
+            )
+
         res = lp.run_linux_promote(
             host="vps-hub",
             run_dir=self.vps_run,
             paseo_home=self.vps_home,
             paseo_cli=Path("/run/current-system/sw/bin/paseo"),
-            deploy_repo=self.deploy_repo,
+            deploy_repo=lin_repo,
             deploy_branch="deploy-vps-hub",
             deploy_remote="origin",
-            target_sha=self.target_sha,
-            approval_file=self.vps_approval,
+            target_sha=lin_sha,
+            approval_file=lin_approval,
             receipt_path=None,
             pins_file=linux_auth / "pins.json",
             control_state_path=linux_auth / "control_state.json",
@@ -580,10 +742,7 @@ class LinuxPromoteTests(unittest.TestCase):
             controller_dir=str(linux_auth),
             repo_root=self.repo,
             apply=False,
-            runner=self._hybrid_runner(
-                host="vps-hub",
-                timer_state="ActiveState=active\nSubState=waiting\nLoadState=loaded\nUnitFileState=enabled\n",
-            ),
+            runner=self._hybrid_runner(host="vps-hub"),
             hostname_fn=lambda: "vps-hub",
             path_exists_fn=lambda _p: False,
             local_clock=self.safe_local_clock,
@@ -591,6 +750,138 @@ class LinuxPromoteTests(unittest.TestCase):
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["upgrade_collision_guard"]["collision_guard"], "no-timer-stop-1935")
+        self.assertEqual(res["target_binding"]["paseo_nix_rev"], nix_rev)
+
+        # Split promote-only + activate-only flow for pushless dann
+        dann_repo = self.tmp / "dann-lin-repo"
+        shutil.copytree(lin_repo, dann_repo)
+        subprocess.run(["git", "-C", str(dann_repo), "remote", "set-url", "origin", str(self.bare_dann)], check=True)
+        dann_appr = self.dann_run / "dann-lin-approval.json"
+        mcr.issue_approval_receipt(
+            out_path=dann_appr,
+            question_card_id="qc-dann-lin-01",
+            issued_by="mac-lead",
+            host="dann",
+            deploy_remote_url=str(self.bare_dann),
+            deploy_branch="deploy-dann",
+            target_sha=lin_sha,
+            rollout_id=self.rollout_id,
+            pins_sha256=linux_pins_sha,
+            now=self.now,
+        )
+        prom_rec = self.dann_run / "promote-receipt.json"
+        prom_res = lp.run_linux_promote(
+            host="dann",
+            run_dir=self.dann_run,
+            paseo_home=self.dann_home,
+            paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+            deploy_repo=dann_repo,
+            deploy_branch="deploy-dann",
+            deploy_remote="origin",
+            target_sha=lin_sha,
+            approval_file=dann_appr,
+            receipt_path=None,
+            pins_file=linux_auth / "pins.json",
+            control_state_path=linux_auth / "control_state.json",
+            kit_manifest_path=linux_auth / "kit-manifest.json",
+            controller_cmd=self.controller_cmd,
+            controller_dir=str(linux_auth),
+            repo_root=self.repo,
+            mode="promote-only",
+            promote_receipt_path=prom_rec,
+            apply=True,
+            runner=self._hybrid_runner(host="dann", activated_rev=lin_sha),
+            hostname_fn=lambda: "dann",
+            path_exists_fn=lambda _p: False,
+            local_clock=self.safe_local_clock,
+            now=self.now,
+        )
+        self.assertTrue(prom_res["ok"])
+        self.assertTrue(prom_rec.is_file())
+        act_res = lp.run_linux_promote(
+            host="dann",
+            run_dir=self.dann_run,
+            paseo_home=self.dann_home,
+            paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+            deploy_repo=None,
+            deploy_branch="deploy-dann",
+            deploy_remote="origin",
+            target_sha=lin_sha,
+            approval_file=dann_appr,
+            receipt_path=None,
+            pins_file=linux_auth / "pins.json",
+            control_state_path=linux_auth / "control_state.json",
+            kit_manifest_path=linux_auth / "kit-manifest.json",
+            controller_cmd=self.controller_cmd,
+            controller_dir=str(linux_auth),
+            repo_root=self.repo,
+            mode="activate-only",
+            promote_receipt_path=prom_rec,
+            upgrade_cmd="echo upgrade",
+            apply=True,
+            runner=self._hybrid_runner(host="dann", activated_rev=lin_sha),
+            hostname_fn=lambda: "dann",
+            path_exists_fn=lambda _p: False,
+            local_clock=self.safe_local_clock,
+            now=self.now,
+        )
+        self.assertTrue(act_res["ok"])
+        self.assertEqual(act_res["activated_revision"], lin_sha)
+
+        # Unexpected pre-activate activation blocks before systemctl start
+        with self.assertRaisesRegex(RuntimeError, "unexpected_activation"):
+            lp.run_linux_promote(
+                host="dann",
+                run_dir=self.dann_run,
+                paseo_home=self.dann_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=None,
+                deploy_branch="deploy-dann",
+                deploy_remote="origin",
+                target_sha=lin_sha,
+                approval_file=dann_appr,
+                receipt_path=None,
+                pins_file=linux_auth / "pins.json",
+                control_state_path=linux_auth / "control_state.json",
+                kit_manifest_path=linux_auth / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(linux_auth),
+                repo_root=self.repo,
+                mode="activate-only",
+                promote_receipt_path=prom_rec,
+                apply=True,
+                runner=self._hybrid_runner(host="dann", pre_activate_rev=lin_sha, activated_rev=lin_sha),
+                hostname_fn=lambda: "dann",
+                path_exists_fn=lambda _p: False,
+                local_clock=self.safe_local_clock,
+                now=self.now,
+            )
+
+        # M3: PermissionError on hold path fails closed as indeterminate
+        def perm_denied(_p):
+            raise PermissionError("denied")
+
+        with self.assertRaisesRegex(ValueError, "indeterminate"):
+            lp._strict_path_absent(lp.UPGRADE_HOLD_PATH, "upgrade hold file", stat_fn=perm_denied)
+
+        # M8: Unreachable daemon status (`not_probed`) fails closed
+        def not_probed_runner(argv, *, label, **kw):
+            if label == "verify local daemon server_id":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"localDaemon": "running", "connectedDaemon": "not_probed", "serverId": "srv_N-kMZYxz7uv1"}),
+                    "",
+                )
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with self.assertRaisesRegex(ValueError, "not running/reachable"):
+            lp._verify_local_host_identity(
+                host="vps-hub",
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                paseo_home=self.vps_home,
+                runner=not_probed_runner,
+                hostname_fn=lambda: "vps-hub",
+            )
 
     def test_effective_dropin_bad_setting_and_true_masked_shapes_pass_exclusion(self) -> None:
         # 1. LoadState=bad-setting with effective drop-in hold + cleared timers -> PASS

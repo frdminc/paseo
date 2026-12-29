@@ -1,5 +1,5 @@
 #!/bin/sh
-# Effective NixOS systemd timer exclusion for nixos-upgrade.timer.
+# Effective NixOS systemd timer exclusion for nixos-upgrade.timer (ROLLBACK-ONLY per 2026-12-25 ruling #1935).
 #
 # On NixOS, generated system units live in /etc/systemd/system/ (read-only symlink
 # into /nix/store), which has higher precedence than /run/systemd/system/<unit>.
@@ -9,44 +9,18 @@
 # By contrast, systemd loads drop-ins from /run/systemd/system/<unit>.d/*.conf on
 # top of /etc/systemd/system/<unit>, so clearing all timer triggers and setting
 # Persistent=false in /run/systemd/system/nixos-upgrade.timer.d/99-paseo-rollout-hold.conf
-# effectively prevents nixos-upgrade.timer from arming or firing during rollout.
+# effectively prevents nixos-upgrade.timer from arming or firing during a live rollback.
 #
 # Usage:
+#   sudo /bin/sh "$KIT/nix_timer_hold.sh" status
 #   sudo /bin/sh "$KIT/nix_timer_hold.sh" quiesce
 #   sudo /bin/sh "$KIT/nix_timer_hold.sh" restore
 set -eu
 
 DROPIN_DIR="/run/systemd/system/nixos-upgrade.timer.d"
 DROPIN_FILE="$DROPIN_DIR/99-paseo-rollout-hold.conf"
-
-usage() {
-  cat <<'EOF'
-usage: nix_timer_hold.sh {quiesce|restore}
-
-Commands:
-  quiesce  Write /run/systemd/system/nixos-upgrade.timer.d/99-paseo-rollout-hold.conf
-           (clearing all timer triggers and setting Persistent=false), reload systemd,
-           and stop nixos-upgrade.timer.
-  restore  Remove the rollout hold drop-in, reload systemd, and start nixos-upgrade.timer.
-           Run ONLY after linux-verify passes or after nix-rollback reconciles branch & host.
-EOF
-}
-
-case "${1:-}" in
-  -h|--help)
-    usage
-    exit 0
-    ;;
-  quiesce)
-    if [ "$#" -ne 1 ]; then
-      usage >&2
-      exit 2
-    fi
-    mkdir -p -m 0755 "$DROPIN_DIR"
-    TMP_FILE="$DROPIN_FILE.tmp.$$"
-    cat > "$TMP_FILE" <<'EOF'
-# Temporary Paseo rollout hold; overrides /etc/systemd/system/nixos-upgrade.timer.
-# Removed only after linux-verify passes or after nix-rollback reconciles branch & host.
+EXPECTED_DROPIN='# Temporary Paseo rollback-only hold; overrides /etc/systemd/system/nixos-upgrade.timer.
+# Removed before leaving rollback via nix_timer_hold.sh restore.
 [Timer]
 OnCalendar=
 OnActiveSec=
@@ -54,22 +28,141 @@ OnBootSec=
 OnStartupSec=
 OnUnitActiveSec=
 OnUnitInactiveSec=
-Persistent=false
+Persistent=false'
+
+usage() {
+  cat <<'EOF'
+usage: nix_timer_hold.sh {status|quiesce|restore}
+
+Commands:
+  status   Show hold drop-in presence, nixos-upgrade.timer/service state, and queued jobs.
+  quiesce  Rollback-only: refuse (exit 3) if nixos-upgrade.service is active or queued,
+           write /run/systemd/system/nixos-upgrade.timer.d/99-paseo-rollout-hold.conf,
+           reload systemd, stop nixos-upgrade.timer, and verify exclusion (auto-restoring
+           on failure so a broken quiesce never strands the hold).
+  restore  Remove the rollout hold drop-in, reload systemd, start nixos-upgrade.timer,
+           and verify the drop-in is absent and the timer is active.
 EOF
+}
+
+is_empty_elapse() {
+  case "${1:-}" in
+    ""|"0"|"n/a"|"infinity") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+verify_dropin_quiesced() {
+  t_active="$(systemctl show -p ActiveState --value nixos-upgrade.timer)"
+  t_dropins="$(systemctl show -p DropInPaths --value nixos-upgrade.timer)"
+  t_cal="$(systemctl show -p TimersCalendar --value nixos-upgrade.timer)"
+  t_next_rt="$(systemctl show -p NextElapseUSecRealtime --value nixos-upgrade.timer)"
+  t_next_mono="$(systemctl show -p NextElapseUSecMonotonic --value nixos-upgrade.timer)"
+  [ "$t_active" = "inactive" ] || return 1
+  case " $t_dropins " in
+    *" $DROPIN_FILE "*) ;;
+    *) return 1 ;;
+  esac
+  [ -z "$t_cal" ] || return 1
+  is_empty_elapse "$t_next_rt" || return 1
+  is_empty_elapse "$t_next_mono" || return 1
+  return 0
+}
+
+restore_timer() {
+  rm -f "$DROPIN_FILE"
+  rmdir "$DROPIN_DIR" 2>/dev/null || true
+  systemctl daemon-reload
+  systemctl start nixos-upgrade.timer
+  [ ! -e "$DROPIN_FILE" ] && [ ! -L "$DROPIN_FILE" ] || {
+    echo "nix_timer_hold: restore failed; $DROPIN_FILE still present" >&2
+    return 1
+  }
+  r_active="$(systemctl show -p ActiveState --value nixos-upgrade.timer)"
+  [ "$r_active" = "active" ] || {
+    echo "nix_timer_hold: restore failed; nixos-upgrade.timer ActiveState=$r_active (expected active)" >&2
+    return 1
+  }
+}
+
+WROTE_DROPIN=0
+cleanup_on_exit() {
+  rc="$?"
+  if [ "$rc" -ne 0 ] && [ "$WROTE_DROPIN" -eq 1 ]; then
+    echo "nix_timer_hold: quiesce failed (rc=$rc); restoring nixos-upgrade.timer" >&2
+    restore_timer || echo "nix_timer_hold: CRITICAL: automatic timer restore failed" >&2
+  fi
+}
+
+case "${1:-}" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  status)
+    if [ "$#" -ne 1 ]; then
+      usage >&2
+      exit 2
+    fi
+    if [ -e "$DROPIN_FILE" ] || [ -L "$DROPIN_FILE" ]; then
+      echo "dropin=present path=$DROPIN_FILE"
+    else
+      echo "dropin=absent path=$DROPIN_FILE"
+    fi
+    systemctl show -p LoadState -p ActiveState -p SubState -p DropInPaths -p TimersCalendar -p NextElapseUSecRealtime -p NextElapseUSecMonotonic nixos-upgrade.timer
+    echo "---"
+    systemctl show -p LoadState -p ActiveState -p SubState nixos-upgrade.service
+    echo "---"
+    systemctl list-jobs --no-legend | grep -E 'nixos-upgrade\.(service|timer)' || true
+    ;;
+  quiesce)
+    if [ "$#" -ne 1 ]; then
+      usage >&2
+      exit 2
+    fi
+    # Refuse before touching drop-in if an upgrade is already running or queued.
+    svc_active="$(systemctl show -p ActiveState --value nixos-upgrade.service)"
+    svc_sub="$(systemctl show -p SubState --value nixos-upgrade.service)"
+    if [ "$svc_active" != "inactive" ] || [ "$svc_sub" != "dead" ]; then
+      echo "nix_timer_hold: refusing quiesce; nixos-upgrade.service is ActiveState=$svc_active SubState=$svc_sub" >&2
+      exit 3
+    fi
+    queued="$(systemctl list-jobs --no-legend | grep -E 'nixos-upgrade\.service' || true)"
+    if [ -n "$queued" ]; then
+      echo "nix_timer_hold: refusing quiesce; queued nixos-upgrade.service job: $queued" >&2
+      exit 3
+    fi
+
+    # Idempotent exit if exact drop-in is already installed and effectively quiesced.
+    if [ -f "$DROPIN_FILE" ] && [ ! -L "$DROPIN_FILE" ]; then
+      existing="$(cat "$DROPIN_FILE")"
+      if [ "$existing" = "$EXPECTED_DROPIN" ] && verify_dropin_quiesced; then
+        exit 0
+      fi
+    fi
+
+    trap cleanup_on_exit EXIT
+    mkdir -p -m 0755 "$DROPIN_DIR"
+    TMP_FILE="$DROPIN_FILE.tmp.$$"
+    printf '%s\n' "$EXPECTED_DROPIN" > "$TMP_FILE"
     chmod 0644 "$TMP_FILE"
     mv -f "$TMP_FILE" "$DROPIN_FILE"
+    WROTE_DROPIN=1
     systemctl daemon-reload
     systemctl stop nixos-upgrade.timer
+    verify_dropin_quiesced || {
+      echo "nix_timer_hold: post-quiesce verification failed" >&2
+      exit 1
+    }
+    WROTE_DROPIN=0
+    trap - EXIT
     ;;
   restore)
     if [ "$#" -ne 1 ]; then
       usage >&2
       exit 2
     fi
-    rm -f "$DROPIN_FILE"
-    rmdir "$DROPIN_DIR" 2>/dev/null || true
-    systemctl daemon-reload
-    systemctl start nixos-upgrade.timer
+    restore_timer
     ;;
   *)
     usage >&2

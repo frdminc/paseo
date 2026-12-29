@@ -20,7 +20,8 @@ Set these variables per host before running any command in this runbook:
 - `$TESTED_SOURCE` — checked-out qualified `v0.21.1` fork worktree.
 - `$BEFORE` — `$RUN/pre-stop-agents.pre-quit.json`.
 - `$ROLLOUT_ID` — unique rollout ID for this wave (matches `$PINS_FILE`).
-- `$PINS_FILE` — external read-only JSON pin file. For the Option 1 Linux wave (`rollout_scope: "linux-only"`), holds `rollout_scope`, `rollout_id`, `source_sha`, `tree_sha`, `new_version`, `new_fork_build`, `paseo_nix_rev`, `paseo_nix_tarball_sha256`, `kit_manifest_sha256`, and `linux_deploy_remotes`. For the later macOS wave, holds the full macOS/canary keys (`release_tag`, `macos_zip_sha256`, `macos_asar_sha256`, `macos_cdhash`, `macos_team_id`, `macos_cert_sha256`, `expected_canary_run_dir`, `linux_deploy_remotes`).
+- `$PINS_FILE` — external read-only JSON pin file. For the Option 1 Linux wave (`rollout_scope: "linux-only"`), holds `rollout_scope`, `rollout_id`, `source_sha`, `tree_sha`, `new_version`, `new_fork_build`, `paseo_nix_rev`, `paseo_nix_tarball_sha256`, `kit_manifest_sha256`, `linux_deploy_remotes`, and mandatory `linux_deploy_targets` (per-host `deploy_remote_url`, `deploy_branch`, `target_sha`, `flake_lock_path`, `paseo_nix_rev`, `paseo_nix_nar_hash`, `paseo_nix_tarball_sha256`). For the later macOS wave (`rollout_scope: "full"` or omitted), holds the full macOS/canary keys (`release_tag`, `macos_zip_sha256`, `macos_asar_sha256`, `macos_cdhash`, `macos_team_id`, `macos_cert_sha256`, `expected_canary_run_dir`, optional `linux_deploy_remotes`/`linux_deploy_targets`).
+- `$PINS_SHA256` — 64-character lowercase hex SHA-256 of `$PINS_FILE` (bound into Linux approval receipts and controller grant/consume checks).
 - `$KIT_MANIFEST` — external `kit-manifest.json` (+ mandatory `kit-manifest.json.sha256`) stored **outside the repository** in the rollout control directory (never embedded in `.ade/rollout.toml`, this runbook, or `cutover_steps.py`).
 - `$CONTROL_STATE` — mandatory external `control_state.json` (+ mandatory `control_state.json.sha256`) refreshed by the live controller (max age 15 minutes; includes monotonic `generation`, `grants`, `in_flight`, `completed_operations`, and mandatory `expected_canary_run_dir`).
 - `$CANARY_RECEIPT` — path to the `mac` canary PASS receipt JSON (+ mandatory `.sha256`) produced by `mac_canary_receipt.py produce`.
@@ -36,6 +37,11 @@ Set these variables per host before running any command in this runbook:
 - `$DEPLOY_BRANCH` — exact host deploy branch (`deploy-vps-hub` for `vps-hub`, `deploy-dann` for `dann`).
 - `$DEPLOY_REMOTE` — git remote name in `$DEPLOY_REPO` (default `origin`).
 - `$TARGET_SHA` — 40-character lowercase hex commit SHA promoted onto `$DEPLOY_BRANCH`.
+- `$PREV_DEPLOY_SHA` — 40-character lowercase hex previous deployed commit SHA recorded in `$RUN/pre-promote-deploy-sha.json`.
+- `$REVERT_COMMIT_SHA` — 40-character lowercase hex fast-forward revert commit SHA matching `$PREV_DEPLOY_SHA^{tree}` (used with `linux_rollback.py --revert-strategy revert-commit`).
+- `$PROMOTE_RECEIPT` — atomic `0600` receipt (+ `.sha256`) written by `linux_promote.py --mode promote-only` and verified by `--mode activate-only`.
+- `$TARGET_SSH` — SSH host alias of the target Linux host for `linux_promote.py --mode promote-only` remote read-only probes.
+- `$PEER_HOST` / `$SELF_URL` — paired daemon WSS URLs required together for optional `verify_uparrow_smoke.py` cross-host case `f`.
 - `$CONTROLLER_CMD` — synchronous command prefix reaching the live controller's `mac_canary_receipt.py` (`mac` lead `01e043c2` for the Linux-first wave; live controller host for the later macOS wave).
 - `$CONTROLLER_DIR` — single authoritative control directory path on the live controller.
 - `$APP_PATH` — installed macOS app bundle path (`/Applications/Paseo.app`).
@@ -73,25 +79,43 @@ Canonical remote-first order (`vps-hub` -> `dann` -> `bigmac` -> `mac` last), sc
 
 - **Mandatory external kit manifest on every mutating entry point:** `cutover_steps.py` enforces `verify_kit_manifest` on EVERY mutating `--apply` (and `launch --record-baseline`) on `mac`, `bigmac`, `rollback`, and `launch-old`, independently of `control_state.json`.
 - **Serialized authoritative live controller gate, conflict-free `in_flight`, terminal reconciliation, and post-lock clock:** Local copies of `control_state.json` are never sufficient alone for parallel NixOS promotion or activation. Quiet checks, executing host identity verification, stock NixOS `nixos-upgrade.service` store-script inspection, effective timer drop-in exclusion, no-reboot window check, and readiness baseline capture all complete **before** acquiring and consuming the authoritative grant. As the **very last** pre-mutation call immediately before `git push` (`pre-promote`) and immediately before `systemctl start nixos-upgrade.service` (`pre-activate`), `linux_promote.py` synchronously invokes `$CONTROLLER_CMD controller-grant` and `$CONTROLLER_CMD controller-consume` (serialized under `<controller_dir>/.control.lock` with monotonic `generation`, post-lock/post-validation clock sampling before expiry checks, conflict-free `in_flight` slots that refuse any distinct grant overwrite while keeping exact same-grant retry idempotent, and `issue_controller_grant` rejecting hosts with an unresolved slot). After each phase completes, `linux_promote.py` calls `controller-complete` to record the observed revision and clear `in_flight` (or atomically clear `in_flight` and revoke on failure).
-- **Initial admission and safe refresh (on the authoritative controller):** Ordinary `admit` **requires** `--expected-canary-run-dir "$MAC_CANARY_RUN"`, preserves active `in_flight` entries and unexpired unconsumed `grants` across refresh, refuses `bigmac` offline handoff while any host is `in_flight`, and **fails closed on `REVOKED` state** (never silently clearing a revocation):
-  ```sh
-  python3 -I -B "$KIT"/mac_canary_receipt.py admit \
-    --control-state "$CONTROL_STATE" \
-    --pins-file "$PINS_FILE" \
-    --expected-canary-run-dir "$MAC_CANARY_RUN" \
-    --admit-host "$HOST_NAME"
-  ```
-  For Stage 2A (`bigmac`), pass `--approve-offline-handoff bigmac` only after confirming `in_flight` is empty.
-- **Explicit operator recovery from `REVOKED` (`controller-readmit`):** After all `in_flight` operations are reconciled via `controller-complete` and the cause is resolved, only explicit `controller-readmit` referencing the exact revoked generation can re-admit the rollout:
-  ```sh
-  python3 -I -B "$KIT"/mac_canary_receipt.py controller-readmit \
-    --control-state "$CONTROL_STATE" \
-    --pins-file "$PINS_FILE" \
-    --from-revoked-generation "$REVOKED_GEN" \
-    --recovery-reason "$RECOVERY_REASON" \
-    --expected-canary-run-dir "$MAC_CANARY_RUN" \
-    --admit-host "$HOST_NAME"
-  ```
+- **Initial admission and safe refresh (on the authoritative controller):** ordinary `admit` preserves active `in_flight` entries and unexpired unconsumed `grants` across refresh and **fails closed on `REVOKED` state** (never silently clearing a revocation).
+  - **Linux wave (Option 1, `rollout_scope: "linux-only"` — omit `--expected-canary-run-dir`):**
+    ```sh
+    python3 -I -B "$KIT"/mac_canary_receipt.py admit \
+      --control-state "$CONTROL_STATE" \
+      --pins-file "$PINS_FILE" \
+      --admit-host "$HOST_NAME"
+    ```
+  - **macOS wave (HELD, `rollout_scope: "full"` — requires `--expected-canary-run-dir "$MAC_CANARY_RUN"`):**
+    ```sh
+    python3 -I -B "$KIT"/mac_canary_receipt.py admit \
+      --control-state "$CONTROL_STATE" \
+      --pins-file "$PINS_FILE" \
+      --expected-canary-run-dir "$MAC_CANARY_RUN" \
+      --admit-host "$HOST_NAME"
+    ```
+    For Stage 2A (`bigmac`), pass `--approve-offline-handoff bigmac` only after confirming `in_flight` is empty.
+- **Explicit operator recovery from `REVOKED` (`controller-readmit`):** after all `in_flight` operations are reconciled via `controller-complete` and the cause is resolved, only explicit `controller-readmit` referencing the exact revoked generation can re-admit the rollout.
+  - **Linux wave (`rollout_scope: "linux-only"` — omit `--expected-canary-run-dir`):**
+    ```sh
+    python3 -I -B "$KIT"/mac_canary_receipt.py controller-readmit \
+      --control-state "$CONTROL_STATE" \
+      --pins-file "$PINS_FILE" \
+      --from-revoked-generation "$REVOKED_GEN" \
+      --recovery-reason "$RECOVERY_REASON" \
+      --admit-host "$HOST_NAME"
+    ```
+  - **macOS wave (HELD, `rollout_scope: "full"` — requires `--expected-canary-run-dir "$MAC_CANARY_RUN"`):**
+    ```sh
+    python3 -I -B "$KIT"/mac_canary_receipt.py controller-readmit \
+      --control-state "$CONTROL_STATE" \
+      --pins-file "$PINS_FILE" \
+      --from-revoked-generation "$REVOKED_GEN" \
+      --recovery-reason "$RECOVERY_REASON" \
+      --expected-canary-run-dir "$MAC_CANARY_RUN" \
+      --admit-host "$HOST_NAME"
+    ```
 - **Immediate cross-host revocation on failure or rollback:** On any failure or rollback, `linux_promote.py` (and manual recovery steps) synchronously call `controller-revoke` on the single authoritative controller directory in addition to revoking any host-local copy:
   ```sh
   python3 -I -B "$KIT"/mac_canary_receipt.py controller-revoke \
@@ -123,7 +147,11 @@ This rollout distinguishes two separate Android events:
 1. **Pre-canary combined public GitHub Release publication (part of `[hold]` `artifact-pins`):** The qualified `v0.21.1` self-use release workflow publishes the Android APK (`sh.paseo.fork`) and the Apple Development (`CN=Apple Development: djbclark@gmail.com (R7NDWQV585)`, `OU=XWZC8G497C`, leaf cert SHA-256 `7C:DC:6E:2F:47:D3:B6:C1:29:9A:44:E2:4F:33:29:BA:68:35:9E:28:95:84:02:BF:06:13:D4:9D:8E:DB:21:50`, unnotarized) macOS arm64 ZIP together on the public GitHub Release tag before Stage 1 (`mac` canary) begins. Mark the release manifest and notes explicitly as development-signed / unnotarized, with zero Developer ID or App Store Connect notarization credentials.
 2. **Post-rollout Android device installation:** Installing the published `sh.paseo.fork` APK onto operator phones happens only after all four server/desktop hosts verify cleanly and is not a host entry in `.ade/rollout.toml`.
 
-Never store tokens or credentials in `.ade/rollout.toml`, this runbook, `$PINS_FILE`, or run logs (`[approvals] secrets = []`). Fill every `TBD` row below, `$PINS_FILE`, and `scripts/rollout/cutover_steps.py` (`EXPECT_REAL`) before lifting `[hold]`. Keep the external `$KIT_MANIFEST` digest strictly outside the repository (in `$PINS_FILE` and `$CONTROL_STATE`) so no hashed file ever contains its own digest. On cutover day, compare every frozen pin against the day-of baseline (`pins-vs-day-of-baseline`); any mismatch holds the host until freshly reviewed pins are issued.
+Never store tokens or credentials in `.ade/rollout.toml`, this runbook, `$PINS_FILE`, or run logs (`[approvals] secrets = []`). Per-wave hold release criteria under Option 1 (2026-12-29):
+- **Linux wave (`vps-hub` -> `dann`):** lifts once the external `linux-only` `$PINS_FILE` (with `linux_deploy_targets` binding exact `target_sha`, `flake_lock_path`, `paseo_nix_rev`, `paseo_nix_nar_hash`, and `paseo_nix_tarball_sha256`), external `$KIT_MANIFEST`, upstream `paseo-nix` CI (`52521727833` / `52523551389`), and `site-djbclark` / `site-dann` `flake.lock` PR CI are green and the operator releases the Linux hold.
+- **macOS/Android wave (`bigmac`, `mac`, APK `fork-android-v0.21.1-r8`):** stays HELD until `frdminc/paseo` GitHub Actions is restored, `fork-android-v0.21.1-r8` publishes the APK and dev-signed/unnotarized macOS arm64 ZIP, AND a separate reviewed Fork 15 macOS kit PR resolves the `bigmac`-vs-`mac` canary order and populates `scripts/rollout/cutover_steps.py` (`EXPECT_REAL`).
+
+Keep the external `$KIT_MANIFEST` digest strictly outside the repository (in `$PINS_FILE` and `$CONTROL_STATE`) so no hashed file ever contains its own digest. On cutover day, compare every frozen pin against the day-of baseline (`pins-vs-day-of-baseline`); any mismatch holds the host until freshly reviewed pins are issued.
 
 | Pin                                                          | Value (Fork 15 Linux-First / Option 1)                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -186,9 +214,9 @@ Run these steps for each host before touching installed files or services:
    env -u PASEO_HOST -u PASEO_AGENT_ID PASEO_HOME="$DATA_ROOT" "$ADE/bin/ade-tell-all-local" quiet \
      --reason "paseo v0.21.1 fork15 rollout" --state-dir "$RUN/quiet" --json
    ```
-   Reconcile the work log with owners and classify each task as `finished`, `safely paused` (verified saved path, worktree/revision, job IDs, next action, resumer), or `blocked`. Preserve staged, unstaged, and untracked edits in place; never stash, reset, or commit another writer's work. A queued notice or idle status alone cannot prove work was saved.
+   Reconcile the work log with owners and classify each task as `finished`, `safely paused` (verified saved path, worktree/revision, job IDs, next action, resumer), or `blocked`. **Stop on missing checkpoints or work that would be lost even if quiet is overridden.** Repeat this checkpoint before EACH disruptive action (activation, plugin reload/restart, or rollback). Preserve staged, unstaged, and untracked edits in place; never stash, reset, or commit another writer's work. A queued notice or idle status alone cannot prove work was saved. On pre-activation abort, verify original service health and reconcile the work log before lifting the dispatch pause.
    State the **15-minute** quiet receipt budget (`quiet.max_age_minutes = 15`) before starting. Every listing uses `--background` (`paseo ls -g --background --json`).
-   - Proceed only on measured `QUIET PASS` or an operator override (`dialog` on macOS, `operator-message` question-card ID on NixOS from the live `bigmac` lead; never a peer agent or Hermes message). An override prints `QUIET OVERRIDE` with exact counts and never contains `QUIET PASS`.
+   - Proceed only on measured `QUIET PASS` or an operator override (`dialog` on macOS, `operator-message` question-card ID on NixOS from the live `mac` lead `01e043c2-daa2-4bcf-b66f-3cad14f88df5`; never a peer agent or Hermes message). An override prints `QUIET OVERRIDE` with exact counts and never contains `QUIET PASS`.
    - On NixOS, inspect the unit cgroup (`cgroup-inventory`). If `codex app-server` spawned by `plugin-process.js` inside `paseo.service` is present, verify every exact-match field of `[[quiet.allow]]` (`paseo-plugin-codex-app-server`, expires `2026-12-31`: idle, no open rollout JSONL, no Paseo agent/session ID in env, socket stdio, no tty) and confirm landing approval with the operator before applying. Any other non-quiet process stops the host.
 5. **Day-of baseline and agent-ID inventory.** After quiescence, capture the full agent-ID set including archived:
    ```sh
@@ -263,7 +291,9 @@ CS stop-check --run-dir "$RUN" --expect-stopped
 
 ### Step 6. Stage the Signed Archive (`mac-stage`)
 
-Stage verifies the copied staged ZIP (`/Users/djbclark/.local/state/paseo-staging/20261218-fork14-0.21.1-r7/paseo-fork-v0.21.1-r7-macos-arm64.zip`, `206674552` bytes, SHA-256 `9c11343a09432946783ad5be76fa89f348fe9ff95d05b9af64cb8d22c8b9103b`), safe archive paths, `app.asar` SHA-256 (`25ae79f79144b35395670452e0c957f805fc248811d35142fe914f1b38fb8abe`), `codesign --verify --deep --strict`, pinned `CDHash` (`26d5e290e044e038d463d5c09add8320f6f9d299`), pinned `TeamIdentifier` (`XWZC8G497C`), pinned Apple Development `Authority` (`Apple Development: djbclark@gmail.com (R7NDWQV585)`), and extracted leaf certificate SHA-256 (`7C:DC:6E:2F:47:D3:B6:C1:29:9A:44:E2:4F:33:29:BA:68:35:9E:28:95:84:02:BF:06:13:D4:9D:8E:DB:21:50` / `7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150`). Because development-signed/unnotarized builds do not rely on Gatekeeper/notarization, `stage --apply` clears `com.apple.quarantine` (`xattr -dr com.apple.quarantine`) on the staged bundle only **after** every hash and pinned certificate check passes, then re-verifies `codesign` and records the staged manifest:
+> **HELD (Option 1, 2026-12-29):** Fork 15 macOS `r8` release pins (`zip_sha`, `zip_size`, `new_asar_sha`, `new_cdhash`) are intentionally unset (`None`) in `scripts/rollout/cutover_steps.py` while `frdminc/paseo` GitHub Actions is disabled (HTTP 422). All real-mode macOS executor commands refuse with `awaiting the qualified signed artifact`. A separate reviewed Fork 15 macOS kit PR must populate the `r8` pins and resolve the `bigmac`-vs-`mac` canary order before lifting the macOS wave hold.
+
+Once unblocked, `stage` verifies the copied staged ZIP (`/Users/djbclark/.local/state/paseo-staging/20261229-fork15-0.21.1-r8/paseo-fork-v0.21.1-r8-macos-arm64.zip`), safe archive paths, pinned `app.asar` SHA-256, `codesign --verify --deep --strict`, pinned `CDHash`, pinned `TeamIdentifier` (`XWZC8G497C`), pinned Apple Development `Authority` (`Apple Development: djbclark@gmail.com (R7NDWQV585)`), and extracted leaf certificate SHA-256 (`7C:DC:6E:2F:47:D3:B6:C1:29:9A:44:E2:4F:33:29:BA:68:35:9E:28:95:84:02:BF:06:13:D4:9D:8E:DB:21:50` / `7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150`). Because development-signed/unnotarized builds do not rely on Gatekeeper/notarization, `stage --apply` clears `com.apple.quarantine` (`xattr -dr com.apple.quarantine`) on the staged bundle only **after** every hash and pinned certificate check passes, then re-verifies `codesign` and records the staged manifest:
 
 ```sh
 "$KIT"/cs.sh --host "$HOST_NAME" stage --run-dir "$RUN"
@@ -428,7 +458,10 @@ Run `vps-hub` first, verify completely (including PR #1988 recovery confirmation
      --kit-manifest "$KIT_MANIFEST" \
      --expect-rollout-id "$ROLLOUT_ID"
    ```
-2. Capture `linux-baseline`, `agent-inventory`, and complete the PR #1988 mode-`0600` work log (`pre-activation-preservation`).
+2. Capture `linux-baseline` (`linux_verify.py --capture`), `agent-inventory`, and complete the PR #1988 mode-`0600` work log (`pre-activation-preservation`):
+   ```sh
+   python3 -I -B "$KIT"/linux_verify.py --capture --host "$HOST_NAME" --paseo-home "$SERVICE_HOME" --paseo-cli /run/current-system/sw/bin/paseo --out "$RUN/linux-baseline.json"
+   ```
 3. Inspect the unit cgroup (`cgroup-inventory`):
    ```sh
    systemctl show paseo.service -p KillMode -p ControlGroup && systemd-cgls --unit paseo.service
@@ -446,9 +479,9 @@ Run `vps-hub` first, verify completely (including PR #1988 recovery confirmation
 
 ### 6.2 Collision Guard, Promotion, and Activation (`nix-promote`, No Timer Stop per `#1935`)
 
-Both `vps-hub` (`github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub`) and `dann` (`github:djbclark/site-dann/deploy-dann?dir=nixos#dann`) enable persistent `system.autoUpgrade`. Per the **2026-12-25 operator ruling (`frdminc/djbclark-ade#1935`)**, **never** stop `nixos-upgrade.timer` or place `/var/lib/hermes-migration/upgrade.hold` outside a live rollback. Instead, `linux_promote.py` enforces its forward collision guard: local time outside `02:30–05:30`, `nixos-upgrade.service` inactive, zero queued `nixos-upgrade.service` jobs, and neither hold artifact present.
+Both `vps-hub` (`github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub`) and `dann` (`github:djbclark/site-dann/deploy-dann?dir=nixos#dann`) enable persistent `system.autoUpgrade`. Per the **2026-12-25 operator ruling (`frdminc/djbclark-ade#1935`)**, **never** stop `nixos-upgrade.timer` or place `/var/lib/hermes-migration/upgrade.hold` outside a live rollback. Instead, `linux_promote.py` enforces strict `#1935` probes: `nixos-upgrade.service` `loaded`/`inactive`/`dead`, zero queued `nixos-upgrade.{service,timer}` jobs (failing closed on unparseable `list-jobs` or duplicate systemd KV keys), hold artifacts strictly absent via `os.lstat` (treating `PermissionError` as indeterminate), `nixos-upgrade.timer` `loaded`/`active`/`waiting` with `NextElapseUSecRealtime` >= `3600s` away (`--timestamp=utc`), and host-TZ `02:30–05:30` excluded across the full margin, rechecked at both mutation boundaries and immediately after controller round-trips. Margin checks reduce race exposure without providing OS-level atomicity against a scheduled timer tick; if `nixos-upgrade.service` fires between promotion and activation, `linux_promote.py` aborts with `unexpected_activation:` so `systemctl start` never joins a running unit — inspect the unit journal and revision and reconcile via `linux_verify.py` before proceeding.
 
-1. Issue the controller-signed `question-card` approval receipt (`$APPROVAL_FILE` + mandatory `$APPROVAL_FILE.sha256`) on the live `mac` controller after djbclark answers the live question card:
+1. Issue the controller-signed `question-card` approval receipt (`$APPROVAL_FILE` + mandatory `.sha256`) on the live `mac` controller (`01e043c2-daa2-4bcf-b66f-3cad14f88df5`) after djbclark answers the live question card (binding `$PINS_SHA256`):
    ```sh
    python3 -I -B "$KIT"/mac_canary_receipt.py issue-approval \
      --out "$APPROVAL_FILE" \
@@ -458,10 +491,12 @@ Both `vps-hub` (`github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub`
      --deploy-remote-url "$DEPLOY_REMOTE_URL" \
      --deploy-branch "$DEPLOY_BRANCH" \
      --target-sha "$TARGET_SHA" \
-     --rollout-id "$ROLLOUT_ID"
+     --rollout-id "$ROLLOUT_ID" \
+     --pins-sha256 "$PINS_SHA256" \
+     --action promote
    ```
-2. Record the current `deploy-vps-hub` (`site-djbclark`) or `deploy-dann` (`site-dann`) SHA as `rollback_copy` (`linux_promote.py --apply` also writes `$RUN/pre-promote-deploy-sha.json` before pushing).
-3. Run the dry-run preflight check first (no `--apply`; uses `linux-only` admission with no `--receipt`):
+2. Record the current `deploy-vps-hub` (`site-djbclark`) or `deploy-dann` (`site-dann`) SHA as `rollback_copy` (`linux_promote.py` also writes immutable `$RUN/pre-promote-deploy-sha.json` before pushing).
+3. Run the dry-run preflight check first (no `--apply`; uses `linux-only` admission with no `--receipt`; `--mode full` requires target-local push credentials):
    ```sh
    python3 -I -B "$KIT"/linux_promote.py \
      --host "$HOST_NAME" \
@@ -479,7 +514,7 @@ Both `vps-hub` (`github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub`
      --controller-cmd "$CONTROLLER_CMD" \
      --controller-dir "$CONTROLLER_DIR"
    ```
-4. Run the bound promotion and activation (`--apply`):
+4. **Full mode (hosts with authenticated push access):**
    ```sh
    python3 -I -B "$KIT"/linux_promote.py \
      --host "$HOST_NAME" \
@@ -498,6 +533,26 @@ Both `vps-hub` (`github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub`
      --controller-dir "$CONTROLLER_DIR" \
      --apply
    ```
+5. **Split mode (required for `dann`, which holds zero GitHub push credentials):** run `--mode promote-only` on the authenticated push origin (`mac` controller), copy `$PROMOTE_RECEIPT` (+ `.sha256`) and `$RUN/pre-promote-deploy-sha.json` (+ `.sha256`) to the target host, then run `--mode activate-only` on the target host with `/run/wrappers/bin/sudo -n systemctl start nixos-upgrade.service` (keeping `/run/wrappers/bin` ahead of `/run/current-system/sw/bin`):
+   ```sh
+   python3 -I -B "$KIT"/linux_promote.py \
+     --mode promote-only --target-ssh "$TARGET_SSH" --promote-receipt "$PROMOTE_RECEIPT" \
+     --host "$HOST_NAME" --run-dir "$RUN" --paseo-home "$SERVICE_HOME" \
+     --paseo-cli /run/current-system/sw/bin/paseo \
+     --deploy-repo "$DEPLOY_REPO" --deploy-branch "$DEPLOY_BRANCH" --deploy-remote "$DEPLOY_REMOTE" \
+     --target-sha "$TARGET_SHA" --approval-file "$APPROVAL_FILE" --pins-file "$PINS_FILE" \
+     --control-state "$CONTROL_STATE" --kit-manifest "$KIT_MANIFEST" \
+     --controller-cmd "$CONTROLLER_CMD" --controller-dir "$CONTROLLER_DIR" --apply
+   python3 -I -B "$KIT"/linux_promote.py \
+     --mode activate-only --promote-receipt "$PROMOTE_RECEIPT" \
+     --host "$HOST_NAME" --run-dir "$RUN" --paseo-home "$SERVICE_HOME" \
+     --paseo-cli /run/current-system/sw/bin/paseo \
+     --deploy-branch "$DEPLOY_BRANCH" --target-sha "$TARGET_SHA" \
+     --approval-file "$APPROVAL_FILE" --pins-file "$PINS_FILE" \
+     --control-state "$CONTROL_STATE" --kit-manifest "$KIT_MANIFEST" \
+     --controller-cmd "$CONTROLLER_CMD" --controller-dir "$CONTROLLER_DIR" \
+     --upgrade-cmd "/run/wrappers/bin/sudo -n systemctl start nixos-upgrade.service" --apply
+   ```
 
 ### 6.3 Readiness Wait and Verification (`linux-verify`)
 
@@ -505,34 +560,59 @@ Both `vps-hub` (`github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub`
    ```sh
    /run/current-system/sw/bin/python3 -I -B "$KIT"/fork10_wait_ready.py --paseo-home "$SERVICE_HOME" --before "$RUN/readiness-before.json" > "$RUN/readiness-after.json" 2> "$RUN/readiness-lifecycle.log"
    ```
-2. Verify `nixos-version --configuration-revision` matches `$TARGET_SHA`.
-3. Verify `paseo daemon status --json` reports `daemonVersion == "0.21.1"`, `forkBuild == "djbclark fork 15"`, `features.crossTabTimelineSearch == true`, and `features.pluginSourcePinning == true`.
-4. Verify every pre-upgrade agent ID from `$RUN/pre-stop-agents.pre-quit.json` is still listed (subset check), `verify-plugin-inventory` passes (`paseo-transcript-search` at `5ccdd7d1347efe75125eec76d05f59579cd0f45e` pinned; `paseo-go-to-session` at `093244cd01c65525a8f3c820101b8aa3d324fb25`), and `verify-uparrow-smoke` passes.
-
-### 6.4 NixOS Rollback (`nix-rollback`, Timer Hold Allowed Strictly Here)
-
-Separately runnable even when `$CONTROL_STATE` is `REVOKED`. During a **live rollback only** (per 2026-12-25 ruling `frdminc/djbclark-ade#1935`), install the timer hold drop-in, revert to `previous_deploy_sha` (`$RUN/pre-promote-deploy-sha.json`), verify, and **always restore `nixos-upgrade.timer` before leaving rollback**.
-
-1. Revoke the authoritative controller:
+2. Run the read-only continuity verifier (checks reachable daemon status, `configuration-revision == $TARGET_SHA`, `daemonVersion == "0.21.1"`, `forkBuild == "djbclark fork 15"`, `features.crossTabTimelineSearch == true`, `features.pluginSourcePinning == true`, unchanged `serverId` / service `User` / identity+key+pairing SHA-256 fingerprints / relay continuity, SQLite `quick_check == ok`, and full pre-upgrade agent-ID subset):
    ```sh
-   python3 -I -B "$KIT"/mac_canary_receipt.py controller-revoke \
-     --control-dir "$CONTROLLER_DIR" \
+   python3 -I -B "$KIT"/linux_verify.py --verify --before "$RUN/linux-baseline.json" --host "$HOST_NAME" --paseo-home "$SERVICE_HOME" --paseo-cli /run/current-system/sw/bin/paseo --expect-revision "$TARGET_SHA" --expect-version 0.21.1 --expect-fork-build "djbclark fork 15" --expect-feature crossTabTimelineSearch=true --expect-feature pluginSourcePinning=true --out "$RUN/linux-verify-after.json"
+   ```
+3. Run `verify-plugin-inventory` (Section 7, read-only `verify` phase), then (with separate `operator-message` approval) run `verify-uparrow-smoke` (Section 7, mutating `post` phase).
+
+### 6.4 NixOS Rollback (`nix-rollback`, Transactional & Timer Hold Strictly Here)
+
+Separately runnable even when `$CONTROL_STATE` is `REVOKED`. Repeat the PR #1988 preservation checkpoint before starting rollback. A pre-mutation refusal (remote branch and host revision already at `$PREV_DEPLOY_SHA`) holds without starting rollback. During a **live rollback only** (per 2026-12-25 ruling `frdminc/djbclark-ade#1935`), `linux_rollback.py`:
+- Verifies `$KIT_MANIFEST` (+ `.sha256`) and a dedicated rollback approval receipt (`--action rollback --previous-deploy-sha "$PREV_DEPLOY_SHA"`).
+- Synchronously revokes the authoritative controller.
+- Restores `$DEPLOY_BRANCH` via compare-and-swap (`--revert-strategy cas`, using `--force-with-lease`) or a tree-verified fast-forward revert commit (`--revert-strategy revert-commit --revert-commit-sha "$REVERT_COMMIT_SHA"`). Supports split `--mode revert-only` + `--mode activate-only` for pushless hosts (`dann`).
+- Refuses to install the rollback hold drop-in while `nixos-upgrade.service` is active or queued.
+- Verifies the restored daemon against the pre-upgrade baseline's old `daemonVersion` and `forkBuild` via `linux_verify.py --verify --rollback` (NOT Fork 15 features).
+- Unconditionally executes `nix_timer_hold.sh restore` inside `finally:` on success, failure, or interrupt, verifying the timer is `active` and the drop-in is absent before returning.
+
+1. Issue the dedicated rollback approval receipt on the live `mac` controller:
+   ```sh
+   python3 -I -B "$KIT"/mac_canary_receipt.py issue-approval \
+     --out "$APPROVAL_FILE" \
+     --question-card-id "$QUESTION_CARD_ID" \
+     --issued-by "$ISSUED_BY" \
      --host "$HOST_NAME" \
-     --reason "$REASON" \
-     --rollout-id "$ROLLOUT_ID"
+     --deploy-remote-url "$DEPLOY_REMOTE_URL" \
+     --deploy-branch "$DEPLOY_BRANCH" \
+     --target-sha "$PREV_DEPLOY_SHA" \
+     --previous-deploy-sha "$PREV_DEPLOY_SHA" \
+     --rollout-id "$ROLLOUT_ID" \
+     --action rollback
    ```
-2. Install the rollback-only timer hold drop-in:
+2. Run the transactional rollback (`--revert-strategy cas`, or substitute `--revert-strategy revert-commit --revert-commit-sha "$REVERT_COMMIT_SHA"`):
    ```sh
-   sudo /bin/sh "$KIT"/nix_timer_hold.sh quiesce
+   python3 -I -B "$KIT"/linux_rollback.py \
+     --host "$HOST_NAME" \
+     --run-dir "$RUN" \
+     --kit-manifest "$KIT_MANIFEST" \
+     --approval-file "$APPROVAL_FILE" \
+     --pre-promote-file "$RUN/pre-promote-deploy-sha.json" \
+     --baseline "$RUN/linux-baseline.json" \
+     --paseo-home "$SERVICE_HOME" \
+     --paseo-cli /run/current-system/sw/bin/paseo \
+     --deploy-repo "$DEPLOY_REPO" \
+     --deploy-branch "$DEPLOY_BRANCH" \
+     --deploy-remote "$DEPLOY_REMOTE" \
+     --mode full \
+     --revert-strategy cas \
+     --controller-cmd "$CONTROLLER_CMD" \
+     --controller-dir "$CONTROLLER_DIR" \
+     --control-state "$CONTROL_STATE"
    ```
-3. Promote `previous_deploy_sha` back onto `$DEPLOY_BRANCH`, capture rollback readiness as the service user, start `nixos-upgrade.service`, wait for `Result=success`, and run `rollback_run`:
+3. Inspect timer status afterwards if any failure occurred (`restore` runs automatically in `finally:`, and `status` confirms state):
    ```sh
-   /run/current-system/sw/bin/python3 -I -B "$KIT"/fork10_wait_ready.py --paseo-home "$SERVICE_HOME" --capture > "$RUN/readiness-rollback-before.json"
-   /run/current-system/sw/bin/python3 -I -B "$KIT"/fork10_wait_ready.py --paseo-home "$SERVICE_HOME" --before "$RUN/readiness-rollback-before.json" > "$RUN/readiness-rollback-after.json" 2> "$RUN/readiness-rollback-lifecycle.log"
-   ```
-4. Repeat `linux-verify` against the previous version, then **always restore `nixos-upgrade.timer`** before leaving rollback:
-   ```sh
-   sudo /bin/sh "$KIT"/nix_timer_hold.sh restore
+   sudo /bin/sh "$KIT"/nix_timer_hold.sh status
    ```
 
 ## 7. Fleet Plugin Convergence & Currency Gate (`paseo-plugin-updates` and `verify-plugin-inventory`)
@@ -540,14 +620,14 @@ Separately runnable even when `$CONTROL_STATE` is `REVOKED`. During a **live rol
 Run after daemon readiness on every active host (mac, bigmac, vps-hub, dann):
 
 1. Execute every plugin command as the host daemon/service user with `PASEO_HOME="$DATA_ROOT"` (resolved from the running supervisor on Linux) and inherited `PASEO_HOST` and `PASEO_AGENT_ID` unset.
-2. Dry-run, then apply ADE's canonical fleet plugin reconciler (`operator-message` approval) to converge the active fleet superset (`$ADE/config/paseo-plugins.toml`), install missing plugins, enable ADE plugins, and migrate any drifted upstream/registry install of an owned fork onto our pinned `frdminc/*` remote (with `--pin` and no upstream `registry` field):
+2. Dry-run, then apply ADE's canonical fleet plugin reconciler (`operator-message` approval) to converge the active fleet superset (`$ADE/config/paseo-plugins.toml`), install missing plugins, enable ADE plugins, and migrate any drifted upstream/registry install of an owned fork onto our pinned `frdminc/*` remote (with `--pin` and no upstream `registry` field). Repeat the PR #1988 preservation checkpoint before any plugin reload/restart (stop on missing checkpoints or work that would be lost even if quiet is overridden):
    ```sh
    env -u PASEO_HOST -u PASEO_AGENT_ID PASEO_HOME="$DATA_ROOT" "$ADE"/bin/ade-paseo-plugins reconcile --manifest "$ADE"/config/paseo-plugins.toml --paseo-home "$DATA_ROOT" --host "$HOST_NAME" --dry-run --json
    env -u PASEO_HOST -u PASEO_AGENT_ID PASEO_HOME="$DATA_ROOT" "$ADE"/bin/ade-paseo-plugins reconcile --manifest "$ADE"/config/paseo-plugins.toml --paseo-home "$DATA_ROOT" --host "$HOST_NAME" --json
    ```
    `ade-paseo-plugins reconcile` never restarts the daemon itself; it writes per-mode receipts under `~/.local/state/djbclark-ade/paseo-plugins/` (`receipt-<host>.dry-run.json`, `receipt-<host>.reconcile.json`, and `receipt-<host>.verify.json`). Check sticky `restart_required` in `receipt-<host>.reconcile.json` (not `verify`); if `true`, reload/restart the daemon through the rollout kit's gated path and clear the sticky flag via `env -u PASEO_HOST -u PASEO_AGENT_ID PASEO_HOME="$DATA_ROOT" "$ADE"/bin/ade-paseo-plugins ack-restart --host "$HOST_NAME"` (or let `daemon status --json` report a newer `startedAt`) before verifying.
 3. Dry-run, then run ADE's `30-paseo-plugins` updater for non-fork upstream plugins (`operator-message` approval).
-4. **Do not rely on `ade-paseo-plugins` or `30-paseo-plugins` exit `0` alone as a rollout receipt.** Run the strict source-aware verifier pinned to the verified daemon CLI, `$OWNER_PINS`, and `$ADE/config/paseo-plugins.toml`:
+4. **Do not rely on `ade-paseo-plugins` or `30-paseo-plugins` exit `0` alone as a rollout receipt.** Because the ADE manifest leaves `transcript-search` ref empty and `go-to-session` on `master`, pass explicit `--require-commit` and `--require-remote` flags to `verify_plugins.py`:
    ```sh
    python3 -I -B "$KIT"/verify_plugins.py \
      --paseo-cli "$PASEO_CLI" \
@@ -557,11 +637,15 @@ Run after daemon readiness on every active host (mac, bigmac, vps-hub, dann):
      --ade-paseo-plugins "$ADE"/bin/ade-paseo-plugins \
      --fleet-manifest "$ADE"/config/paseo-plugins.toml \
      --require-pinned-forks \
+     --require-commit transcript-search=5ccdd7d1347efe75125eec76d05f59579cd0f45e \
+     --require-remote transcript-search=https://github.com/frdminc/paseo-transcript-search.git \
+     --require-commit go-to-session=093244cd01c65525a8f3c820101b8aa3d324fb25 \
+     --require-remote go-to-session=https://github.com/frdminc/paseo-go-to-session.git \
      --out "$RUN/plugin-inventory-after.json"
    ```
-   `verify_plugins.py` scrubs `PASEO_HOST`/`PASEO_AGENT_ID`, binds `PASEO_HOME`, verifies the live daemon's observed `serverId` and supervisor PID (`daemon status --json` cross-checked against `paseo.pid`), runs `ade-paseo-plugins verify` (`ade.paseo-plugins.receipt/v1`) and cross-checks its SHA-256 and `in_scope` rows against live `plugin ls` + `plugins/sources.json`, enforces that every managed owned fork has `pinned: true` and NO upstream `registry` binding, verifies every directory plugin against `$OWNER_PINS` (`manifest_version` + clean `git_head` or deterministic `snapshot_sha256`), reads authoritative manifest/npm semantic versions, and fails closed (exit `1`, hold) on any error, drift, unpinned fork, or unmet host requirement (on `mac`, authoritative `vitals >= 1.3.1` with `outcome == "current"` is enforced automatically).
+   `verify_plugins.py` scrubs `PASEO_HOST`/`PASEO_AGENT_ID`, binds `PASEO_HOME`, verifies the live daemon's observed `serverId` and supervisor PID (`daemon status --json` cross-checked against `paseo.pid`), runs `ade-paseo-plugins verify` (`ade.paseo-plugins.receipt/v1`) and cross-checks its SHA-256 and `in_scope` rows against live `plugin ls` + `plugins/sources.json`, enforces that every managed owned fork has `pinned: true` and NO upstream `registry` binding, enforces exact commit SHA and remote URL for `transcript-search` and `go-to-session`, verifies every directory plugin against `$OWNER_PINS` (`manifest_version` + clean `git_head` or deterministic `snapshot_sha256`), reads authoritative manifest/npm semantic versions, and fails closed (exit `1`, hold) on any error, drift, wrong commit/remote, unpinned fork, or unmet host requirement (on `mac`, authoritative `vitals >= 1.3.1` with `outcome == "current"` is enforced automatically).
 
-5. Run the fail-closed zero-up-arrow auto-drain and soft-steer acceptance gate (`verify-uparrow-smoke`, `ade.uparrow-smoke.receipt/v1`) on each upgraded host (add `--peer-host <WSS_URL>` when a paired peer host is online to also verify cross-host case `f`):
+5. **Approved mutating post-verify check (`verify-uparrow-smoke`, `phase = "post"`, `mutates = true`, `approval = "operator-message"`):** creates, prompts, and archives throwaway scratch agent(s), so run it only after read-only `verify` passes and operator approval is recorded. Bind `--paseo-cli` (forwarded explicitly as `--paseo` and `ADE_PASEO_BIN`); for cross-host case `f`, pass **both** `--peer-host "$PEER_HOST"` and `--self-url "$SELF_URL"` together:
    ```sh
    python3 -I -B "$KIT"/verify_uparrow_smoke.py \
      --ade-uparrow-smoke "$ADE"/bin/ade-uparrow-smoke \
@@ -570,7 +654,18 @@ Run after daemon readiness on every active host (mac, bigmac, vps-hub, dann):
      --paseo-cli "$PASEO_CLI" \
      --out "$RUN/uparrow-smoke-after.json"
    ```
-   Fails closed unless exit is `0`, `ok == true`, every required case (`a`–`e`, plus `f` with `--peer-host`) is delivered with zero GUI up-arrow action, `queue_age.held_idle == 0`, `queue_age.stuck_idle == 0`, and the throwaway scratch agent is archived.
+   Cross-host form:
+   ```sh
+   python3 -I -B "$KIT"/verify_uparrow_smoke.py \
+     --ade-uparrow-smoke "$ADE"/bin/ade-uparrow-smoke \
+     --host "$HOST_NAME" \
+     --paseo-home "$DATA_ROOT" \
+     --paseo-cli "$PASEO_CLI" \
+     --peer-host "$PEER_HOST" \
+     --self-url "$SELF_URL" \
+     --out "$RUN/uparrow-smoke-after.json"
+   ```
+   Fails closed unless exit is `0`, `result == "pass"` / `exit == 0` (or legacy `ok == true`), `daemon.serverId` matches the target host, every required case (`a`–`e`, plus `f` with `--peer-host` + `--self-url`) is delivered (`promoted == true` on `b`/`e`/`f`), `queue_age.held_idle == 0`, `queue_age.stuck_idle == 0`, and all scratch agents/workspaces are archived.
 
 ## 8. Canary Receipt Production, Completion, and Handoff
 
@@ -591,7 +686,7 @@ Run after daemon readiness on every active host (mac, bigmac, vps-hub, dann):
      --out "$CANARY_RECEIPT"
    ```
 2. Record all fingerprints, identity comparisons, agent listings, version checks, updater-callout checks, and plugin receipts in `$RUN` (`record-result`).
-3. **PR #1988 post-activation recovery:** reconcile the mode-`0600` work log under `$RUN` against live agents and jobs, release the dispatch pause through the same owners, resume each unfinished task once in its original agent (after checking for a surviving job, pending card, or successor; leave previously idle or finished work alone), confirm each recovery by named ACK or observed continuation, and report any missing work to the owner and operator before advancing. Keep the log for recovery.
+3. **PR #1988 post-activation recovery:** reconcile the mode-`0600` work log under `$RUN` against live agents and jobs (on pre-activation abort, confirm original service health first), release the dispatch pause through the same owners, resume each unfinished task once in its original agent (after checking for a surviving job, pending card, or successor; leave previously idle or finished work alone), confirm each recovery by named ACK or observed continuation, and report any missing work to the owner and operator before advancing. Keep the log for recovery.
 4. Keep every rollback copy, stopped snapshot, and failed profile. This runbook authorizes no cleanup.
 5. Send `hermes-ping "paseo: $HOST_NAME verified"` and notify leads on that host to resume dispatch.
 6. After all active wave hosts pass, record any new project-specific lessons in [docs/rollout/lessons.md](lessons.md) and send `hermes-ping "paseo: linux wave verified"` (or `"paseo: rollout done, 4 hosts verified"` once the macOS wave completes).

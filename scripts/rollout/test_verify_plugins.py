@@ -428,15 +428,43 @@ raise SystemExit({rc})
 
         fleet_cli = self._make_fleet_cli(receipt=make_receipt())
 
-        # 1. Passing pinned fork + directory owned verification, exact argv and scrubbed env
+        # 1. Passing pinned fork + directory owned verification, exact argv, --require-commit/--require-remote, and scrubbed env
         rc, out, err = self._run_cli([
             "--paseo-cli", str(paseo_shim), "--paseo-home", str(self.home), "--host", "vps-hub",
             "--owner-pins", str(self.owner_pins_file),
             "--ade-paseo-plugins", str(fleet_cli), "--fleet-manifest", str(manifest),
-            "--require-pinned-forks", "--out", str(self.out),
+            "--require-pinned-forks",
+            "--require-commit", f"better-paseo={'a' * 40}",
+            "--require-remote", "better-paseo=https://github.com/frdminc/better-paseo.git",
+            "--out", str(self.out),
         ])
         self.assertEqual(rc, 0, msg=err)
         parsed = json.loads(out)
+        self.assertEqual(parsed["required_plugin_commits"], {"better-paseo": "a" * 40})
+        self.assertEqual(parsed["required_plugin_remotes"], {"better-paseo": "https://github.com/frdminc/better-paseo.git"})
+
+        # 1b. Wrong commit / wrong remote on otherwise healthy pinned plugin -> fail closed
+        rc, _, err = self._run_cli([
+            "--paseo-cli", str(paseo_shim), "--paseo-home", str(self.home), "--host", "vps-hub",
+            "--owner-pins", str(self.owner_pins_file),
+            "--ade-paseo-plugins", str(fleet_cli), "--fleet-manifest", str(manifest),
+            "--require-pinned-forks",
+            "--require-commit", f"better-paseo={'b' * 40}",
+            "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("required commit", err)
+
+        rc, _, err = self._run_cli([
+            "--paseo-cli", str(paseo_shim), "--paseo-home", str(self.home), "--host", "vps-hub",
+            "--owner-pins", str(self.owner_pins_file),
+            "--ade-paseo-plugins", str(fleet_cli), "--fleet-manifest", str(manifest),
+            "--require-pinned-forks",
+            "--require-remote", "better-paseo=https://github.com/other/better-paseo.git",
+            "--out", str(self.out),
+        ])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("live remote", err)
         self.assertEqual(parsed["fleet_plugins"]["manifest_sha256"], manifest_sha)
         self.assertEqual(parsed["fleet_plugins"]["pinned_forks_verified"], ["better-paseo"])
         self.assertEqual(parsed["fleet_plugins"]["directory_owned_verified"], ["ade-claim"])

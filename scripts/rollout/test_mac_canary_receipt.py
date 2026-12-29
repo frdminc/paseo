@@ -682,13 +682,15 @@ class MacCanaryReceiptTests(unittest.TestCase):
         linux_ctrl.mkdir(mode=0o700)
         km = mcr.build_kit_manifest(repo_root=self.repo, out_path=linux_ctrl / "kit-manifest.json")
         linux_pins_path = linux_ctrl / "pins.json"
+        sha = _hex("e", 40)
+        nar_hash = "sha256-" + ("A" * 43) + "="
         linux_pins = {
             "rollout_scope": "linux-only",
             "rollout_id": "paseo-v0.21.1-fork15-linux",
             "source_sha": _hex("a", 40),
             "tree_sha": _hex("b", 40),
             "new_version": "0.21.1",
-            "new_fork_build": "15",
+            "new_fork_build": "djbclark fork 15",
             "paseo_nix_rev": _hex("c", 40),
             "paseo_nix_tarball_sha256": _hex("d", 64),
             "kit_manifest_sha256": km["kit_manifest_sha256"],
@@ -696,9 +698,45 @@ class MacCanaryReceiptTests(unittest.TestCase):
                 "vps-hub": "https://github.com/djbclark/site-djbclark.git",
                 "dann": "https://github.com/djbclark/site-dann.git",
             },
+            "linux_deploy_targets": {
+                "vps-hub": {
+                    "deploy_remote_url": "https://github.com/djbclark/site-djbclark.git",
+                    "deploy_branch": "deploy-vps-hub",
+                    "target_sha": sha,
+                    "flake_lock_path": "nixos/flake.lock",
+                    "paseo_nix_rev": _hex("c", 40),
+                    "paseo_nix_nar_hash": nar_hash,
+                    "paseo_nix_tarball_sha256": _hex("d", 64),
+                },
+                "dann": {
+                    "deploy_remote_url": "https://github.com/djbclark/site-dann.git",
+                    "deploy_branch": "deploy-dann",
+                    "target_sha": sha,
+                    "flake_lock_path": "nixos/flake.lock",
+                    "paseo_nix_rev": _hex("c", 40),
+                    "paseo_nix_nar_hash": nar_hash,
+                    "paseo_nix_tarball_sha256": _hex("d", 64),
+                },
+            },
         }
         linux_pins_path.write_text(json.dumps(linux_pins), encoding="utf-8")
         linux_cs = linux_ctrl / "control_state.json"
+
+        # M2: reject 41..63 hex git SHA, bad version/fork_build, extra keys, extra remote key, NaN age
+        bad_cases = [
+            ("50-hex source_sha", {**linux_pins, "source_sha": "a" * 50}, "40-char lowercase hex"),
+            ("bad new_version", {**linux_pins, "new_version": "not-semver"}, "valid semver"),
+            ("bad new_fork_build", {**linux_pins, "new_fork_build": "15"}, "djbclark fork <N>"),
+            ("extra key", {**linux_pins, "expected_canary_run_dir": "/tmp/x"}, "unexpected keys"),
+            ("extra remote key", {**linux_pins, "linux_deploy_remotes": {**linux_pins["linux_deploy_remotes"], "bigmac": "https://example.com/r.git"}}, "keys must be exactly"),
+            ("missing target", {k: v for k, v in linux_pins.items() if k != "linux_deploy_targets"}, "missing linux_deploy_targets"),
+        ]
+        for label, bad_obj, pat in bad_cases:
+            bad_p = linux_ctrl / "bad-pins.json"
+            bad_p.write_text(json.dumps(bad_obj), encoding="utf-8")
+            with self.subTest(bad_pins=label):
+                with self.assertRaisesRegex(ValueError, pat):
+                    mcr.load_pins(bad_p, linux_only=True)
 
         # Refuse bigmac, offline handoff, or expected_canary_run_dir under linux-only pins
         with self.assertRaisesRegex(ValueError, "subset of"):
@@ -743,7 +781,49 @@ class MacCanaryReceiptTests(unittest.TestCase):
         )
         self.assertTrue(verdict["ok"])
         self.assertEqual(verdict["scope"], "linux-only")
+        self.assertEqual(verdict["rollout_scope"], "linux-only")
         self.assertIsNone(verdict["expected_canary_run_dir"])
+
+        # M2: NaN / inf max_age rejected; malformed falsy offline_handoff_approved_hosts rejected
+        for bad_age in (float("nan"), float("inf"), -1.0, 0.0):
+            with self.assertRaisesRegex(ValueError, "finite number > 0"):
+                mcr.verify_linux_admission(
+                    host="vps-hub",
+                    pins_file=linux_pins_path,
+                    control_state_path=linux_cs,
+                    kit_manifest_path=linux_ctrl / "kit-manifest.json",
+                    repo_root=self.repo,
+                    control_max_age_minutes=bad_age,
+                    now=self.t0 + dt.timedelta(minutes=2),
+                )
+
+        bad_cs = linux_ctrl / "bad-cs.json"
+        cs_data = json.loads(linux_cs.read_text(encoding="utf-8"))
+        cs_data["offline_handoff_approved_hosts"] = ""
+        mcr._write_json_with_sidecar(bad_cs, cs_data)
+        with self.assertRaisesRegex(ValueError, "must be a list"):
+            mcr.verify_linux_admission(
+                host="vps-hub",
+                pins_file=linux_pins_path,
+                control_state_path=bad_cs,
+                kit_manifest_path=linux_ctrl / "kit-manifest.json",
+                repo_root=self.repo,
+                now=self.t0 + dt.timedelta(minutes=2),
+            )
+
+        # verify_downstream_admission refuses linux-only pins explicitly
+        dummy_rec = linux_ctrl / "dummy-receipt.json"
+        mcr._write_json_with_sidecar(dummy_rec, {"schema": 1})
+        with self.assertRaisesRegex(ValueError, "refuses rollout_scope='linux-only'"):
+            mcr.verify_downstream_admission(
+                host="vps-hub",
+                receipt_path=dummy_rec,
+                pins_file=linux_pins_path,
+                control_state_path=linux_cs,
+                kit_manifest_path=linux_ctrl / "kit-manifest.json",
+                repo_root=self.repo,
+                now=self.t0 + dt.timedelta(minutes=2),
+            )
 
         # verify_linux_admission refuses mac/bigmac
         with self.assertRaisesRegex(ValueError, "linux-only admission host"):
@@ -756,18 +836,49 @@ class MacCanaryReceiptTests(unittest.TestCase):
                 now=self.t0 + dt.timedelta(minutes=2),
             )
 
-        # Controller grant + consume work under linux-only scope with no mac-canary-pass.json
-        sha = _hex("e", 40)
+        # H1: Controller grant + consume bind pins_sha256, rollout_scope, and linux_deploy_targets[host].target_sha
+        with self.assertRaisesRegex(ValueError, "target_sha .* != pinned"):
+            mcr.issue_controller_grant(
+                control_dir=linux_ctrl, host="vps-hub", target_sha=_hex("f", 40),
+                phase="pre-promote", repo_root=self.repo, now=self.t0 + dt.timedelta(minutes=3),
+            )
+        with self.assertRaisesRegex(ValueError, "pins_sha256"):
+            mcr.issue_controller_grant(
+                control_dir=linux_ctrl, host="vps-hub", target_sha=sha,
+                phase="pre-promote", repo_root=self.repo,
+                expect_pins_sha256="0" * 64,
+                now=self.t0 + dt.timedelta(minutes=3),
+            )
         g = mcr.issue_controller_grant(
             control_dir=linux_ctrl, host="vps-hub", target_sha=sha,
-            phase="pre-promote", repo_root=self.repo, now=self.t0 + dt.timedelta(minutes=3),
+            phase="pre-promote", repo_root=self.repo,
+            expect_pins_sha256=verdict["pins_sha256"],
+            expect_scope="linux-only",
+            now=self.t0 + dt.timedelta(minutes=3),
         )
+        self.assertEqual(g["pins_sha256"], verdict["pins_sha256"])
+        self.assertEqual(g["rollout_scope"], "linux-only")
         c = mcr.consume_controller_grant(
             control_dir=linux_ctrl, host="vps-hub", grant_id=g["grant_id"],
             target_sha=sha, phase="pre-promote", repo_root=self.repo,
+            expect_pins_sha256=verdict["pins_sha256"],
+            expect_scope="linux-only",
             now=self.t0 + dt.timedelta(minutes=3, seconds=5),
         )
         self.assertTrue(c["ok"])
+        self.assertEqual(c["pins_sha256"], verdict["pins_sha256"])
+
+        # L1: unreadable/missing file exits 1 with JSON stderr (no traceback)
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_miss = mcr.main([
+                "verify-linux", "--host", "vps-hub",
+                "--pins-file", str(linux_ctrl / "missing-pins.json"),
+                "--control-state", str(linux_cs),
+                "--kit-manifest", str(linux_ctrl / "kit-manifest.json"),
+            ])
+        self.assertEqual(rc_miss, 1)
+        self.assertFalse(json.loads(err_buf.getvalue())["ok"])
 
         # Revoked state fails closed
         mcr.revoke_admission(

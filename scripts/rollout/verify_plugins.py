@@ -440,6 +440,55 @@ def _load_sources_json(paseo_home: Path) -> dict[str, dict[str, Any]]:
     return validated
 
 
+def _normalize_remote_url(url: str) -> str:
+    s = url.strip()
+    while s.endswith("/"):
+        s = s[:-1]
+    if s.endswith(".git"):
+        s = s[:-4]
+    return s
+
+
+def _parse_plugin_commit_spec(spec: str) -> tuple[str, str]:
+    if "=" not in spec:
+        raise ValueError(f"--require-commit must be PLUGIN_ID=SHA40, got {spec!r}")
+    pid, sha = spec.split("=", 1)
+    pid = pid.strip()
+    sha = sha.strip().lower()
+    if not pid or not HEX40_RE.match(sha):
+        raise ValueError(f"invalid --require-commit spec {spec!r} (expected PLUGIN_ID=<40-hex>)")
+    return pid, sha
+
+
+def _parse_plugin_remote_spec(spec: str) -> tuple[str, str]:
+    if "=" not in spec:
+        raise ValueError(f"--require-remote must be PLUGIN_ID=URL, got {spec!r}")
+    pid, url = spec.split("=", 1)
+    pid = pid.strip()
+    url = url.strip()
+    if not pid or not url or any(ch.isspace() for ch in url):
+        raise ValueError(f"invalid --require-remote spec {spec!r} (expected PLUGIN_ID=<url>)")
+    return pid, url
+
+
+def _extract_remote_url(obj: dict[str, Any] | None) -> str | None:
+    if not isinstance(obj, dict):
+        return None
+    for key in ("remote", "url"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    inst = obj.get("installation")
+    if isinstance(inst, dict):
+        ident = inst.get("identity")
+        if isinstance(ident, dict):
+            for key in ("remote", "url"):
+                val = ident.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return None
+
+
 def _verify_fleet_plugins(
     *,
     ade_paseo_plugins: Path,
@@ -547,6 +596,7 @@ def _verify_fleet_plugins(
     failures: list[str] = []
     pinned_forks_verified: list[str] = []
     directory_owned_verified: list[str] = []
+    fleet_rows_by_id: dict[str, dict[str, Any]] = {}
     seen_ids: set[str] = set()
     in_scope_count = 0
     out_of_scope_count = 0
@@ -568,6 +618,7 @@ def _verify_fleet_plugins(
             out_of_scope_count += 1
             continue
         in_scope_count += 1
+        fleet_rows_by_id[pid] = row
 
         state = row.get("state")
         if state != "ok":
@@ -653,6 +704,7 @@ def _verify_fleet_plugins(
         "require_pinned_forks": require_pinned_forks,
         "pinned_forks_verified": sorted(pinned_forks_verified),
         "directory_owned_verified": sorted(directory_owned_verified),
+        "rows_by_id": fleet_rows_by_id,
     }
 
 
@@ -665,6 +717,8 @@ def verify_plugins(
     expected_server_id: str | None = None,
     owner_pins_path: Path | None = None,
     require_plugins: list[str] | None = None,
+    require_commits: list[str] | None = None,
+    require_remotes: list[str] | None = None,
     ade_paseo_plugins: Path | None = None,
     fleet_manifest: Path | None = None,
     require_pinned_forks: bool = False,
@@ -687,6 +741,14 @@ def verify_plugins(
     for spec in require_plugins or []:
         name, raw_ver, parsed = _parse_requirement(spec)
         reqs[name] = (raw_ver, parsed)
+    req_commits: dict[str, str] = {}
+    for spec in require_commits or []:
+        pid, sha = _parse_plugin_commit_spec(spec)
+        req_commits[pid] = sha
+    req_remotes: dict[str, str] = {}
+    for spec in require_remotes or []:
+        pid, url = _parse_plugin_remote_spec(spec)
+        req_remotes[pid] = url
     if host == "mac":
         for name, raw_ver in MAC_DEFAULT_REQUIREMENTS:
             if name not in reqs:
@@ -805,6 +867,7 @@ def verify_plugins(
         raise ValueError("; ".join(failures))
 
     fleet_proof: dict[str, Any] | None = None
+    fleet_rows_by_id: dict[str, dict[str, Any]] = {}
     if ade_paseo_plugins is not None and fleet_manifest is not None:
         fleet_proof = _verify_fleet_plugins(
             ade_paseo_plugins=ade_paseo_plugins,
@@ -817,6 +880,67 @@ def verify_plugins(
             require_pinned_forks=require_pinned_forks,
             timeout=timeout,
         )
+        fleet_rows_by_id = fleet_proof.pop("rows_by_id", {})
+
+    if req_commits or req_remotes:
+        sources_records = _load_sources_json(paseo_home)
+        pin_failures: list[str] = []
+        for pid, expected_sha in sorted(req_commits.items()):
+            ls_item = ls_by_id.get(pid)
+            citem = check_by_id.get(pid)
+            if ls_item is None:
+                pin_failures.append(f"required plugin {pid!r} (commit {expected_sha}) is not installed")
+                continue
+            if ls_item.get("enabled") is not True:
+                pin_failures.append(f"required plugin {pid!r} is disabled (expected enabled at {expected_sha})")
+            if str(ls_item.get("status") or "").lower() in BAD_PLUGIN_STATUSES:
+                pin_failures.append(f"required plugin {pid!r} has failing status {ls_item.get('status')!r}")
+            observed_rev = _extract_revision(ls_item, citem)
+            if observed_rev != expected_sha:
+                pin_failures.append(
+                    f"required plugin {pid!r} live revision {observed_rev!r} != required commit {expected_sha!r}"
+                )
+            src_rec = sources_records.get(pid)
+            if isinstance(src_rec, dict):
+                src_rev = src_rec.get("commit") or src_rec.get("currentRevision") or src_rec.get("revision")
+                if src_rev is not None and src_rev != expected_sha:
+                    pin_failures.append(
+                        f"required plugin {pid!r} sources.json revision {src_rev!r} != required commit {expected_sha!r}"
+                    )
+            frow = fleet_rows_by_id.get(pid)
+            if isinstance(frow, dict) and isinstance(frow.get("actual"), dict):
+                actual_commit = frow["actual"].get("commit")
+                if actual_commit is not None and actual_commit != expected_sha:
+                    pin_failures.append(
+                        f"required plugin {pid!r} fleet receipt commit {actual_commit!r} != required commit {expected_sha!r}"
+                    )
+        for pid, expected_url in sorted(req_remotes.items()):
+            ls_item = ls_by_id.get(pid)
+            if ls_item is None:
+                pin_failures.append(f"required plugin {pid!r} (remote {expected_url}) is not installed")
+                continue
+            norm_exp = _normalize_remote_url(expected_url)
+            live_remote = _extract_remote_url(ls_item)
+            if not live_remote or _normalize_remote_url(live_remote) != norm_exp:
+                pin_failures.append(
+                    f"required plugin {pid!r} live remote {live_remote!r} != required {expected_url!r}"
+                )
+            src_rec = sources_records.get(pid)
+            if isinstance(src_rec, dict):
+                src_remote = _extract_remote_url(src_rec)
+                if src_remote is not None and _normalize_remote_url(src_remote) != norm_exp:
+                    pin_failures.append(
+                        f"required plugin {pid!r} sources.json remote {src_remote!r} != required {expected_url!r}"
+                    )
+            frow = fleet_rows_by_id.get(pid)
+            if isinstance(frow, dict) and isinstance(frow.get("actual"), dict):
+                actual_url = frow["actual"].get("url") or frow["actual"].get("remote")
+                if actual_url is not None and _normalize_remote_url(actual_url) != norm_exp:
+                    pin_failures.append(
+                        f"required plugin {pid!r} fleet receipt remote {actual_url!r} != required {expected_url!r}"
+                    )
+        if pin_failures:
+            raise ValueError("; ".join(pin_failures))
 
     now_utc = _utc_now_str()
     receipt = {
@@ -832,6 +956,8 @@ def verify_plugins(
         "paseo_home": str(paseo_home),
         "checked_at": now_utc,
         "required_plugins": {k: v[0] for k, v in sorted(reqs.items())},
+        "required_plugin_commits": dict(sorted(req_commits.items())),
+        "required_plugin_remotes": dict(sorted(req_remotes.items())),
         "plugin_count": len(ls_items),
         "plugins": summary,
     }
@@ -874,6 +1000,20 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME=MIN_VERSION",
         help="Repeatable minimum semver + current check requirement (e.g. vitals=1.3.1)",
     )
+    parser.add_argument(
+        "--require-commit",
+        action="append",
+        default=[],
+        metavar="PLUGIN_ID=SHA40",
+        help="Repeatable exact 40-hex commit pin required on live plugin revision",
+    )
+    parser.add_argument(
+        "--require-remote",
+        action="append",
+        default=[],
+        metavar="PLUGIN_ID=URL",
+        help="Repeatable exact remote URL required on live plugin identity",
+    )
     parser.add_argument("--timeout", type=int, default=45, help="Per-CLI invocation timeout in seconds")
     return parser
 
@@ -889,6 +1029,8 @@ def main(argv: list[str] | None = None) -> int:
             expected_server_id=args.expected_server_id,
             owner_pins_path=args.owner_pins,
             require_plugins=args.require_plugin,
+            require_commits=args.require_commit,
+            require_remotes=args.require_remote,
             ade_paseo_plugins=args.ade_paseo_plugins,
             fleet_manifest=args.fleet_manifest,
             require_pinned_forks=args.require_pinned_forks,
@@ -896,7 +1038,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(receipt, indent=2, sort_keys=True))
         return 0
-    except ValueError as exc:
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print(json.dumps({"ok": False, "status": "FAIL", "error": str(exc)}), file=sys.stderr)
         return 1
 

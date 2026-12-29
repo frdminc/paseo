@@ -69,6 +69,13 @@ def _dummy_vars() -> dict[str, str]:
         "DEPLOY_BRANCH": "deploy-vps-hub",
         "DEPLOY_REMOTE": "origin",
         "TARGET_SHA": "d" * 40,
+        "PREV_DEPLOY_SHA": "a" * 40,
+        "REVERT_COMMIT_SHA": "b" * 40,
+        "PROMOTE_RECEIPT": "/tmp/dummy-promote-receipt.json",
+        "TARGET_SSH": "dann",
+        "PINS_SHA256": "c" * 64,
+        "PEER_HOST": "wss://bigmac.ts.net:7263",
+        "SELF_URL": "wss://vps-hub.ts.net:6767",
         "CONTROLLER_CMD": "python3 -I -B /tmp/mac_canary_receipt.py",
         "CONTROLLER_DIR": "/tmp/dummy-controller-dir",
         "APP_PATH": "/Applications/Paseo.app",
@@ -172,7 +179,7 @@ def _parse_with_real_script(script_path: Path, script_argv: list[str]) -> argpar
             raise AssertionError(f"Invalid mac-offline.sh invocation: {script_argv}")
         return argparse.Namespace(host=script_argv[0], run_dir=script_argv[1])
     if script_path.name == "nix_timer_hold.sh":
-        if len(script_argv) != 1 or script_argv[0] not in ("quiesce", "restore"):
+        if len(script_argv) != 1 or script_argv[0] not in ("status", "quiesce", "restore"):
             raise AssertionError(f"Invalid nix_timer_hold.sh invocation: {script_argv}")
         return argparse.Namespace(action=script_argv[0])
     mod = _load_module(script_path)
@@ -251,6 +258,8 @@ class RolloutCommandsParserTests(unittest.TestCase):
             "nix_timer_hold.sh",
             "cutover_steps.py",
             "linux_promote.py",
+            "linux_rollback.py",
+            "linux_verify.py",
             "mac_wait_ready.py",
             "fork10_wait_ready.py",
             "fork10_quiet_gate.py",
@@ -259,6 +268,7 @@ class RolloutCommandsParserTests(unittest.TestCase):
             "mac_profile_baseline.py",
             "mac_canary_receipt.py",
             "verify_plugins.py",
+            "verify_uparrow_smoke.py",
         )
         for name in helpers:
             path = KIT_DIR / name
@@ -337,29 +347,25 @@ class RolloutCommandsParserTests(unittest.TestCase):
         self.assertEqual(by_id["pre-activation-preservation"]["phase"], "preflight")
         self.assertEqual(by_id["post-activation-recovery"]["phase"], "post")
         self.assertEqual(by_id["nix-promote"]["phase"], "apply")
+        self.assertEqual(by_id["verify-uparrow-smoke"]["phase"], "post")
+        self.assertTrue(by_id["verify-uparrow-smoke"].get("mutates"))
 
-    def test_admit_readmit_and_verify_commands_bind_expected_canary_run_dir(self) -> None:
+    def test_admit_readmit_and_verify_commands_cover_linux_and_macos_waves(self) -> None:
         all_cmds = [*self.toml_commands, *self.runbook_commands]
-        admit_seen = 0
-        readmit_seen = 0
-        verify_seen = 0
+        admit_linux = admit_mac = readmit_linux = readmit_mac = verify_seen = verify_linux_seen = 0
         for label, raw_cmd in all_cmds:
             if "mac_canary_receipt.py" not in raw_cmd:
                 continue
             if " admit " in raw_cmd:
-                admit_seen += 1
-                self.assertIn(
-                    "--expected-canary-run-dir",
-                    raw_cmd,
-                    f"{label} admit command must pass --expected-canary-run-dir",
-                )
+                if "--expected-canary-run-dir" in raw_cmd:
+                    admit_mac += 1
+                else:
+                    admit_linux += 1
             if " controller-readmit " in raw_cmd:
-                readmit_seen += 1
-                self.assertIn(
-                    "--expected-canary-run-dir",
-                    raw_cmd,
-                    f"{label} controller-readmit command must pass --expected-canary-run-dir",
-                )
+                if "--expected-canary-run-dir" in raw_cmd:
+                    readmit_mac += 1
+                else:
+                    readmit_linux += 1
             if " verify " in raw_cmd:
                 verify_seen += 1
                 self.assertIn(
@@ -367,9 +373,77 @@ class RolloutCommandsParserTests(unittest.TestCase):
                     raw_cmd,
                     f"{label} verify command must pass --expected-run-dir",
                 )
-        self.assertGreaterEqual(admit_seen, 1)
-        self.assertGreaterEqual(readmit_seen, 1)
+            if " verify-linux " in raw_cmd:
+                verify_linux_seen += 1
+        self.assertGreaterEqual(admit_linux, 1)
+        self.assertGreaterEqual(admit_mac, 1)
+        self.assertGreaterEqual(readmit_linux, 1)
+        self.assertGreaterEqual(readmit_mac, 1)
         self.assertGreaterEqual(verify_seen, 2)
+        self.assertGreaterEqual(verify_linux_seen, 2)
+
+    def test_linux_only_admit_revoke_readmit_roundtrip_without_canary_dir(self) -> None:
+        import mac_canary_receipt as mcr
+        import tempfile, json
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            (repo / ".ade").mkdir(parents=True)
+            (repo / "docs" / "rollout").mkdir(parents=True)
+            (repo / "scripts" / "rollout").mkdir(parents=True)
+            (repo / ".ade" / "rollout.toml").write_text("schema = 1\n", encoding="utf-8")
+            (repo / "docs" / "rollout" / "RUNBOOK.md").write_text("# rb\n", encoding="utf-8")
+            for i in range(4):
+                (repo / "scripts" / "rollout" / f"s{i}.py").write_text("# ok\n", encoding="utf-8")
+            km = mcr.build_kit_manifest(repo_root=repo, out_path=root / "kit-manifest.json")
+            nar_hash = "sha256-" + ("A" * 43) + "="
+            sha = "e" * 40
+            pins_path = root / "pins.json"
+            pins_path.write_text(json.dumps({
+                "rollout_scope": "linux-only",
+                "rollout_id": "paseo-fork15-rt",
+                "source_sha": "a" * 40,
+                "tree_sha": "b" * 40,
+                "new_version": "0.21.1",
+                "new_fork_build": "djbclark fork 15",
+                "paseo_nix_rev": "c" * 40,
+                "paseo_nix_tarball_sha256": "d" * 64,
+                "kit_manifest_sha256": km["kit_manifest_sha256"],
+                "linux_deploy_remotes": {
+                    "vps-hub": "https://github.com/djbclark/site-djbclark.git",
+                    "dann": "https://github.com/djbclark/site-dann.git",
+                },
+                "linux_deploy_targets": {
+                    "vps-hub": {
+                        "deploy_remote_url": "https://github.com/djbclark/site-djbclark.git",
+                        "deploy_branch": "deploy-vps-hub",
+                        "target_sha": sha,
+                        "flake_lock_path": "nixos/flake.lock",
+                        "paseo_nix_rev": "c" * 40,
+                        "paseo_nix_nar_hash": nar_hash,
+                        "paseo_nix_tarball_sha256": "d" * 64,
+                    },
+                    "dann": {
+                        "deploy_remote_url": "https://github.com/djbclark/site-dann.git",
+                        "deploy_branch": "deploy-dann",
+                        "target_sha": sha,
+                        "flake_lock_path": "nixos/flake.lock",
+                        "paseo_nix_rev": "c" * 40,
+                        "paseo_nix_nar_hash": nar_hash,
+                        "paseo_nix_tarball_sha256": "d" * 64,
+                    },
+                },
+            }), encoding="utf-8")
+            cs = root / "control_state.json"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(mcr.main(["admit", "--control-state", str(cs), "--pins-file", str(pins_path), "--admit-host", "vps-hub"]), 0)
+                self.assertEqual(mcr.main(["revoke", "--control-state", str(cs), "--host", "vps-hub", "--reason", "drill"]), 0)
+                rev_gen = json.loads(cs.read_text(encoding="utf-8"))["generation"]
+                self.assertEqual(mcr.main([
+                    "controller-readmit", "--control-state", str(cs), "--pins-file", str(pins_path),
+                    "--from-revoked-generation", str(rev_gen), "--recovery-reason", "resolved", "--admit-host", "vps-hub",
+                ]), 0)
+            self.assertEqual(json.loads(cs.read_text(encoding="utf-8"))["status"], "ADMITTED")
 
     def test_every_rollout_toml_kit_command_parses_with_real_parser(self) -> None:
         count = self._exercise_commands(self.toml_commands)

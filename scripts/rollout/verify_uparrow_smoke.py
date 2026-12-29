@@ -21,6 +21,13 @@ from typing import Any
 SCHEMA = 1
 UPARROW_RECEIPT_SCHEMA = "ade.uparrow-smoke.receipt/v1"
 REQUIRED_BASE_CASES = ("a", "b", "c", "d")
+PROMOTION_CASES = frozenset({"b", "e", "f"})
+FLEET_SERVER_IDS = {
+    "mac": "srv_Tx7RCZhoP1fs",
+    "bigmac": "srv_3QHQeiJniWBD",
+    "vps-hub": "srv_N-kMZYxz7uv1",
+    "dann": "srv_DIviLykMZPIM",
+}
 
 
 def _utc_now() -> dt.datetime:
@@ -73,11 +80,17 @@ def verify_uparrow_smoke(
     paseo_home: Path | None = None,
     paseo_cli: Path | None = None,
     peer_host: str | None = None,
+    self_url: str | None = None,
+    expected_server_id: str | None = None,
     quick: bool = False,
     timeout: int = 900,
 ) -> dict[str, Any]:
     if not isinstance(host, str) or not host.strip():
         raise ValueError("host must be a non-empty string")
+    peer_clean = peer_host.strip() if isinstance(peer_host, str) and peer_host.strip() else None
+    self_clean = self_url.strip() if isinstance(self_url, str) and self_url.strip() else None
+    if bool(peer_clean) != bool(self_clean):
+        raise ValueError("--peer-host and --self-url must be passed together for cross-host case (f)")
     if not ade_uparrow_smoke.exists() or not ade_uparrow_smoke.is_file() or not os.access(ade_uparrow_smoke, os.X_OK):
         raise ValueError(f"ade-uparrow-smoke is missing or not executable: {ade_uparrow_smoke}")
     if paseo_home is not None and not paseo_home.is_dir():
@@ -91,13 +104,19 @@ def verify_uparrow_smoke(
     if paseo_home is not None:
         env["PASEO_HOME"] = str(paseo_home)
     if paseo_cli is not None:
-        cli_dir = str(paseo_cli.resolve().parent)
+        resolved_cli = str(paseo_cli.resolve())
+        cli_dir = str(Path(resolved_cli).parent)
         existing_path = env.get("PATH", "")
         env["PATH"] = f"{cli_dir}:{existing_path}" if existing_path else cli_dir
+        env["ADE_PASEO_BIN"] = resolved_cli
+    else:
+        env.pop("ADE_PASEO_BIN", None)
 
     argv = [str(ade_uparrow_smoke), "run", "--host", host]
-    if peer_host is not None and peer_host.strip():
-        argv.extend(["--peer-host", peer_host.strip()])
+    if paseo_cli is not None:
+        argv.extend(["--paseo", str(paseo_cli)])
+    if peer_clean and self_clean:
+        argv.extend(["--peer-host", peer_clean, "--self-url", self_clean])
     if quick:
         argv.append("--quick")
     argv.append("--json")
@@ -122,8 +141,33 @@ def verify_uparrow_smoke(
         )
     if receipt.get("host") != host:
         raise ValueError(f"ade-uparrow-smoke receipt host {receipt.get('host')!r} != expected {host!r}")
-    if receipt.get("ok") is not True:
+    has_real_status = "result" in receipt or "exit" in receipt
+    if has_real_status:
+        if receipt.get("result") != "pass" or receipt.get("exit") != 0:
+            raise ValueError(
+                f"ade-uparrow-smoke reported result={receipt.get('result')!r}, exit={receipt.get('exit')!r}"
+            )
+    elif receipt.get("ok") is not True:
         raise ValueError(f"ade-uparrow-smoke reported ok={receipt.get('ok')!r}")
+    if "ok" in receipt and receipt.get("ok") is not True:
+        raise ValueError(f"ade-uparrow-smoke reported ok={receipt.get('ok')!r}")
+    if isinstance(receipt.get("failed"), list) and receipt["failed"]:
+        raise ValueError(f"ade-uparrow-smoke reported failed cases: {receipt['failed']!r}")
+
+    target_sid = expected_server_id or FLEET_SERVER_IDS.get(host)
+    daemon_info = receipt.get("daemon")
+    if isinstance(daemon_info, dict):
+        obs_sid = daemon_info.get("serverId") or daemon_info.get("server_id")
+        if expected_server_id is not None and obs_sid != expected_server_id:
+            raise ValueError(
+                f"ade-uparrow-smoke daemon serverId {obs_sid!r} != expected {expected_server_id!r}"
+            )
+        if expected_server_id is None and target_sid is not None and obs_sid is not None and obs_sid != target_sid:
+            raise ValueError(
+                f"ade-uparrow-smoke daemon serverId {obs_sid!r} != expected {target_sid!r} for {host!r}"
+            )
+    elif expected_server_id is not None:
+        raise ValueError("ade-uparrow-smoke receipt missing daemon object for --expected-server-id verification")
 
     started_at = _parse_utc_iso8601(receipt.get("started_at"), "ade-uparrow-smoke started_at")
     finished_at = _parse_utc_iso8601(receipt.get("finished_at"), "ade-uparrow-smoke finished_at")
@@ -138,12 +182,27 @@ def verify_uparrow_smoke(
     queue_age = receipt.get("queue_age")
     if not isinstance(queue_age, dict):
         raise ValueError("ade-uparrow-smoke receipt missing queue_age object")
+    if "ok" in queue_age and queue_age.get("ok") is not True:
+        raise ValueError(f"ade-uparrow-smoke queue_age.ok is {queue_age.get('ok')!r}, expected True")
     for field in ("held_idle", "stuck_idle"):
         if type(queue_age.get(field)) is not int or queue_age[field] != 0:
             raise ValueError(f"ade-uparrow-smoke queue_age.{field} is {queue_age.get(field)!r}, expected 0")
 
+    cleanup = receipt.get("cleanup")
     scratch = receipt.get("scratch_agent")
-    if not isinstance(scratch, dict) or scratch.get("archived") is not True:
+    if isinstance(cleanup, list):
+        if not cleanup:
+            raise ValueError("ade-uparrow-smoke receipt cleanup list is empty")
+        for row in cleanup:
+            if not isinstance(row, dict):
+                raise ValueError(f"ade-uparrow-smoke malformed cleanup row: {row!r}")
+            if row.get("agent_archived") is not True:
+                raise ValueError(f"ade-uparrow-smoke scratch agent not archived: {row!r}")
+            if row.get("workspace_archived") is False:
+                raise ValueError(f"ade-uparrow-smoke scratch workspace not archived: {row!r}")
+            if row.get("scratch_dir") and row.get("workspace_archived") is None:
+                raise ValueError(f"ade-uparrow-smoke scratch workspace leaked: {row!r}")
+    elif not isinstance(scratch, dict) or scratch.get("archived") is not True:
         raise ValueError(f"ade-uparrow-smoke scratch_agent was not archived: {scratch!r}")
 
     cases = receipt.get("cases")
@@ -162,11 +221,13 @@ def verify_uparrow_smoke(
         seen_case_ids.add(cid)
         if row.get("delivered") is not True:
             failures.append(f"case {cid!r} not delivered ({row.get('detail') or 'no detail'})")
+        if cid in PROMOTION_CASES and "promoted" in row and row.get("promoted") is not True:
+            failures.append(f"case {cid!r} not promoted ({row.get('detail') or 'no detail'})")
 
     required_cases = list(REQUIRED_BASE_CASES)
     if not quick:
         required_cases.append("e")
-    if peer_host is not None and peer_host.strip():
+    if peer_clean:
         required_cases.append("f")
     missing_cases = [cid for cid in required_cases if cid not in seen_case_ids]
     if missing_cases:
@@ -182,7 +243,8 @@ def verify_uparrow_smoke(
         "observed_at": now_str,
         "host": host,
         "quick": quick,
-        "peer_host": peer_host.strip() if peer_host and peer_host.strip() else None,
+        "peer_host": peer_clean,
+        "self_url": self_clean,
         "smoke_receipt": receipt,
     }
     _atomic_write_0600(out_path, (json.dumps(wrapped, indent=2, sort_keys=True) + "\n").encode("utf-8"))
@@ -201,7 +263,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", required=True, type=Path, help="Path to write atomic 0600 PASS JSON receipt")
     parser.add_argument("--paseo-home", type=Path, default=None, help="Effective host PASEO_HOME data root")
     parser.add_argument("--paseo-cli", type=Path, default=None, help="Verified host paseo CLI binary")
-    parser.add_argument("--peer-host", default=None, help="Optional paired peer host WSS URL for cross-host case (f)")
+    parser.add_argument("--peer-host", default=None, help="Optional paired peer host WSS URL for cross-host case (f); requires --self-url")
+    parser.add_argument("--self-url", default=None, help="This host's WSS URL as reachable from --peer-host (required with --peer-host)")
+    parser.add_argument("--expected-server-id", default=None, help="Expected target daemon serverId")
     parser.add_argument("--quick", action="store_true", default=False, help="Skip Class 3 600s case (e)")
     parser.add_argument("--timeout", type=int, default=900, help="Subprocess timeout in seconds (default 900)")
     return parser
@@ -217,12 +281,14 @@ def main(argv: list[str] | None = None) -> int:
             paseo_home=args.paseo_home,
             paseo_cli=args.paseo_cli,
             peer_host=args.peer_host,
+            self_url=args.self_url,
+            expected_server_id=args.expected_server_id,
             quick=args.quick,
             timeout=args.timeout,
         )
         print(json.dumps(receipt, indent=2, sort_keys=True))
         return 0
-    except ValueError as exc:
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print(json.dumps({"ok": False, "status": "FAIL", "error": str(exc)}), file=sys.stderr)
         return 1
 
