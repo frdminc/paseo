@@ -224,11 +224,26 @@ class LinuxPromoteTests(unittest.TestCase):
             now=t0 + dt.timedelta(minutes=10),
         )
 
-        # Distinct host-local control copies for vps-hub and dann
+        # Distinct host-local detached two-file control snapshots for vps-hub and dann
+        # (NO .control_state.json.generations/ directory on detached hosts).
         self.vps_ctrl = self.tmp / "host-vps-hub-ctrl"
         self.dann_ctrl = self.tmp / "host-dann-ctrl"
-        shutil.copytree(self.auth_ctrl, self.vps_ctrl)
-        shutil.copytree(self.auth_ctrl, self.dann_ctrl)
+        detached_files = (
+            "control_state.json",
+            "control_state.json.sha256",
+            "pins.json",
+            "pins.json.sha256",
+            "kit-manifest.json",
+            "kit-manifest.json.sha256",
+            "mac-canary-pass.json",
+            "mac-canary-pass.json.sha256",
+        )
+        for dest_ctrl in (self.vps_ctrl, self.dann_ctrl):
+            dest_ctrl.mkdir(mode=0o700)
+            for fname in detached_files:
+                src_f = self.auth_ctrl / fname
+                if src_f.exists():
+                    shutil.copy2(src_f, dest_ctrl / fname)
 
         self.vps_run = self.tmp / "vps-hub-run"
         self.vps_run.mkdir(mode=0o700)
@@ -1506,15 +1521,13 @@ class LinuxPromoteTests(unittest.TestCase):
             expected_canary_run_dir=self.pins["expected_canary_run_dir"],
             now=self.now,
         )
+        self.assertFalse(
+            (self.vps_ctrl / ".control_state.json.generations").exists(),
+            "local fail-closed revoke on detached host snapshot must NOT create a generations directory",
+        )
+        # Documented two-file operator refresh from the readmitted authoritative controller.
         shutil.copy2(self.auth_ctrl / "control_state.json", self.vps_ctrl / "control_state.json")
         shutil.copy2(self.auth_ctrl / "control_state.json.sha256", self.vps_ctrl / "control_state.json.sha256")
-        if (self.vps_ctrl / ".control_state.json.generations").exists():
-            shutil.rmtree(self.vps_ctrl / ".control_state.json.generations")
-        if (self.auth_ctrl / ".control_state.json.generations").exists():
-            shutil.copytree(
-                self.auth_ctrl / ".control_state.json.generations",
-                self.vps_ctrl / ".control_state.json.generations",
-            )
         retried = lp.run_linux_promote(
             host="vps-hub",
             run_dir=self.vps_run,

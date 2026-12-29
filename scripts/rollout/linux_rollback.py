@@ -2227,7 +2227,7 @@ def _run_linux_rollback_locked(
         now=now,
     )
     try:
-        mcr.revoke_admission(
+        mcr.revoke_detached_control_state_snapshot(
             control_state_path=control_state_path,
             host=host,
             reason=f"live rollback started on {host} (approval {approval['approval_id']})",

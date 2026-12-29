@@ -3170,7 +3170,7 @@ def run_linux_promote(
         )
         active_in_flight = None
     except ControllerRefusedError as exc:
-        mcr.revoke_admission(
+        mcr.revoke_detached_control_state_snapshot(
             control_state_path=control_state_path,
             host=host,
             reason=f"controller refused {host}: {exc}",
@@ -3180,7 +3180,7 @@ def run_linux_promote(
         raise
     except Exception as exc:
         reason = f"linux_promote failed on {host}: {exc}"
-        mcr.revoke_admission(
+        mcr.revoke_detached_control_state_snapshot(
             control_state_path=control_state_path,
             host=host,
             reason=reason,

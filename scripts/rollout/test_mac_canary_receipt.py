@@ -1728,6 +1728,343 @@ class MacCanaryReceiptTests(unittest.TestCase):
         )
         self.assertTrue(hist["idempotent_retry"])
 
+    def test_r10_h1_h2_m1_regressions(self) -> None:
+        import base64
+        import shutil
+
+        r10_repo = self.tmp / "r10-repo"
+        shutil.copytree(self.repo, r10_repo)
+        sha_a, sha_b, sha_c, sha_rev = _hex("a", 40), _hex("b", 40), _hex("c", 40), _hex("d", 40)
+        nar_hash = "sha256-" + ("A" * 43) + "="
+        tb_hex = _hex("e", 64)
+        tb_sri = "sha256-" + base64.b64encode(bytes.fromhex(tb_hex)).decode("ascii")
+        (r10_repo / "docs" / "rollout" / "fork15-release-record.json").write_text(json.dumps({
+            "schema": 1,
+            "source_sha": sha_a,
+            "tree_sha": sha_b,
+            "new_version": "0.21.1",
+            "new_fork_build": "djbclark fork 15",
+            "paseo_nix_rev": sha_c,
+            "paseo_nix_nar_hash": nar_hash,
+            "paseo_nix_release_tag": "paseo-0.21.1-fork15-r5",
+            "paseo_nix_tarball_url": "https://example.invalid/paseo.tar.gz",
+            "paseo_nix_tarball_sri": tb_sri,
+            "paseo_nix_tarball_sha256": tb_hex,
+        }), encoding="utf-8")
+
+        def _make_linux_ctrl(name: str):
+            cdir = self.tmp / name
+            cdir.mkdir(mode=0o700)
+            km = mcr.build_kit_manifest(repo_root=r10_repo, out_path=cdir / "kit-manifest.json")
+            pf = cdir / "pins.json"
+            pins_obj = {
+                "rollout_scope": "linux-only",
+                "rollout_id": "r10-rollout",
+                "source_sha": sha_a,
+                "tree_sha": sha_b,
+                "new_version": "0.21.1",
+                "new_fork_build": "djbclark fork 15",
+                "paseo_nix_rev": sha_c,
+                "paseo_nix_tarball_sha256": tb_hex,
+                "kit_manifest_sha256": km["kit_manifest_sha256"],
+                "linux_deploy_remotes": {
+                    "vps-hub": "https://github.com/frdminc/site-djbclark.git",
+                    "dann": "https://github.com/djbclark/site-dann.git",
+                },
+                "linux_deploy_targets": {
+                    "vps-hub": {
+                        "deploy_remote_url": "https://github.com/frdminc/site-djbclark.git",
+                        "deploy_branch": "deploy-vps-hub",
+                        "target_sha": sha_rev,
+                        "flake_lock_path": "nixos/flake.lock",
+                        "paseo_nix_rev": sha_c,
+                        "paseo_nix_nar_hash": nar_hash,
+                        "paseo_nix_tarball_sha256": tb_hex,
+                        "evaluated_paseo_package_out_path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15",
+                        "evaluated_paseo_package_drv": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv",
+                        "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                        "evaluated_paseo_src_sri": tb_sri,
+                        "evaluated_toplevel_ci_run": "https://github.com/frdminc/site-djbclark/actions/runs/1",
+                    },
+                    "dann": {
+                        "deploy_remote_url": "https://github.com/djbclark/site-dann.git",
+                        "deploy_branch": "deploy-dann",
+                        "target_sha": sha_rev,
+                        "flake_lock_path": "nixos/flake.lock",
+                        "paseo_nix_rev": sha_c,
+                        "paseo_nix_nar_hash": nar_hash,
+                        "paseo_nix_tarball_sha256": tb_hex,
+                        "evaluated_paseo_package_out_path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15",
+                        "evaluated_paseo_package_drv": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv",
+                        "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                        "evaluated_paseo_src_sri": tb_sri,
+                        "evaluated_toplevel_ci_run": "https://github.com/djbclark/site-dann/actions/runs/2",
+                    },
+                },
+            }
+            mcr._write_json_with_sidecar(pf, pins_obj)
+            return cdir, cdir / "control_state.json", pf, cdir / "kit-manifest.json"
+
+        # ---- H1: detached snapshot revoke keeps two-file contract; delegating on journaled dir avoids deadlock ----
+        auth_dir, auth_cs, auth_pf, auth_km = _make_linux_ctrl("r10-h1-auth")
+        mcr.write_control_state(
+            control_state_path=auth_cs, pins_file=auth_pf,
+            admitted_hosts=["vps-hub"], repo_root=r10_repo, now=self.t0,
+        )
+        det_dir = self.tmp / "r10-h1-det"
+        det_dir.mkdir(mode=0o700)
+        det_cs = det_dir / "control_state.json"
+        for fn in ("control_state.json", "control_state.json.sha256", "pins.json", "pins.json.sha256", "kit-manifest.json", "kit-manifest.json.sha256"):
+            shutil.copy2(auth_dir / fn, det_dir / fn)
+        rev_det = mcr.revoke_detached_control_state_snapshot(
+            control_state_path=det_cs, host="vps-hub", reason="local failure", now=self.t0,
+        )
+        self.assertEqual(rev_det["status"], "REVOKED")
+        self.assertFalse((det_dir / ".control_state.json.generations").exists())
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            mcr.verify_linux_admission(
+                host="vps-hub", pins_file=det_dir / "pins.json", control_state_path=det_cs,
+                kit_manifest_path=det_dir / "kit-manifest.json", repo_root=r10_repo, now=self.t0,
+            )
+        # Pure two-file refresh from readmitted authoritative controller recovers the detached host
+        shutil.copy2(auth_cs, det_cs)
+        shutil.copy2(auth_cs.with_name(auth_cs.name + ".sha256"), det_cs.with_name(det_cs.name + ".sha256"))
+        self.assertTrue(mcr.verify_linux_admission(
+            host="vps-hub", pins_file=det_dir / "pins.json", control_state_path=det_cs,
+            kit_manifest_path=det_dir / "kit-manifest.json", repo_root=r10_repo, now=self.t0,
+        )["ok"])
+        # Corrupt detached snapshot -> two-file REVOKED_INDETERMINATE with no generations dir
+        det_cs.write_text("{corrupt", encoding="utf-8")
+        ind_det = mcr.revoke_detached_control_state_snapshot(
+            control_state_path=det_cs, host="vps-hub", reason="corrupt local", now=self.t0,
+        )
+        self.assertEqual(ind_det["status"], "REVOKED_INDETERMINATE")
+        self.assertFalse((det_dir / ".control_state.json.generations").exists())
+        # Calling revoke_detached_control_state_snapshot on journaled controller dir delegates cleanly
+        rev_auth = mcr.revoke_detached_control_state_snapshot(
+            control_state_path=auth_cs, host="vps-hub", reason="delegated auth revoke", now=self.t0,
+        )
+        self.assertEqual(rev_auth["status"], "REVOKED")
+        self.assertEqual(
+            json.loads((auth_dir / ".control_state.json.generations" / "CURRENT.json").read_text(encoding="utf-8"))["seq"],
+            2,
+        )
+
+        # ---- H2: missing CURRENT.json in initialized generations dir fails closed (never falls back to old mirror) ----
+        h2_dir, h2_cs, h2_pf, h2_km = _make_linux_ctrl("r10-h2")
+        mcr.write_control_state(
+            control_state_path=h2_cs, pins_file=h2_pf,
+            admitted_hosts=["vps-hub"], repo_root=r10_repo, now=self.t0,
+        )
+        gen1_mirror = h2_cs.read_bytes()
+        gen1_sc = h2_cs.with_name(h2_cs.name + ".sha256").read_bytes()
+        mcr.revoke_admission(control_state_path=h2_cs, host="vps-hub", reason="gen2 revoked", now=self.t0)
+        h2_gen_dir = h2_dir / ".control_state.json.generations"
+        gen1_bytes = (h2_gen_dir / "seq-000001.json").read_bytes()
+        gen2_bytes = (h2_gen_dir / "seq-000002.json").read_bytes()
+        (h2_gen_dir / "CURRENT.json").unlink()
+        h2_cs.write_bytes(gen1_mirror)
+        h2_cs.with_name(h2_cs.name + ".sha256").write_bytes(gen1_sc)
+        for fn in (
+            lambda: mcr.verify_linux_admission(
+                host="vps-hub", pins_file=h2_pf, control_state_path=h2_cs,
+                kit_manifest_path=h2_km, repo_root=r10_repo, now=self.t0,
+            ),
+            lambda: mcr.write_control_state(
+                control_state_path=h2_cs, pins_file=h2_pf,
+                admitted_hosts=["vps-hub"], repo_root=r10_repo, now=self.t0,
+            ),
+            lambda: mcr.issue_controller_grant(
+                control_dir=h2_dir, host="vps-hub", target_sha=sha_rev,
+                phase="pre-promote", repo_root=r10_repo, now=self.t0,
+            ),
+            lambda: mcr.consume_controller_grant(
+                control_dir=h2_dir, host="vps-hub", grant_id="grt_none",
+                target_sha=sha_rev, phase="pre-promote", repo_root=r10_repo, now=self.t0,
+            ),
+            lambda: mcr.complete_controller_operation(
+                control_dir=h2_dir, host="vps-hub", grant_id="grt_none",
+                phase="pre-promote", outcome="succeeded", observed_revision=sha_rev, now=self.t0,
+            ),
+            lambda: mcr.claim_controller_rollback(
+                control_dir=h2_dir, host="vps-hub", rollout_id="r10-rollout",
+                approval_sha256=_hex("1", 64), reason="missing ptr", now=self.t0,
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "without CURRENT.json pointer"):
+                fn()
+        ind_h2 = mcr.revoke_admission(control_state_path=h2_cs, host="vps-hub", reason="ptr lost", now=self.t0)
+        self.assertEqual(ind_h2["status"], "REVOKED_INDETERMINATE")
+        self.assertTrue((h2_gen_dir / "seq-000003.json").exists())
+        self.assertEqual((h2_gen_dir / "seq-000001.json").read_bytes(), gen1_bytes)
+        self.assertEqual((h2_gen_dir / "seq-000002.json").read_bytes(), gen2_bytes)
+
+        # Empty generations directory (no CURRENT.json, no .initializing.json) also fails closed
+        emp_dir, emp_cs, emp_pf, emp_km = _make_linux_ctrl("r10-h2-empty")
+        mcr._write_json_with_sidecar(emp_cs, {
+            "schema": 1, "generation": 1, "rollout_id": "r10-rollout", "rollout_scope": "linux-only",
+            "status": "ADMITTED", "revoked": False, "updated_at": mcr._format_utc(self.t0),
+            "pins_sha256": mcr._sha256_file(emp_pf, "pins"),
+            "kit_manifest_sha256": mcr._sha256_file(emp_km, "km"),
+            "admitted_hosts": ["vps-hub"], "offline_handoff_approved_hosts": [],
+            "expected_canary_run_dir": None, "grants": {}, "in_flight": {}, "completed_operations": [],
+        })
+        (emp_dir / ".control_state.json.generations").mkdir(mode=0o700)
+        with self.assertRaisesRegex(ValueError, "without CURRENT.json pointer"):
+            mcr.verify_linux_admission(
+                host="vps-hub", pins_file=emp_pf, control_state_path=emp_cs,
+                kit_manifest_path=emp_km, repo_root=r10_repo, now=self.t0,
+            )
+
+        # Interrupted pre-first-commit mirror-only migration preserves .initializing.json semantics
+        mig_dir, mig_cs, mig_pf, mig_km = _make_linux_ctrl("r10-h2-mig")
+        mcr._write_json_with_sidecar(mig_cs, {
+            "schema": 1, "generation": 1, "rollout_id": "r10-rollout", "rollout_scope": "linux-only",
+            "status": "ADMITTED", "revoked": False, "updated_at": mcr._format_utc(self.t0),
+            "pins_sha256": mcr._sha256_file(mig_pf, "pins"),
+            "kit_manifest_sha256": mcr._sha256_file(mig_km, "km"),
+            "admitted_hosts": ["vps-hub"], "offline_handoff_approved_hosts": [],
+            "expected_canary_run_dir": None, "grants": {}, "in_flight": {}, "completed_operations": [],
+        })
+
+        def _crash_before_first(stage: str, _p: Path) -> None:
+            if stage == "before_first_commit":
+                raise RuntimeError("crash before first commit")
+
+        mcr._CONTROL_STATE_WRITE_HOOK = _crash_before_first
+        try:
+            with self.assertRaisesRegex(RuntimeError, "crash before first commit"):
+                mcr.write_control_state(
+                    control_state_path=mig_cs, pins_file=mig_pf,
+                    admitted_hosts=["vps-hub"], repo_root=r10_repo, now=self.t0,
+                )
+        finally:
+            mcr._CONTROL_STATE_WRITE_HOOK = None
+        mig_marker = mig_dir / ".control_state.json.generations" / ".initializing.json"
+        self.assertTrue(mig_marker.exists())
+        self.assertTrue(mcr.verify_linux_admission(
+            host="vps-hub", pins_file=mig_pf, control_state_path=mig_cs,
+            kit_manifest_path=mig_km, repo_root=r10_repo, now=self.t0,
+        )["ok"])
+        saved_mig = mig_cs.read_bytes()
+        saved_mig_sc = mig_cs.with_name(mig_cs.name + ".sha256").read_bytes()
+        tampered = json.loads(saved_mig.decode("utf-8"))
+        tampered["admitted_hosts"] = ["vps-hub", "dann"]
+        mcr._write_json_with_sidecar(mig_cs, tampered)
+        with self.assertRaisesRegex(ValueError, "initialization marker"):
+            mcr.verify_linux_admission(
+                host="vps-hub", pins_file=mig_pf, control_state_path=mig_cs,
+                kit_manifest_path=mig_km, repo_root=r10_repo, now=self.t0,
+            )
+        mig_cs.write_bytes(saved_mig)
+        mig_cs.with_name(mig_cs.name + ".sha256").write_bytes(saved_mig_sc)
+        mcr.write_control_state(
+            control_state_path=mig_cs, pins_file=mig_pf,
+            admitted_hosts=["vps-hub"], repo_root=r10_repo, now=self.t0,
+        )
+        self.assertFalse(mig_marker.exists())
+        self.assertEqual(
+            json.loads((mig_dir / ".control_state.json.generations" / "CURRENT.json").read_text(encoding="utf-8"))["seq"],
+            1,
+        )
+
+        # Interrupted fresh controller init before first commit retries cleanly
+        fresh_dir, fresh_cs, fresh_pf, fresh_km = _make_linux_ctrl("r10-h2-fresh")
+        mcr._CONTROL_STATE_WRITE_HOOK = _crash_before_first
+        try:
+            with self.assertRaisesRegex(RuntimeError, "crash before first commit"):
+                mcr.write_control_state(
+                    control_state_path=fresh_cs, pins_file=fresh_pf,
+                    admitted_hosts=["vps-hub"], repo_root=r10_repo, now=self.t0,
+                )
+        finally:
+            mcr._CONTROL_STATE_WRITE_HOOK = None
+        fresh_marker = fresh_dir / ".control_state.json.generations" / ".initializing.json"
+        self.assertTrue(fresh_marker.exists())
+        mcr.write_control_state(
+            control_state_path=fresh_cs, pins_file=fresh_pf,
+            admitted_hosts=["vps-hub"], repo_root=r10_repo, now=self.t0,
+        )
+        self.assertFalse(fresh_marker.exists())
+        self.assertTrue(mcr.verify_linux_admission(
+            host="vps-hub", pins_file=fresh_pf, control_state_path=fresh_cs,
+            kit_manifest_path=fresh_km, repo_root=r10_repo, now=self.t0,
+        )["ok"])
+
+        # ---- M1: revoke from damaged mirror pre-repairs mirror before committing REVOKED ----
+        m1_dir, m1_cs, m1_pf, m1_km = _make_linux_ctrl("r10-m1")
+        mcr.write_control_state(
+            control_state_path=m1_cs, pins_file=m1_pf,
+            admitted_hosts=["vps-hub"], repo_root=r10_repo, now=self.t0,
+        )
+        g_m1 = mcr.issue_controller_grant(
+            control_dir=m1_dir, host="vps-hub", target_sha=sha_rev,
+            phase="pre-promote", repo_root=r10_repo, now=self.t0,
+        )
+        mcr.consume_controller_grant(
+            control_dir=m1_dir, host="vps-hub", grant_id=g_m1["grant_id"],
+            target_sha=sha_rev, phase="pre-promote", repo_root=r10_repo, now=self.t0,
+        )
+        m1_cs.write_text("{corrupt-mirror", encoding="utf-8")
+        m1_cs.with_name(m1_cs.name + ".sha256").write_text("0" * 64 + "  control_state.json\n", encoding="utf-8")
+
+        def _crash_after_commit(stage: str, _p: Path) -> None:
+            if stage == "after_commit":
+                raise RuntimeError("m1 after_commit crash")
+
+        mcr._CONTROL_STATE_WRITE_HOOK = _crash_after_commit
+        try:
+            with self.assertRaisesRegex(RuntimeError, "m1 after_commit crash"):
+                mcr.revoke_admission(
+                    control_state_path=m1_cs, host="vps-hub", reason="damaged mirror revoke", now=self.t0,
+                )
+        finally:
+            mcr._CONTROL_STATE_WRITE_HOOK = None
+        m1_ptr = m1_dir / ".control_state.json.generations" / "CURRENT.json"
+        self.assertTrue(json.loads(m1_ptr.read_text(encoding="utf-8"))["mirror_pending"])
+        # Normal read-only readers immediately see REVOKED (not corrupt JSON or pending mismatch)
+        with self.assertRaisesRegex(ValueError, "revoked by vps-hub"):
+            mcr.verify_linux_admission(
+                host="vps-hub", pins_file=m1_pf, control_state_path=m1_cs,
+                kit_manifest_path=m1_km, repo_root=r10_repo, now=self.t0,
+            )
+        self.assertTrue(json.loads(m1_ptr.read_text(encoding="utf-8"))["mirror_pending"])
+        st_m1 = mcr.inspect_controller_rollback_status(control_dir=m1_dir, host="vps-hub", claim_id="rbc_none")
+        self.assertEqual(st_m1["status"], "NOT_FOUND")
+        # Mutating rollback claim repairs mirror to REVOKED (mirror_pending=False) and still refuses due to in_flight
+        with self.assertRaisesRegex(ValueError, "in_flight"):
+            mcr.claim_controller_rollback(
+                control_dir=m1_dir, host="vps-hub", rollout_id="r10-rollout",
+                approval_sha256=_hex("7", 64), reason="blocked by in_flight", now=self.t0,
+            )
+        self.assertFalse(json.loads(m1_ptr.read_text(encoding="utf-8"))["mirror_pending"])
+        mcr.complete_controller_operation(
+            control_dir=m1_dir, host="vps-hub", grant_id=g_m1["grant_id"],
+            phase="pre-promote", outcome="failed", observed_revision="failed", now=self.t0,
+        )
+
+        # REVOKED_INDETERMINATE crashing after_commit over a corrupt mirror immediately surfaces to readers
+        m1i_dir, m1i_cs, m1i_pf, m1i_km = _make_linux_ctrl("r10-m1-ind")
+        mcr.write_control_state(
+            control_state_path=m1i_cs, pins_file=m1i_pf,
+            admitted_hosts=["vps-hub"], repo_root=r10_repo, now=self.t0,
+        )
+        m1i_cs.write_text("{corrupt-mirror", encoding="utf-8")
+        (m1i_dir / ".control_state.json.generations" / "CURRENT.json").write_text("{corrupt-ptr", encoding="utf-8")
+        mcr._CONTROL_STATE_WRITE_HOOK = _crash_after_commit
+        try:
+            with self.assertRaisesRegex(RuntimeError, "m1 after_commit crash"):
+                mcr.revoke_admission(
+                    control_state_path=m1i_cs, host="vps-hub", reason="ind after_commit", now=self.t0,
+                )
+        finally:
+            mcr._CONTROL_STATE_WRITE_HOOK = None
+        with self.assertRaisesRegex(ValueError, "REVOKED_INDETERMINATE"):
+            mcr.verify_linux_admission(
+                host="vps-hub", pins_file=m1i_pf, control_state_path=m1i_cs,
+                kit_manifest_path=m1i_km, repo_root=r10_repo, now=self.t0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

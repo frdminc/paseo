@@ -1986,6 +1986,99 @@ class LinuxRollbackTests(unittest.TestCase):
         self.assertEqual(r_ind.returncode, 4, msg=r_ind.stderr)
         self.assertTrue((dropin_m3 / "99-paseo-rollout-hold.conf").exists())
 
+    def test_r10_h1_detached_rollback_two_file_refresh(self) -> None:
+        auth_dir, auth_cs, auth_ctrl_cmd = self._new_ctrl("r10-rb-auth")
+        det_dir = self.tmp / "r10-rb-det"
+        det_dir.mkdir(mode=0o700)
+        det_cs = det_dir / "control_state.json"
+        shutil.copy2(auth_cs, det_cs)
+        shutil.copy2(auth_cs.with_name(auth_cs.name + ".sha256"), det_cs.with_name(det_cs.name + ".sha256"))
+        ap = self._make_approval(self.prev_sha)
+        subprocess.run(["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"], check=True)
+        rb_run = self.tmp / "r10-rb-run"
+        rb_run.mkdir(mode=0o700)
+        base_r = self._runner(calls=[])
+
+        def rb_runner(argv, *, label, capture=True, timeout=360, env=None):
+            if label.startswith("authoritative controller-rollback-"):
+                return lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+            return base_r(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+        res = lr.run_linux_rollback(**self._common_kwargs(
+            calls=[], run_dir=rb_run, approval_file=ap,
+            controller_cmd=auth_ctrl_cmd, controller_dir=str(auth_dir), control_state_path=det_cs,
+            runner=rb_runner,
+        ))
+        self.assertTrue(res["ok"])
+        self.assertFalse((det_dir / ".control_state.json.generations").exists())
+        self.assertEqual(json.loads(det_cs.read_text(encoding="utf-8"))["status"], "REVOKED")
+        # Readmit authoritative controller and refresh ONLY the documented two files on the detached host
+        pins_sha = "a" * 64
+        km_sha = "b" * 64
+        pins_path = auth_dir / "pins.json"
+        import base64
+        tb_hex = "e" * 64
+        tb_sri = "sha256-" + base64.b64encode(bytes.fromhex(tb_hex)).decode("ascii")
+        pins_obj = {
+            "rollout_scope": "linux-only",
+            "rollout_id": self.rollout_id,
+            "source_sha": "1" * 40,
+            "tree_sha": "2" * 40,
+            "new_version": "0.21.1",
+            "new_fork_build": "djbclark fork 15",
+            "paseo_nix_rev": "3" * 40,
+            "paseo_nix_tarball_sha256": tb_hex,
+            "kit_manifest_sha256": km_sha,
+            "linux_deploy_remotes": {
+                "vps-hub": self.vps_url,
+                "dann": "https://github.com/djbclark/site-dann.git",
+            },
+            "linux_deploy_targets": {
+                "vps-hub": {
+                    "deploy_remote_url": self.vps_url,
+                    "deploy_branch": "deploy-vps-hub",
+                    "target_sha": self.promoted_sha,
+                    "flake_lock_path": "nixos/flake.lock",
+                    "paseo_nix_rev": "3" * 40,
+                    "paseo_nix_nar_hash": "sha256-" + ("A" * 43) + "=",
+                    "paseo_nix_tarball_sha256": tb_hex,
+                    "evaluated_paseo_package_out_path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15",
+                    "evaluated_paseo_package_drv": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv",
+                    "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                    "evaluated_paseo_src_sri": tb_sri,
+                    "evaluated_toplevel_ci_run": "https://github.com/frdminc/site-djbclark/actions/runs/1",
+                },
+                "dann": {
+                    "deploy_remote_url": "https://github.com/djbclark/site-dann.git",
+                    "deploy_branch": "deploy-dann",
+                    "target_sha": self.promoted_sha,
+                    "flake_lock_path": "nixos/flake.lock",
+                    "paseo_nix_rev": "3" * 40,
+                    "paseo_nix_nar_hash": "sha256-" + ("A" * 43) + "=",
+                    "paseo_nix_tarball_sha256": tb_hex,
+                    "evaluated_paseo_package_out_path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15",
+                    "evaluated_paseo_package_drv": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv",
+                    "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                    "evaluated_paseo_src_sri": tb_sri,
+                    "evaluated_toplevel_ci_run": "https://github.com/djbclark/site-dann/actions/runs/2",
+                },
+            },
+        }
+        pins_sha = mcr._write_json_with_sidecar(pins_path, pins_obj)
+        rev_gen = json.loads(auth_cs.read_text(encoding="utf-8"))["generation"]
+        mcr.readmit_control_state(
+            control_state_path=auth_cs, pins_file=pins_path,
+            from_revoked_generation=rev_gen, recovery_reason="recovered after rollback",
+            admitted_hosts=["vps-hub"], now=self.now,
+        )
+        shutil.copy2(auth_cs, det_cs)
+        shutil.copy2(auth_cs.with_name(auth_cs.name + ".sha256"), det_cs.with_name(det_cs.name + ".sha256"))
+        verdict = mcr.verify_control_state(
+            control_state_path=det_cs, pins=pins_obj, pins_sha=pins_sha,
+            host="vps-hub", now=self.now,
+        )
+        self.assertEqual(verdict["admitted_hosts"], ["vps-hub"])
+
 
 if __name__ == "__main__":
     unittest.main()
