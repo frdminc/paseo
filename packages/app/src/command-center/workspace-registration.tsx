@@ -130,7 +130,7 @@ function useWorkspaceLabelCatalog(
             (row) => ({
               name: row.name,
               assigned: row.assigned,
-              icon: getLabelCommandCenterIcon(row.color),
+              icon: getLabelCommandCenterIcon(row.color, row.customColor),
             }),
           )
         : null,

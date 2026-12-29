@@ -3693,6 +3693,10 @@ export class DaemonClientCore {
     name: string;
     newName?: string;
     color?: Extract<SessionInboundMessage, { type: "workspace.label.update.request" }>["color"];
+    customColor?: Extract<
+      SessionInboundMessage,
+      { type: "workspace.label.update.request" }
+    >["customColor"];
     requestId?: string;
   }): Promise<WorkspaceLabelUpdatePayload> {
     return this.sendNamespacedCorrelatedSessionRequest<"workspace.label.update.response">({
@@ -3702,6 +3706,7 @@ export class DaemonClientCore {
         name: options.name,
         ...(options.newName === undefined ? {} : { newName: options.newName }),
         ...(options.color === undefined ? {} : { color: options.color }),
+        ...(options.customColor === undefined ? {} : { customColor: options.customColor }),
       },
     });
   }

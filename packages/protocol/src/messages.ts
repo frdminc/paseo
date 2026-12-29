@@ -103,7 +103,10 @@ import { MAX_EXPLICIT_AGENT_TITLE_CHARS } from "./agent-title-limits.js";
 import { AgentProviderSchema } from "./provider-manifest.js";
 import { ProviderPaseoToolsPolicySchema } from "./provider-config.js";
 import { TOOL_CALL_ICON_NAMES } from "./agent-types.js";
-import { WORKSPACE_LABEL_COLORS } from "./workspace-labels.js";
+import {
+  WORKSPACE_LABEL_COLORS,
+  WORKSPACE_LABEL_CUSTOM_COLOR_PATTERN,
+} from "./workspace-labels.js";
 import {
   ChatCreateRequestSchema,
   ChatListRequestSchema,
@@ -1365,9 +1368,21 @@ export const WorkspaceBaseBranchSetRequestSchema = z.object({
 });
 
 export const WorkspaceLabelColorSchema = z.enum(WORKSPACE_LABEL_COLORS);
+export const WorkspaceLabelCustomColorSchema = z
+  .string()
+  .regex(WORKSPACE_LABEL_CUSTOM_COLOR_PATTERN, "Must be a lowercase 6-digit hex color");
+export const WorkspaceLabelCustomColorInputSchema = z
+  .string()
+  .regex(/^\s*#[0-9a-fA-F]{6}\s*$/, "Must be a 6-digit hex color");
 export const WorkspaceLabelDefinitionSchema = z.object({
   name: z.string(),
   color: WorkspaceLabelColorSchema,
+  customColor: WorkspaceLabelCustomColorSchema.optional(),
+});
+export const WorkspaceLabelDefinitionInputSchema = z.object({
+  name: z.string(),
+  color: WorkspaceLabelColorSchema,
+  customColor: WorkspaceLabelCustomColorInputSchema.optional(),
 });
 const WorkspaceLabelSyncCursorSchema = z.object({
   generation: z.string(),
@@ -1384,13 +1399,14 @@ export const WorkspaceLabelAssignmentSetRequestSchema = z.object({
   type: z.literal("workspace.label.assignment.set.request"),
   requestId: z.string(),
   workspaceId: z.string(),
-  label: WorkspaceLabelDefinitionSchema,
+  label: WorkspaceLabelDefinitionInputSchema,
   assigned: z.boolean(),
 });
 /**
  * Editing a label is one operation. A name and a colour are two fields of one thing, and two
  * RPCs can land half-applied — leaving the catalog in a state the user never asked for and the
- * UI with nothing true to say. Both fields are optional; omitting one leaves it alone.
+ * UI with nothing true to say. All edit fields are optional; omitting one leaves it alone, and
+ * `customColor: null` clears back to the named preset `color`.
  */
 export const WorkspaceLabelUpdateRequestSchema = z.object({
   type: z.literal("workspace.label.update.request"),
@@ -1398,6 +1414,7 @@ export const WorkspaceLabelUpdateRequestSchema = z.object({
   name: z.string(),
   newName: z.string().optional(),
   color: WorkspaceLabelColorSchema.optional(),
+  customColor: WorkspaceLabelCustomColorInputSchema.nullable().optional(),
 });
 export const WorkspaceLabelDeleteRequestSchema = z.object({
   type: z.literal("workspace.label.delete.request"),
@@ -4593,6 +4610,8 @@ export const ServerInfoStatusPayloadSchema = z
         directorySync: z.boolean().optional(),
         // COMPAT(workspaceLabels): added in v0.5.0, remove after 2027-08-14.
         workspaceLabels: z.boolean().optional(),
+        // COMPAT(workspaceLabelCustomColors): added in v0.21.1, remove after 2027-06-20.
+        workspaceLabelCustomColors: z.boolean().optional(),
         // COMPAT(sharedOrdering): added in v0.11.x, remove optional parsing after 2027-04-12.
         sharedOrdering: z.boolean().optional(),
         // COMPAT(sharedOrderingTargets): added in v0.11.x, remove optional parsing after 2027-04-17.

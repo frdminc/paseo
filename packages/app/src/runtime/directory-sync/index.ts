@@ -823,6 +823,8 @@ export class DirectorySync {
         serverId: this.serverId,
         client,
         supportsWorkspaceLabels: serverInfo?.features?.workspaceLabels === true,
+        supportsWorkspaceLabelCustomColors:
+          serverInfo?.features?.workspaceLabelCustomColors === true,
       }),
     ]);
   }

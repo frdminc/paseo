@@ -3,17 +3,19 @@ import {
   ServerInfoStatusPayloadSchema,
   SessionInboundMessageSchema,
   SessionOutboundMessageSchema,
+  WorkspaceLabelDefinitionSchema,
 } from "./messages.js";
+import { normalizeWorkspaceLabelCustomColor } from "./workspace-labels.js";
 
 describe("workspace label wire schemas", () => {
   test("keeps the capability optional for old daemons", () => {
-    expect(
-      ServerInfoStatusPayloadSchema.parse({
-        status: "server_info",
-        serverId: "old-host",
-        features: {},
-      }).features.workspaceLabels,
-    ).toBeUndefined();
+    const features = ServerInfoStatusPayloadSchema.parse({
+      status: "server_info",
+      serverId: "old-host",
+      features: {},
+    }).features;
+    expect(features.workspaceLabels).toBeUndefined();
+    expect(features.workspaceLabelCustomColors).toBeUndefined();
   });
 
   test("parses the explicit list subscription and sequenced response", () => {
@@ -90,6 +92,84 @@ describe("workspace label wire schemas", () => {
         },
       }),
     ).toMatchObject({ payload: { affectedWorkspaceCount: 2 } });
+  });
+
+  test("normalizes and validates optional custom hex colors while preserving named colors", () => {
+    expect(normalizeWorkspaceLabelCustomColor(" #3B82F6 ")).toBe("#3b82f6");
+    expect(normalizeWorkspaceLabelCustomColor("#00ffaa")).toBe("#00ffaa");
+    for (const invalid of ["", "   ", "#fff", "#3b82f6ff", "3b82f6", "red", "#zzzzzz"]) {
+      expect(normalizeWorkspaceLabelCustomColor(invalid)).toBeNull();
+    }
+
+    expect(
+      WorkspaceLabelDefinitionSchema.parse({
+        name: "Brand",
+        color: "violet",
+        customColor: "#3b82f6",
+      }),
+    ).toEqual({ name: "Brand", color: "violet", customColor: "#3b82f6" });
+    expect(WorkspaceLabelDefinitionSchema.parse({ name: "Legacy", color: "amber" })).toEqual({
+      name: "Legacy",
+      color: "amber",
+    });
+
+    for (const invalid of ["#FFF", "#3B82F6", "#3b82f6ff", "3b82f6", " #3b82f6 ", "violet"]) {
+      expect(() =>
+        WorkspaceLabelDefinitionSchema.parse({
+          name: "Bad",
+          color: "sky",
+          customColor: invalid,
+        }),
+      ).toThrow();
+    }
+
+    expect(
+      SessionInboundMessageSchema.parse({
+        type: "workspace.label.assignment.set.request",
+        requestId: "req-assign-custom",
+        workspaceId: "wks_1",
+        label: { name: "Brand", color: "violet", customColor: " #FF5500 " },
+        assigned: true,
+      }),
+    ).toMatchObject({ label: { name: "Brand", color: "violet", customColor: " #FF5500 " } });
+    expect(
+      SessionInboundMessageSchema.parse({
+        type: "workspace.label.update.request",
+        requestId: "req-clear-custom",
+        name: "Brand",
+        customColor: null,
+      }),
+    ).toEqual({
+      type: "workspace.label.update.request",
+      requestId: "req-clear-custom",
+      name: "Brand",
+      customColor: null,
+    });
+    for (const invalid of ["#fff", "#11223344", "112233", "blue"]) {
+      expect(() =>
+        SessionInboundMessageSchema.parse({
+          type: "workspace.label.update.request",
+          requestId: "req-bad-custom",
+          name: "Brand",
+          customColor: invalid,
+        }),
+      ).toThrow();
+    }
+
+    // Older clients ignore unknown keys while reading the required 10-value named `color`.
+    expect(
+      SessionOutboundMessageSchema.parse({
+        type: "workspace.label.update",
+        payload: {
+          kind: "upsert",
+          label: { name: "Brand", color: "indigo", customColor: "#4f46e5" },
+          generation: "generation-1",
+          seq: 6,
+        },
+      }),
+    ).toMatchObject({
+      payload: { label: { name: "Brand", color: "indigo", customColor: "#4f46e5" } },
+    });
   });
 
   test("uses a distinct operation for authoritative non-mutating delete inspection", () => {
