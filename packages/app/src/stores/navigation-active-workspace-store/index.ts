@@ -41,8 +41,16 @@ function navigateDeps(): NavigateToWorkspaceDeps {
   return {
     revealTab: revealWorkspaceTab,
     clearSettingsSidebarReturn: clearSettingsSidebarVisit,
+    onNavigateWorkspace: ({ workspaceKey, hasExplicitTarget }) => {
+      const store = useCrossTabFindStore.getState();
+      if (hasExplicitTarget) {
+        store.clearJump();
+      } else {
+        store.clearJumpIfDestinationDiffers({ workspaceKey });
+      }
+    },
     revealWorkspace: (workspaceKey, surface) => {
-      useCrossTabFindStore.getState().clearJumpIfWorkspaceDiffers(workspaceKey);
+      useCrossTabFindStore.getState().clearJumpIfDestinationDiffers({ workspaceKey });
       useWorkspaceLayoutStore.getState().focusWorkspace(workspaceKey);
       const panels = usePanelStore.getState();
       if (surface === "sidebar") panels.showMobileAgentList();

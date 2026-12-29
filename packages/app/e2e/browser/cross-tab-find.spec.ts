@@ -142,9 +142,11 @@ test("searches across open agent tabs, loads older matches on jump, highlights s
       await expect(panel.getByText("Beta One", { exact: true })).toHaveCount(0);
 
       await panel.getByTestId("cross-tab-find-scope-all").click();
+      await expect(panel.getByText("Alpha One", { exact: true })).toBeVisible({ timeout: 15_000 });
+      await expect(panel.getByText("Alpha Two", { exact: true })).toBeVisible({ timeout: 15_000 });
       await expect(panel.getByText("Beta One", { exact: true })).toBeVisible({ timeout: 15_000 });
-      await expect(panel.getByText(oldMarker)).toBeVisible();
-      await expect(panel.getByText(recentMarker)).toBeVisible();
+      await expect(panel.getByTestId("cross-tab-find-match-2")).toContainText(oldMarker);
+      await expect(panel.getByTestId("cross-tab-find-match-3")).toContainText(recentMarker);
 
       // Jump to Beta One's older out-of-tail match using keyboard selection.
       await crossTabInput(page).focus();
@@ -167,17 +169,22 @@ test("searches across open agent tabs, loads older matches on jump, highlights s
       await expect(findInPaneInput(page)).toHaveValue(needle);
       await expectHighlightedMessageContains(page, needle, oldMarker, recentMarker);
 
-      // Reopen Cross-Tab Find on Beta, Tab directly onto the second match row (marker-recent), and press Enter.
+      // Reopen Cross-Tab Find on Beta, Tab onto match-0, ArrowDown to match-1 (marker-recent), and press Enter.
       await openCrossTabFindShortcut(page);
       await crossTabInput(page).fill(needle);
       const betaPanel = crossTabPanel(page);
-      await expect(betaPanel.getByTestId("cross-tab-find-match-1")).toBeVisible({
-        timeout: 15_000,
-      });
+      const firstRow = betaPanel.getByTestId("cross-tab-find-match-0");
       const secondRow = betaPanel.getByTestId("cross-tab-find-match-1");
-      await secondRow.focus();
+      await expect(firstRow).toContainText(oldMarker, { timeout: 15_000 });
+      await expect(secondRow).toContainText(recentMarker, { timeout: 15_000 });
+      for (let step = 0; step < 12; step++) {
+        await page.keyboard.press("Tab");
+        const isFirstFocused = await firstRow.evaluate((el) => document.activeElement === el);
+        if (isFirstFocused) break;
+      }
+      await expect(firstRow).toBeFocused();
+      await page.keyboard.press("ArrowDown");
       await expect(secondRow).toBeFocused();
-      await expect(secondRow).toContainText(recentMarker);
       await page.keyboard.press("Enter");
 
       await expect(crossTabPanel(page)).toHaveCount(0);

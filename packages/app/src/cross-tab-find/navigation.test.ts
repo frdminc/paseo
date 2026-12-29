@@ -259,4 +259,49 @@ describe("openSelectedMatch", () => {
     expect(navigateSpy).not.toHaveBeenCalled();
     expect(useCrossTabFindStore.getState().pendingJump).toBeNull();
   });
+
+  it("clears a cold-workspace pendingJump when explicit-target navigation or focusTab supersedes it", () => {
+    const layoutStore = useWorkspaceLayoutStore.getState();
+    const otherTabId = layoutStore.openTab({
+      workspaceKey: "srv-1:ws-a",
+      target: { kind: "agent", agentId: "other-a" },
+      intent: "reveal",
+    })!;
+    const targetTabId = layoutStore.openTab({
+      workspaceKey: "srv-1:ws-b",
+      target: { kind: "agent", agentId: "target-b" },
+      intent: "reveal",
+    })!;
+
+    useCrossTabFindStore.getState().requestJump({
+      serverId: "srv-1",
+      agentId: "target-b",
+      workspaceKey: "srv-1:ws-b",
+      tabId: targetTabId,
+      query: "needle",
+      seq: 12,
+      epoch: "epoch-1",
+    });
+
+    // Superseding explicit-target navigation (even on the same workspace) clears pendingJump.
+    workspaceNavigationStore.navigateToWorkspace({
+      serverId: "srv-1",
+      workspaceId: "ws-b",
+      target: { kind: "agent", agentId: "other-b" },
+    });
+    expect(useCrossTabFindStore.getState().pendingJump).toBeNull();
+
+    // Switching focus to another tab via focusTab also clears pendingJump.
+    useCrossTabFindStore.getState().requestJump({
+      serverId: "srv-1",
+      agentId: "target-b",
+      workspaceKey: "srv-1:ws-b",
+      tabId: targetTabId,
+      query: "needle",
+      seq: 12,
+      epoch: "epoch-1",
+    });
+    useWorkspaceLayoutStore.getState().focusTab("srv-1:ws-a", otherTabId);
+    expect(useCrossTabFindStore.getState().pendingJump).toBeNull();
+  });
 });

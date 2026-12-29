@@ -535,6 +535,46 @@ it("reports historyChanged on missing target seq or mismatched epoch, keeps targ
   }
 });
 
+it("fails an exact jump with reveal instead of skipping to another hit when the target renders zero matches", async () => {
+  const revealed: string[] = [];
+  const model = new ChatFindModel({
+    async search() {
+      return response([
+        { seq: 2, role: "assistant", count: 1 },
+        { seq: 9, role: "assistant", count: 1 },
+      ]);
+    },
+    async load() {},
+    async reveal(id) {
+      revealed.push(id);
+      return id === "row-2" ? { count: 0, occurrence: 0 } : { count: 1, occurrence: 0 };
+    },
+    clear() {},
+  });
+  try {
+    model.updateHistory("epoch", [message(2), message(9)], null);
+
+    // Exact cross-tab jump must not silently land on row-9 when row-2 has zero rendered hits.
+    model.openAndJumpToSeq("target", 2, "epoch");
+    await expect.poll(() => model.getSnapshot().phase).toBe("error");
+    expect(model.getSnapshot()).toMatchObject({
+      phase: "error",
+      failure: "reveal",
+      selectedItemId: null,
+    });
+    expect(revealed).toEqual(["row-2"]);
+
+    // Ordinary single-tab Find still skips source-only candidates.
+    revealed.length = 0;
+    model.setQuery("target");
+    await expect.poll(() => model.getSnapshot().phase).toBe("ready");
+    expect(model.getSnapshot().selectedItemId).toBe("row-9");
+    expect(revealed).toEqual(["row-2", "row-9"]);
+  } finally {
+    model.close();
+  }
+});
+
 it("clamps oversized queries and breaks out of non-advancing pagination cursors", async () => {
   const seenQueries: string[] = [];
   let pages = 0;

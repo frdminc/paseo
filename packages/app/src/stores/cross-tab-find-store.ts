@@ -3,11 +3,14 @@ import { create } from "zustand";
 
 export type CrossTabFindScope = "workspace" | "all";
 
-export interface PendingChatFindJump {
+export interface ChatFindJumpDestination {
   serverId: string;
   agentId: string;
   workspaceKey: string;
   tabId: string;
+}
+
+export interface PendingChatFindJump extends ChatFindJumpDestination {
   query: string;
   /** `null` opens single-tab Find with `query` without jumping to a specific seq. */
   seq: number | null;
@@ -49,9 +52,12 @@ interface CrossTabFindState {
   setScope: (scope: CrossTabFindScope) => void;
   setQuery: (query: string) => void;
   requestJump: (jump: Omit<PendingChatFindJump, "requestedAt">, now?: number) => void;
-  consumeJump: (serverId: string, agentId: string, now?: number) => PendingChatFindJump | null;
+  consumeJump: (destination: ChatFindJumpDestination, now?: number) => PendingChatFindJump | null;
   clearJump: () => void;
-  clearJumpIfWorkspaceDiffers: (workspaceKey: string) => void;
+  clearJumpIfDestinationDiffers: (destination: {
+    workspaceKey: string;
+    tabId?: string | null;
+  }) => void;
 }
 
 export const useCrossTabFindStore = create<CrossTabFindState>((set, get) => ({
@@ -83,14 +89,19 @@ export const useCrossTabFindStore = create<CrossTabFindState>((set, get) => ({
       },
     }),
 
-  consumeJump: (serverId, agentId, now = Date.now()) => {
+  consumeJump: (destination, now = Date.now()) => {
     const pending = get().pendingJump;
     if (!pending) return null;
     if (now - pending.requestedAt > PENDING_CHAT_FIND_JUMP_TTL_MS) {
       set({ pendingJump: null });
       return null;
     }
-    if (pending.serverId !== serverId || pending.agentId !== agentId) {
+    if (
+      pending.serverId !== destination.serverId ||
+      pending.agentId !== destination.agentId ||
+      pending.workspaceKey !== destination.workspaceKey ||
+      pending.tabId !== destination.tabId
+    ) {
       return null;
     }
     set({ pendingJump: null });
@@ -99,9 +110,13 @@ export const useCrossTabFindStore = create<CrossTabFindState>((set, get) => ({
 
   clearJump: () => set({ pendingJump: null }),
 
-  clearJumpIfWorkspaceDiffers: (workspaceKey) => {
+  clearJumpIfDestinationDiffers: (destination) => {
     const pending = get().pendingJump;
-    if (pending && pending.workspaceKey !== workspaceKey) {
+    if (!pending) return;
+    if (
+      pending.workspaceKey !== destination.workspaceKey ||
+      (destination.tabId != null && pending.tabId !== destination.tabId)
+    ) {
       set({ pendingJump: null });
     }
   },

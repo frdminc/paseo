@@ -15,8 +15,9 @@ import { useTranslation } from "react-i18next";
 import { PaneFind, findShortcutPlatform, isFindShortcut, type PaneFindHandle } from "@/pane-find";
 import { Button } from "@/components/ui/button";
 import { SegmentedControl, type SegmentedControlOption } from "@/components/ui/segmented-control";
-import { usePaneFocus } from "@/panels/pane-context";
+import { useEnclosingPaneContext, usePaneFocus } from "@/panels/pane-context";
 import { useRetainedPanelActive } from "@/components/retained-panel";
+import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
 import { hasActiveOverlay } from "@/keyboard";
 import { isImeComposingKeyboardEvent } from "@/utils/keyboard-ime";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
@@ -75,6 +76,11 @@ export function ChatFind({
   bindings.current = { viewportRef, revealLoadedMessage, visibleMessageIds };
   const [highlightName] = useState(() => `paseo-chat-find-${++nextHighlightId}`);
   const { isInteractive } = usePaneFocus();
+  const pane = useEnclosingPaneContext();
+  const paneWorkspaceKey = pane
+    ? buildWorkspaceTabPersistenceKey({ serverId: pane.serverId, workspaceId: pane.workspaceId })
+    : null;
+  const paneTabId = pane?.tabId ?? null;
   const active = useRetainedPanelActive();
   const pendingJump = useCrossTabFindStore((state) => state.pendingJump);
   const model = useMemo(
@@ -109,13 +115,25 @@ export function ChatFind({
     if (!active) model.close();
   }, [active, model]);
   useEffect(() => {
-    if (!active || !isInteractive || !pendingJump) return;
-    if (pendingJump.serverId !== serverId || pendingJump.agentId !== agentId) return;
-    const jump = useCrossTabFindStore.getState().consumeJump(serverId, agentId);
+    if (!active || !isInteractive || !pendingJump || !paneWorkspaceKey || !paneTabId) return;
+    if (
+      pendingJump.serverId !== serverId ||
+      pendingJump.agentId !== agentId ||
+      pendingJump.workspaceKey !== paneWorkspaceKey ||
+      pendingJump.tabId !== paneTabId
+    ) {
+      return;
+    }
+    const jump = useCrossTabFindStore.getState().consumeJump({
+      serverId,
+      agentId,
+      workspaceKey: paneWorkspaceKey,
+      tabId: paneTabId,
+    });
     if (!jump) return;
     model.openAndJumpToSeq(jump.query, jump.seq, jump.epoch);
     widget.current?.focus();
-  }, [active, isInteractive, pendingJump, serverId, agentId, model]);
+  }, [active, isInteractive, pendingJump, serverId, agentId, paneWorkspaceKey, paneTabId, model]);
   useEffect(() => {
     if (!active || !isInteractive) return;
     const onKeyDown = (event: KeyboardEvent) => {

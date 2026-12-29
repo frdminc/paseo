@@ -1,3 +1,4 @@
+import { useCrossTabFindStore } from "@/stores/cross-tab-find-store";
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
 import { usePanelStore } from "@/stores/panel-store";
 
@@ -20,6 +21,7 @@ export function revealWorkspaceTab(
   const destination = store.getTabDestination(workspaceKey, tabId);
   // Opening a sheet already reveals it, preserving the surface underneath.
   if (!destination) return null;
+  useCrossTabFindStore.getState().clearJumpIfDestinationDiffers({ workspaceKey, tabId });
   if (destination.kind === "sheet") return tabId;
   store.focusTab(workspaceKey, tabId);
   if (overlays === "keep") return tabId;

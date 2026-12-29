@@ -37,6 +37,7 @@ export interface NavigateToWorkspaceDeps extends PrepareWorkspaceTabDeps {
   navigateToRoute: (route: string) => void;
   revealTab: (workspaceKey: string, tabId: string | null) => void;
   revealWorkspace: (workspaceKey: string, surface?: "sidebar") => void;
+  onNavigateWorkspace?: (destination: { workspaceKey: string; hasExplicitTarget: boolean }) => void;
   clearSettingsSidebarReturn?: () => void;
 }
 
@@ -95,6 +96,11 @@ export function navigateToWorkspace(
     workspaces,
     workspaceId: input.workspaceId,
   });
+  const targetWorkspaceKey = `${input.serverId}:${resolvedWorkspaceId ?? input.workspaceId}`;
+  deps.onNavigateWorkspace?.({
+    workspaceKey: targetWorkspaceKey,
+    hasExplicitTarget: input.target !== undefined,
+  });
   const shouldDeferOpen = !resolvedWorkspaceId || !deps.isWorkspaceLayoutHydrated();
   const openTab: NavigateToWorkspaceDeps["openTab"] = (request) => {
     if (shouldDeferOpen) return deps.deferOpenTab(request);
@@ -105,10 +111,7 @@ export function navigateToWorkspace(
   if (input.target) {
     prepareWorkspaceTab({ ...input, target: input.target }, { openTab });
   } else {
-    deps.revealWorkspace(
-      `${input.serverId}:${resolvedWorkspaceId ?? input.workspaceId}`,
-      input.surface,
-    );
+    deps.revealWorkspace(targetWorkspaceKey, input.surface);
   }
 
   const route = buildHostWorkspaceRoute(input.serverId, input.workspaceId);

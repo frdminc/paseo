@@ -242,7 +242,7 @@ export class ChatFindModel {
           (cursor === undefined || result.nextCursor > cursor);
         cursor = advances && result.nextCursor !== null ? result.nextCursor : undefined;
       } while (cursor !== undefined);
-      await this.navigate(this.resolveJumpStartIndex(jumpTarget), 1, signal);
+      await this.navigate(this.resolveJumpStartIndex(jumpTarget), 1, signal, jumpTarget !== null);
       if (!signal.aborted && this.state.phase === "ready") {
         this.pendingJumpTarget = null;
       }
@@ -299,7 +299,7 @@ export class ChatFindModel {
       else check();
     });
   }
-  private async navigate(index: number, direction: 1 | -1, signal: AbortSignal) {
+  private async navigate(index: number, direction: 1 | -1, signal: AbortSignal, exactOnly = false) {
     const epoch = this.resultEpoch;
     if (epoch === null) return;
     this.publish({ phase: "loading", failure: null });
@@ -339,6 +339,9 @@ export class ChatFindModel {
         this.current = index;
         this.publish({ phase: "ready", ...this.position(location, result) });
         return;
+      }
+      if (exactOnly) {
+        throw new ChatFindFailureError("reveal");
       }
       this.locations.splice(index, 1);
       if (direction === -1) index--;

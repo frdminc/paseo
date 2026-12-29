@@ -1,4 +1,5 @@
 import { performOrderGesture } from "@/ordering/intents";
+import { useCrossTabFindStore } from "@/stores/cross-tab-find-store";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useEffect, useLayoutEffect, useState } from "react";
 import { create } from "zustand";
@@ -1591,6 +1592,7 @@ export function createWorkspaceLayoutStore(
             return;
           }
 
+          let focused = false;
           set((state) => {
             const layout = getWorkspaceLayout(state.layoutByWorkspace, normalizedWorkspaceKey);
             const explorerSidebarPaneId = resolveExplorerSidebarPaneId(
@@ -1616,6 +1618,7 @@ export function createWorkspaceLayoutStore(
               nextLayout = focusTabInLayout({ layout, tabId: normalizedTabId });
             }
             if (!tabPane) return state;
+            focused = true;
 
             return {
               focusRequest: { workspaceKey: normalizedWorkspaceKey, tabId: normalizedTabId },
@@ -1627,6 +1630,12 @@ export function createWorkspaceLayoutStore(
                 : {}),
             };
           });
+          if (focused) {
+            useCrossTabFindStore.getState().clearJumpIfDestinationDiffers({
+              workspaceKey: normalizedWorkspaceKey,
+              tabId: normalizedTabId,
+            });
+          }
         },
         selectTabInPane: (workspaceKey, paneId, tabId) => {
           const normalizedWorkspaceKey = trimNonEmpty(workspaceKey);
@@ -2092,6 +2101,7 @@ export function createWorkspaceLayoutStore(
           });
         },
         focusWorkspace: (workspaceKey) => {
+          useCrossTabFindStore.getState().clearJumpIfDestinationDiffers({ workspaceKey });
           const state = get();
           const paneId =
             state.layoutByWorkspace[workspaceKey]?.focusedPaneId ??
