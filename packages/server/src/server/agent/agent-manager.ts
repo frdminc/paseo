@@ -1374,6 +1374,14 @@ function extractSwitchSourceFromStored(storedRecord: StoredAgentRecord) {
 const PROVIDER_AVAILABILITY_TTL_MS = 60_000;
 const PROVIDER_AVAILABILITY_ERROR_TTL_MS = 10_000;
 
+function isToolSuppressedInternalConfig(config: AgentSessionConfig): boolean {
+  return (
+    config.internal === true &&
+    config.toolPolicy?.unmatched === "deny" &&
+    config.toolPolicy.preapproved.length === 0
+  );
+}
+
 export class AgentManager {
   private readonly pluginLifecycle: PluginLifecycle | undefined;
   private readonly retiredInternalAgents = new Map<
@@ -2660,6 +2668,7 @@ export class AgentManager {
         providerOptions: storedConfig.providerOptions,
         approveProjectResources: options.approveProjectResources === true,
         internal: storedConfig.internal === true,
+        suppressTools: isToolSuppressedInternalConfig(storedConfig),
       },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
@@ -9906,11 +9915,14 @@ export class AgentManager {
       resolveDefaultModel: options.resolveDefaultModel,
     });
     const voiceActive = this.hasActiveVoiceTools(agentId);
-    const paseoToolPolicy = this.paseoToolsEnabled
-      ? this.resolvePaseoToolPolicy(storedConfig.provider)
-      : { enabled: false };
+    const suppressTools = isToolSuppressedInternalConfig(storedConfig);
+    const paseoToolPolicy =
+      this.paseoToolsEnabled && !suppressTools
+        ? this.resolvePaseoToolPolicy(storedConfig.provider)
+        : { enabled: false };
     const generalEnabled = this.isGeneralPaseoToolsEnabled(paseoToolPolicy);
     const shouldInjectMcp =
+      !suppressTools &&
       Boolean(this.mcpBaseUrl) &&
       (generalEnabled || voiceActive) &&
       !storedConfig.mcpServers?.[PASEO_MCP_SERVER_NAME];
@@ -9996,6 +10008,7 @@ export class AgentManager {
       providerOptions?: ProviderOptions;
       approveProjectResources?: boolean;
       internal?: boolean;
+      suppressTools?: boolean;
     },
   ): Promise<AgentLaunchContext> {
     let appendSystemPrompt: string[] | undefined;
@@ -10015,7 +10028,7 @@ export class AgentManager {
       voiceActive: this.hasActiveVoiceTools(agentId),
       purpose,
     });
-    if (this.pluginSessions) {
+    if (this.pluginSessions && opening?.suppressTools !== true) {
       const request: SessionOpenWireRequest = {
         agentId,
         provider: client.provider,

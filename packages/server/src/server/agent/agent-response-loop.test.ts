@@ -13,6 +13,7 @@ import {
   CLEANUP_TIMEOUT_MS,
   MAX_STRUCTURED_GENERATION_TIMEOUT_MS,
   clampStructuredGenerationTimeoutMs,
+  prepareStructuredJsonSchemaValidator,
   type AgentCaller,
 } from "./agent-response-loop.js";
 import type { AgentManager } from "./agent-manager.js";
@@ -663,5 +664,103 @@ describe("generateStructuredAgentResponseWithFallback", () => {
     );
     expect(clampStructuredGenerationTimeoutMs(0)).toBe(1);
     expect(clampStructuredGenerationTimeoutMs(Number.NaN)).toBe(300_000);
+  });
+
+  it("rejects pattern/patternProperties, allows $async property names, and enforces ownProperties", async () => {
+    for (const badSchema of [
+      { type: "object", properties: { name: { type: "string", pattern: "^[a-z]+$" } } },
+      { type: "object", patternProperties: { "^x-": { type: "string" } } },
+    ]) {
+      expect(() => prepareStructuredJsonSchemaValidator(badSchema)).toThrow(
+        StructuredAgentSchemaError,
+      );
+    }
+
+    const literalAsyncProp = prepareStructuredJsonSchemaValidator({
+      type: "object",
+      properties: { $async: { type: "string" } },
+      required: ["$async"],
+    });
+    expect(literalAsyncProp.validate({ $async: "ok" })).toEqual({
+      ok: true,
+      value: { $async: "ok" },
+    });
+
+    const ctorValidator = prepareStructuredJsonSchemaValidator({
+      type: "object",
+      properties: { constructor: { type: "string" } },
+      required: ["constructor"],
+    });
+    expect(ctorValidator.validate({}).ok).toBe(false);
+    expect(ctorValidator.validate({ constructor: "value" })).toEqual({
+      ok: true,
+      value: { constructor: "value" },
+    });
+  });
+
+  it("reclaims an agent that fulfilled before abort propagated and preserves timedOut on fallback errors", async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const closeAgent = vi.fn(async () => undefined);
+      const deleteAgentState = vi.fn(async () => undefined);
+      const alreadyResolvedCreate = {
+        createAgent: vi.fn(async () => {
+          controller.abort();
+          return { id: "already-fulfilled-agent" };
+        }),
+        runAgent: vi.fn(),
+        closeAgent,
+        deleteAgentState,
+      } as unknown as AgentManager;
+
+      await expect(
+        generateStructuredAgentResponse({
+          manager: alreadyResolvedCreate,
+          agentConfig: { provider: "codex", cwd: "/tmp/project", internal: true },
+          prompt: "Return JSON",
+          schema,
+          signal: controller.signal,
+          timeoutMs: 5_000,
+        }),
+      ).rejects.toBeInstanceOf(StructuredAgentAbortedError);
+
+      await vi.waitFor(() => {
+        expect(closeAgent).toHaveBeenCalledTimes(1);
+        expect(closeAgent).toHaveBeenCalledWith("already-fulfilled-agent");
+        expect(deleteAgentState).toHaveBeenCalledTimes(1);
+        expect(deleteAgentState).toHaveBeenCalledWith("already-fulfilled-agent");
+      });
+
+      const slowProbe = (delayMs: number) =>
+        new Promise<{ available: boolean; error: string | null }>((resolve) => {
+          setTimeout(() => resolve({ available: true, error: null }), delayMs);
+        });
+      const slowManager = {
+        getProviderAvailability: vi.fn(async () => await slowProbe(500)),
+      } as unknown as AgentManager;
+
+      const preparedValidator = prepareStructuredJsonSchemaValidator({
+        type: "object",
+        properties: { summary: { type: "string" } },
+        required: ["summary"],
+      });
+      const fallbackPromise = generateStructuredAgentResponseWithFallbackResult({
+        manager: slowManager,
+        cwd: "/tmp/project",
+        prompt: "Return JSON",
+        schema: { type: "object" },
+        preparedValidator,
+        providers: [{ provider: "claude" }],
+        timeoutMs: 50,
+      });
+      const caught = fallbackPromise.catch((err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(60);
+      const err = await caught;
+      expect(err).toBeInstanceOf(StructuredAgentFallbackError);
+      expect((err as StructuredAgentFallbackError).timedOut).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

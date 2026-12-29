@@ -226,8 +226,8 @@ import {
   StructuredAgentTimeoutError,
   clampStructuredGenerationTimeoutMs,
   generateStructuredAgentResponseWithFallbackResult,
+  prepareStructuredJsonSchemaValidator,
   raceWithDeadlineAndSignal,
-  validateStructuredJsonSchema,
   type JsonSchema,
   type StructuredGenerationAttempt,
   type StructuredGenerationProvider,
@@ -9834,7 +9834,7 @@ export class Session {
           )
         : [];
     const daemonProviders =
-      msg.fallbackToDaemonProviders === false || signal.aborted || deadline - Date.now() <= 0
+      msg.fallbackToDaemonProviders === false || signal.aborted || deadline - performance.now() <= 0
         ? []
         : await raceWithDeadlineAndSignal(
             resolveStructuredGenerationProviders({
@@ -9865,11 +9865,17 @@ export class Session {
       return `Structured generation timed out after ${effectiveTimeoutMs}ms`;
     }
     if (error instanceof StructuredAgentFallbackError) {
-      return "Structured generation failed for all providers";
+      return error.timedOut
+        ? `Structured generation timed out after ${effectiveTimeoutMs}ms`
+        : "Structured generation failed for all providers";
     }
     return "Structured generation failed";
   }
 
+  // Trust boundary: requires full workspace.write / hub.execute authority
+  // (identical to create_agent_request). Suppresses Paseo/plugin tool and MCP
+  // injection and applies daemon toolPolicy deny-all, but does not enforce
+  // provider-native tool/sandbox disablement across third-party CLIs.
   private async handleAgentGenerateStructuredRequest(
     msg: Extract<SessionInboundMessage, { type: "agent.generate_structured.request" }>,
   ): Promise<void> {
@@ -9877,10 +9883,12 @@ export class Session {
     if (signal.aborted) return;
 
     const effectiveTimeoutMs = clampStructuredGenerationTimeoutMs(msg.timeoutMs);
-    const deadline = Date.now() + effectiveTimeoutMs;
+    const deadline = performance.now() + effectiveTimeoutMs;
 
     try {
-      validateStructuredJsonSchema(msg.outputSchema as JsonSchema);
+      const preparedValidator = prepareStructuredJsonSchemaValidator(
+        msg.outputSchema as JsonSchema,
+      );
       const resolvedCwd = resolve(msg.cwd);
       const isDir = await raceWithDeadlineAndSignal(
         this.filesystem.isDirectory(resolvedCwd),
@@ -9911,6 +9919,7 @@ export class Session {
         cwd: resolvedCwd,
         prompt: msg.prompt,
         schema: msg.outputSchema as JsonSchema,
+        preparedValidator,
         providers,
         schemaName: msg.schemaName ?? "StructuredResponse",
         maxRetries: msg.maxRetries ?? 1,
