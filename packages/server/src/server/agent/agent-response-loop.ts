@@ -437,9 +437,16 @@ function errorMessage(error: unknown): string {
   return String(error);
 }
 
-export async function generateStructuredAgentResponseWithFallback<T>(
+export interface StructuredAgentGenerationResult<T> {
+  data: T;
+  provider: AgentProvider;
+  model: string | null;
+  attempts: StructuredGenerationAttempt[];
+}
+
+export async function generateStructuredAgentResponseWithFallbackResult<T>(
   options: StructuredAgentGenerationWithFallbackOptions<T>,
-): Promise<T> {
+): Promise<StructuredAgentGenerationResult<T>> {
   const {
     manager,
     cwd,
@@ -538,7 +545,12 @@ export async function generateStructuredAgentResponseWithFallback<T>(
           "Structured generation: succeeded after fallback",
         );
       }
-      return result;
+      return {
+        data: result,
+        provider: candidate.provider,
+        model: candidate.model ?? null,
+        attempts,
+      };
     } catch (error) {
       attempts.push({
         provider: candidate.provider,
@@ -554,4 +566,11 @@ export async function generateStructuredAgentResponseWithFallback<T>(
   }
 
   throw new StructuredAgentFallbackError(attempts);
+}
+
+export async function generateStructuredAgentResponseWithFallback<T>(
+  options: StructuredAgentGenerationWithFallbackOptions<T>,
+): Promise<T> {
+  const result = await generateStructuredAgentResponseWithFallbackResult(options);
+  return result.data;
 }

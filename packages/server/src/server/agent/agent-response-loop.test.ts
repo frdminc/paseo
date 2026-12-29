@@ -4,6 +4,7 @@ import {
   getStructuredAgentResponse,
   generateStructuredAgentResponse,
   generateStructuredAgentResponseWithFallback,
+  generateStructuredAgentResponseWithFallbackResult,
   StructuredAgentFallbackError,
   StructuredAgentResponseError,
   StructuredAgentTimeoutError,
@@ -473,5 +474,29 @@ describe("generateStructuredAgentResponseWithFallback", () => {
         },
       }),
     ).rejects.toBeInstanceOf(StructuredAgentFallbackError);
+  });
+
+  it("returns winning provider, model, and prior attempts from generateStructuredAgentResponseWithFallbackResult", async () => {
+    const manager = createManager([
+      { provider: "claude", available: false, error: "expired" },
+      { provider: "codex", available: true, error: null },
+    ]);
+    const result = await generateStructuredAgentResponseWithFallbackResult({
+      manager,
+      cwd: "/tmp/project",
+      prompt: "Return JSON",
+      schema,
+      providers: [
+        { provider: "claude", model: "haiku" },
+        { provider: "codex", model: "gpt-6-luna" },
+      ],
+      runner: async () => ({ branchName: "feat/ok" }),
+    });
+    expect(result).toEqual({
+      data: { branchName: "feat/ok" },
+      provider: "codex",
+      model: "gpt-6-luna",
+      attempts: [{ provider: "claude", model: "haiku", available: false, error: "expired" }],
+    });
   });
 });

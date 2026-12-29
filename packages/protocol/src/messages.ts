@@ -2085,6 +2085,28 @@ export const AgentTimelineAppendRequestSchema = z.object({
   }),
 });
 
+export const AgentGenerateStructuredRequestSchema = z.object({
+  type: z.literal("agent.generate_structured.request"),
+  requestId: z.string(),
+  cwd: z.string(),
+  prompt: z.string(),
+  outputSchema: z.record(z.string(), JsonWireValueSchema),
+  schemaName: z.string().min(1).optional(),
+  providers: z.array(MutableStructuredGenerationProviderSchema).optional(),
+  fallbackToDaemonProviders: z.boolean().optional(),
+  maxRetries: z.number().int().min(0).max(5).optional(),
+  timeoutMs: z.number().int().positive().optional(),
+  title: z.string().min(1).optional(),
+});
+
+export const AgentGenerateStructuredAttemptSchema = z.object({
+  provider: z.string(),
+  model: z.string().nullable(),
+  available: z.boolean(),
+  error: z.string().nullable(),
+  skipped: z.boolean().optional(),
+});
+
 export const AgentSkillOperationSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("add"), name: z.string() }),
   z.object({ kind: z.literal("update"), name: z.string() }),
@@ -4215,6 +4237,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   PluginRpcInvokeRequestSchema,
   PluginRpcSubscribeRequestSchema,
   AgentTimelineAppendRequestSchema,
+  AgentGenerateStructuredRequestSchema,
   AgentSkillsGetStatusRequestSchema,
   AgentSkillsReconcileRequestSchema,
   AgentSkillsUninstallRequestSchema,
@@ -4680,6 +4703,8 @@ export const ServerInfoStatusPayloadSchema = z
         pluginThemes: z.boolean().optional(),
         pluginSettings: z.boolean().optional(),
         pluginTimelineItems: z.boolean().optional(),
+        // COMPAT(structuredGeneration): added in v0.21.2, remove gate after 2027-06-29.
+        structuredGeneration: z.boolean().optional(),
         // COMPAT(pluginSubscriptions): added in v0.15.0, remove gate after 2027-05-02.
         pluginSubscriptions: z.boolean().optional(),
         // COMPAT(pluginNotifications): added in v0.18.0, remove gate after 2027-06-01.
@@ -8587,6 +8612,18 @@ export const AgentTimelineAppendResponseSchema = z.object({
   }),
 });
 
+export const AgentGenerateStructuredResponseSchema = z.object({
+  type: z.literal("agent.generate_structured.response"),
+  payload: z.object({
+    requestId: z.string(),
+    data: JsonWireValueSchema.optional(),
+    provider: z.string().nullable().optional(),
+    model: z.string().nullable().optional(),
+    attempts: z.array(AgentGenerateStructuredAttemptSchema).optional(),
+    error: z.string().nullable(),
+  }),
+});
+
 function agentSkillsStatusResponse<const Type extends string>(type: Type) {
   return z.object({
     type: z.literal(type),
@@ -8666,6 +8703,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   PluginRpcEventSchema,
   PluginRpcClosedSchema,
   AgentTimelineAppendResponseSchema,
+  AgentGenerateStructuredResponseSchema,
   AgentSkillsGetStatusResponseSchema,
   AgentSkillsReconcileResponseSchema,
   AgentSkillsUninstallResponseSchema,

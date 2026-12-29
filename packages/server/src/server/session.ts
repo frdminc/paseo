@@ -185,6 +185,7 @@ import type {
 import { createAgentCommand } from "./agent/create-agent/create.js";
 import { verifyOperatorCreateAttestation } from "./operator-create-provenance.js";
 import type { OperatorCreateOrigin } from "@getpaseo/protocol/messages";
+import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { normalizeSystemOrigin } from "@getpaseo/protocol/system-origin";
 import {
   inheritAgentBackground,
@@ -214,7 +215,16 @@ import {
   type ResolvedAgentPrompt,
   type WorkspaceNamingContext,
 } from "./agent/prompt-attachments.js";
-import type { StructuredGenerationDaemonConfig } from "./agent/structured-generation-providers.js";
+import {
+  resolveStructuredGenerationProviders,
+  type StructuredGenerationDaemonConfig,
+} from "./agent/structured-generation-providers.js";
+import {
+  StructuredAgentFallbackError,
+  generateStructuredAgentResponseWithFallbackResult,
+  type JsonSchema,
+  type StructuredGenerationProvider,
+} from "./agent/agent-response-loop.js";
 import {
   getAgentStreamEventTurnId,
   type AgentPersistenceHandle,
@@ -3563,6 +3573,8 @@ export class Session {
         return this.handleFetchAgentTimelineRequest(msg, source);
       case "agent.timeline.append.request":
         return this.handleAgentTimelineAppendRequest(msg);
+      case "agent.generate_structured.request":
+        return this.handleAgentGenerateStructuredRequest(msg);
       case "agent.timeline.search.request":
         return this.handleAgentTimelineSearchRequest(msg, source);
       case "agent.timeline.list_prompts.request":
@@ -9766,6 +9778,74 @@ export class Session {
       type: "agent.timeline.append.response",
       payload: { requestId: msg.requestId, seq, epoch: this.wireEpoch(epoch, retirementCount) },
     });
+  }
+
+  private async handleAgentGenerateStructuredRequest(
+    msg: Extract<SessionInboundMessage, { type: "agent.generate_structured.request" }>,
+  ): Promise<void> {
+    try {
+      const explicitProviders =
+        msg.providers && msg.providers.length > 0
+          ? await resolveStructuredGenerationProviders({
+              cwd: msg.cwd,
+              providerSnapshotManager: this.providerSnapshotManager,
+              daemonConfig: { metadataGeneration: { providers: msg.providers } },
+            })
+          : [];
+      const daemonProviders =
+        msg.fallbackToDaemonProviders === false
+          ? []
+          : await resolveStructuredGenerationProviders({
+              cwd: msg.cwd,
+              providerSnapshotManager: this.providerSnapshotManager,
+              daemonConfig: this.readStructuredGenerationDaemonConfig(),
+            });
+      const seen = new Set<string>();
+      const providers: StructuredGenerationProvider[] = [];
+      for (const candidate of [...explicitProviders, ...daemonProviders]) {
+        const key = `${candidate.provider}\u0000${candidate.model ?? ""}\u0000${candidate.thinkingOptionId ?? ""}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        providers.push(candidate);
+      }
+
+      const result = await generateStructuredAgentResponseWithFallbackResult({
+        manager: this.agentManager,
+        cwd: msg.cwd,
+        prompt: msg.prompt,
+        schema: msg.outputSchema as JsonSchema,
+        providers,
+        schemaName: msg.schemaName ?? "StructuredResponse",
+        maxRetries: msg.maxRetries ?? 1,
+        ...(msg.timeoutMs !== undefined ? { timeoutMs: msg.timeoutMs } : {}),
+        persistSession: false,
+        agentConfigOverrides: {
+          internal: true,
+          title: msg.title ?? "Structured generation",
+        },
+        logger: this.logger,
+      });
+      this.emit({
+        type: "agent.generate_structured.response",
+        payload: {
+          requestId: msg.requestId,
+          data: result.data as JsonValue,
+          provider: result.provider,
+          model: result.model,
+          attempts: result.attempts,
+          error: null,
+        },
+      });
+    } catch (error) {
+      this.emit({
+        type: "agent.generate_structured.response",
+        payload: {
+          requestId: msg.requestId,
+          ...(error instanceof StructuredAgentFallbackError ? { attempts: error.attempts } : {}),
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+    }
   }
 
   private async handleAgentTimelineSearchRequest(

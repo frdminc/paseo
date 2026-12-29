@@ -100,6 +100,42 @@ describe("plugin protocol compatibility", () => {
     ).toMatchObject({ features: { pluginTimelineItems: true } });
   });
 
+  it("parses agent.generate_structured messages and advertises structuredGeneration", () => {
+    const request = {
+      type: "agent.generate_structured.request",
+      requestId: "sg-1",
+      cwd: "/repo",
+      prompt: "Summarize",
+      outputSchema: { type: "object", properties: { speech: { type: "string" } }, required: ["speech"] },
+      providers: [{ provider: "codex", model: "gpt-6-luna" }],
+      fallbackToDaemonProviders: true,
+      maxRetries: 1,
+    };
+    expect(SessionInboundMessageSchema.parse(request)).toEqual(request);
+    const response = {
+      type: "agent.generate_structured.response",
+      payload: {
+        requestId: "sg-1",
+        data: { speech: "Done." },
+        provider: "codex",
+        model: "gpt-6-luna",
+        attempts: [{ provider: "claude", model: "claude-haiku-4-5", available: false, error: "expired" }],
+        error: null,
+      },
+    };
+    expect(SessionOutboundMessageSchema.parse(response)).toEqual(response);
+    expect(
+      StatusMessageSchema.parse({
+        type: "status",
+        payload: {
+          status: "server_info",
+          serverId: "server-1",
+          features: { structuredGeneration: true },
+        },
+      }).payload,
+    ).toMatchObject({ features: { structuredGeneration: true } });
+  });
+
   it.each([0, -1, 1.5])("rejects plugin timeline version %s", (version) => {
     expect(() =>
       SessionInboundMessageSchema.parse({

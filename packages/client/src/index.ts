@@ -553,6 +553,32 @@ export interface PaseoAgentHandle {
   subscribe(handler: (update: PaseoAgentUpdate) => void): () => void;
 }
 
+export interface PaseoAgentGenerateStructuredOptions {
+  cwd: string;
+  prompt: string;
+  outputSchema: Record<string, JsonValue>;
+  schemaName?: string;
+  providers?: Array<{ provider: string; model?: string; thinkingOptionId?: string }>;
+  fallbackToDaemonProviders?: boolean;
+  maxRetries?: number;
+  timeoutMs?: number;
+  title?: string;
+  requestId?: string;
+}
+
+export interface PaseoAgentGenerateStructuredResult {
+  data: JsonValue;
+  provider: string;
+  model: string | null;
+  attempts: Array<{
+    provider: string;
+    model: string | null;
+    available: boolean;
+    error: string | null;
+    skipped?: boolean;
+  }>;
+}
+
 export interface PaseoAgentActions {
   list(options: PaseoAgentListOptions & { subscribe: {} }): Promise<
     PaseoAgentListResult & {
@@ -563,6 +589,9 @@ export interface PaseoAgentActions {
   list(options?: PaseoAgentListOptions): Promise<PaseoAgentListResult>;
   ref(agent: string | PaseoAgent): PaseoAgentHandle;
   create(options: PaseoAgentCreateOptions): Promise<PaseoAgentHandle>;
+  generateStructured(
+    options: PaseoAgentGenerateStructuredOptions,
+  ): Promise<PaseoAgentGenerateStructuredResult>;
   /**
    * Local event subscription over the low-level driver's agent_update stream.
    * The returned function only removes this SDK listener.
@@ -953,6 +982,7 @@ export function createPaseoApi(
       list: listAgents,
       ref: (agent) => createAgentHandle(agent),
       create: (options) => createAgent(options),
+      generateStructured: (options) => daemonClient.generateStructuredAgentResponse(options),
       subscribe: listenAgents,
     },
     providers: {

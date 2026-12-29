@@ -4117,6 +4117,12 @@ export class DaemonClientCore {
     return this.lastServerInfoMessage?.features?.backgroundWorkspaces === true;
   }
 
+  private requireStructuredGeneration(): void {
+    if (this.lastServerInfoMessage?.features?.structuredGeneration !== true) {
+      throw new Error("Update the host to use structured generation.");
+    }
+  }
+
   // Background on a request that creates its workspace predates background agents: older hosts
   // apply it to the new workspace. Placing a background agent in an existing workspace, or
   // under a caller, needs a host that knows background agents.
@@ -4712,6 +4718,62 @@ export class DaemonClientCore {
       responseType: "agent.timeline.append.response",
     });
     return { seq: payload.seq, epoch: payload.epoch };
+  }
+
+  async generateStructuredAgentResponse(options: {
+    cwd: string;
+    prompt: string;
+    outputSchema: Record<string, JsonValue>;
+    schemaName?: string;
+    providers?: Array<{ provider: string; model?: string; thinkingOptionId?: string }>;
+    fallbackToDaemonProviders?: boolean;
+    maxRetries?: number;
+    timeoutMs?: number;
+    title?: string;
+    requestId?: string;
+  }): Promise<{
+    data: JsonValue;
+    provider: string;
+    model: string | null;
+    attempts: Array<{
+      provider: string;
+      model: string | null;
+      available: boolean;
+      error: string | null;
+      skipped?: boolean;
+    }>;
+  }> {
+    this.requireStructuredGeneration();
+    const requestId = options.requestId ?? this.createRequestId();
+    const payload = await this.sendCorrelatedSessionRequest({
+      requestId,
+      timeout: Math.max((options.timeoutMs ?? 300_000) + 15_000, 60_000),
+      message: {
+        type: "agent.generate_structured.request",
+        requestId,
+        cwd: options.cwd,
+        prompt: options.prompt,
+        outputSchema: options.outputSchema,
+        ...(options.schemaName !== undefined ? { schemaName: options.schemaName } : {}),
+        ...(options.providers !== undefined ? { providers: options.providers } : {}),
+        ...(options.fallbackToDaemonProviders !== undefined
+          ? { fallbackToDaemonProviders: options.fallbackToDaemonProviders }
+          : {}),
+        ...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
+        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options.title !== undefined ? { title: options.title } : {}),
+      },
+      responseType: "agent.generate_structured.response",
+    });
+    if (payload.error) {
+      throw new Error(payload.error);
+    }
+    return {
+      data: payload.data as JsonValue,
+      provider: payload.provider ?? "",
+      model: payload.model ?? null,
+      attempts: payload.attempts ?? [],
+    };
   }
 
   async searchAgentTimeline({

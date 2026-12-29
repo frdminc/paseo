@@ -2819,6 +2819,79 @@ test("gates config reload on the daemon capability", async () => {
   expect(mock.sent).toEqual([]);
 });
 
+test("gates structured generation on the daemon capability and parses responses", async () => {
+  const oldMock = createMockTransport();
+  const oldClient = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_sg_old",
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => oldMock.transport,
+  });
+  clients.push(oldClient);
+  const oldConnect = oldClient.connect();
+  oldMock.triggerOpen();
+  await oldConnect;
+  await expect(
+    oldClient.generateStructuredAgentResponse({
+      cwd: "/repo",
+      prompt: "Summarize",
+      outputSchema: { type: "object" },
+      requestId: "sg-old",
+    }),
+  ).rejects.toThrow("Update the host to use structured generation.");
+  expect(oldMock.sent).toEqual([]);
+
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_sg_new",
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connectPromise = client.connect();
+  mock.triggerOpen({ features: { structuredGeneration: true } });
+  await connectPromise;
+
+  const response = client.generateStructuredAgentResponse({
+    cwd: "/repo",
+    prompt: "Summarize",
+    outputSchema: { type: "object", properties: { speech: { type: "string" } }, required: ["speech"] },
+    providers: [{ provider: "codex", model: "gpt-6-luna" }],
+    requestId: "sg-new",
+  });
+  expect(parseSentFrame(mock.sent[0])).toEqual({
+    type: "agent.generate_structured.request",
+    requestId: "sg-new",
+    cwd: "/repo",
+    prompt: "Summarize",
+    outputSchema: { type: "object", properties: { speech: { type: "string" } }, required: ["speech"] },
+    providers: [{ provider: "codex", model: "gpt-6-luna" }],
+  });
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "agent.generate_structured.response",
+      payload: {
+        requestId: "sg-new",
+        data: { speech: "Ready." },
+        provider: "codex",
+        model: "gpt-6-luna",
+        attempts: [],
+        error: null,
+      },
+    }),
+  );
+
+  await expect(response).resolves.toEqual({
+    data: { speech: "Ready." },
+    provider: "codex",
+    model: "gpt-6-luna",
+    attempts: [],
+  });
+});
+
 test("sends and parses daemon config reload", async () => {
   const mock = createMockTransport();
   const client = new DaemonClient({
