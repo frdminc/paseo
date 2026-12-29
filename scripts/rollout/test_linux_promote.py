@@ -1,0 +1,1343 @@
+#!/usr/bin/env python3
+"""Offline unit tests for linux_promote.py:
+- stock NixOS ExecStart referenced store-script --flake verification for BOTH vps-hub and dann
+  (including drop-in ExecStart= resets, systemd prefixes, github:owner/repo/branch?dir=nixos#host),
+- scheduled-activation exclusion (nixos-upgrade.timer inactive+masked, service inactive, zero queued jobs),
+- verified push remote URL, executing host identity (hostname + paseo.pid + daemon status),
+- strict gate order (quiet/capture/timer-exclusion BEFORE final controller-consume immediately before mutation),
+- terminal controller-complete reconciliation for both pre-promote and pre-activate,
+- held-grant sibling revocation race across distinct host-local state copies, and
+- delayed grant expiry rejection at controller-consume.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import linux_promote as lp  # noqa: E402
+import mac_canary_receipt as mcr  # noqa: E402
+
+
+def _hex(ch: str, n: int = 64) -> str:
+    return ch * n
+
+
+class LinuxPromoteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.repo = self.tmp / "paseo-repo"
+        (self.repo / ".ade").mkdir(parents=True)
+        (self.repo / "docs" / "rollout").mkdir(parents=True)
+        (self.repo / "scripts" / "rollout").mkdir(parents=True)
+        (self.repo / ".ade" / "rollout.toml").write_text("schema = 1\n", encoding="utf-8")
+        (self.repo / "docs" / "rollout" / "RUNBOOK.md").write_text("# runbook\n", encoding="utf-8")
+        (self.repo / "docs" / "rollout" / "lessons.md").write_text("# lessons\n", encoding="utf-8")
+        (self.repo / "scripts" / "rollout" / "cs.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        (self.repo / "scripts" / "rollout" / "linux_promote.py").write_text("# ok\n", encoding="utf-8")
+
+        # Real bare remotes + local deploy checkouts for vps-hub and dann
+        self.bare_vps = self.tmp / "remote-site-djbclark.git"
+        self.bare_dann = self.tmp / "remote-site-dann.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(self.bare_vps)], check=True)
+        subprocess.run(["git", "init", "--bare", "-q", str(self.bare_dann)], check=True)
+
+        self.deploy_repo = self.tmp / "site-djbclark"
+        self.deploy_repo.mkdir()
+        subprocess.run(["git", "-C", str(self.deploy_repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(self.deploy_repo), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(self.deploy_repo), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(self.deploy_repo), "remote", "add", "origin", str(self.bare_vps)], check=True)
+        (self.deploy_repo / "flake.nix").write_text("{ version = 0; }\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.deploy_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.deploy_repo), "commit", "-q", "-m", "prior deployed v0.19.3"], check=True)
+        self.prev_sha = subprocess.run(
+            ["git", "-C", str(self.deploy_repo), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        subprocess.run(
+            ["git", "-C", str(self.deploy_repo), "push", "-q", "origin", f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+            check=True,
+        )
+        (self.deploy_repo / "flake.nix").write_text("{ version = 1; }\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.deploy_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.deploy_repo), "commit", "-q", "-m", "v0.21.1 pin"], check=True)
+        self.target_sha = subprocess.run(
+            ["git", "-C", str(self.deploy_repo), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+        self.dann_deploy_repo = self.tmp / "site-dann"
+        shutil.copytree(self.deploy_repo, self.dann_deploy_repo)
+        subprocess.run(
+            ["git", "-C", str(self.dann_deploy_repo), "remote", "set-url", "origin", str(self.bare_dann)],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(self.dann_deploy_repo), "push", "-q", "origin", f"{self.prev_sha}:refs/heads/deploy-dann"],
+            check=True,
+        )
+
+        # Stock NixOS unit-script files on disk for both vps-hub and dann
+        self.vps_unit_script = self.tmp / "nix-store-vps-unit-script-nixos-upgrade-start" / "bin" / "nixos-upgrade-start"
+        self.vps_unit_script.parent.mkdir(parents=True)
+        self.vps_unit_script.write_text(
+            "#!/nix/store/fake-bash/bin/bash\n"
+            "set -e\n"
+            f"/nix/store/fake-nixos-rebuild/bin/nixos-rebuild switch --flake 'git+file://{self.bare_vps}?ref=deploy-vps-hub#vps-hub' --refresh\n",
+            encoding="utf-8",
+        )
+        self.dann_unit_script = self.tmp / "nix-store-dann-unit-script-nixos-upgrade-start" / "bin" / "nixos-upgrade-start"
+        self.dann_unit_script.parent.mkdir(parents=True)
+        self.dann_unit_script.write_text(
+            "#!/nix/store/fake-bash/bin/bash\n"
+            "set -e\n"
+            f"/nix/store/fake-nixos-rebuild/bin/nixos-rebuild switch --flake 'git+file://{self.bare_dann}?ref=deploy-dann#dann' --refresh\n",
+            encoding="utf-8",
+        )
+
+        # Single authoritative controller directory (simulating live bigmac controller)
+        self.auth_ctrl = self.tmp / "authoritative-controller"
+        self.auth_ctrl.mkdir(mode=0o700)
+        self.kit_manifest = self.auth_ctrl / "kit-manifest.json"
+        km = mcr.build_kit_manifest(repo_root=self.repo, out_path=self.kit_manifest)
+
+        self.now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        self.rollout_id = "paseo-v0.21.1-fork13-20261211"
+        mhome_dir = self.tmp / "mac-paseo-home"
+        mhome_dir.mkdir()
+        (mhome_dir / "paseo.pid").write_text(
+            json.dumps({"pid": 3003, "serverId": "srv_Tx7RCZhoP1fs"}), encoding="utf-8"
+        )
+        mhome = str(mhome_dir)
+        mrun = str(self.tmp / "mac-run")
+        morun = str(self.tmp / "mac-online")
+        app = self.tmp / "Paseo.app"
+        res = app / "Contents" / "Resources"
+        res.mkdir(parents=True)
+        asar = res / "app.asar"
+        asar.write_bytes(b"asar-v0211-fork13")
+        (res / "disable-app-updates").write_text("disabled\n", encoding="utf-8")
+        zip_path = self.tmp / "Paseo-0.21.1-arm64.zip"
+        zip_path.write_bytes(b"zip-v0211-fork13")
+        log_file = self.tmp / "main.log"
+        log_file.write_text("info: Paseo started\n", encoding="utf-8")
+        cdhash = _hex("c", 40)
+
+        self.pins = {
+            "rollout_id": self.rollout_id,
+            "source_sha": _hex("a", 40),
+            "tree_sha": _hex("b", 40),
+            "release_tag": "v0.21.1-fork13",
+            "new_version": "0.21.1",
+            "new_fork_build": "djbclark fork 13",
+            "macos_zip_sha256": hashlib.sha256(zip_path.read_bytes()).hexdigest(),
+            "macos_asar_sha256": hashlib.sha256(asar.read_bytes()).hexdigest(),
+            "macos_cdhash": cdhash,
+            "macos_team_id": "XWZC8G497C",
+            "macos_cert_sha256": "7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150",
+            "kit_manifest_sha256": km["kit_manifest_sha256"],
+            "expected_canary_run_dir": mrun,
+            "linux_deploy_remotes": {
+                "vps-hub": str(self.bare_vps),
+                "dann": str(self.bare_dann),
+            },
+        }
+        (self.auth_ctrl / "pins.json").write_text(json.dumps(self.pins), encoding="utf-8")
+        mcr.write_control_state(
+            control_state_path=self.auth_ctrl / "control_state.json",
+            pins_file=self.auth_ctrl / "pins.json",
+            admitted_hosts=["vps-hub", "dann"],
+            expected_canary_run_dir=mrun,
+            now=self.now,
+        )
+
+        # Build valid unbroken mac canary PASS receipt in authoritative controller dir
+        ev = self.tmp / "ev"
+        ev.mkdir()
+        t0 = self.now - dt.timedelta(minutes=20)
+        fmt = lambda delta_m: (t0 + dt.timedelta(minutes=delta_m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (ev / "bi.json").write_text(json.dumps({
+            "observed_at": fmt(0), "server_id": "srv_Tx7RCZhoP1fs", "paseo_home": mhome, "supervisor_pid": 1001,
+        }), encoding="utf-8")
+        (ev / "r.json").write_text(json.dumps({
+            "ok": True, "observed_at": fmt(2), "server_id": "srv_Tx7RCZhoP1fs", "paseo_home": mhome, "restarts": 0,
+            "before_supervisor": {"pid": 1001, "start_time": 1700000000},
+            "after_supervisor": {"pid": 2002, "start_time": 1700000120, "worker_pid": 2003},
+        }), encoding="utf-8")
+        (ev / "ai.json").write_text(json.dumps({
+            "ok": True, "match": True, "observed_at": fmt(3), "server_id": "srv_Tx7RCZhoP1fs",
+            "paseo_home": mhome, "supervisor_pid": 2002, "differences": [],
+        }), encoding="utf-8")
+        (ev / "p.json").write_text(json.dumps({
+            "ok": True, "status": "PASS", "observed_at": fmt(4), "host": "mac", "server_id": "srv_Tx7RCZhoP1fs",
+            "paseo_home": mhome, "supervisor_pid": 2002,
+            "plugins": [{"id": "vitals", "outcome": "current", "version": "1.3.1"}],
+        }), encoding="utf-8")
+        (ev / "smoke.log").write_text("SMOKE PASS\n", encoding="utf-8")
+        mcr.record_smoke_receipt(
+            host="mac", run_dir=mrun, paseo_home=mhome, readiness_after=ev / "r.json",
+            smoke_log=ev / "smoke.log", pins_file=self.auth_ctrl / "pins.json",
+            out_path=ev / "s.json", now=t0 + dt.timedelta(minutes=5),
+        )
+        (ev / "pq.json").write_text(json.dumps({
+            "observed_at": fmt(6), "server_id": "srv_Tx7RCZhoP1fs", "paseo_home": mhome,
+            "supervisor": {"pid": 2002, "started": 1700000120},
+        }), encoding="utf-8")
+        (ev / "pqr.json").write_text(json.dumps({
+            "ok": True, "observed_at": fmt(8), "server_id": "srv_Tx7RCZhoP1fs", "paseo_home": mhome, "restarts": 0,
+            "before_supervisor": {"pid": 2002, "start_time": 1700000120},
+            "after_supervisor": {"pid": 3003, "start_time": 1700000480, "worker_pid": 3004},
+        }), encoding="utf-8")
+        mcr.inspect_updater_bundle(
+            host="mac", app_path=app, zip_path=zip_path, paseo_home=mhome_dir,
+            run_dir=morun, log_file=log_file, out_path=ev / "ue.json",
+            codesign_fn=lambda _p: f"CDHash={cdhash}\nTeamIdentifier=XWZC8G497C\n",
+            cert_sha256_fn=lambda _p: "7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150",
+            now=t0 + dt.timedelta(minutes=8, seconds=30),
+        )
+        mcr.record_online_quit_receipt(
+            host="mac", run_dir=mrun, online_run_dir=morun, paseo_home=mhome,
+            pre_quit_capture=ev / "pq.json", post_quit_readiness=ev / "pqr.json",
+            updater_evidence=ev / "ue.json", pins_file=self.auth_ctrl / "pins.json",
+            out_path=ev / "oq.json", now=t0 + dt.timedelta(minutes=9),
+        )
+        mcr.produce_receipt(
+            rollout_id=self.rollout_id, run_dir=mrun, pins_file=self.auth_ctrl / "pins.json",
+            before_identity=ev / "bi.json", readiness_after=ev / "r.json", after_identity=ev / "ai.json",
+            plugin_inventory=ev / "p.json", smoke_receipt=ev / "s.json",
+            pre_quit_capture=ev / "pq.json", post_quit_readiness=ev / "pqr.json",
+            online_quit_receipt=ev / "oq.json", out_path=self.auth_ctrl / "mac-canary-pass.json",
+            now=t0 + dt.timedelta(minutes=10),
+        )
+
+        # Distinct host-local control copies for vps-hub and dann
+        self.vps_ctrl = self.tmp / "host-vps-hub-ctrl"
+        self.dann_ctrl = self.tmp / "host-dann-ctrl"
+        shutil.copytree(self.auth_ctrl, self.vps_ctrl)
+        shutil.copytree(self.auth_ctrl, self.dann_ctrl)
+
+        self.vps_run = self.tmp / "vps-hub-run"
+        self.vps_run.mkdir(mode=0o700)
+        self.dann_run = self.tmp / "dann-run"
+        self.dann_run.mkdir(mode=0o700)
+
+        self.vps_home = self.tmp / "vps-service-home"
+        self.vps_home.mkdir()
+        (self.vps_home / "paseo.pid").write_text(
+            json.dumps({"pid": 4001, "serverId": "srv_N-kMZYxz7uv1"}), encoding="utf-8"
+        )
+        self.dann_home = self.tmp / "dann-service-home"
+        self.dann_home.mkdir()
+        (self.dann_home / "paseo.pid").write_text(
+            json.dumps({"pid": 5001, "serverId": "srv_DIviLykMZPIM"}), encoding="utf-8"
+        )
+
+        self.vps_approval = self.vps_run / "approval.json"
+        mcr.issue_approval_receipt(
+            out_path=self.vps_approval,
+            question_card_id="qc-vps-hub-01",
+            issued_by="bigmac-lead",
+            host="vps-hub",
+            deploy_remote_url=str(self.bare_vps),
+            deploy_branch="deploy-vps-hub",
+            target_sha=self.target_sha,
+            rollout_id=self.rollout_id,
+            now=self.now,
+        )
+        self.dann_approval = self.dann_run / "approval.json"
+        mcr.issue_approval_receipt(
+            out_path=self.dann_approval,
+            question_card_id="qc-dann-01",
+            issued_by="bigmac-lead",
+            host="dann",
+            deploy_remote_url=str(self.bare_dann),
+            deploy_branch="deploy-dann",
+            target_sha=self.target_sha,
+            rollout_id=self.rollout_id,
+            now=self.now,
+        )
+        self.controller_cmd = (
+            f"{shlex.quote(sys.executable)} -I -B {shlex.quote(str(lp.HERE / 'mac_canary_receipt.py'))}"
+        )
+        self.valid_dropin_body = (
+            "[Timer]\nOnCalendar=\nOnActiveSec=\nOnBootSec=\n"
+            "OnStartupSec=\nOnUnitActiveSec=\nOnUnitInactiveSec=\nPersistent=false\n"
+        )
+        self.safe_local_clock = lambda: dt.datetime(2026, 12, 11, 14, 0, 0, tzinfo=dt.timezone.utc)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _hybrid_runner(
+        self,
+        *,
+        host: str = "vps-hub",
+        fail_label: str | None = None,
+        calls: list[str] | None = None,
+        daemon_server_id: str | None = None,
+        unit_text: str | None = None,
+        timer_state: str | None = None,
+        service_state: str | None = None,
+        list_jobs: str = "",
+        activated_rev: str | None = None,
+    ):
+        """Runs REAL git & REAL authoritative controller cmds; stubs systemd with stock NixOS store-script layout."""
+        expected_sid = daemon_server_id or lp.HOST_DEPLOY_CONTRACTS[host]["expected_server_id"]
+        unit_script = self.vps_unit_script if host == "vps-hub" else self.dann_unit_script
+        default_unit = (
+            "# /etc/systemd/system/nixos-upgrade.service\n"
+            "[Unit]\n"
+            "Description=NixOS Upgrade\n"
+            "[Service]\n"
+            f"ExecStart={unit_script}\n"
+        )
+        default_timer = (
+            "ActiveState=inactive\n"
+            "SubState=dead\n"
+            "LoadState=loaded\n"
+            "UnitFileState=enabled\n"
+            f"DropInPaths={lp.HOLD_DROPIN_PATH}\n"
+            "TimersCalendar=\n"
+            "NextElapseUSecRealtime=n/a\n"
+            "NextElapseUSecMonotonic=n/a\n"
+        )
+        default_service = "ActiveState=inactive\nSubState=dead\nLoadState=loaded\n"
+        effective_unit = default_unit if unit_text is None else unit_text
+        effective_timer = default_timer if timer_state is None else timer_state
+        effective_service = default_service if service_state is None else service_state
+        effective_rev = self.target_sha if activated_rev is None else activated_rev
+
+        def runner(argv, *, label, capture=True, timeout=360, env=None):
+            if calls is not None:
+                calls.append(label)
+            if fail_label and label == fail_label:
+                raise RuntimeError(f"injected failure at {label}")
+            if argv[0] == "git" or "controller-" in label:
+                return lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+            if label == "verify local daemon server_id":
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"running": True, "serverId": expected_sid}), ""
+                )
+            if label == "inspect nixos-upgrade unit":
+                return subprocess.CompletedProcess(argv, 0, effective_unit, "")
+            if label == "check nixos-upgrade.timer excluded":
+                return subprocess.CompletedProcess(argv, 0, effective_timer, "")
+            if label == "check nixos-upgrade.service inactive":
+                return subprocess.CompletedProcess(argv, 0, effective_service, "")
+            if label == "check no queued nixos-upgrade jobs":
+                return subprocess.CompletedProcess(argv, 0, list_jobs, "")
+            if label == "verify activated configuration-revision":
+                return subprocess.CompletedProcess(argv, 0, effective_rev + "\n", "")
+            return subprocess.CompletedProcess(argv, 0, '{"status":"ready"}', "")
+
+        return runner
+
+    def test_stock_nixos_unit_store_script_verification_both_fleet_hosts(self) -> None:
+        """Directly test stock NixOS generated unit + store script shapes matching BOTH
+        site-djbclark/nixos/vps-hub/configuration.nix and site-dann/nixos/dann/configuration.nix,
+        including drop-in ExecStart= reset and systemd prefixes."""
+        store = self.tmp / "nix-store"
+        vps_script = store / "abc123-unit-script-nixos-upgrade-start" / "bin" / "nixos-upgrade-start"
+        vps_script.parent.mkdir(parents=True)
+        vps_script.write_text(
+            "#!/nix/store/bash/bin/bash\n"
+            "set -e\n"
+            "exec /nix/store/nr/bin/nixos-rebuild switch --flake 'github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub' --refresh\n",
+            encoding="utf-8",
+        )
+        dann_script = store / "def456-unit-script-nixos-upgrade-start" / "bin" / "nixos-upgrade-start"
+        dann_script.parent.mkdir(parents=True)
+        dann_script.write_text(
+            "#!/nix/store/bash/bin/bash\n"
+            "set -e\n"
+            "/nix/store/nr/bin/nixos-rebuild switch \\\n"
+            "  --flake github:djbclark/site-dann/deploy-dann?dir=nixos#dann\n",
+            encoding="utf-8",
+        )
+
+        # 1. vps-hub stock unit with drop-in ExecStart= override + `+` prefix -> PASS
+        vps_unit = (
+            "[Service]\n"
+            "ExecStart=/nix/store/old-wrong-script/bin/wrong\n"
+            "# /etc/systemd/system/nixos-upgrade.service.d/override.conf\n"
+            "[Service]\n"
+            "ExecStart=\n"
+            f"ExecStart=+{vps_script}\n"
+        )
+        info_vps = lp._verify_upgrade_unit_target(
+            host="vps-hub",
+            deploy_remote_url="git@github.com:djbclark/site-djbclark.git",
+            deploy_branch="deploy-vps-hub",
+            upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+            runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, vps_unit, ""),
+        )
+        self.assertEqual(info_vps["canonical_repo"], "github.com/djbclark/site-djbclark")
+        self.assertEqual(info_vps["deploy_branch"], "deploy-vps-hub")
+        self.assertEqual(info_vps["flake_attr"], "vps-hub")
+
+        # 2. dann stock unit -> PASS
+        dann_unit = f"[Service]\nExecStart={dann_script}\n"
+        info_dann = lp._verify_upgrade_unit_target(
+            host="dann",
+            deploy_remote_url="https://github.com/djbclark/site-dann.git",
+            deploy_branch="deploy-dann",
+            upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+            runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, dann_unit, ""),
+        )
+        self.assertEqual(info_dann["canonical_repo"], "github.com/djbclark/site-dann")
+        self.assertEqual(info_dann["deploy_branch"], "deploy-dann")
+        self.assertEqual(info_dann["flake_attr"], "dann")
+
+        # 3. Wrong repo (site-djbclark script inspected for dann) -> FAIL
+        with self.assertRaisesRegex(ValueError, "flake repo .* != approved"):
+            lp._verify_upgrade_unit_target(
+                host="dann",
+                deploy_remote_url="https://github.com/djbclark/site-dann.git",
+                deploy_branch="deploy-dann",
+                upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, vps_unit, ""),
+            )
+
+        # 4. Wrong host attr (#dann on vps-hub) -> FAIL
+        bad_attr = store / "bad-attr" / "bin" / "nixos-upgrade-start"
+        bad_attr.parent.mkdir(parents=True)
+        bad_attr.write_text(
+            "#!/bin/sh\nnixos-rebuild switch --flake 'github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#dann'\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "flake attribute #dann .* != target host #vps-hub"):
+            lp._verify_upgrade_unit_target(
+                host="vps-hub",
+                deploy_remote_url="https://github.com/djbclark/site-djbclark.git",
+                deploy_branch="deploy-vps-hub",
+                upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, f"[Service]\nExecStart={bad_attr}\n", ""),
+            )
+
+        # 5. Missing ExecStart store script -> FAIL
+        with self.assertRaisesRegex(ValueError, "ExecStart script does not exist"):
+            lp._verify_upgrade_unit_target(
+                host="vps-hub",
+                deploy_remote_url="https://github.com/djbclark/site-djbclark.git",
+                deploy_branch="deploy-vps-hub",
+                upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                runner=lambda argv, **kw: subprocess.CompletedProcess(
+                    argv, 0, "[Service]\nExecStart=/nix/store/nonexistent/bin/nixos-upgrade-start\n", ""
+                ),
+            )
+
+    def test_scheduled_timer_and_queued_jobs_block_before_push_and_activation(self) -> None:
+        """Per 2026-12-25 ruling (#1935), active nixos-upgrade.timer is allowed outside
+        02:30-05:30 local time, while active/queued service, existing hold files, or reboot-window
+        local time MUST ALL fail closed BEFORE git push (zero push!)."""
+        for label, kw, clock_fn, exists_fn, pattern in (
+            (
+                "active upgrade service",
+                {"service_state": "ActiveState=activating\nSubState=start\nLoadState=loaded\n"},
+                self.safe_local_clock,
+                lambda _p: False,
+                "nixos-upgrade.service must be inactive",
+            ),
+            (
+                "queued upgrade job",
+                {"list_jobs": "42 nixos-upgrade.service start waiting\n"},
+                self.safe_local_clock,
+                lambda _p: False,
+                "queued systemd job conflicts",
+            ),
+            (
+                "local time inside 02:30-05:30 reboot guard window",
+                {},
+                lambda: dt.datetime(2026, 12, 11, 3, 15, 0, tzinfo=dt.timezone.utc),
+                lambda _p: False,
+                "02:30-05:30 no-reboot guard window",
+            ),
+            (
+                "existing /var/lib/hermes-migration/upgrade.hold outside live rollback",
+                {},
+                self.safe_local_clock,
+                lambda p: p == lp.UPGRADE_HOLD_PATH,
+                "outside a live rollback",
+            ),
+            (
+                "existing timer hold drop-in outside live rollback",
+                {},
+                self.safe_local_clock,
+                lambda p: p == lp.HOLD_DROPIN_PATH,
+                "outside a live rollback",
+            ),
+        ):
+            calls: list[str] = []
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    lp.run_linux_promote(
+                        host="vps-hub",
+                        run_dir=self.vps_run,
+                        paseo_home=self.vps_home,
+                        paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                        deploy_repo=self.deploy_repo,
+                        deploy_branch="deploy-vps-hub",
+                        deploy_remote="origin",
+                        target_sha=self.target_sha,
+                        approval_file=self.vps_approval,
+                        receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                        pins_file=self.vps_ctrl / "pins.json",
+                        control_state_path=self.vps_ctrl / "control_state.json",
+                        kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                        controller_cmd=self.controller_cmd,
+                        controller_dir=str(self.auth_ctrl),
+                        repo_root=self.repo,
+                        apply=True,
+                        runner=self._hybrid_runner(host="vps-hub", calls=calls, **kw),
+                        hostname_fn=lambda: "vps-hub",
+                        dropin_reader=lambda _p: self.valid_dropin_body,
+                        path_exists_fn=exists_fn,
+                        local_clock=clock_fn,
+                        now=self.now,
+                    )
+                self.assertNotIn("deploy branch promotion push", calls)
+                self.assertNotIn("nixos-upgrade activation", calls)
+
+    def test_linux_only_mode_and_active_timer_outside_reboot_window(self) -> None:
+        # Missing receipt_path under non-linux-only pins MUST fail closed
+        with self.assertRaisesRegex(ValueError, "--receipt is required unless pins_file sets rollout_scope='linux-only'"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=None,
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=False,
+                runner=self._hybrid_runner(host="vps-hub"),
+                hostname_fn=lambda: "vps-hub",
+                path_exists_fn=lambda _p: False,
+                local_clock=self.safe_local_clock,
+                now=self.now,
+            )
+
+        # Configure linux-only pins + control_state in authoritative + host-local dirs
+        linux_auth = self.tmp / "linux-auth-ctrl"
+        linux_auth.mkdir(mode=0o700)
+        km = mcr.build_kit_manifest(repo_root=self.repo, out_path=linux_auth / "kit-manifest.json")
+        linux_pins = {
+            "rollout_scope": "linux-only",
+            "rollout_id": self.rollout_id,
+            "source_sha": _hex("a", 40),
+            "tree_sha": _hex("b", 40),
+            "new_version": "0.21.1",
+            "new_fork_build": "15",
+            "paseo_nix_rev": _hex("c", 40),
+            "paseo_nix_tarball_sha256": _hex("d", 64),
+            "kit_manifest_sha256": km["kit_manifest_sha256"],
+            "linux_deploy_remotes": {
+                "vps-hub": str(self.bare_vps),
+                "dann": str(self.bare_dann),
+            },
+        }
+        (linux_auth / "pins.json").write_text(json.dumps(linux_pins), encoding="utf-8")
+        mcr.write_control_state(
+            control_state_path=linux_auth / "control_state.json",
+            pins_file=linux_auth / "pins.json",
+            admitted_hosts=["vps-hub", "dann"],
+            now=self.now,
+        )
+        res = lp.run_linux_promote(
+            host="vps-hub",
+            run_dir=self.vps_run,
+            paseo_home=self.vps_home,
+            paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+            deploy_repo=self.deploy_repo,
+            deploy_branch="deploy-vps-hub",
+            deploy_remote="origin",
+            target_sha=self.target_sha,
+            approval_file=self.vps_approval,
+            receipt_path=None,
+            pins_file=linux_auth / "pins.json",
+            control_state_path=linux_auth / "control_state.json",
+            kit_manifest_path=linux_auth / "kit-manifest.json",
+            controller_cmd=self.controller_cmd,
+            controller_dir=str(linux_auth),
+            repo_root=self.repo,
+            apply=False,
+            runner=self._hybrid_runner(
+                host="vps-hub",
+                timer_state="ActiveState=active\nSubState=waiting\nLoadState=loaded\nUnitFileState=enabled\n",
+            ),
+            hostname_fn=lambda: "vps-hub",
+            path_exists_fn=lambda _p: False,
+            local_clock=self.safe_local_clock,
+            now=self.now,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["upgrade_collision_guard"]["collision_guard"], "no-timer-stop-1935")
+
+    def test_effective_dropin_bad_setting_and_true_masked_shapes_pass_exclusion(self) -> None:
+        # 1. LoadState=bad-setting with effective drop-in hold + cleared timers -> PASS
+        bad_setting_timer = (
+            "ActiveState=inactive\nSubState=dead\nLoadState=bad-setting\nUnitFileState=enabled\n"
+            f"DropInPaths={lp.HOLD_DROPIN_PATH}\nTimersCalendar=\n"
+            "NextElapseUSecRealtime=0\nNextElapseUSecMonotonic=0\n"
+        )
+        res_bs = lp._verify_scheduled_activation_excluded(
+            timer_state_cmd=lp.DEFAULT_TIMER_STATE_CMD,
+            service_state_cmd="systemctl show nixos-upgrade.service",
+            list_jobs_cmd="systemctl list-jobs --no-legend",
+            runner=self._hybrid_runner(host="vps-hub", timer_state=bad_setting_timer),
+            dropin_reader=lambda _p: self.valid_dropin_body,
+        )
+        self.assertEqual(res_bs["exclusion_mode"], "dropin-hold")
+
+        # 2. True effective LoadState=masked + ActiveState=inactive -> PASS
+        true_masked_timer = (
+            "ActiveState=inactive\nSubState=dead\nLoadState=masked\nUnitFileState=masked\n"
+            "DropInPaths=\nTimersCalendar=\nNextElapseUSecRealtime=n/a\nNextElapseUSecMonotonic=n/a\n"
+        )
+        res_m = lp._verify_scheduled_activation_excluded(
+            timer_state_cmd=lp.DEFAULT_TIMER_STATE_CMD,
+            service_state_cmd="systemctl show nixos-upgrade.service",
+            list_jobs_cmd="systemctl list-jobs --no-legend",
+            runner=self._hybrid_runner(host="vps-hub", timer_state=true_masked_timer),
+            dropin_reader=lambda _p: self.valid_dropin_body,
+        )
+        self.assertEqual(res_m["exclusion_mode"], "masked")
+
+    def test_apply_promotes_verifies_store_script_timer_order_and_reconciles_controller(self) -> None:
+        calls: list[str] = []
+        res = lp.run_linux_promote(
+            host="vps-hub",
+            run_dir=self.vps_run,
+            paseo_home=self.vps_home,
+            paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+            deploy_repo=self.deploy_repo,
+            deploy_branch="deploy-vps-hub",
+            deploy_remote="origin",
+            target_sha=self.target_sha,
+            approval_file=self.vps_approval,
+            receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+            pins_file=self.vps_ctrl / "pins.json",
+            control_state_path=self.vps_ctrl / "control_state.json",
+            kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+            controller_cmd=self.controller_cmd,
+            controller_dir=str(self.auth_ctrl),
+            repo_root=self.repo,
+            upgrade_cmd="echo upgrade",
+            apply=True,
+            runner=self._hybrid_runner(host="vps-hub", calls=calls),
+            hostname_fn=lambda: "vps-hub.example.org",
+            dropin_reader=lambda _p: self.valid_dropin_body,
+            local_clock=self.safe_local_clock,
+            now=self.now,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["promoted_sha"], self.target_sha)
+        self.assertEqual(res["activated_revision"], self.target_sha)
+        self.assertEqual(res["server_id"], "srv_N-kMZYxz7uv1")
+        # Confirm pre-promote deploy SHA record + .sha256 sidecar captured S0 before push
+        pre_sha_file = Path(res["pre_promote_deploy_sha_file"])
+        self.assertTrue(pre_sha_file.is_file())
+        pre_sha_sidecar = pre_sha_file.with_name(pre_sha_file.name + ".sha256")
+        self.assertTrue(pre_sha_sidecar.is_file())
+        pre_sha_data = json.loads(pre_sha_file.read_text(encoding="utf-8"))
+        self.assertEqual(pre_sha_data["previous_deploy_sha"], self.prev_sha)
+        self.assertEqual(pre_sha_data["deploy_branch"], "deploy-vps-hub")
+        self.assertEqual(pre_sha_data["target_sha"], self.target_sha)
+
+        # Confirm real bare remote branch head equals target_sha
+        remote_head = subprocess.run(
+            ["git", "--git-dir", str(self.bare_vps), "rev-parse", "refs/heads/deploy-vps-hub"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(remote_head, self.target_sha)
+
+        # Confirm exact gate order: collision guard (service inactive) + quiet + immutable SHA capture BEFORE
+        # pre-promote consume, which is IMMEDIATELY followed by git push (zero intervening I/O!)
+        idx_svc = calls.index("check nixos-upgrade.service inactive")
+        idx_quiet1 = calls.index("fork10_quiet_gate --check")
+        idx_rec_sha = calls.index("record pre-promote deploy branch SHA")
+        idx_consume_prom = calls.index("authoritative controller-consume (pre-promote)")
+        idx_push = calls.index("deploy branch promotion push")
+        self.assertLess(idx_svc, idx_consume_prom)
+        self.assertLess(idx_quiet1, idx_consume_prom)
+        self.assertLess(idx_rec_sha, idx_consume_prom)
+        self.assertEqual(idx_consume_prom + 1, idx_push)
+
+        # Confirm pre-upgrade quiet + capture BEFORE pre-activate consume IMMEDIATELY before upgrade
+        idx_quiet2 = calls.index("fork10_quiet_gate --check (pre-upgrade)")
+        idx_capture = calls.index("fork10_wait_ready --capture")
+        idx_consume_act = calls.index("authoritative controller-consume (pre-activate)")
+        idx_upgrade = calls.index("nixos-upgrade activation")
+        self.assertLess(idx_quiet2, idx_consume_act)
+        self.assertLess(idx_capture, idx_consume_act)
+        self.assertEqual(idx_consume_act + 1, idx_upgrade)
+
+        # Confirm terminal controller-complete reconciled BOTH phases and left in_flight empty!
+        auth_state = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_state["in_flight"], {})
+        self.assertEqual(len(auth_state["completed_operations"]), 2)
+        self.assertEqual([op["phase"] for op in auth_state["completed_operations"]], ["pre-promote", "pre-activate"])
+        self.assertTrue(all(op["outcome"] == "succeeded" for op in auth_state["completed_operations"]))
+
+    def test_rejects_wrong_remote_url_before_push(self) -> None:
+        wrong_bare = self.tmp / "wrong-remote.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(wrong_bare)], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.deploy_repo), "remote", "set-url", "origin", str(wrong_bare)],
+            check=True,
+        )
+        calls: list[str] = []
+        with self.assertRaisesRegex(ValueError, "push URL .* != approved"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=self._hybrid_runner(host="vps-hub", calls=calls),
+                hostname_fn=lambda: "vps-hub",
+                now=self.now,
+            )
+        self.assertNotIn("deploy branch promotion push", calls)
+
+    def test_rejects_wrong_local_server_id_and_hostname_before_mutation(self) -> None:
+        calls: list[str] = []
+        with self.assertRaisesRegex(ValueError, "live daemon server_id"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=self._hybrid_runner(host="vps-hub", calls=calls, daemon_server_id="srv_DIviLykMZPIM"),
+                hostname_fn=lambda: "vps-hub",
+                now=self.now,
+            )
+        self.assertNotIn("deploy branch promotion push", calls)
+
+        with self.assertRaisesRegex(ValueError, "executing hostname 'dann' != target host 'vps-hub'"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=self._hybrid_runner(host="vps-hub"),
+                hostname_fn=lambda: "dann",
+                now=self.now,
+            )
+
+    def test_wrong_activated_revision_revokes_and_reconciles_without_unmasking_timer(self) -> None:
+        calls: list[str] = []
+        with self.assertRaisesRegex(RuntimeError, "configuration-revision .* does not match approved target_sha"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=self._hybrid_runner(host="vps-hub", calls=calls, activated_rev=_hex("9", 40)),
+                hostname_fn=lambda: "vps-hub",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
+                now=self.now,
+            )
+        auth_state = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_state["status"], "REVOKED")
+        self.assertTrue(auth_state["revoked"])
+        self.assertEqual(auth_state["revoked_by_host"], "vps-hub")
+        self.assertEqual(auth_state["in_flight"], {})
+        self.assertFalse(any("unmask" in c for c in calls))
+
+    def test_held_grant_sibling_race_blocks_dann_at_consume_before_mutation(self) -> None:
+        """Both vps-hub and dann ALREADY hold unexpired pre-promote grants at generation G,
+        with distinct local ADMITTED control copies. vps-hub fails & revokes authoritative
+        controller (G+1 / REVOKED). dann then attempts to consume its already-held grant
+        immediately before pushing -> IMMEDIATELY REJECTED with zero push / zero upgrade."""
+        g_vps = mcr.issue_controller_grant(
+            control_dir=self.auth_ctrl,
+            host="vps-hub",
+            target_sha=self.target_sha,
+            phase="pre-promote",
+            repo_root=self.repo,
+            now=self.now,
+        )
+        g_dann = mcr.issue_controller_grant(
+            control_dir=self.auth_ctrl,
+            host="dann",
+            target_sha=self.target_sha,
+            phase="pre-promote",
+            repo_root=self.repo,
+            now=self.now,
+        )
+        self.assertEqual(g_vps["generation"], g_dann["generation"])
+
+        with self.assertRaisesRegex(RuntimeError, "injected failure at nixos-upgrade activation"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=self._hybrid_runner(host="vps-hub", fail_label="nixos-upgrade activation"),
+                hostname_fn=lambda: "vps-hub",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
+                pre_held_grants={"pre-promote": g_vps["grant_id"]},
+                now=self.now,
+            )
+
+        dann_local = json.loads((self.dann_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(dann_local["status"], "ADMITTED")
+        self.assertFalse(dann_local["revoked"])
+
+        dann_calls: list[str] = []
+        with self.assertRaisesRegex(lp.ControllerRefusedError, "revoked by vps-hub"):
+            lp.run_linux_promote(
+                host="dann",
+                run_dir=self.dann_run,
+                paseo_home=self.dann_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.dann_deploy_repo,
+                deploy_branch="deploy-dann",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.dann_approval,
+                receipt_path=self.dann_ctrl / "mac-canary-pass.json",
+                pins_file=self.dann_ctrl / "pins.json",
+                control_state_path=self.dann_ctrl / "control_state.json",
+                kit_manifest_path=self.dann_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=self._hybrid_runner(host="dann", calls=dann_calls),
+                hostname_fn=lambda: "dann",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
+                pre_held_grants={"pre-promote": g_dann["grant_id"]},
+                now=self.now,
+            )
+        self.assertNotIn("deploy branch promotion push", dann_calls)
+        self.assertNotIn("nixos-upgrade activation", dann_calls)
+        auth_state = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_state["revoked_by_host"], "vps-hub")
+
+    def test_delayed_grant_expiry_blocks_at_consume_before_mutation(self) -> None:
+        expired_grant = mcr.issue_controller_grant(
+            control_dir=self.auth_ctrl,
+            host="vps-hub",
+            target_sha=self.target_sha,
+            phase="pre-promote",
+            repo_root=self.repo,
+            ttl_seconds=60,
+            now=self.now - dt.timedelta(minutes=5),
+        )
+        calls: list[str] = []
+        with self.assertRaisesRegex(lp.ControllerRefusedError, "expired"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=self._hybrid_runner(host="vps-hub", calls=calls),
+                hostname_fn=lambda: "vps-hub",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
+                pre_held_grants={"pre-promote": expired_grant["grant_id"]},
+                now=self.now,
+            )
+        self.assertNotIn("deploy branch promotion push", calls)
+
+    def test_refuses_wrong_deploy_branch_and_missing_approval_sidecar(self) -> None:
+        with self.assertRaisesRegex(ValueError, "violates host contract"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-dann",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=self._hybrid_runner(host="vps-hub"),
+                hostname_fn=lambda: "vps-hub",
+                now=self.now,
+            )
+
+        self.vps_approval.with_name(self.vps_approval.name + ".sha256").unlink()
+        with self.assertRaisesRegex(ValueError, "operator approval receipt sha256 sidecar does not exist"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=self._hybrid_runner(host="vps-hub"),
+                hostname_fn=lambda: "vps-hub",
+                now=self.now,
+            )
+
+    def test_overlapping_denied_apply_and_readmitted_retry_preserve_initial_rollback_sha(self) -> None:
+        """Regression A: Attempt A captures S0 and pushes S1; while A's pre-promote slot is
+        unresolved, overlapping Attempt B runs against the same host and $RUN -> controller
+        refuses B with zero pushes and $RUN/pre-promote-deploy-sha.json stays S0 (unchanged
+        .sha256). When A subsequently fails configuration-revision verification and revokes,
+        and even after explicit controller-readmit + retry in the same $RUN, the receipt STILL
+        preserves previous_deploy_sha == S0 (never overwritten with S1)."""
+        receipt_path = self.vps_run / "pre-promote-deploy-sha.json"
+        sidecar_path = self.vps_run / "pre-promote-deploy-sha.json.sha256"
+        base_runner = self._hybrid_runner(host="vps-hub", activated_rev=_hex("9", 40))
+        overlap_ran = [False]
+        b_calls: list[str] = []
+
+        def runner_with_overlap(argv, *, label, capture=True, timeout=360, env=None):
+            res = base_runner(argv, label=label, capture=capture, timeout=timeout, env=env)
+            if label == "deploy branch promotion push" and not overlap_ran[0]:
+                overlap_ran[0] = True
+                # Snapshot receipt & sidecar right after A pushed S1 (while A is STILL in_flight!)
+                before_sidecar = sidecar_path.read_text(encoding="utf-8")
+                with self.assertRaisesRegex(lp.ControllerRefusedError, "already has an unresolved in_flight"):
+                    lp.run_linux_promote(
+                        host="vps-hub",
+                        run_dir=self.vps_run,
+                        paseo_home=self.vps_home,
+                        paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                        deploy_repo=self.deploy_repo,
+                        deploy_branch="deploy-vps-hub",
+                        deploy_remote="origin",
+                        target_sha=self.target_sha,
+                        approval_file=self.vps_approval,
+                        receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                        pins_file=self.vps_ctrl / "pins.json",
+                        control_state_path=self.vps_ctrl / "control_state.json",
+                        kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                        controller_cmd=self.controller_cmd,
+                        controller_dir=str(self.auth_ctrl),
+                        repo_root=self.repo,
+                        apply=True,
+                        runner=self._hybrid_runner(host="vps-hub", calls=b_calls),
+                        hostname_fn=lambda: "vps-hub",
+                        dropin_reader=lambda _p: self.valid_dropin_body,
+                        local_clock=self.safe_local_clock,
+                        now=self.now,
+                    )
+                self.assertNotIn("deploy branch promotion push", b_calls)
+                self.assertEqual(sidecar_path.read_text(encoding="utf-8"), before_sidecar)
+                self.assertEqual(
+                    json.loads(receipt_path.read_text(encoding="utf-8"))["previous_deploy_sha"],
+                    self.prev_sha,
+                )
+            return res
+
+        # Attempt A fails post-activation configuration-revision check -> revokes rollout
+        with self.assertRaisesRegex(RuntimeError, "configuration-revision .* does not match approved target_sha"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=runner_with_overlap,
+                hostname_fn=lambda: "vps-hub",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
+                now=self.now,
+            )
+        self.assertTrue(overlap_ran[0])
+        self.assertEqual(
+            json.loads(receipt_path.read_text(encoding="utf-8"))["previous_deploy_sha"],
+            self.prev_sha,
+        )
+
+        # Explicit operator controller-readmit + retry in SAME $RUN still preserves S0 (never S1!)
+        rev_state = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        mcr.readmit_control_state(
+            control_state_path=self.auth_ctrl / "control_state.json",
+            pins_file=self.auth_ctrl / "pins.json",
+            from_revoked_generation=rev_state["generation"],
+            recovery_reason="retrying activation after fix",
+            admitted_hosts=["vps-hub"],
+            expected_canary_run_dir=self.pins["expected_canary_run_dir"],
+            now=self.now,
+        )
+        shutil.copy2(self.auth_ctrl / "control_state.json", self.vps_ctrl / "control_state.json")
+        shutil.copy2(self.auth_ctrl / "control_state.json.sha256", self.vps_ctrl / "control_state.json.sha256")
+        retried = lp.run_linux_promote(
+            host="vps-hub",
+            run_dir=self.vps_run,
+            paseo_home=self.vps_home,
+            paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+            deploy_repo=self.deploy_repo,
+            deploy_branch="deploy-vps-hub",
+            deploy_remote="origin",
+            target_sha=self.target_sha,
+            approval_file=self.vps_approval,
+            receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+            pins_file=self.vps_ctrl / "pins.json",
+            control_state_path=self.vps_ctrl / "control_state.json",
+            kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+            controller_cmd=self.controller_cmd,
+            controller_dir=str(self.auth_ctrl),
+            repo_root=self.repo,
+            apply=True,
+            runner=self._hybrid_runner(host="vps-hub"),
+            hostname_fn=lambda: "vps-hub",
+            dropin_reader=lambda _p: self.valid_dropin_body,
+            local_clock=self.safe_local_clock,
+            now=self.now,
+        )
+        self.assertTrue(retried["ok"])
+        self.assertEqual(
+            json.loads(receipt_path.read_text(encoding="utf-8"))["previous_deploy_sha"],
+            self.prev_sha,
+        )
+
+    def test_distinct_fetch_and_push_urls_and_missing_remote_branch_rejection(self) -> None:
+        """Regression B: Configure `origin` with fetch URL pointing to a DIFFERENT empty bare
+        repo while `remote.origin.pushurl` points to the approved bare repo at S0. Verify
+        capture, push, and post-push readback ALL use the exact verified push URL (leaving
+        the fetch-only repo untouched). Also verify missing deploy branch fails closed with
+        zero push and no null rollback receipt."""
+        fetch_other = self.tmp / "fetch-other.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(fetch_other)], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.deploy_repo), "remote", "set-url", "origin", str(fetch_other)],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(self.deploy_repo), "remote", "set-url", "--push", "origin", str(self.bare_vps)],
+            check=True,
+        )
+
+        res = lp.run_linux_promote(
+            host="vps-hub",
+            run_dir=self.vps_run,
+            paseo_home=self.vps_home,
+            paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+            deploy_repo=self.deploy_repo,
+            deploy_branch="deploy-vps-hub",
+            deploy_remote="origin",
+            target_sha=self.target_sha,
+            approval_file=self.vps_approval,
+            receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+            pins_file=self.vps_ctrl / "pins.json",
+            control_state_path=self.vps_ctrl / "control_state.json",
+            kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+            controller_cmd=self.controller_cmd,
+            controller_dir=str(self.auth_ctrl),
+            repo_root=self.repo,
+            apply=True,
+            runner=self._hybrid_runner(host="vps-hub"),
+            hostname_fn=lambda: "vps-hub",
+            dropin_reader=lambda _p: self.valid_dropin_body,
+            local_clock=self.safe_local_clock,
+            now=self.now,
+        )
+        self.assertTrue(res["ok"])
+        rec = json.loads(Path(res["pre_promote_deploy_sha_file"]).read_text(encoding="utf-8"))
+        self.assertEqual(rec["previous_deploy_sha"], self.prev_sha)
+        self.assertEqual(rec["deploy_remote_url"], str(self.bare_vps))
+        # Approved push URL now has S1; unrelated fetch URL stays completely empty
+        self.assertEqual(
+            subprocess.run(
+                ["git", "--git-dir", str(self.bare_vps), "rev-parse", "refs/heads/deploy-vps-hub"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip(),
+            self.target_sha,
+        )
+        self.assertEqual(
+            subprocess.run(
+                ["git", "--git-dir", str(fetch_other), "for-each-ref"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip(),
+            "",
+        )
+
+        # Missing existing deploy branch on approved push URL -> fails closed, zero push, NO receipt
+        empty_run = self.tmp / "vps-hub-empty-remote-run"
+        empty_run.mkdir(mode=0o700)
+        subprocess.run(
+            ["git", "--git-dir", str(self.bare_vps), "update-ref", "-d", "refs/heads/deploy-vps-hub"],
+            check=True,
+        )
+        calls: list[str] = []
+        with self.assertRaisesRegex(ValueError, "no existing 40-char hex 'refs/heads/deploy-vps-hub' head"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=empty_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=self._hybrid_runner(host="vps-hub", calls=calls),
+                hostname_fn=lambda: "vps-hub",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
+                now=self.now,
+            )
+        self.assertNotIn("deploy branch promotion push", calls)
+        self.assertFalse((empty_run / "pre-promote-deploy-sha.json").exists())
+
+    def test_sibling_revocation_during_baseline_lookup_blocks_first_push(self) -> None:
+        """If sibling `dann` revokes the authoritative controller WHILE `vps-hub` is running
+        its `git ls-remote` baseline lookup (remote still at S0), `vps-hub` MUST fail closed
+        at the post-baseline `controller-grant`/`controller-consume` transition with ZERO
+        pushes, ZERO upgrade starts, and `refs/heads/deploy-vps-hub` still at S0."""
+        calls: list[str] = []
+        base_runner = self._hybrid_runner(host="vps-hub", calls=calls)
+        revoked_during_lookup = [False]
+
+        def runner_revoking_in_lookup(argv, *, label, capture=True, timeout=360, env=None):
+            res = base_runner(argv, label=label, capture=capture, timeout=timeout, env=env)
+            if label == "record pre-promote deploy branch SHA" and not revoked_during_lookup[0]:
+                revoked_during_lookup[0] = True
+                # Sibling dann revokes the authoritative controller via the real controller CLI!
+                lp._run_cmd(
+                    [
+                        *shlex.split(self.controller_cmd),
+                        "controller-revoke",
+                        "--control-dir", str(self.auth_ctrl),
+                        "--host", "dann",
+                        "--reason", "sibling dann failed during vps-hub baseline lookup",
+                        "--rollout-id", self.rollout_id,
+                    ],
+                    label="sibling dann controller-revoke",
+                )
+            return res
+
+        with self.assertRaisesRegex(lp.ControllerRefusedError, "revoked by dann"):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=runner_revoking_in_lookup,
+                hostname_fn=lambda: "vps-hub",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
+                now=self.now,
+            )
+        self.assertTrue(revoked_during_lookup[0])
+        self.assertNotIn("deploy branch promotion push", calls)
+        self.assertNotIn("nixos-upgrade activation", calls)
+        # Remote deploy branch MUST STILL BE AT S0 (never moved to S1!)
+        remote_head = subprocess.run(
+            ["git", "--git-dir", str(self.bare_vps), "rev-parse", "refs/heads/deploy-vps-hub"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(remote_head, self.prev_sha)
+
+    def test_baseline_lookup_timeout_revokes_local_and_authoritative_and_blocks_sibling(self) -> None:
+        """A subprocess.TimeoutExpired during rollback baseline lookup (`git ls-remote`) MUST
+        make zero pushes, revoke BOTH local and authoritative controller states, and cause a
+        subsequent sibling (`dann`) pre-promote grant request to be refused."""
+        calls: list[str] = []
+        base_runner = self._hybrid_runner(host="vps-hub", calls=calls)
+
+        def runner_timeout_on_lookup(argv, *, label, capture=True, timeout=360, env=None):
+            if label == "record pre-promote deploy branch SHA":
+                calls.append(label)
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=timeout)
+            return base_runner(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            lp.run_linux_promote(
+                host="vps-hub",
+                run_dir=self.vps_run,
+                paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo,
+                deploy_branch="deploy-vps-hub",
+                deploy_remote="origin",
+                target_sha=self.target_sha,
+                approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd,
+                controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo,
+                apply=True,
+                runner=runner_timeout_on_lookup,
+                hostname_fn=lambda: "vps-hub",
+                dropin_reader=lambda _p: self.valid_dropin_body,
+                local_clock=self.safe_local_clock,
+                now=self.now,
+            )
+
+        self.assertNotIn("deploy branch promotion push", calls)
+        self.assertNotIn("nixos-upgrade activation", calls)
+
+        local_state = json.loads((self.vps_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        auth_state = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(local_state["status"], "REVOKED")
+        self.assertTrue(local_state["revoked"])
+        self.assertEqual(auth_state["status"], "REVOKED")
+        self.assertTrue(auth_state["revoked"])
+        self.assertEqual(auth_state["revoked_by_host"], "vps-hub")
+
+        # Subsequent sibling dann pre-promote grant MUST be refused!
+        with self.assertRaisesRegex(ValueError, "revoked by vps-hub"):
+            mcr.issue_controller_grant(
+                control_dir=self.auth_ctrl,
+                host="dann",
+                target_sha=self.target_sha,
+                phase="pre-promote",
+                repo_root=self.repo,
+                now=self.now,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

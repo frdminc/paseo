@@ -1,0 +1,788 @@
+#!/usr/bin/env python3
+"""Offline unit tests for mac_canary_receipt.py (controller-consume, real updater inspection, freshness, SemVer)."""
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import hashlib
+import io
+import json
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mac_canary_receipt as mcr  # noqa: E402
+
+
+def _hex(ch: str, n: int = 64) -> str:
+    return ch * n
+
+
+class MacCanaryReceiptTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.repo = self.tmp / "repo"
+        (self.repo / ".ade").mkdir(parents=True)
+        (self.repo / "docs" / "rollout").mkdir(parents=True)
+        (self.repo / "scripts" / "rollout").mkdir(parents=True)
+        (self.repo / ".ade" / "rollout.toml").write_text("schema = 1\n", encoding="utf-8")
+        (self.repo / "docs" / "rollout" / "RUNBOOK.md").write_text("# runbook\n", encoding="utf-8")
+        (self.repo / "docs" / "rollout" / "lessons.md").write_text("# lessons\n", encoding="utf-8")
+        (self.repo / "scripts" / "rollout" / "cs.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        (self.repo / "scripts" / "rollout" / "helper.py").write_text("print('ok')\n", encoding="utf-8")
+
+        self.control_dir = self.tmp / "control"
+        self.control_dir.mkdir(mode=0o700)
+        self.kit_manifest = self.control_dir / "kit-manifest.json"
+        km = mcr.build_kit_manifest(repo_root=self.repo, out_path=self.kit_manifest)
+        self.kit_sha = km["kit_manifest_sha256"]
+
+        # Real on-disk mock app bundle + signed zip + home + clean log for inspect-updater-bundle
+        self.app_path = self.tmp / "Paseo.app"
+        res_dir = self.app_path / "Contents" / "Resources"
+        res_dir.mkdir(parents=True)
+        (res_dir / "app.asar").write_bytes(b"real-asar-bytes-v0.21.1")
+        (res_dir / "disable-app-updates").write_text("1\n", encoding="utf-8")
+        self.zip_path = self.tmp / "Paseo-arm64-signed.zip"
+        self.zip_path.write_bytes(b"real-zip-bytes-v0.21.1")
+        self.asar_sha = hashlib.sha256((res_dir / "app.asar").read_bytes()).hexdigest()
+        self.zip_sha = hashlib.sha256(self.zip_path.read_bytes()).hexdigest()
+        self.cdhash = _hex("c", 40)
+
+        self.paseo_home_path = self.tmp / "mac-paseo-home"
+        self.paseo_home_path.mkdir()
+        (self.paseo_home_path / "paseo.pid").write_text(
+            json.dumps({"pid": 3003, "serverId": "srv_Tx7RCZhoP1fs", "listen": "127.0.0.1:6767"}),
+            encoding="utf-8",
+        )
+        self.paseo_home = str(self.paseo_home_path)
+        self.log_file = self.tmp / "main.log"
+        self.log_file.write_text("[info] Paseo started cleanly\n", encoding="utf-8")
+
+        self.t0 = dt.datetime(2026, 12, 11, 14, 0, 0, tzinfo=dt.timezone.utc)
+        self.rollout_id = "paseo-v0.21.1-fork13-20261211"
+        self.run_dir = str(self.tmp / "runs" / "20261211T140000Z")
+        self.online_run_dir = str(self.tmp / "runs" / "20261211T141500Z-online-smoke")
+        self.pins_file = self.control_dir / "pins.json"
+        self.control_state = self.control_dir / "control_state.json"
+        self.receipt_file = self.control_dir / "mac-canary-pass.json"
+        self.pins = {
+            "rollout_id": self.rollout_id,
+            "source_sha": _hex("a", 40),
+            "tree_sha": _hex("b", 40),
+            "release_tag": "v0.21.1-fork13",
+            "new_version": "0.21.1",
+            "new_fork_build": "djbclark fork 13",
+            "macos_zip_sha256": self.zip_sha,
+            "macos_asar_sha256": self.asar_sha,
+            "macos_cdhash": self.cdhash,
+            "macos_team_id": "XWZC8G497C",
+            "macos_cert_sha256": "7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150",
+            "kit_manifest_sha256": self.kit_sha,
+        }
+        self.pins_file.write_text(json.dumps(self.pins), encoding="utf-8")
+        mcr.write_control_state(
+            control_state_path=self.control_state,
+            pins_file=self.pins_file,
+            admitted_hosts=["bigmac", "vps-hub", "dann"],
+            offline_handoff_approved_hosts=["bigmac"],
+            expected_canary_run_dir=self.run_dir,
+            now=self.t0 + dt.timedelta(minutes=20),
+        )
+
+        self.ev = self.tmp / "ev"
+        self.ev.mkdir()
+        self.before_identity = self.ev / "identity-before.json"
+        self.before_identity.write_text(json.dumps({
+            "observed_at": "2026-12-11T14:00:00Z",
+            "server_id": "srv_Tx7RCZhoP1fs",
+            "paseo_home": self.paseo_home,
+            "supervisor_pid": 1001,
+        }), encoding="utf-8")
+
+        self.readiness = self.ev / "readiness-after.json"
+        self.readiness.write_text(json.dumps({
+            "ok": True,
+            "observed_at": "2026-12-11T14:03:00Z",
+            "server_id": "srv_Tx7RCZhoP1fs",
+            "paseo_home": self.paseo_home,
+            "restarts": 0,
+            "before_supervisor": {"pid": 1001, "start_time": 1700000000},
+            "after_supervisor": {"pid": 2002, "start_time": 1700000180, "worker_pid": 2003},
+        }), encoding="utf-8")
+
+        self.after_identity = self.ev / "identity-compare.json"
+        self.after_identity.write_text(json.dumps({
+            "ok": True,
+            "match": True,
+            "observed_at": "2026-12-11T14:04:00Z",
+            "server_id": "srv_Tx7RCZhoP1fs",
+            "paseo_home": self.paseo_home,
+            "supervisor_pid": 2002,
+            "differences": [],
+        }), encoding="utf-8")
+
+        self.plugins = self.ev / "plugin-inventory-after.json"
+        self.plugins.write_text(json.dumps({
+            "ok": True,
+            "status": "PASS",
+            "observed_at": "2026-12-11T14:05:00Z",
+            "host": "mac",
+            "server_id": "srv_Tx7RCZhoP1fs",
+            "paseo_home": self.paseo_home,
+            "supervisor_pid": 2002,
+            "plugins": [{"id": "vitals", "outcome": "current", "version": "1.3.1"}],
+        }), encoding="utf-8")
+
+        self.smoke_log = self.ev / "smoke.log"
+        self.smoke_log.write_text("1a ok\nSMOKE PASS.\n", encoding="utf-8")
+        self.smoke = self.ev / "smoke-receipt.json"
+        mcr.record_smoke_receipt(
+            host="mac",
+            run_dir=self.run_dir,
+            paseo_home=self.paseo_home,
+            readiness_after=self.readiness,
+            smoke_log=self.smoke_log,
+            pins_file=self.pins_file,
+            out_path=self.smoke,
+            now=self.t0 + dt.timedelta(minutes=6),
+        )
+
+        self.pre_quit_capture = self.ev / "online-readiness-before.json"
+        self.pre_quit_capture.write_text(json.dumps({
+            "paseo_home": self.paseo_home,
+            "observed_at": "2026-12-11T14:08:00Z",
+            "server_id": "srv_Tx7RCZhoP1fs",
+            "supervisor": {"pid": 2002, "ppid": 1, "started": 1700000180, "command": "Paseo Supervisor"},
+        }), encoding="utf-8")
+
+        self.post_quit_readiness = self.ev / "online-readiness-after.json"
+        self.post_quit_readiness.write_text(json.dumps({
+            "ok": True,
+            "observed_at": "2026-12-11T14:10:00Z",
+            "server_id": "srv_Tx7RCZhoP1fs",
+            "paseo_home": self.paseo_home,
+            "restarts": 0,
+            "before_supervisor": {"pid": 2002, "start_time": 1700000180},
+            "after_supervisor": {"pid": 3003, "start_time": 1700000600, "worker_pid": 3004},
+        }), encoding="utf-8")
+
+        self.updater_evidence = self.ev / "updater-inert.json"
+        mcr.inspect_updater_bundle(
+            host="mac",
+            app_path=self.app_path,
+            zip_path=self.zip_path,
+            paseo_home=self.paseo_home_path,
+            run_dir=self.online_run_dir,
+            log_file=self.log_file,
+            out_path=self.updater_evidence,
+            codesign_fn=lambda _p: f"CDHash={self.cdhash}\nTeamIdentifier=XWZC8G497C\n",
+            cert_sha256_fn=lambda _p: "7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150",
+            now=self.t0 + dt.timedelta(minutes=10, seconds=30),
+        )
+
+        self.online_quit = self.ev / "online-quit-receipt.json"
+        mcr.record_online_quit_receipt(
+            host="mac",
+            run_dir=self.run_dir,
+            online_run_dir=self.online_run_dir,
+            paseo_home=self.paseo_home,
+            pre_quit_capture=self.pre_quit_capture,
+            post_quit_readiness=self.post_quit_readiness,
+            updater_evidence=self.updater_evidence,
+            pins_file=self.pins_file,
+            out_path=self.online_quit,
+            now=self.t0 + dt.timedelta(minutes=11),
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _produce(self, now: dt.datetime | None = None) -> dict:
+        return mcr.produce_receipt(
+            rollout_id=self.rollout_id,
+            run_dir=self.run_dir,
+            pins_file=self.pins_file,
+            before_identity=self.before_identity,
+            readiness_after=self.readiness,
+            after_identity=self.after_identity,
+            plugin_inventory=self.plugins,
+            smoke_receipt=self.smoke,
+            pre_quit_capture=self.pre_quit_capture,
+            post_quit_readiness=self.post_quit_readiness,
+            online_quit_receipt=self.online_quit,
+            out_path=self.receipt_file,
+            now=now or (self.t0 + dt.timedelta(minutes=12)),
+        )
+
+    def test_held_grant_revocation_and_delayed_expiry_at_consume(self) -> None:
+        self._produce()
+        t_grant = self.t0 + dt.timedelta(minutes=21)
+        sha = _hex("d", 40)
+
+        # Both siblings obtain unexpired grants at generation G
+        g_vps = mcr.issue_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", target_sha=sha,
+            phase="pre-promote", repo_root=self.repo, ttl_seconds=120, now=t_grant,
+        )
+        g_dann = mcr.issue_controller_grant(
+            control_dir=self.control_dir, host="dann", target_sha=sha,
+            phase="pre-promote", repo_root=self.repo, ttl_seconds=120, now=t_grant,
+        )
+
+        # Delayed expiry: attempting to consume past grant.expires_at fails closed
+        with self.assertRaisesRegex(ValueError, "expired"):
+            mcr.consume_controller_grant(
+                control_dir=self.control_dir, host="vps-hub", grant_id=g_vps["grant_id"],
+                target_sha=sha, phase="pre-promote", repo_root=self.repo,
+                now=t_grant + dt.timedelta(seconds=121),
+            )
+
+        # vps-hub consumes while valid -> enters in_flight; exact same-grant retry is idempotent
+        consumed = mcr.consume_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", grant_id=g_vps["grant_id"],
+            target_sha=sha, phase="pre-promote", repo_root=self.repo,
+            now=t_grant + dt.timedelta(seconds=10),
+        )
+        self.assertTrue(consumed["ok"])
+        self.assertEqual(consumed["status"], "CONSUMED")
+        self.assertFalse(consumed["idempotent_retry"])
+        retry = mcr.consume_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", grant_id=g_vps["grant_id"],
+            target_sha=sha, phase="pre-promote", repo_root=self.repo,
+            now=t_grant + dt.timedelta(seconds=11),
+        )
+        self.assertTrue(retry["idempotent_retry"])
+        self.assertEqual(retry["grant_id"], g_vps["grant_id"])
+
+        # vps-hub fails -> revokes controller (bumping generation); dann tries to consume its
+        # ALREADY-HELD unexpired grant -> IMMEDIATELY REJECTED!
+        mcr.revoke_admission(
+            control_state_path=self.control_state, host="vps-hub",
+            reason="deploy failed", rollout_id=self.rollout_id,
+            now=t_grant + dt.timedelta(seconds=20),
+        )
+        with self.assertRaisesRegex(ValueError, "revoked by vps-hub"):
+            mcr.consume_controller_grant(
+                control_dir=self.control_dir, host="dann", grant_id=g_dann["grant_id"],
+                target_sha=sha, phase="pre-promote", repo_root=self.repo,
+                now=t_grant + dt.timedelta(seconds=25),
+            )
+
+    def test_rejects_restamping_stale_evidence_and_replay_from_other_run_dir(self) -> None:
+        # Refuses to restamp a historical chain older than max_evidence_age_hours (12h)
+        with self.assertRaisesRegex(ValueError, "refusing to restamp stale evidence"):
+            self._produce(now=self.t0 + dt.timedelta(hours=13))
+
+        # Produce fresh receipt, then tamper produced_at forward while final_observed_at is expired
+        self._produce(now=self.t0 + dt.timedelta(minutes=12))
+        now_late = self.t0 + dt.timedelta(hours=25)
+        mcr.write_control_state(
+            control_state_path=self.control_state,
+            pins_file=self.pins_file,
+            admitted_hosts=["bigmac", "vps-hub"],
+            expected_canary_run_dir=self.run_dir,
+            now=now_late,
+        )
+        rec = json.loads(self.receipt_file.read_text(encoding="utf-8"))
+        rec["produced_at"] = mcr._format_utc(now_late)
+        mcr._write_json_with_sidecar(self.receipt_file, rec)
+        with self.assertRaisesRegex(ValueError, "final_observed_at expired"):
+            mcr.verify_downstream_admission(
+                host="vps-hub",
+                receipt_path=self.receipt_file,
+                pins_file=self.pins_file,
+                control_state_path=self.control_state,
+                kit_manifest_path=self.kit_manifest,
+                repo_root=self.repo,
+                max_age_hours=24.0,
+                now=now_late,
+            )
+
+        # Replay from a different run_dir must fail closed
+        self._produce(now=self.t0 + dt.timedelta(minutes=12))
+        mcr.write_control_state(
+            control_state_path=self.control_state,
+            pins_file=self.pins_file,
+            admitted_hosts=["bigmac", "vps-hub"],
+            expected_canary_run_dir="/tmp/some-other-intended-run",
+            now=self.t0 + dt.timedelta(minutes=20),
+        )
+        with self.assertRaisesRegex(ValueError, "run_dir"):
+            mcr.verify_downstream_admission(
+                host="vps-hub",
+                receipt_path=self.receipt_file,
+                pins_file=self.pins_file,
+                control_state_path=self.control_state,
+                kit_manifest_path=self.kit_manifest,
+                repo_root=self.repo,
+                now=self.t0 + dt.timedelta(minutes=21),
+            )
+
+    def test_real_updater_inspection_works_on_bigmac_and_rejects_dirty_or_mismatched_bundle(self) -> None:
+        # Host-common inspect-updater-bundle succeeds on bigmac too!
+        bigmac_home = self.tmp / "bigmac-home"
+        bigmac_home.mkdir()
+        (bigmac_home / "paseo.pid").write_text(
+            json.dumps({"pid": 4004, "serverId": "srv_3QHQeiJniWBD"}), encoding="utf-8"
+        )
+        ev = mcr.inspect_updater_bundle(
+            host="bigmac",
+            app_path=self.app_path,
+            zip_path=self.zip_path,
+            paseo_home=bigmac_home,
+            run_dir=self.online_run_dir,
+            log_file=self.log_file,
+            out_path=self.ev / "bigmac-updater.json",
+            codesign_fn=lambda _p: f"CDHash={self.cdhash}\nTeamIdentifier=XWZC8G497C\n",
+            cert_sha256_fn=lambda _p: "7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150",
+        )
+        self.assertTrue(ev["ok"])
+        self.assertEqual(ev["host"], "bigmac")
+        self.assertEqual(ev["observed_asar_sha256"], self.asar_sha)
+
+        # Canary-only recorders still reject bigmac
+        with self.assertRaisesRegex(ValueError, "must be 'mac'"):
+            mcr.record_smoke_receipt(
+                host="bigmac", run_dir=self.run_dir, paseo_home=str(bigmac_home),
+                readiness_after=self.readiness, smoke_log=self.smoke_log,
+                pins_file=self.pins_file, out_path=self.ev / "bm-smoke.json",
+            )
+        with self.assertRaisesRegex(ValueError, "must be 'mac'"):
+            mcr.record_online_quit_receipt(
+                host="bigmac", run_dir=self.run_dir, online_run_dir=self.online_run_dir,
+                paseo_home=str(bigmac_home), pre_quit_capture=self.pre_quit_capture,
+                post_quit_readiness=self.post_quit_readiness, updater_evidence=self.updater_evidence,
+                pins_file=self.pins_file, out_path=self.ev / "bm-oq.json",
+            )
+
+        # Present app-update.yml fails inspect-updater-bundle
+        yml = self.app_path / "Contents" / "Resources" / "app-update.yml"
+        yml.write_text("provider: github\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "app-update.yml must be absent"):
+            mcr.inspect_updater_bundle(
+                host="mac", app_path=self.app_path, zip_path=self.zip_path,
+                paseo_home=self.paseo_home_path, run_dir=self.online_run_dir,
+                log_file=self.log_file, out_path=self.ev / "bad-yml.json",
+                codesign_fn=lambda _p: f"CDHash={self.cdhash}\nTeamIdentifier=XWZC8G497C\n",
+            cert_sha256_fn=lambda _p: "7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150",
+            )
+        yml.unlink()
+
+        # Dirty updater log fails inspect-updater-bundle
+        dirty_log = self.tmp / "dirty.log"
+        dirty_log.write_text("Downloading update 0.21.2\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "updater log is not clean"):
+            mcr.inspect_updater_bundle(
+                host="mac", app_path=self.app_path, zip_path=self.zip_path,
+                paseo_home=self.paseo_home_path, run_dir=self.online_run_dir,
+                log_file=dirty_log, out_path=self.ev / "bad-log.json",
+                codesign_fn=lambda _p: f"CDHash={self.cdhash}\nTeamIdentifier=XWZC8G497C\n",
+            cert_sha256_fn=lambda _p: "7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150",
+            )
+
+        # Mismatched observed_asar_sha256 fails record-online-quit
+        bad_ue = json.loads(self.updater_evidence.read_text(encoding="utf-8"))
+        bad_ue["observed_asar_sha256"] = _hex("f", 64)
+        bad_ue_path = self.ev / "bad-asar-ue.json"
+        bad_ue_path.write_text(json.dumps(bad_ue), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "observed_asar_sha256"):
+            mcr.record_online_quit_receipt(
+                host="mac", run_dir=self.run_dir, online_run_dir=self.online_run_dir,
+                paseo_home=self.paseo_home, pre_quit_capture=self.pre_quit_capture,
+                post_quit_readiness=self.post_quit_readiness, updater_evidence=bad_ue_path,
+                pins_file=self.pins_file, out_path=self.ev / "bad-oq.json",
+            )
+
+        # Wrong leaf cert SHA-256 fails closed
+        bad_cert_ue = json.loads(self.updater_evidence.read_text(encoding="utf-8"))
+        bad_cert_ue["observed_cert_sha256"] = _hex("9", 64)
+        bad_cert_path = self.ev / "bad-cert-ue.json"
+        bad_cert_path.write_text(json.dumps(bad_cert_ue), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "observed_cert_sha256"):
+            mcr.record_online_quit_receipt(
+                host="mac", run_dir=self.run_dir, online_run_dir=self.online_run_dir,
+                paseo_home=self.paseo_home, pre_quit_capture=self.pre_quit_capture,
+                post_quit_readiness=self.post_quit_readiness, updater_evidence=bad_cert_path,
+                pins_file=self.pins_file, out_path=self.ev / "bad-cert-oq.json",
+            )
+
+    def test_rejects_broken_lineage_out_of_order_and_prerelease_vitals(self) -> None:
+        bad_p = json.loads(self.plugins.read_text(encoding="utf-8"))
+        bad_p["plugins"][0]["version"] = "1.3.1-rc.1"
+        self.plugins.write_text(json.dumps(bad_p), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "1.3.1-rc.1"):
+            self._produce()
+
+        bad_p["plugins"][0]["version"] = "1.3.1"
+        bad_p["observed_at"] = "2026-12-11T14:03:30Z"
+        self.plugins.write_text(json.dumps(bad_p), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "out-of-order"):
+            self._produce()
+
+        bad_p["observed_at"] = "2026-12-11T14:05:00Z"
+        bad_p["supervisor_pid"] = 9999
+        self.plugins.write_text(json.dumps(bad_p), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "broken supervisor lineage"):
+            self._produce()
+
+    def test_refresh_preserves_in_flight_blocks_revoked_clear_and_gates_bigmac_handoff(self) -> None:
+        self._produce()
+        t_ops = self.t0 + dt.timedelta(minutes=21)
+        sha = _hex("d", 40)
+
+        # vps-hub obtains & consumes grant -> enters in_flight; dann also holds an active grant
+        g_vps = mcr.issue_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", target_sha=sha,
+            phase="pre-promote", repo_root=self.repo, ttl_seconds=120, now=t_ops,
+        )
+        g_dann = mcr.issue_controller_grant(
+            control_dir=self.control_dir, host="dann", target_sha=sha,
+            phase="pre-promote", repo_root=self.repo, ttl_seconds=120, now=t_ops,
+        )
+        mcr.consume_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", grant_id=g_vps["grant_id"],
+            target_sha=sha, phase="pre-promote", repo_root=self.repo, now=t_ops + dt.timedelta(seconds=5),
+        )
+
+        # Ordinary refresh preserves in_flight["vps-hub"] and dann's unexpired grant!
+        refreshed = mcr.write_control_state(
+            control_state_path=self.control_state,
+            pins_file=self.pins_file,
+            admitted_hosts=["vps-hub", "dann"],
+            expected_canary_run_dir=self.run_dir,
+            now=t_ops + dt.timedelta(seconds=10),
+        )
+        self.assertIn("vps-hub", refreshed["in_flight"])
+        self.assertIn(g_dann["grant_id"], refreshed["grants"])
+
+        # Approving bigmac offline handoff while vps-hub is in_flight MUST fail closed!
+        with self.assertRaisesRegex(ValueError, "cannot approve bigmac offline handoff while hosts are in_flight"):
+            mcr.write_control_state(
+                control_state_path=self.control_state,
+                pins_file=self.pins_file,
+                admitted_hosts=["bigmac"],
+                offline_handoff_approved_hosts=["bigmac"],
+                expected_canary_run_dir=self.run_dir,
+                now=t_ops + dt.timedelta(seconds=12),
+            )
+
+        # Terminal reconciliation via controller-complete clears in_flight["vps-hub"]
+        comp = mcr.complete_controller_operation(
+            control_dir=self.control_dir,
+            host="vps-hub",
+            grant_id=g_vps["grant_id"],
+            phase="pre-promote",
+            outcome="succeeded",
+            observed_revision=sha,
+            now=t_ops + dt.timedelta(seconds=15),
+        )
+        self.assertEqual(comp["in_flight_remaining"], [])
+        self.assertEqual(comp["record"]["outcome"], "succeeded")
+
+        # Now bigmac offline handoff succeeds!
+        bigmac_ok = mcr.write_control_state(
+            control_state_path=self.control_state,
+            pins_file=self.pins_file,
+            admitted_hosts=["bigmac"],
+            offline_handoff_approved_hosts=["bigmac"],
+            expected_canary_run_dir=self.run_dir,
+            now=t_ops + dt.timedelta(seconds=20),
+        )
+        self.assertIn("bigmac", bigmac_ok["offline_handoff_approved_hosts"])
+
+        # Revoke -> ordinary admit MUST FAIL CLOSED (never silently clears REVOKED!)
+        rev = mcr.revoke_admission(
+            control_state_path=self.control_state,
+            host="vps-hub",
+            reason="upgrade failed",
+            rollout_id=self.rollout_id,
+            now=t_ops + dt.timedelta(seconds=25),
+        )
+        with self.assertRaisesRegex(ValueError, "cannot refresh REVOKED controller state"):
+            mcr.write_control_state(
+                control_state_path=self.control_state,
+                pins_file=self.pins_file,
+                admitted_hosts=["vps-hub"],
+                expected_canary_run_dir=self.run_dir,
+                now=t_ops + dt.timedelta(seconds=30),
+            )
+
+        # Wrong generation on controller-readmit fails; exact revoked generation succeeds & bumps generation
+        with self.assertRaisesRegex(ValueError, "from_revoked_generation"):
+            mcr.readmit_control_state(
+                control_state_path=self.control_state,
+                pins_file=self.pins_file,
+                from_revoked_generation=rev["generation"] - 1,
+                recovery_reason="rolled back and verified",
+                admitted_hosts=["vps-hub"],
+                expected_canary_run_dir=self.run_dir,
+                now=t_ops + dt.timedelta(seconds=35),
+            )
+        readmitted = mcr.readmit_control_state(
+            control_state_path=self.control_state,
+            pins_file=self.pins_file,
+            from_revoked_generation=rev["generation"],
+            recovery_reason="rolled back and verified",
+            admitted_hosts=["vps-hub"],
+            expected_canary_run_dir=self.run_dir,
+            now=t_ops + dt.timedelta(seconds=35),
+        )
+        self.assertEqual(readmitted["status"], "ADMITTED")
+        self.assertEqual(readmitted["generation"], rev["generation"] + 1)
+        self.assertEqual(readmitted["readmitted_from_generation"], rev["generation"])
+
+    def test_consume_samples_clock_after_lock_and_validation(self) -> None:
+        self._produce()
+        t_grant = self.t0 + dt.timedelta(minutes=21)
+        sha = _hex("e", 40)
+        grant = mcr.issue_controller_grant(
+            control_dir=self.control_dir,
+            host="vps-hub",
+            target_sha=sha,
+            phase="pre-promote",
+            repo_root=self.repo,
+            ttl_seconds=60,
+            now=t_grant,
+        )
+
+        # Simulate clock staying valid before/during verify_kit_manifest, then advancing past
+        # grant.expires_at INSIDE the lock/validation boundary!
+        current_time = [t_grant + dt.timedelta(seconds=10)]
+        orig_verify_kit = mcr.verify_kit_manifest
+
+        def slow_verify_kit(*args, **kwargs):
+            res = orig_verify_kit(*args, **kwargs)
+            current_time[0] = t_grant + dt.timedelta(seconds=65)  # elapsed past 60s TTL during validation!
+            return res
+
+        with mock.patch.object(mcr, "verify_kit_manifest", side_effect=slow_verify_kit):
+            with self.assertRaisesRegex(ValueError, "expired .* before mutation"):
+                mcr.consume_controller_grant(
+                    control_dir=self.control_dir,
+                    host="vps-hub",
+                    grant_id=grant["grant_id"],
+                    target_sha=sha,
+                    phase="pre-promote",
+                    repo_root=self.repo,
+                    clock=lambda: current_time[0],
+                )
+
+    def test_mandatory_expected_canary_run_dir_in_admit_and_verify(self) -> None:
+        self._produce()
+        # Missing expected_canary_run_dir fails in write_control_state
+        with self.assertRaisesRegex(ValueError, "--expected-canary-run-dir is required"):
+            mcr.write_control_state(
+                control_state_path=self.control_state,
+                pins_file=self.pins_file,
+                admitted_hosts=["vps-hub"],
+                expected_canary_run_dir=None,
+                now=self.t0 + dt.timedelta(minutes=20),
+            )
+        # CLI `admit` without --expected-canary-run-dir fails closed (rc=1) for non-linux-only pins
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = mcr.main([
+                "admit",
+                "--control-state", str(self.control_state),
+                "--pins-file", str(self.pins_file),
+                "--admit-host", "vps-hub",
+            ])
+        self.assertEqual(rc, 1)
+
+        # Stripping expected_canary_run_dir from control_state.json fails closed in verify
+        raw = json.loads(self.control_state.read_text(encoding="utf-8"))
+        raw["expected_canary_run_dir"] = None
+        mcr._write_json_with_sidecar(self.control_state, raw)
+        with self.assertRaisesRegex(ValueError, "missing mandatory non-empty expected_canary_run_dir"):
+            mcr.verify_downstream_admission(
+                host="vps-hub",
+                receipt_path=self.receipt_file,
+                pins_file=self.pins_file,
+                control_state_path=self.control_state,
+                kit_manifest_path=self.kit_manifest,
+                repo_root=self.repo,
+                now=self.t0 + dt.timedelta(minutes=21),
+            )
+
+    def test_rejects_conflicting_same_host_grant_overwrite_and_allows_idempotent_retry(self) -> None:
+        self._produce()
+        t_ops = self.t0 + dt.timedelta(minutes=21)
+        sha = _hex("f", 40)
+
+        # Issue TWO distinct valid pre-promote grants (G1, G2) for vps-hub BEFORE consuming either
+        g1 = mcr.issue_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", target_sha=sha,
+            phase="pre-promote", repo_root=self.repo, ttl_seconds=120, now=t_ops,
+        )
+        g2 = mcr.issue_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", target_sha=sha,
+            phase="pre-promote", repo_root=self.repo, ttl_seconds=120, now=t_ops,
+        )
+        self.assertNotEqual(g1["grant_id"], g2["grant_id"])
+
+        # Consume G1 -> enters in_flight["vps-hub"]
+        c1 = mcr.consume_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", grant_id=g1["grant_id"],
+            target_sha=sha, phase="pre-promote", repo_root=self.repo, now=t_ops + dt.timedelta(seconds=5),
+        )
+        self.assertFalse(c1["idempotent_retry"])
+
+        # Attempting to issue a new grant for vps-hub while G1 is in_flight MUST FAIL CLOSED
+        with self.assertRaisesRegex(ValueError, "already has an unresolved in_flight operation"):
+            mcr.issue_controller_grant(
+                control_dir=self.control_dir, host="vps-hub", target_sha=sha,
+                phase="pre-promote", repo_root=self.repo, ttl_seconds=120,
+                now=t_ops + dt.timedelta(seconds=6),
+            )
+
+        # Attempting to consume G2 (different grant_id) while G1 is in_flight MUST FAIL CLOSED
+        # and leave in_flight["vps-hub"]["grant_id"] == G1 intact!
+        with self.assertRaisesRegex(ValueError, "refusing to overwrite"):
+            mcr.consume_controller_grant(
+                control_dir=self.control_dir, host="vps-hub", grant_id=g2["grant_id"],
+                target_sha=sha, phase="pre-promote", repo_root=self.repo,
+                now=t_ops + dt.timedelta(seconds=7),
+            )
+        state = json.loads(self.control_state.read_text(encoding="utf-8"))
+        self.assertEqual(state["in_flight"]["vps-hub"]["grant_id"], g1["grant_id"])
+
+        # Exact same-grant retry of G1 while G1 is still in_flight -> safe idempotent success
+        retry = mcr.consume_controller_grant(
+            control_dir=self.control_dir, host="vps-hub", grant_id=g1["grant_id"],
+            target_sha=sha, phase="pre-promote", repo_root=self.repo,
+            now=t_ops + dt.timedelta(seconds=8),
+        )
+        self.assertTrue(retry["ok"])
+        self.assertTrue(retry["idempotent_retry"])
+        self.assertEqual(retry["grant_id"], g1["grant_id"])
+
+        # Complete G1 -> succeeds and clears in_flight["vps-hub"]
+        comp = mcr.complete_controller_operation(
+            control_dir=self.control_dir, host="vps-hub", grant_id=g1["grant_id"],
+            phase="pre-promote", outcome="succeeded", observed_revision=sha,
+            now=t_ops + dt.timedelta(seconds=10),
+        )
+        self.assertEqual(comp["in_flight_remaining"], [])
+
+        # Replaying G1 AFTER completion MUST FAIL CLOSED ("already consumed")!
+        with self.assertRaisesRegex(ValueError, "already consumed"):
+            mcr.consume_controller_grant(
+                control_dir=self.control_dir, host="vps-hub", grant_id=g1["grant_id"],
+                target_sha=sha, phase="pre-promote", repo_root=self.repo,
+                now=t_ops + dt.timedelta(seconds=12),
+            )
+
+    def test_linux_only_admission_and_guards(self) -> None:
+        linux_ctrl = self.tmp / "linux-ctrl"
+        linux_ctrl.mkdir(mode=0o700)
+        km = mcr.build_kit_manifest(repo_root=self.repo, out_path=linux_ctrl / "kit-manifest.json")
+        linux_pins_path = linux_ctrl / "pins.json"
+        linux_pins = {
+            "rollout_scope": "linux-only",
+            "rollout_id": "paseo-v0.21.1-fork15-linux",
+            "source_sha": _hex("a", 40),
+            "tree_sha": _hex("b", 40),
+            "new_version": "0.21.1",
+            "new_fork_build": "15",
+            "paseo_nix_rev": _hex("c", 40),
+            "paseo_nix_tarball_sha256": _hex("d", 64),
+            "kit_manifest_sha256": km["kit_manifest_sha256"],
+            "linux_deploy_remotes": {
+                "vps-hub": "https://github.com/djbclark/site-djbclark.git",
+                "dann": "https://github.com/djbclark/site-dann.git",
+            },
+        }
+        linux_pins_path.write_text(json.dumps(linux_pins), encoding="utf-8")
+        linux_cs = linux_ctrl / "control_state.json"
+
+        # Refuse bigmac, offline handoff, or expected_canary_run_dir under linux-only pins
+        with self.assertRaisesRegex(ValueError, "subset of"):
+            mcr.write_control_state(
+                control_state_path=linux_cs,
+                pins_file=linux_pins_path,
+                admitted_hosts=["bigmac"],
+                now=self.t0,
+            )
+        with self.assertRaisesRegex(ValueError, "offline_handoff_approved_hosts is refused"):
+            mcr.write_control_state(
+                control_state_path=linux_cs,
+                pins_file=linux_pins_path,
+                admitted_hosts=["vps-hub"],
+                offline_handoff_approved_hosts=["vps-hub"],
+                now=self.t0,
+            )
+        with self.assertRaisesRegex(ValueError, "expected_canary_run_dir must be omitted"):
+            mcr.write_control_state(
+                control_state_path=linux_cs,
+                pins_file=linux_pins_path,
+                admitted_hosts=["vps-hub"],
+                expected_canary_run_dir="/tmp/some-mac-run",
+                now=self.t0,
+            )
+
+        # Admit vps-hub + dann cleanly with no mac canary
+        mcr.write_control_state(
+            control_state_path=linux_cs,
+            pins_file=linux_pins_path,
+            admitted_hosts=["vps-hub", "dann"],
+            now=self.t0,
+        )
+        verdict = mcr.verify_linux_admission(
+            host="vps-hub",
+            pins_file=linux_pins_path,
+            control_state_path=linux_cs,
+            kit_manifest_path=linux_ctrl / "kit-manifest.json",
+            repo_root=self.repo,
+            expect_rollout_id="paseo-v0.21.1-fork15-linux",
+            now=self.t0 + dt.timedelta(minutes=2),
+        )
+        self.assertTrue(verdict["ok"])
+        self.assertEqual(verdict["scope"], "linux-only")
+        self.assertIsNone(verdict["expected_canary_run_dir"])
+
+        # verify_linux_admission refuses mac/bigmac
+        with self.assertRaisesRegex(ValueError, "linux-only admission host"):
+            mcr.verify_linux_admission(
+                host="bigmac",
+                pins_file=linux_pins_path,
+                control_state_path=linux_cs,
+                kit_manifest_path=linux_ctrl / "kit-manifest.json",
+                repo_root=self.repo,
+                now=self.t0 + dt.timedelta(minutes=2),
+            )
+
+        # Controller grant + consume work under linux-only scope with no mac-canary-pass.json
+        sha = _hex("e", 40)
+        g = mcr.issue_controller_grant(
+            control_dir=linux_ctrl, host="vps-hub", target_sha=sha,
+            phase="pre-promote", repo_root=self.repo, now=self.t0 + dt.timedelta(minutes=3),
+        )
+        c = mcr.consume_controller_grant(
+            control_dir=linux_ctrl, host="vps-hub", grant_id=g["grant_id"],
+            target_sha=sha, phase="pre-promote", repo_root=self.repo,
+            now=self.t0 + dt.timedelta(minutes=3, seconds=5),
+        )
+        self.assertTrue(c["ok"])
+
+        # Revoked state fails closed
+        mcr.revoke_admission(
+            control_state_path=linux_cs, host="vps-hub", reason="test revoke", now=self.t0 + dt.timedelta(minutes=4),
+        )
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            mcr.verify_linux_admission(
+                host="dann",
+                pins_file=linux_pins_path,
+                control_state_path=linux_cs,
+                kit_manifest_path=linux_ctrl / "kit-manifest.json",
+                repo_root=self.repo,
+                now=self.t0 + dt.timedelta(minutes=4, seconds=10),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
