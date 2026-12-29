@@ -215,15 +215,15 @@ const SCHEMA_SINGLE_KEYWORDS = new Set([
 ]);
 const SCHEMA_ARRAY_KEYWORDS = new Set(["allOf", "anyOf", "oneOf", "prefixItems"]);
 
-function validateStructuredSchemaProperty(key: string, entry: unknown): void {
+function validateStructuredSchemaProperty(key: string): void {
   if (key === "$async") {
     throw new StructuredAgentSchemaError("Async JSON schemas are not supported");
   }
   if (key === "$dynamicRef" || key === "$recursiveRef") {
     throw new StructuredAgentSchemaError("Dynamic JSON schema references are not supported");
   }
-  if (key === "$ref" && (typeof entry !== "string" || !entry.startsWith("#/"))) {
-    throw new StructuredAgentSchemaError("External JSON schema references are not supported");
+  if (key === "$ref") {
+    throw new StructuredAgentSchemaError("JSON schema references are not supported");
   }
   if (key === "pattern" || key === "patternProperties") {
     throw new StructuredAgentSchemaError("Regex patterns in JSON schemas are not supported");
@@ -250,7 +250,14 @@ function walkStructuredSchemaKeyword(
   depth: number,
   state: { nodes: number },
 ): void {
-  validateStructuredSchemaProperty(key, entry);
+  validateStructuredSchemaProperty(key);
+  if (key === "dependencies" && isPlainRecord(entry)) {
+    recordSchemaNode(depth, state);
+    for (const depValue of Object.values(entry)) {
+      walkStructuredJsonSchema(depValue, depth + 1, state, !Array.isArray(depValue));
+    }
+    return;
+  }
   if (SCHEMA_MAP_KEYWORDS.has(key) && isPlainRecord(entry)) {
     recordSchemaNode(depth, state);
     for (const subschema of Object.values(entry)) {
@@ -511,6 +518,21 @@ function extractFirstJsonSnippet(text: string): string | null {
   return null;
 }
 
+function containsNonFiniteNumber(value: unknown): boolean {
+  if (typeof value === "number") {
+    return !Number.isFinite(value);
+  }
+  if (value === null || typeof value !== "object") {
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => containsNonFiniteNumber(item));
+  }
+  return Object.values(value as Record<string, unknown>).some((entry) =>
+    containsNonFiniteNumber(entry),
+  );
+}
+
 export async function getStructuredAgentResponse<T>(
   options: StructuredAgentResponseOptions<T>,
 ): Promise<T> {
@@ -540,6 +562,15 @@ export async function getStructuredAgentResponse<T>(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       lastErrors = [`Invalid JSON: ${message}`];
+      if (attempt === maxRetries) {
+        break;
+      }
+      attemptPrompt = buildRetryPrompt(basePrompt, lastErrors);
+      continue;
+    }
+
+    if (containsNonFiniteNumber(parsed)) {
+      lastErrors = ["Invalid JSON: numbers must be finite"];
       if (attempt === maxRetries) {
         break;
       }
@@ -600,6 +631,14 @@ export async function raceWithDeadlineAndSignal<T>(
       throw new StructuredAgentTimeoutError(timeoutMs);
     }
     return result;
+  } catch (error) {
+    if (signal?.aborted || error instanceof StructuredAgentAbortedError) {
+      throw new StructuredAgentAbortedError();
+    }
+    if (deadlineMs - performance.now() <= 0) {
+      throw new StructuredAgentTimeoutError(timeoutMs);
+    }
+    throw error;
   } finally {
     clearTimeout(timer);
     if (signal && onAbort) {

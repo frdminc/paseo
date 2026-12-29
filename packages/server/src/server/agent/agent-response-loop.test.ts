@@ -14,6 +14,7 @@ import {
   MAX_STRUCTURED_GENERATION_TIMEOUT_MS,
   clampStructuredGenerationTimeoutMs,
   prepareStructuredJsonSchemaValidator,
+  raceWithDeadlineAndSignal,
   type AgentCaller,
 } from "./agent-response-loop.js";
 import type { AgentManager } from "./agent-manager.js";
@@ -761,6 +762,81 @@ describe("generateStructuredAgentResponseWithFallback", () => {
       expect((err as StructuredAgentFallbackError).timedOut).toBe(true);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("rejects draft-07 object dependencies with regex and local $ref while allowing array dependencies", () => {
+    expect(() =>
+      prepareStructuredJsonSchemaValidator({
+        type: "object",
+        dependencies: {
+          a: { properties: { b: { type: "string", pattern: "^a+$" } } },
+        },
+      }),
+    ).toThrow(StructuredAgentSchemaError);
+
+    expect(() =>
+      prepareStructuredJsonSchemaValidator({
+        type: "object",
+        properties: { meta: { const: { pattern: "^a+$" } } },
+        $ref: "#/properties/meta/const",
+      }),
+    ).toThrow(StructuredAgentSchemaError);
+
+    const arrayDep = prepareStructuredJsonSchemaValidator({
+      type: "object",
+      dependencies: { a: ["b"] },
+    });
+    expect(arrayDep.validate({ a: 1 }).ok).toBe(false);
+    expect(arrayDep.validate({ a: 1, b: 2 }).ok).toBe(true);
+  });
+
+  it("rejects non-finite JSON numbers before schema validation and retries", async () => {
+    const anySchema = { type: "object", properties: { value: { type: "number" }, extra: {} } };
+    const { caller, prompts } = createScriptedCaller([
+      '{"value":1e309}',
+      '{"value":1,"extra":{"nested":-1e309}}',
+      '{"value":42,"extra":{"nested":3}}',
+    ]);
+    const result = await getStructuredAgentResponse({
+      caller,
+      prompt: "Return numbers",
+      schema: anySchema,
+      maxRetries: 2,
+    });
+    expect(result).toEqual({ value: 42, extra: { nested: 3 } });
+    expect(prompts).toHaveLength(3);
+  });
+
+  it("converts a late rejection after deadline to timeout while preserving abort precedence", async () => {
+    const nowSpy = vi.spyOn(performance, "now");
+    let now = 100;
+    nowSpy.mockImplementation(() => now);
+    try {
+      const lateReject = new Promise<string>((_, reject) => {
+        setTimeout(() => {
+          now = 250;
+          reject(new Error("provider failed late"));
+        }, 5);
+      });
+      await expect(raceWithDeadlineAndSignal(lateReject, 200, 100)).rejects.toBeInstanceOf(
+        StructuredAgentTimeoutError,
+      );
+
+      const controller = new AbortController();
+      now = 100;
+      const lateAbortReject = new Promise<string>((_, reject) => {
+        setTimeout(() => {
+          now = 250;
+          controller.abort();
+          reject(new Error("provider failed after abort"));
+        }, 5);
+      });
+      await expect(
+        raceWithDeadlineAndSignal(lateAbortReject, 200, 100, controller.signal),
+      ).rejects.toBeInstanceOf(StructuredAgentAbortedError);
+    } finally {
+      nowSpy.mockRestore();
     }
   });
 });
