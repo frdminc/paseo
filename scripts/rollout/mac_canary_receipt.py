@@ -2687,6 +2687,7 @@ def revoke_admission(
 
 _DETACHED_REVOKE_LOCK_HOOK: Callable[[str, Path], None] | None = None
 _DETACHED_INSTALL_LOCK_HOOK: Callable[[str, Path], None] | None = None
+_DETACHED_VERIFIED_ABSENT_LOCK_HOOK: Callable[[str, Path], None] | None = None
 _DETACHED_WRITE_INTENT_LEGACY_KEYS = frozenset({
     "schema",
     "kind",
@@ -3149,19 +3150,81 @@ def verify_detached_snapshot_present_for_r23(
         )
 
 
-def verify_detached_snapshot_absent_for_r23(
+def _assert_detached_snapshot_absent_locked(
     *,
     control_state_path: Path,
     rollout_id: str,
     authoritative_control_dir: Path,
 ) -> dict[str, Any]:
-    """Verify no detached snapshot or write-intent artifact remains before R23 verified-absent closure."""
+    parent = control_state_path.parent
+    sha_path = control_state_path.with_name(control_state_path.name + ".sha256")
+    intent_path = _detached_write_intent_path(control_state_path)
+    gen_dir = parent / f".{control_state_path.name}.generations"
+    default_gen_dir = parent / ".control_state.json.generations"
+    if parent.resolve() == authoritative_control_dir.resolve():
+        raise ValueError(
+            f"refusing R23 verified-absent closure targeting authoritative controller directory: {parent}"
+        )
+    for gd in (gen_dir, default_gen_dir):
+        if gd.exists() or gd.is_symlink():
+            raise ValueError(
+                f"refusing R23 verified-absent closure in generation-journaled controller directory: {gd}"
+            )
+    checked: set[str] = set()
+    for cand in (
+        control_state_path,
+        sha_path,
+        intent_path,
+        parent / "control_state.json",
+        parent / "control_state.json.sha256",
+        parent / ".control_state.json.write-intent.json",
+    ):
+        key = str(cand)
+        if key in checked:
+            continue
+        checked.add(key)
+        if cand.exists() or cand.is_symlink():
+            raise ValueError(
+                f"detached snapshot artifact still present at {cand}; "
+                "use --adopt-r23-local-cleanup-target instead of --adopt-r23-local-cleanup-absent"
+            )
+    for entry in sorted(parent.iterdir(), key=lambda p: p.name):
+        if not entry.name.endswith(".json") or entry.is_symlink():
+            continue
+        try:
+            if not stat.S_ISREG(entry.lstat().st_mode):
+                continue
+            parsed = json.loads(entry.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if (
+            isinstance(parsed, dict)
+            and parsed.get("schema") == SCHEMA
+            and parsed.get("rollout_id") == rollout_id
+            and (
+                parsed.get("status") in ("ADMITTED", "REVOKED", "REVOKED_INDETERMINATE")
+                or parsed.get("kind") == "detached_snapshot_write_intent"
+            )
+        ):
+            raise ValueError(
+                f"detached snapshot or write-intent artifact for rollout_id={rollout_id!r} still present at "
+                f"{entry}; use --adopt-r23-local-cleanup-target instead of --adopt-r23-local-cleanup-absent"
+            )
+    return {"ok": True, "verified_absent": True, "path": str(control_state_path.resolve())}
+
+
+@contextlib.contextmanager
+def hold_verified_absent_detached_snapshot_lock_for_r23(
+    *,
+    control_state_path: Path,
+    rollout_id: str,
+    authoritative_control_dir: Path,
+):
+    """Hold destination `.control.lock` across final R23 absence verification and journal publication."""
     if not isinstance(rollout_id, str) or not rollout_id.strip():
         raise ValueError("rollout_id must be a non-empty string")
     clean_rid = rollout_id.strip()
     parent = control_state_path.parent
-    sha_path = control_state_path.with_name(control_state_path.name + ".sha256")
-    intent_path = _detached_write_intent_path(control_state_path)
     gen_dir = parent / f".{control_state_path.name}.generations"
     default_gen_dir = parent / ".control_state.json.generations"
     if not parent.exists() or not parent.is_dir():
@@ -3181,57 +3244,32 @@ def verify_detached_snapshot_absent_for_r23(
             raise ValueError(
                 f"refusing R23 verified-absent closure in generation-journaled controller directory: {gd}"
             )
+    if _DETACHED_VERIFIED_ABSENT_LOCK_HOOK is not None:
+        _DETACHED_VERIFIED_ABSENT_LOCK_HOOK("before_lock", control_state_path)
     with _control_lock(parent):
-        if parent.resolve() == authoritative_control_dir.resolve():
-            raise ValueError(
-                f"refusing R23 verified-absent closure targeting authoritative controller directory: {parent}"
-            )
-        for gd in (gen_dir, default_gen_dir):
-            if gd.exists() or gd.is_symlink():
-                raise ValueError(
-                    f"refusing R23 verified-absent closure in generation-journaled controller directory: {gd}"
-                )
-        checked: set[str] = set()
-        for cand in (
-            control_state_path,
-            sha_path,
-            intent_path,
-            parent / "control_state.json",
-            parent / "control_state.json.sha256",
-            parent / ".control_state.json.write-intent.json",
-        ):
-            key = str(cand)
-            if key in checked:
-                continue
-            checked.add(key)
-            if cand.exists() or cand.is_symlink():
-                raise ValueError(
-                    f"detached snapshot artifact still present at {cand}; "
-                    "use --adopt-r23-local-cleanup-target instead of --adopt-r23-local-cleanup-absent"
-                )
-        for entry in sorted(parent.iterdir(), key=lambda p: p.name):
-            if not entry.name.endswith(".json") or entry.is_symlink():
-                continue
-            try:
-                if not stat.S_ISREG(entry.lstat().st_mode):
-                    continue
-                parsed = json.loads(entry.read_bytes().decode("utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if (
-                isinstance(parsed, dict)
-                and parsed.get("schema") == SCHEMA
-                and parsed.get("rollout_id") == clean_rid
-                and (
-                    parsed.get("status") in ("ADMITTED", "REVOKED", "REVOKED_INDETERMINATE")
-                    or parsed.get("kind") == "detached_snapshot_write_intent"
-                )
-            ):
-                raise ValueError(
-                    f"detached snapshot or write-intent artifact for rollout_id={clean_rid!r} still present at "
-                    f"{entry}; use --adopt-r23-local-cleanup-target instead of --adopt-r23-local-cleanup-absent"
-                )
-    return {"ok": True, "verified_absent": True, "path": str(control_state_path.resolve())}
+        info = _assert_detached_snapshot_absent_locked(
+            control_state_path=control_state_path,
+            rollout_id=clean_rid,
+            authoritative_control_dir=authoritative_control_dir,
+        )
+        if _DETACHED_VERIFIED_ABSENT_LOCK_HOOK is not None:
+            _DETACHED_VERIFIED_ABSENT_LOCK_HOOK("inside_lock_after_verify", control_state_path)
+        yield info
+
+
+def verify_detached_snapshot_absent_for_r23(
+    *,
+    control_state_path: Path,
+    rollout_id: str,
+    authoritative_control_dir: Path,
+) -> dict[str, Any]:
+    """Verify no detached snapshot or write-intent artifact remains before R23 verified-absent closure."""
+    with hold_verified_absent_detached_snapshot_lock_for_r23(
+        control_state_path=control_state_path,
+        rollout_id=rollout_id,
+        authoritative_control_dir=authoritative_control_dir,
+    ) as info:
+        return info
 
 
 def _write_detached_snapshot_pair_locked(

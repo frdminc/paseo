@@ -3548,6 +3548,7 @@ def _finalize_reconciled_intent_with_local_cleanup(
     now_str = mcr._format_utc(now or mcr._utc_now())
     if control_state_path is None:
         clean_payload.pop("local_cleanup_control_state_path", None)
+        clean_payload.pop("local_cleanup_require_existing_snapshot", None)
         committed = mcr._write_atomic_journal(intent_path, {
             **clean_payload,
             "state": "reconciled_revoked",
@@ -3562,6 +3563,10 @@ def _finalize_reconciled_intent_with_local_cleanup(
         "state": "local_cleanup_pending",
         "updated_at": now_str,
     }
+    if require_existing_snapshot:
+        pending_payload["local_cleanup_require_existing_snapshot"] = True
+    else:
+        pending_payload.pop("local_cleanup_require_existing_snapshot", None)
     mcr._write_atomic_journal(intent_path, pending_payload)
     try:
         mcr.revoke_detached_control_state_snapshot(
@@ -3593,11 +3598,52 @@ def _finalize_reconciled_intent_with_local_cleanup(
         ) from err
     terminal_payload = dict(clean_payload)
     terminal_payload.pop("local_cleanup_control_state_path", None)
+    terminal_payload.pop("local_cleanup_require_existing_snapshot", None)
     committed = mcr._write_atomic_journal(intent_path, {
         **terminal_payload,
         "state": "reconciled_revoked",
         "updated_at": mcr._format_utc(now or mcr._utc_now()),
     })
+    return {"ok": True, **committed}
+
+
+def _publish_r23_verified_absent_locked(
+    *,
+    intent_path: Path,
+    base_payload: dict[str, Any],
+    control_state_path: Path | None,
+    controller_dir: str,
+    rollout_id: str,
+    r23_absent_evidence: str | None,
+    now: dt.datetime | None,
+) -> dict[str, Any]:
+    """Verify absence and publish terminal `reconciled_revoked` while holding destination `.control.lock`."""
+    if control_state_path is None:
+        raise ValueError(
+            "--adopt-r23-local-cleanup-absent requires explicit --control-state path"
+        )
+    if not isinstance(r23_absent_evidence, str) or len(r23_absent_evidence.strip()) < 10:
+        raise ValueError(
+            "--r23-absent-evidence must be at least 10 characters"
+        )
+    absent_payload = dict(base_payload)
+    absent_payload.pop("last_fence_error", None)
+    absent_payload.pop("reconciliation_errors", None)
+    absent_payload.pop("local_cleanup_control_state_path", None)
+    absent_payload.pop("local_cleanup_require_existing_snapshot", None)
+    with mcr.hold_verified_absent_detached_snapshot_lock_for_r23(
+        control_state_path=control_state_path,
+        rollout_id=rollout_id,
+        authoritative_control_dir=Path(controller_dir),
+    ):
+        committed = mcr._write_atomic_journal(intent_path, {
+            **absent_payload,
+            "local_cleanup_disposition": "r23_verified_absent",
+            "local_cleanup_verified_absent_path": str(control_state_path.resolve()),
+            "local_cleanup_absent_evidence": r23_absent_evidence.strip(),
+            "state": "reconciled_revoked",
+            "updated_at": mcr._format_utc(now or mcr._utc_now()),
+        })
     return {"ok": True, **committed}
 
 
@@ -3988,10 +4034,10 @@ def reconcile_consume_intent_file(
                         )
                 require_existing_snapshot = False
                 if "local_cleanup_control_state_path" in intent:
-                    if adopt_r23_local_cleanup_absent:
+                    recorded_require_existing = intent.get("local_cleanup_require_existing_snapshot", False)
+                    if not isinstance(recorded_require_existing, bool):
                         raise ValueError(
-                            "--adopt-r23-local-cleanup-absent is only valid for unbound legacy R23 "
-                            "local_cleanup_pending intents"
+                            "local_cleanup_pending intent has invalid local_cleanup_require_existing_snapshot"
                         )
                     recorded_cs_raw = intent.get("local_cleanup_control_state_path")
                     if (
@@ -4013,33 +4059,32 @@ def reconcile_consume_intent_file(
                             f"control_state_path {str(control_state_path.resolve())!r} disagrees with "
                             f"local_cleanup_pending target {str(recorded_cs)!r}"
                         )
+                    if adopt_r23_local_cleanup_absent:
+                        if not recorded_require_existing:
+                            raise ValueError(
+                                "--adopt-r23-local-cleanup-absent is only valid for unbound legacy R23 "
+                                "or R23-adopted local_cleanup_pending intents"
+                            )
+                        return _publish_r23_verified_absent_locked(
+                            intent_path=intent_path,
+                            base_payload=base_payload,
+                            control_state_path=control_state_path,
+                            controller_dir=controller_dir,
+                            rollout_id=rollout_id,
+                            r23_absent_evidence=r23_absent_evidence,
+                            now=now,
+                        )
+                    require_existing_snapshot = recorded_require_existing
                 elif adopt_r23_local_cleanup_absent:
-                    if control_state_path is None:
-                        raise ValueError(
-                            "--adopt-r23-local-cleanup-absent requires explicit --control-state path"
-                        )
-                    if not isinstance(r23_absent_evidence, str) or len(r23_absent_evidence.strip()) < 10:
-                        raise ValueError(
-                            "--r23-absent-evidence must be at least 10 characters"
-                        )
-                    mcr.verify_detached_snapshot_absent_for_r23(
+                    return _publish_r23_verified_absent_locked(
+                        intent_path=intent_path,
+                        base_payload=base_payload,
                         control_state_path=control_state_path,
+                        controller_dir=controller_dir,
                         rollout_id=rollout_id,
-                        authoritative_control_dir=Path(controller_dir),
+                        r23_absent_evidence=r23_absent_evidence,
+                        now=now,
                     )
-                    absent_payload = dict(base_payload)
-                    absent_payload.pop("last_fence_error", None)
-                    absent_payload.pop("reconciliation_errors", None)
-                    absent_payload.pop("local_cleanup_control_state_path", None)
-                    committed = mcr._write_atomic_journal(intent_path, {
-                        **absent_payload,
-                        "local_cleanup_disposition": "r23_verified_absent",
-                        "local_cleanup_verified_absent_path": str(control_state_path.resolve()),
-                        "local_cleanup_absent_evidence": r23_absent_evidence.strip(),
-                        "state": "reconciled_revoked",
-                        "updated_at": mcr._format_utc(now or mcr._utc_now()),
-                    })
-                    return {"ok": True, **committed}
                 else:
                     if not adopt_r23_local_cleanup_target:
                         raise ValueError(

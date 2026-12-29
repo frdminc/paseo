@@ -9862,6 +9862,381 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertEqual(abs_res["local_cleanup_absent_evidence"], evidence_text)
         self.assertEqual(abs_res["switch_exit_resolution"]["live_observed_revision"], short_live)
 
+    def test_r27_m1_m2_persisted_adoption_existence_and_locked_absent_finalization(self) -> None:
+        import threading
+        from unittest import mock
+
+        class _HardCrash(BaseException):
+            pass
+
+        base_vps = self._hybrid_runner(host="vps-hub")
+        run_dir = self.tmp / "r27"
+        run_dir.mkdir(mode=0o700)
+
+        def _crash_runner(argv, *, label, **kw):
+            if label == "pinned nixos-rebuild switch activation":
+                raise _HardCrash("simulated crash")
+            return base_vps(argv, label=label, **kw)
+
+        with self.assertRaises(_HardCrash):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_dir, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=_crash_runner,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        intent_path = sorted(run_dir.glob("consume-intent-pre-activate-*.json"))[0]
+        intent = mcr._read_atomic_journal(intent_path, "r27-intent")
+        sw_unit = intent["switch_unit"]
+        grant_id = intent["grant_id"]
+        agent_id = "01e043c2-daa2-4bcf-b66f-3cad14f88df5"
+        res_file = run_dir / "switch-exit-resolution.json"
+        mcr._atomic_write_0600(
+            run_dir / f".promote-switch-{sw_unit}.json",
+            (json.dumps({
+                "schema": 1,
+                "host": "vps-hub",
+                "rollout_id": self.rollout_id,
+                "grant_id": grant_id,
+                "switch_unit": sw_unit,
+                "state": "exited_nonzero",
+                "returncode": 1,
+                "launcher_pid": os.getpid(),
+                "updated_at": mcr._format_utc(mcr._utc_now()),
+            }, sort_keys=True) + "\n").encode("utf-8"),
+        )
+        dec = self._ingest_signed_switch_card(
+            run_dir, question_card_id="qc-r27", host="vps-hub", grant_id=grant_id, switch_unit=sw_unit
+        )
+        issued = mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+            question_card_id="qc-r27", issued_by=agent_id,
+            observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha, summary="testing R27 persisted adoption existence and absent lock",
+            journal_checked=True, process_tree_checked=True,
+        )
+        short_live = self.prev_sha[:12]
+
+        def _drop_after_commit(argv, *, label, **kw):
+            if label == "verify promote switch target revision":
+                return subprocess.CompletedProcess(argv, 0, short_live + "\n", "")
+            out = base_vps(argv, label=label, **kw)
+            if label.startswith("authoritative controller-complete"):
+                raise _HardCrash("drop reply after commit")
+            return out
+
+        with self.assertRaises(_HardCrash):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="r27 prepare completion",
+                runner=_drop_after_commit,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub", cgroup_probe=lambda _cg: {"status": "absent"},
+                resolution_receipt_path=res_file,
+            )
+
+        stale_bytes = (self.vps_ctrl / "control_state.json").read_bytes()
+        stale_sha_bytes = (self.vps_ctrl / "control_state.json.sha256").read_bytes()
+        rev_gen = int(json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["generation"])
+        stale_src = run_dir / "stale-admitted.json"
+        mcr._atomic_write_0600(stale_src, stale_bytes)
+        mcr._atomic_write_0600(
+            stale_src.with_name(stale_src.name + ".sha256"),
+            f"{mcr._sha256_bytes(stale_bytes)}  {stale_src.name}\n".encode("utf-8"),
+        )
+
+        r23_swr = {
+            "resolution_id": issued["resolution_id"],
+            "question_card_id": "qc-r27",
+            "authorized_by": "djbclark",
+            "decision_sha256": dec["decision_sha256"],
+            "switch_unit": sw_unit,
+            "disposition": "unsubmitted_pre_launch_refusal",
+            "observed_fence_state": "exited_nonzero",
+            "approved_observed_revision": self.prev_sha,
+            "live_observed_revision": short_live,
+            "resolution_sha256": issued["resolution_sha256"],
+        }
+        r23_payload = {
+            k: v for k, v in intent.items() if k not in ("generation", *mcr._JOURNAL_ENVELOPE_KEYS)
+        }
+        r23_payload.update({
+            "state": "local_cleanup_pending",
+            "reconciled_action": "recovered_committed_completion",
+            "controller_status": "REVOKED",
+            "reconciled_generation": rev_gen,
+            "switch_launched": False,
+            "switch_exited": True,
+            "switch_unit": sw_unit,
+            "switch_exit_resolution": r23_swr,
+            "reconciliation_errors": ["local detached snapshot revoke failed: disk full"],
+            "updated_at": mcr._format_utc(mcr._utc_now()),
+        })
+        r23_payload.pop("local_cleanup_control_state_path", None)
+        r23_payload.pop("local_cleanup_require_existing_snapshot", None)
+        r23_path = run_dir / f"consume-intent-pre-activate-{grant_id}.r27.json"
+
+        def _forbid_all(argv, *, label, **kw):
+            raise AssertionError(f"forbidden call during R27 adoption: {label}")
+
+        # ---- M1a: snapshot disappears between presence check/bind and revoke ----
+        r27_dir = self.tmp / "r27-det"
+        r27_dir.mkdir(mode=0o700)
+        shutil.copy2(self.vps_ctrl / "pins.json", r27_dir / "pins.json")
+        shutil.copy2(self.vps_ctrl / "kit-manifest.json", r27_dir / "kit-manifest.json")
+        r27_cs = r27_dir / "control_state.json"
+        r27_sha = r27_cs.with_name(r27_cs.name + ".sha256")
+        r27_cs.write_bytes(stale_bytes)
+        r27_sha.write_bytes(stale_sha_bytes)
+        mcr._write_atomic_journal(r23_path, r23_payload)
+
+        real_revoke = mcr.revoke_detached_control_state_snapshot
+
+        def _vanish_then_revoke(**kwargs):
+            r27_cs.unlink()
+            r27_sha.unlink()
+            return real_revoke(**kwargs)
+
+        with mock.patch.object(mcr, "revoke_detached_control_state_snapshot", side_effect=_vanish_then_revoke):
+            with self.assertRaisesRegex(RuntimeError, "refusing silent skip"):
+                lp.reconcile_consume_intent_file(
+                    r23_path, controller_cmd=self.controller_cmd,
+                    reason="r27 m1a vanish after bind", runner=_forbid_all,
+                    control_state_path=r27_cs, resolution_receipt_path=res_file,
+                    adopt_r23_local_cleanup_target=True,
+                )
+
+        cp_after_vanish = mcr._read_atomic_journal(r23_path, "r27-m1a-bound")
+        self.assertEqual(cp_after_vanish["state"], "local_cleanup_pending")
+        self.assertEqual(cp_after_vanish["local_cleanup_control_state_path"], str(r27_cs.resolve()))
+        self.assertIs(cp_after_vanish["local_cleanup_require_existing_snapshot"], True)
+
+        # Normal retry and target-adopt retry MUST still refuse silent skip.
+        with self.assertRaisesRegex(RuntimeError, "refusing silent skip"):
+            lp.reconcile_consume_intent_file(
+                r23_path, controller_cmd=self.controller_cmd,
+                reason="r27 m1a normal retry", runner=_forbid_all,
+                control_state_path=r27_cs, resolution_receipt_path=res_file,
+            )
+        with self.assertRaisesRegex(RuntimeError, "refusing silent skip"):
+            lp.reconcile_consume_intent_file(
+                r23_path, controller_cmd=self.controller_cmd,
+                reason="r27 m1a target retry", runner=_forbid_all,
+                control_state_path=r27_cs, resolution_receipt_path=res_file,
+                adopt_r23_local_cleanup_target=True,
+            )
+        # Wrong path or short evidence refused on bound R23-adopted checkpoint.
+        other_cs = self.tmp / "r27-other" / "control_state.json"
+        other_cs.parent.mkdir(mode=0o700)
+        evidence_text = "verified bound R23 snapshot was genuinely removed from host"
+        with self.assertRaisesRegex(ValueError, "disagrees with local_cleanup_pending target"):
+            lp.reconcile_consume_intent_file(
+                r23_path, controller_cmd=self.controller_cmd,
+                reason="r27 m1a wrong absent path", runner=_forbid_all,
+                control_state_path=other_cs,
+                adopt_r23_local_cleanup_absent=True,
+                r23_absent_evidence=evidence_text,
+            )
+        with self.assertRaisesRegex(ValueError, "at least 10 characters"):
+            lp.reconcile_consume_intent_file(
+                r23_path, controller_cmd=self.controller_cmd,
+                reason="r27 m1a short absent evidence", runner=_forbid_all,
+                control_state_path=r27_cs,
+                adopt_r23_local_cleanup_absent=True,
+                r23_absent_evidence="short",
+            )
+        cp_still_bound = mcr._read_atomic_journal(r23_path, "r27-m1a-still")
+        self.assertEqual(cp_still_bound["state"], "local_cleanup_pending")
+        self.assertIs(cp_still_bound["local_cleanup_require_existing_snapshot"], True)
+
+        # Explicit evidence-backed transition closes cleanly and strips binding keys.
+        rec_abs = lp.reconcile_consume_intent_file(
+            r23_path, controller_cmd=self.controller_cmd,
+            reason="r27 m1a verified absent close", runner=_forbid_all,
+            control_state_path=r27_cs,
+            adopt_r23_local_cleanup_absent=True,
+            r23_absent_evidence=evidence_text,
+        )
+        self.assertEqual(rec_abs["state"], "reconciled_revoked")
+        self.assertEqual(rec_abs["local_cleanup_disposition"], "r23_verified_absent")
+        self.assertNotIn("local_cleanup_control_state_path", rec_abs)
+        self.assertNotIn("local_cleanup_require_existing_snapshot", rec_abs)
+        self.assertEqual(rec_abs["switch_exit_resolution"]["live_observed_revision"], short_live)
+
+        # ---- M1b: crash after binding before revoke, snapshot still present -> normal retry revokes ----
+        r27_cs.write_bytes(stale_bytes)
+        r27_sha.write_bytes(stale_sha_bytes)
+        mcr._write_atomic_journal(r23_path, r23_payload)
+        with mock.patch.object(
+            mcr, "revoke_detached_control_state_snapshot",
+            side_effect=_HardCrash("crash after bind before revoke"),
+        ):
+            with self.assertRaises(_HardCrash):
+                lp.reconcile_consume_intent_file(
+                    r23_path, controller_cmd=self.controller_cmd,
+                    reason="r27 m1b crash after bind", runner=_forbid_all,
+                    control_state_path=r27_cs, resolution_receipt_path=res_file,
+                    adopt_r23_local_cleanup_target=True,
+                )
+        cp_crashed = mcr._read_atomic_journal(r23_path, "r27-m1b-bound")
+        self.assertEqual(cp_crashed["state"], "local_cleanup_pending")
+        self.assertIs(cp_crashed["local_cleanup_require_existing_snapshot"], True)
+        rec_m1b = lp.reconcile_consume_intent_file(
+            r23_path, controller_cmd=self.controller_cmd,
+            reason="r27 m1b normal retry revokes", runner=_forbid_all,
+            control_state_path=r27_cs, resolution_receipt_path=res_file,
+        )
+        self.assertEqual(rec_m1b["state"], "reconciled_revoked")
+        self.assertNotIn("local_cleanup_control_state_path", rec_m1b)
+        self.assertNotIn("local_cleanup_require_existing_snapshot", rec_m1b)
+        self.assertEqual(json.loads(r27_cs.read_text(encoding="utf-8"))["status"], "REVOKED")
+
+        # ---- M2: real thread lock contention between verified-absent and installer ----
+        race_dir = self.tmp / "r27-race"
+        race_dir.mkdir(mode=0o700)
+        shutil.copy2(self.vps_ctrl / "pins.json", race_dir / "pins.json")
+        shutil.copy2(self.vps_ctrl / "kit-manifest.json", race_dir / "kit-manifest.json")
+        race_cs = race_dir / "control_state.json"
+        race_sha = race_cs.with_name(race_cs.name + ".sha256")
+        orig_inst_hook = mcr._DETACHED_INSTALL_LOCK_HOOK
+        orig_abs_hook = mcr._DETACHED_VERIFIED_ABSENT_LOCK_HOOK
+        try:
+            # Ordering 1: installer holds .control.lock first -> verified-absent sees snapshot & refuses.
+            mcr._write_atomic_journal(r23_path, r23_payload)
+            o1_inst_inside = threading.Event()
+            o1_inst_release = threading.Event()
+            o1_abs_before = threading.Event()
+            o1_abs_inside = threading.Event()
+            errs1: list[BaseException] = []
+
+            def _o1_inst_hook(stage: str, p: Path) -> None:
+                if p == race_cs and stage == "inside_lock":
+                    o1_inst_inside.set()
+                    o1_inst_release.wait(timeout=5.0)
+
+            def _o1_abs_hook(stage: str, p: Path) -> None:
+                if p == race_cs and stage == "before_lock":
+                    o1_abs_before.set()
+                elif p == race_cs and stage == "inside_lock_after_verify":
+                    o1_abs_inside.set()
+
+            mcr._DETACHED_INSTALL_LOCK_HOOK = _o1_inst_hook
+            mcr._DETACHED_VERIFIED_ABSENT_LOCK_HOOK = _o1_abs_hook
+
+            def _run_o1_inst() -> None:
+                try:
+                    mcr.install_detached_control_state_snapshot(
+                        source_path=stale_src, dest_path=race_cs,
+                        expect_rollout_id=self.rollout_id,
+                    )
+                except BaseException as exc:
+                    errs1.append(exc)
+
+            def _run_o1_abs() -> None:
+                try:
+                    lp.reconcile_consume_intent_file(
+                        r23_path, controller_cmd=self.controller_cmd,
+                        reason="r27 m2 ordering 1 absent", runner=_forbid_all,
+                        control_state_path=race_cs,
+                        adopt_r23_local_cleanup_absent=True,
+                        r23_absent_evidence="verified empty before installer raced",
+                    )
+                except BaseException as exc:
+                    errs1.append(exc)
+
+            t_inst1 = threading.Thread(target=_run_o1_inst)
+            t_abs1 = threading.Thread(target=_run_o1_abs)
+            t_inst1.start()
+            self.assertTrue(o1_inst_inside.wait(timeout=5.0))
+            t_abs1.start()
+            self.assertTrue(o1_abs_before.wait(timeout=5.0))
+            self.assertFalse(o1_abs_inside.wait(timeout=0.05))
+            self.assertTrue(t_abs1.is_alive())
+            o1_inst_release.set()
+            t_inst1.join(timeout=5.0)
+            t_abs1.join(timeout=5.0)
+            self.assertEqual(len(errs1), 1)
+            self.assertIsInstance(errs1[0], ValueError)
+            self.assertIn("still present", str(errs1[0]))
+            cp_o1 = mcr._read_atomic_journal(r23_path, "r27-m2-o1")
+            self.assertEqual(cp_o1["state"], "local_cleanup_pending")
+            self.assertNotIn("local_cleanup_control_state_path", cp_o1)
+            self.assertNotIn("local_cleanup_disposition", cp_o1)
+            self.assertEqual(race_cs.read_bytes(), stale_bytes)
+
+            # Ordering 2: verified-absent holds .control.lock across absence verify AND terminal journal commit.
+            race_cs.unlink()
+            race_sha.unlink()
+            mcr._write_atomic_journal(r23_path, r23_payload)
+            o2_abs_inside = threading.Event()
+            o2_abs_release = threading.Event()
+            o2_inst_before = threading.Event()
+            o2_inst_inside = threading.Event()
+            errs2: list[BaseException] = []
+            seen_journal: list[dict[str, object]] = []
+
+            def _o2_abs_hook(stage: str, p: Path) -> None:
+                if p == race_cs and stage == "inside_lock_after_verify":
+                    o2_abs_inside.set()
+                    o2_abs_release.wait(timeout=5.0)
+
+            def _o2_inst_hook(stage: str, p: Path) -> None:
+                if p == race_cs and stage == "before_lock":
+                    o2_inst_before.set()
+                elif p == race_cs and stage == "inside_lock":
+                    seen_journal.append(mcr._read_atomic_journal(r23_path, "r27-m2-o2-inst-view"))
+                    o2_inst_inside.set()
+
+            mcr._DETACHED_VERIFIED_ABSENT_LOCK_HOOK = _o2_abs_hook
+            mcr._DETACHED_INSTALL_LOCK_HOOK = _o2_inst_hook
+
+            def _run_o2_abs() -> None:
+                try:
+                    lp.reconcile_consume_intent_file(
+                        r23_path, controller_cmd=self.controller_cmd,
+                        reason="r27 m2 ordering 2 absent", runner=_forbid_all,
+                        control_state_path=race_cs,
+                        adopt_r23_local_cleanup_absent=True,
+                        r23_absent_evidence="verified empty while holding destination lock",
+                    )
+                except BaseException as exc:
+                    errs2.append(exc)
+
+            def _run_o2_inst() -> None:
+                try:
+                    mcr.install_detached_control_state_snapshot(
+                        source_path=stale_src, dest_path=race_cs,
+                        expect_rollout_id=self.rollout_id,
+                    )
+                except BaseException as exc:
+                    errs2.append(exc)
+
+            t_abs2 = threading.Thread(target=_run_o2_abs)
+            t_inst2 = threading.Thread(target=_run_o2_inst)
+            t_abs2.start()
+            self.assertTrue(o2_abs_inside.wait(timeout=5.0))
+            t_inst2.start()
+            self.assertTrue(o2_inst_before.wait(timeout=5.0))
+            self.assertFalse(o2_inst_inside.wait(timeout=0.05))
+            self.assertTrue(t_inst2.is_alive())
+            o2_abs_release.set()
+            t_abs2.join(timeout=5.0)
+            t_inst2.join(timeout=5.0)
+            self.assertEqual(errs2, [])
+            self.assertEqual(len(seen_journal), 1)
+            self.assertEqual(seen_journal[0]["state"], "reconciled_revoked")
+            self.assertEqual(seen_journal[0]["local_cleanup_disposition"], "r23_verified_absent")
+            self.assertEqual(seen_journal[0]["local_cleanup_verified_absent_path"], str(race_cs.resolve()))
+        finally:
+            mcr._DETACHED_INSTALL_LOCK_HOOK = orig_inst_hook
+            mcr._DETACHED_VERIFIED_ABSENT_LOCK_HOOK = orig_abs_hook
+
 
 if __name__ == "__main__":
     unittest.main()
