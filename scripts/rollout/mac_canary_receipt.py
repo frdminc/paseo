@@ -118,6 +118,19 @@ LINUX_DEPLOY_TARGET_KEYS = (
 LINUX_ALLOWED_PIN_KEYS = frozenset(LINUX_PIN_KEYS) | frozenset(
     {"rollout_scope", "linux_deploy_remotes", "linux_deploy_targets"}
 )
+HOST_EXPECTED_SERVER_ID = {
+    "vps-hub": "srv_N-kMZYxz7uv1",
+    "dann": "srv_DIviLykMZPIM",
+}
+QUESTION_CARD_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+GRANT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+SWITCH_RESOLUTION_ID_RE = re.compile(r"^swr_[0-9a-f]{16}$")
+SWITCH_UNIT_RE = re.compile(r"^paseo-promote-(?:vps-hub|dann)-[A-Za-z0-9_.-]+\.service$")
+REV_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+AMBIGUOUS_SWITCH_FENCE_STATES = frozenset({"submitting", "interrupted", "exited_nonzero", "exited"})
+SWITCH_EXIT_RESOLUTION_DISPOSITIONS = frozenset({"unsubmitted_pre_launch_refusal", "completed_and_unloaded"})
+DEFAULT_SWITCH_RESOLUTION_MAX_AGE_MINUTES = 30.0
+MAX_SWITCH_RESOLUTION_FUTURE_SKEW_SECONDS = MAX_FUTURE_SKEW_SECONDS
 FULL_ALLOWED_PIN_KEYS = frozenset(PIN_KEYS) | frozenset(
     {
         "rollout_scope",
@@ -3747,6 +3760,538 @@ def complete_controller_operation(
         )
 
 
+def _validate_question_card_id(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("question_card_id must be a non-empty string")
+    clean = value.strip()
+    if clean in (".", "..") or ".." in clean or "/" in clean or "\\" in clean:
+        raise ValueError(f"invalid question_card_id: {value!r}")
+    if not QUESTION_CARD_ID_RE.fullmatch(clean):
+        raise ValueError(f"invalid question_card_id format: {value!r}")
+    return clean
+
+
+def _validate_grant_id_safe(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("grant_id must be a non-empty string")
+    clean = value.strip()
+    if clean in (".", "..") or "/" in clean or "\\" in clean or not GRANT_ID_RE.fullmatch(clean):
+        raise ValueError(f"invalid grant_id: {value!r}")
+    return clean
+
+
+def _require_private_dir(path: Path, label: str) -> None:
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        raise ValueError(f"missing {label}: {path} ({exc})") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"{label} must not be a symlink: {path}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{label} must be a directory: {path}")
+    if st.st_uid != os.getuid():
+        raise ValueError(f"{label} must be owned by current uid {os.getuid()}: {path}")
+    if (st.st_mode & 0o077) != 0:
+        raise ValueError(f"{label} must not be accessible by group/other (mode {oct(st.st_mode & 0o777)}): {path}")
+
+
+def _require_private_regular_file(path: Path, label: str) -> None:
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        raise ValueError(f"missing {label}: {path} ({exc})") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"{label} must not be a symlink: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{label} must be a regular file: {path}")
+    if st.st_uid != os.getuid():
+        raise ValueError(f"{label} must be owned by current uid {os.getuid()}: {path}")
+    if (st.st_mode & 0o077) != 0:
+        raise ValueError(f"{label} must not be accessible by group/other (mode {oct(st.st_mode & 0o777)}): {path}")
+
+
+def _ensure_private_dir(path: Path, label: str) -> None:
+    if path.exists() or path.is_symlink():
+        _require_private_dir(path, label)
+        return
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    _fsync_dir(path.parent)
+    _require_private_dir(path, label)
+
+
+def _load_and_verify_approval_decision(
+    *,
+    control_dir: Path,
+    question_card_id: str,
+    host: str,
+    expected_server_id: str,
+    rollout_id: str,
+    grant_id: str,
+    switch_unit: str,
+    observed_fence_state: str,
+    disposition: str,
+    observed_revision: str,
+    max_age_minutes: float = DEFAULT_SWITCH_RESOLUTION_MAX_AGE_MINUTES,
+    expected_decision_sha256: str | None = None,
+    now: dt.datetime | None = None,
+    clock: Callable[[], dt.datetime] | None = None,
+) -> tuple[dict[str, Any], str]:
+    _validate_positive_finite(max_age_minutes, "max_age_minutes")
+    qcid = _validate_question_card_id(question_card_id)
+    approvals_dir = control_dir / "approvals"
+    _require_private_dir(approvals_dir, "controller approvals directory")
+    dec_path = approvals_dir / f"{qcid}.json"
+    _require_private_regular_file(dec_path, "approval decision")
+    sidecar_path = dec_path.with_name(dec_path.name + ".sha256")
+    _require_private_regular_file(sidecar_path, "approval decision sidecar")
+    data, digest = _read_regular_json(dec_path, "approval decision")
+    _verify_mandatory_sidecar(dec_path, digest, "approval decision")
+    if expected_decision_sha256 is not None:
+        if not isinstance(expected_decision_sha256, str) or not SHA256_RE.fullmatch(expected_decision_sha256):
+            raise ValueError(f"invalid expected_decision_sha256: {expected_decision_sha256!r}")
+        if digest != expected_decision_sha256:
+            raise ValueError(
+                f"approval decision digest {digest!r} != expected {expected_decision_sha256!r}"
+            )
+    if data.get("schema") != SCHEMA or data.get("kind") != "question_card_decision":
+        raise ValueError(f"invalid approval decision schema/kind: {data!r}")
+    if data.get("status") != "approved" or data.get("approved") is not True:
+        raise ValueError(
+            f"approval decision {qcid!r} is not approved: "
+            f"status={data.get('status')!r}, approved={data.get('approved')!r}"
+        )
+    if data.get("responded_by") != "djbclark":
+        raise ValueError(
+            f"approval decision {qcid!r} responded_by must be 'djbclark', got {data.get('responded_by')!r}"
+        )
+    rev_clean = observed_revision.strip().lower()
+    for key, exp in (
+        ("question_card_id", qcid),
+        ("action", "switch_exit_resolution"),
+        ("host", host),
+        ("expected_server_id", expected_server_id),
+        ("rollout_id", rollout_id),
+        ("phase", "pre-activate"),
+        ("grant_id", grant_id),
+        ("switch_unit", switch_unit),
+        ("observed_fence_state", observed_fence_state),
+        ("disposition", disposition),
+    ):
+        if data.get(key) != exp:
+            raise ValueError(
+                f"approval decision {qcid!r} {key} {data.get(key)!r} != expected {exp!r}"
+            )
+    dec_rev = data.get("observed_revision")
+    if not isinstance(dec_rev, str) or not REV_HEX_RE.fullmatch(dec_rev.strip()):
+        raise ValueError(f"approval decision {qcid!r} has invalid observed_revision: {dec_rev!r}")
+    if dec_rev.strip().lower() != rev_clean:
+        raise ValueError(
+            f"approval decision {qcid!r} observed_revision {dec_rev!r} != expected {rev_clean!r}"
+        )
+    responded_at = _parse_utc(data.get("responded_at"), "approval decision responded_at")
+    current = _now_utc(clock, now)
+    age_s = (current - responded_at).total_seconds()
+    if age_s < -MAX_SWITCH_RESOLUTION_FUTURE_SKEW_SECONDS:
+        raise ValueError(
+            f"approval decision {qcid!r} responded_at is in the future: {data.get('responded_at')!r}"
+        )
+    if age_s > max_age_minutes * 60.0:
+        raise ValueError(
+            f"approval decision {qcid!r} expired: age {age_s / 60.0:.2f}m exceeds {max_age_minutes:g}m"
+        )
+    return data, digest
+
+
+def record_question_card_decision(
+    *,
+    control_dir: Path,
+    question_card_id: str,
+    status: str,
+    approved: bool,
+    responded_by: str,
+    action: str,
+    host: str,
+    rollout_id: str,
+    grant_id: str,
+    switch_unit: str,
+    observed_fence_state: str,
+    disposition: str,
+    observed_revision: str,
+    phase: str = "pre-activate",
+    expected_server_id: str | None = None,
+    note: str | None = None,
+    responded_at: dt.datetime | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    qcid = _validate_question_card_id(question_card_id)
+    if status not in ("pending", "approved", "denied", "revoked"):
+        raise ValueError(f"invalid question-card decision status: {status!r}")
+    if not isinstance(approved, bool):
+        raise ValueError(f"approved must be a bool, got {approved!r}")
+    for key, val in (
+        ("responded_by", responded_by),
+        ("action", action),
+        ("host", host),
+        ("rollout_id", rollout_id),
+        ("grant_id", grant_id),
+        ("switch_unit", switch_unit),
+        ("observed_fence_state", observed_fence_state),
+        ("disposition", disposition),
+        ("phase", phase),
+    ):
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"{key} must be a non-empty string")
+    rev_clean = (observed_revision or "").strip().lower()
+    if not REV_HEX_RE.fullmatch(rev_clean):
+        raise ValueError(f"observed_revision must be 7-40 hex chars, got {observed_revision!r}")
+    eff_sid = (
+        expected_server_id.strip()
+        if isinstance(expected_server_id, str) and expected_server_id.strip()
+        else HOST_EXPECTED_SERVER_ID.get(host.strip(), "")
+    )
+    ts = _format_utc(responded_at or now or _utc_now())
+    payload: dict[str, Any] = {
+        "schema": SCHEMA,
+        "kind": "question_card_decision",
+        "question_card_id": qcid,
+        "status": status,
+        "approved": approved,
+        "responded_by": responded_by.strip(),
+        "action": action.strip(),
+        "host": host.strip(),
+        "expected_server_id": eff_sid,
+        "rollout_id": rollout_id.strip(),
+        "phase": phase.strip(),
+        "grant_id": grant_id.strip(),
+        "switch_unit": switch_unit.strip(),
+        "observed_fence_state": observed_fence_state.strip(),
+        "disposition": disposition.strip(),
+        "observed_revision": rev_clean,
+        "responded_at": ts,
+    }
+    if isinstance(note, str) and note.strip():
+        payload["note"] = note.strip()
+    with _control_lock(control_dir):
+        approvals_dir = control_dir / "approvals"
+        _ensure_private_dir(approvals_dir, "controller approvals directory")
+        dec_path = approvals_dir / f"{qcid}.json"
+        if dec_path.is_symlink():
+            raise ValueError(f"approval decision path must not be a symlink: {dec_path}")
+        digest = _write_json_with_sidecar(dec_path, payload)
+    return {**payload, "decision_sha256": digest, "decision_path": str(dec_path)}
+
+
+def authorize_switch_exit_resolution(
+    *,
+    control_dir: Path,
+    out_path: Path,
+    intent_path: Path,
+    question_card_id: str,
+    issued_by: str,
+    observed_fence_state: str,
+    disposition: str,
+    observed_revision: str,
+    summary: str,
+    journal_checked: bool,
+    process_tree_checked: bool,
+    max_age_minutes: float = DEFAULT_SWITCH_RESOLUTION_MAX_AGE_MINUTES,
+    now: dt.datetime | None = None,
+    clock: Callable[[], dt.datetime] | None = None,
+) -> dict[str, Any]:
+    """Verify live djbclark decision on controller, issue resolution receipt (+ .sha256), and register it."""
+    _validate_positive_finite(max_age_minutes, "max_age_minutes")
+    qcid = _validate_question_card_id(question_card_id)
+    if not isinstance(issued_by, str) or not issued_by.strip():
+        raise ValueError("issued_by must be a non-empty string")
+    if observed_fence_state not in AMBIGUOUS_SWITCH_FENCE_STATES:
+        raise ValueError(
+            f"observed_fence_state must be one of {sorted(AMBIGUOUS_SWITCH_FENCE_STATES)}, "
+            f"got {observed_fence_state!r}"
+        )
+    if disposition not in SWITCH_EXIT_RESOLUTION_DISPOSITIONS:
+        raise ValueError(
+            f"disposition must be one of {sorted(SWITCH_EXIT_RESOLUTION_DISPOSITIONS)}, got {disposition!r}"
+        )
+    if journal_checked is not True or process_tree_checked is not True:
+        raise ValueError("both journal_checked=True and process_tree_checked=True are required")
+    rev_clean = (observed_revision or "").strip().lower()
+    if not REV_HEX_RE.fullmatch(rev_clean):
+        raise ValueError(f"observed_revision must be 7-40 hex chars, got {observed_revision!r}")
+    summary_clean = (summary or "").strip()
+    if len(summary_clean) < 10:
+        raise ValueError("summary must be at least 10 characters explaining the on-target verification")
+
+    cs_path = control_dir / "control_state.json"
+    with _control_lock(control_dir):
+        state, _cs_digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
+        _require_determinate_controller_state(state, "controller-authorize-switch-resolution")
+        intent = _read_atomic_journal(intent_path, "consume intent receipt")
+        if intent.get("schema") != SCHEMA:
+            raise ValueError(f"unsupported consume intent schema: {intent.get('schema')!r}")
+        if intent.get("phase") != "pre-activate":
+            raise ValueError(f"switch exit resolution requires pre-activate intent, got {intent.get('phase')!r}")
+        host = intent.get("host")
+        if host not in HOST_EXPECTED_SERVER_ID:
+            raise ValueError(f"consume intent host must be one of {tuple(HOST_EXPECTED_SERVER_ID.keys())}, got {host!r}")
+        if intent.get("state") not in ("switch_pending", "reconciliation_incomplete"):
+            raise ValueError(
+                f"switch exit resolution requires state 'switch_pending' or 'reconciliation_incomplete', "
+                f"got {intent.get('state')!r}"
+            )
+        rollout_id = intent.get("rollout_id")
+        if not isinstance(rollout_id, str) or not rollout_id.strip():
+            raise ValueError(f"consume intent missing non-empty rollout_id: {rollout_id!r}")
+        rollout_id = rollout_id.strip()
+        grant_id = _validate_grant_id_safe(intent.get("grant_id"))
+        switch_unit = intent.get("switch_unit")
+        if (
+            not isinstance(switch_unit, str)
+            or not SWITCH_UNIT_RE.fullmatch(switch_unit)
+            or not switch_unit.startswith(f"paseo-promote-{host}-")
+        ):
+            raise ValueError(f"consume intent has invalid switch_unit for {host!r}: {switch_unit!r}")
+        intent_ctrl_dir = intent.get("controller_dir")
+        if not isinstance(intent_ctrl_dir, str) or not intent_ctrl_dir.strip():
+            raise ValueError(f"consume intent missing non-empty controller_dir: {intent_ctrl_dir!r}")
+        if Path(intent_ctrl_dir.strip()).resolve() != control_dir.resolve():
+            raise ValueError(
+                f"consume intent controller_dir {intent_ctrl_dir!r} != authoritative control_dir {str(control_dir)!r}"
+            )
+
+        in_flight = _validate_dict_map(state.get("in_flight"), "controller state in_flight")
+        if host not in in_flight:
+            raise ValueError(f"host {host!r} has no active in_flight entry on authoritative controller")
+        entry = in_flight[host]
+        entry_rollout_id = entry.get("rollout_id") or state.get("rollout_id")
+        if (
+            entry.get("grant_id") != grant_id
+            or entry.get("phase") != "pre-activate"
+            or entry_rollout_id != rollout_id
+            or state.get("rollout_id") != rollout_id
+        ):
+            raise ValueError(
+                f"in_flight entry for {host!r} does not match intent "
+                f"(grant_id={grant_id!r}, phase='pre-activate', rollout_id={rollout_id!r}): {entry!r}"
+            )
+
+        expected_sid = HOST_EXPECTED_SERVER_ID[host]
+        current = _now_utc(clock, now)
+        decision, decision_sha256 = _load_and_verify_approval_decision(
+            control_dir=control_dir,
+            question_card_id=qcid,
+            host=host,
+            expected_server_id=expected_sid,
+            rollout_id=rollout_id,
+            grant_id=grant_id,
+            switch_unit=switch_unit,
+            observed_fence_state=observed_fence_state,
+            disposition=disposition,
+            observed_revision=rev_clean,
+            max_age_minutes=max_age_minutes,
+            now=current,
+        )
+        payload: dict[str, Any] = {
+            "schema": SCHEMA,
+            "kind": "switch_exit_resolution",
+            "resolution_id": f"swr_{secrets.token_hex(8)}",
+            "question_card_id": qcid,
+            "authorized_by": decision["responded_by"],
+            "decision_sha256": decision_sha256,
+            "issued_by": issued_by.strip(),
+            "host": host,
+            "expected_server_id": expected_sid,
+            "rollout_id": rollout_id,
+            "phase": "pre-activate",
+            "grant_id": grant_id,
+            "switch_unit": switch_unit,
+            "observed_fence_state": observed_fence_state,
+            "disposition": disposition,
+            "evidence": {
+                "journal_checked": True,
+                "process_tree_checked": True,
+                "observed_revision": rev_clean,
+                "summary": summary_clean,
+            },
+            "issued_at": _format_utc(current),
+        }
+        reg_dir = control_dir / "switch-resolutions"
+        _ensure_private_dir(reg_dir, "controller switch-resolutions directory")
+        reg_path = reg_dir / f"{grant_id}.json"
+        if reg_path.is_symlink():
+            raise ValueError(f"switch resolution registry path must not be a symlink: {reg_path}")
+        out_digest = _write_json_with_sidecar(out_path, payload)
+        try:
+            _write_atomic_journal(reg_path, {**payload, "resolution_sha256": out_digest})
+        except BaseException:
+            for p in (out_path, out_path.with_name(out_path.name + ".sha256")):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            raise
+    return {**payload, "resolution_sha256": out_digest, "out_path": str(out_path)}
+
+
+def verify_switch_exit_resolution(
+    *,
+    control_dir: Path,
+    resolution_id: str,
+    question_card_id: str,
+    decision_sha256: str,
+    host: str,
+    rollout_id: str,
+    grant_id: str,
+    switch_unit: str,
+    observed_fence_state: str,
+    disposition: str,
+    observed_revision: str,
+    resolution_sha256: str | None = None,
+    max_age_minutes: float = DEFAULT_SWITCH_RESOLUTION_MAX_AGE_MINUTES,
+    now: dt.datetime | None = None,
+    clock: Callable[[], dt.datetime] | None = None,
+) -> dict[str, Any]:
+    """Re-verify registered switch-exit resolution and live djbclark approval decision on controller."""
+    _validate_positive_finite(max_age_minutes, "max_age_minutes")
+    if not isinstance(resolution_id, str) or not SWITCH_RESOLUTION_ID_RE.fullmatch(resolution_id.strip()):
+        raise ValueError(f"invalid resolution_id: {resolution_id!r}")
+    clean_res_id = resolution_id.strip()
+    qcid = _validate_question_card_id(question_card_id)
+    if not isinstance(decision_sha256, str) or not SHA256_RE.fullmatch(decision_sha256.strip()):
+        raise ValueError(f"invalid decision_sha256: {decision_sha256!r}")
+    clean_dec_sha = decision_sha256.strip()
+    clean_res_sha: str | None = None
+    if resolution_sha256 is not None:
+        if not isinstance(resolution_sha256, str) or not SHA256_RE.fullmatch(resolution_sha256.strip()):
+            raise ValueError(f"invalid resolution_sha256: {resolution_sha256!r}")
+        clean_res_sha = resolution_sha256.strip()
+    if host not in HOST_EXPECTED_SERVER_ID:
+        raise ValueError(f"host must be one of {tuple(HOST_EXPECTED_SERVER_ID.keys())}, got {host!r}")
+    if not isinstance(rollout_id, str) or not rollout_id.strip():
+        raise ValueError("rollout_id must be a non-empty string")
+    clean_rollout = rollout_id.strip()
+    clean_grant = _validate_grant_id_safe(grant_id)
+    if (
+        not isinstance(switch_unit, str)
+        or not SWITCH_UNIT_RE.fullmatch(switch_unit)
+        or not switch_unit.startswith(f"paseo-promote-{host}-")
+    ):
+        raise ValueError(f"invalid switch_unit for {host!r}: {switch_unit!r}")
+    if observed_fence_state not in AMBIGUOUS_SWITCH_FENCE_STATES:
+        raise ValueError(f"invalid observed_fence_state: {observed_fence_state!r}")
+    if disposition not in SWITCH_EXIT_RESOLUTION_DISPOSITIONS:
+        raise ValueError(f"invalid disposition: {disposition!r}")
+    rev_clean = (observed_revision or "").strip().lower()
+    if not REV_HEX_RE.fullmatch(rev_clean):
+        raise ValueError(f"observed_revision must be 7-40 hex chars, got {observed_revision!r}")
+
+    expected_sid = HOST_EXPECTED_SERVER_ID[host]
+    cs_path = control_dir / "control_state.json"
+    with _control_lock(control_dir):
+        state, _cs_digest = _read_control_state_atomic(cs_path, "controller state", repair_mirror=True)
+        _require_determinate_controller_state(state, "controller-verify-switch-resolution")
+        in_flight = _validate_dict_map(state.get("in_flight"), "controller state in_flight")
+        if host not in in_flight:
+            raise ValueError(f"host {host!r} has no active in_flight entry on authoritative controller")
+        entry = in_flight[host]
+        entry_rollout_id = entry.get("rollout_id") or state.get("rollout_id")
+        if (
+            entry.get("grant_id") != clean_grant
+            or entry.get("phase") != "pre-activate"
+            or entry_rollout_id != clean_rollout
+            or state.get("rollout_id") != clean_rollout
+        ):
+            raise ValueError(
+                f"in_flight entry for {host!r} does not match resolution request: {entry!r}"
+            )
+
+        reg_dir = control_dir / "switch-resolutions"
+        _require_private_dir(reg_dir, "controller switch-resolutions directory")
+        reg_path = reg_dir / f"{clean_grant}.json"
+        _require_private_regular_file(reg_path, "registered switch exit resolution")
+        reg = _read_atomic_journal(reg_path, "registered switch exit resolution")
+        if reg.get("schema") != SCHEMA or reg.get("kind") != "switch_exit_resolution":
+            raise ValueError(f"invalid registered switch exit resolution schema/kind: {reg!r}")
+        for key, exp in (
+            ("resolution_id", clean_res_id),
+            ("question_card_id", qcid),
+            ("authorized_by", "djbclark"),
+            ("decision_sha256", clean_dec_sha),
+            ("host", host),
+            ("expected_server_id", expected_sid),
+            ("rollout_id", clean_rollout),
+            ("phase", "pre-activate"),
+            ("grant_id", clean_grant),
+            ("switch_unit", switch_unit),
+            ("observed_fence_state", observed_fence_state),
+            ("disposition", disposition),
+        ):
+            if reg.get(key) != exp:
+                raise ValueError(
+                    f"registered switch exit resolution {key} {reg.get(key)!r} != expected {exp!r}"
+                )
+        if clean_res_sha is not None and reg.get("resolution_sha256") != clean_res_sha:
+            raise ValueError(
+                f"registered switch exit resolution resolution_sha256 "
+                f"{reg.get('resolution_sha256')!r} != expected {clean_res_sha!r}"
+            )
+        ev = reg.get("evidence")
+        if not isinstance(ev, dict):
+            raise ValueError("registered switch exit resolution missing evidence object")
+        if ev.get("journal_checked") is not True or ev.get("process_tree_checked") is not True:
+            raise ValueError("registered switch exit resolution evidence incomplete")
+        reg_rev = ev.get("observed_revision")
+        if not isinstance(reg_rev, str) or reg_rev.strip().lower() != rev_clean:
+            raise ValueError(
+                f"registered switch exit resolution observed_revision {reg_rev!r} != expected {rev_clean!r}"
+            )
+        current = _now_utc(clock, now)
+        issued_at = _parse_utc(reg.get("issued_at"), "registered switch exit resolution issued_at")
+        age_s = (current - issued_at).total_seconds()
+        if age_s < -MAX_SWITCH_RESOLUTION_FUTURE_SKEW_SECONDS:
+            raise ValueError(
+                f"registered switch exit resolution issued_at is in the future: {reg.get('issued_at')!r}"
+            )
+        if age_s > max_age_minutes * 60.0:
+            raise ValueError(
+                f"registered switch exit resolution expired: age {age_s / 60.0:.2f}m exceeds {max_age_minutes:g}m"
+            )
+        _load_and_verify_approval_decision(
+            control_dir=control_dir,
+            question_card_id=qcid,
+            host=host,
+            expected_server_id=expected_sid,
+            rollout_id=clean_rollout,
+            grant_id=clean_grant,
+            switch_unit=switch_unit,
+            observed_fence_state=observed_fence_state,
+            disposition=disposition,
+            observed_revision=rev_clean,
+            max_age_minutes=max_age_minutes,
+            expected_decision_sha256=clean_dec_sha,
+            now=current,
+        )
+    return {
+        "schema": SCHEMA,
+        "ok": True,
+        "verified": True,
+        "resolution_id": clean_res_id,
+        "resolution_sha256": reg.get("resolution_sha256"),
+        "question_card_id": qcid,
+        "authorized_by": "djbclark",
+        "decision_sha256": clean_dec_sha,
+        "host": host,
+        "expected_server_id": expected_sid,
+        "rollout_id": clean_rollout,
+        "phase": "pre-activate",
+        "grant_id": clean_grant,
+        "switch_unit": switch_unit,
+        "observed_fence_state": observed_fence_state,
+        "disposition": disposition,
+        "observed_revision": rev_clean,
+    }
+
+
 def issue_approval_receipt(
     *,
     out_path: Path,
@@ -4318,6 +4863,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--expect-rollout-id", default=None)
     p_cr.add_argument("--expect-generation", type=int, default=None)
 
+    p_asr = sub.add_parser(
+        "controller-authorize-switch-resolution",
+        help="Verify live djbclark question-card decision, issue resolution receipt (+ .sha256), and register on controller.",
+    )
+    p_asr.add_argument("--control-dir", required=True, type=Path)
+    p_asr.add_argument("--out", required=True, type=Path)
+    p_asr.add_argument("--intent-file", required=True, type=Path)
+    p_asr.add_argument("--question-card-id", required=True)
+    p_asr.add_argument("--issued-by", required=True)
+    p_asr.add_argument("--observed-fence-state", required=True, choices=sorted(AMBIGUOUS_SWITCH_FENCE_STATES))
+    p_asr.add_argument("--resolution-disposition", required=True, choices=sorted(SWITCH_EXIT_RESOLUTION_DISPOSITIONS))
+    p_asr.add_argument("--observed-revision", required=True)
+    p_asr.add_argument("--resolution-summary", required=True)
+    p_asr.add_argument("--journal-checked", action="store_true")
+    p_asr.add_argument("--process-tree-checked", action="store_true")
+    p_asr.add_argument("--max-age-minutes", type=float, default=DEFAULT_SWITCH_RESOLUTION_MAX_AGE_MINUTES)
+
+    p_vsr = sub.add_parser(
+        "controller-verify-switch-resolution",
+        help="Re-verify registered switch-exit resolution and live djbclark approval decision on controller.",
+    )
+    p_vsr.add_argument("--control-dir", required=True, type=Path)
+    p_vsr.add_argument("--resolution-id", required=True)
+    p_vsr.add_argument("--resolution-sha256", default=None)
+    p_vsr.add_argument("--question-card-id", required=True)
+    p_vsr.add_argument("--decision-sha256", required=True)
+    p_vsr.add_argument("--host", required=True, choices=tuple(HOST_EXPECTED_SERVER_ID.keys()))
+    p_vsr.add_argument("--rollout-id", required=True)
+    p_vsr.add_argument("--grant-id", required=True)
+    p_vsr.add_argument("--switch-unit", required=True)
+    p_vsr.add_argument("--observed-fence-state", required=True, choices=sorted(AMBIGUOUS_SWITCH_FENCE_STATES))
+    p_vsr.add_argument("--resolution-disposition", required=True, choices=sorted(SWITCH_EXIT_RESOLUTION_DISPOSITIONS))
+    p_vsr.add_argument("--observed-revision", required=True)
+    p_vsr.add_argument("--max-age-minutes", type=float, default=DEFAULT_SWITCH_RESOLUTION_MAX_AGE_MINUTES)
+
     p_rbc = sub.add_parser("controller-rollback-claim", help="Revoke admission and acquire exclusive fenced rollback_owner claim after in_flight drains.")
     p_rbc.add_argument("--control-dir", required=True, type=Path)
     p_rbc.add_argument("--host", required=True, choices=DOWNSTREAM_HOSTS)
@@ -4551,6 +5131,37 @@ def main(argv: list[str] | None = None) -> int:
                 rollout_id=args.rollout_id,
                 expect_rollout_id=args.expect_rollout_id,
                 expect_generation=args.expect_generation,
+            )
+        elif args.cmd == "controller-authorize-switch-resolution":
+            result = authorize_switch_exit_resolution(
+                control_dir=args.control_dir,
+                out_path=args.out,
+                intent_path=args.intent_file,
+                question_card_id=args.question_card_id,
+                issued_by=args.issued_by,
+                observed_fence_state=args.observed_fence_state,
+                disposition=args.resolution_disposition,
+                observed_revision=args.observed_revision,
+                summary=args.resolution_summary,
+                journal_checked=bool(args.journal_checked),
+                process_tree_checked=bool(args.process_tree_checked),
+                max_age_minutes=args.max_age_minutes,
+            )
+        elif args.cmd == "controller-verify-switch-resolution":
+            result = verify_switch_exit_resolution(
+                control_dir=args.control_dir,
+                resolution_id=args.resolution_id,
+                resolution_sha256=args.resolution_sha256,
+                question_card_id=args.question_card_id,
+                decision_sha256=args.decision_sha256,
+                host=args.host,
+                rollout_id=args.rollout_id,
+                grant_id=args.grant_id,
+                switch_unit=args.switch_unit,
+                observed_fence_state=args.observed_fence_state,
+                disposition=args.resolution_disposition,
+                observed_revision=args.observed_revision,
+                max_age_minutes=args.max_age_minutes,
             )
         elif args.cmd == "controller-rollback-claim":
             result = claim_controller_rollback(

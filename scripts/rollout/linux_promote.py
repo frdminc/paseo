@@ -1205,6 +1205,7 @@ def _verify_promote_switch_exited(
     cgroup_probe: Callable[[str], dict[str, Any]] | None = None,
     allow_cancel_fence: bool = True,
     operator_resolution: dict[str, Any] | None = None,
+    verify_revision_cmd: str = "nixos-version --configuration-revision",
 ) -> dict[str, Any]:
     if operator_resolution is not None and not allow_cancel_fence:
         raise SwitchStillActiveError("operator_resolution cannot be used during forward post-switch verification")
@@ -1435,6 +1436,57 @@ def _verify_promote_switch_exited(
         raise SwitchStillActiveError(
             f"cannot inspect queued systemd jobs for promote switch unit {switch_unit!r}: {exc}"
         ) from exc
+    live_observed_revision: str | None = None
+    if operator_resolution is not None:
+        # Stage 6 (R18 M1): confirm live target configuration revision matches approved observation
+        # over the same identity-verified transport before clearing the controller slot.
+        try:
+            rev_argv = shlex.split(verify_revision_cmd)
+            if not rev_argv:
+                raise ValueError("verify_revision_cmd must not be empty")
+            if target_ssh:
+                rev_inner = " ".join([
+                    "python3 -I -B -c",
+                    shlex.quote(_TARGET_SWITCH_SYSTEMCTL_PROBE_CODE),
+                    shlex.quote(clean_home),
+                    shlex.quote(host),
+                    shlex.quote(expected_sid),
+                    *[shlex.quote(a) for a in rev_argv],
+                ])
+                rev_cmd = _wrap_ssh_cmd(target_ssh, rev_inner)
+            else:
+                rev_cmd = shlex.join(rev_argv)
+            rev_proc = runner(shlex.split(rev_cmd), label="verify promote switch target revision")
+            rev_stdout = (
+                _extract_bound_remote_stdout(
+                    rev_proc.stdout or "",
+                    host=host,
+                    expected_sid=expected_sid,
+                    stage_label="verify promote switch target revision",
+                )
+                if target_ssh
+                else (rev_proc.stdout or "")
+            )
+            live_rev = rev_stdout.strip().lower()
+            if not REV_HEX_RE.fullmatch(live_rev):
+                raise ValueError(f"live target revision is not 7-40 hex chars: {rev_stdout.strip()!r}")
+            approved_rev = operator_resolution["evidence"]["observed_revision"].strip().lower()
+            rev_matches = live_rev == approved_rev or (
+                len(approved_rev) == 40 and approved_rev.startswith(live_rev)
+            )
+            if not rev_matches:
+                raise SwitchStillActiveError(
+                    f"live target configuration revision {live_rev!r} does not match approved "
+                    f"observed_revision {approved_rev!r} for resolution {operator_resolution['resolution_id']!r}"
+                )
+            live_observed_revision = live_rev
+        except SwitchStillActiveError:
+            raise
+        except Exception as exc:
+            raise SwitchStillActiveError(
+                f"cannot verify live target configuration revision for promote switch unit {switch_unit!r}: {exc}"
+            ) from exc
+
     out_res = {
         "switch_unit": switch_unit,
         "fence_state": fence_status,
@@ -1445,6 +1497,7 @@ def _verify_promote_switch_exited(
     }
     if operator_resolution is not None:
         out_res["resolution_id"] = operator_resolution["resolution_id"]
+        out_res["live_observed_revision"] = live_observed_revision
     return out_res
 
 
@@ -3290,100 +3343,6 @@ def _reconcile_authoritative_failure(
     return (auth_errors, {})
 
 
-def issue_switch_exit_resolution_receipt(
-    *,
-    out_path: Path,
-    intent_path: Path,
-    question_card_id: str,
-    issued_by: str,
-    observed_fence_state: str,
-    disposition: str,
-    observed_revision: str,
-    summary: str,
-    journal_checked: bool,
-    process_tree_checked: bool,
-    authorized_by: str = "djbclark",
-    now: dt.datetime | None = None,
-) -> dict[str, Any]:
-    """Issue an operator-authorized, evidence-bound receipt (+ .sha256) resolving an indeterminate switch fence."""
-    if authorized_by != "djbclark":
-        raise ValueError(f"switch exit resolution must be authorized by 'djbclark', got {authorized_by!r}")
-    if not isinstance(question_card_id, str) or not question_card_id.strip():
-        raise ValueError("question_card_id must be a non-empty string")
-    if not isinstance(issued_by, str) or not issued_by.strip():
-        raise ValueError("issued_by must be a non-empty string")
-    if observed_fence_state not in AMBIGUOUS_SWITCH_FENCE_STATES:
-        raise ValueError(
-            f"observed_fence_state must be one of {sorted(AMBIGUOUS_SWITCH_FENCE_STATES)}, "
-            f"got {observed_fence_state!r}"
-        )
-    if disposition not in SWITCH_EXIT_RESOLUTION_DISPOSITIONS:
-        raise ValueError(
-            f"disposition must be one of {sorted(SWITCH_EXIT_RESOLUTION_DISPOSITIONS)}, got {disposition!r}"
-        )
-    if journal_checked is not True or process_tree_checked is not True:
-        raise ValueError("both journal_checked=True and process_tree_checked=True are required")
-    rev_clean = (observed_revision or "").strip().lower()
-    if not REV_HEX_RE.fullmatch(rev_clean):
-        raise ValueError(f"observed_revision must be 7-40 hex chars, got {observed_revision!r}")
-    summary_clean = (summary or "").strip()
-    if len(summary_clean) < 10:
-        raise ValueError("summary must be at least 10 characters explaining the on-target verification")
-
-    intent = mcr._read_atomic_journal(intent_path, "consume intent receipt")
-    if intent.get("schema") != 1:
-        raise ValueError(f"unsupported consume intent schema: {intent.get('schema')!r}")
-    if intent.get("phase") != "pre-activate":
-        raise ValueError(f"switch exit resolution requires pre-activate intent, got {intent.get('phase')!r}")
-    host = intent.get("host")
-    if host not in NIX_HOSTS:
-        raise ValueError(f"consume intent host must be one of {NIX_HOSTS!r}, got {host!r}")
-    if intent.get("state") not in ("switch_pending", "reconciliation_incomplete"):
-        raise ValueError(
-            f"switch exit resolution requires state 'switch_pending' or 'reconciliation_incomplete', "
-            f"got {intent.get('state')!r}"
-        )
-    rollout_id = intent.get("rollout_id")
-    grant_id = intent.get("grant_id")
-    switch_unit = intent.get("switch_unit")
-    if not isinstance(rollout_id, str) or not rollout_id.strip():
-        raise ValueError(f"consume intent missing non-empty rollout_id: {rollout_id!r}")
-    if not isinstance(grant_id, str) or not CONSUME_INTENT_ID_RE.fullmatch(grant_id.strip()):
-        raise ValueError(f"consume intent has invalid grant_id: {grant_id!r}")
-    if (
-        not isinstance(switch_unit, str)
-        or not SWITCH_UNIT_RE.fullmatch(switch_unit)
-        or not switch_unit.startswith(f"paseo-promote-{host}-")
-    ):
-        raise ValueError(f"consume intent has invalid switch_unit for {host!r}: {switch_unit!r}")
-
-    payload = {
-        "schema": 1,
-        "kind": "switch_exit_resolution",
-        "resolution_id": f"swr_{secrets.token_hex(8)}",
-        "question_card_id": question_card_id.strip(),
-        "authorized_by": "djbclark",
-        "issued_by": issued_by.strip(),
-        "host": host,
-        "expected_server_id": HOST_DEPLOY_CONTRACTS[host]["expected_server_id"],
-        "rollout_id": rollout_id.strip(),
-        "phase": "pre-activate",
-        "grant_id": grant_id.strip(),
-        "switch_unit": switch_unit,
-        "observed_fence_state": observed_fence_state,
-        "disposition": disposition,
-        "evidence": {
-            "journal_checked": True,
-            "process_tree_checked": True,
-            "observed_revision": rev_clean,
-            "summary": summary_clean,
-        },
-        "issued_at": mcr._format_utc(now or mcr._utc_now()),
-    }
-    digest = mcr._write_json_with_sidecar(out_path, payload)
-    return {**payload, "resolution_sha256": digest, "out_path": str(out_path)}
-
-
 def _verify_switch_exit_resolution_receipt(
     *,
     resolution_receipt_path: Path,
@@ -3399,10 +3358,16 @@ def _verify_switch_exit_resolution_receipt(
     mcr._verify_mandatory_sidecar(resolution_receipt_path, digest, "switch exit resolution receipt")
     if data.get("schema") != 1 or data.get("kind") != "switch_exit_resolution":
         raise ValueError(f"invalid switch exit resolution schema/kind: {data!r}")
-    for key in ("resolution_id", "question_card_id", "issued_by"):
+    res_id = data.get("resolution_id")
+    if not isinstance(res_id, str) or not mcr.SWITCH_RESOLUTION_ID_RE.fullmatch(res_id.strip()):
+        raise ValueError(f"switch exit resolution invalid resolution_id: {res_id!r}")
+    for key in ("question_card_id", "issued_by"):
         val = data.get(key)
         if not isinstance(val, str) or not val.strip():
             raise ValueError(f"switch exit resolution missing non-empty {key!r}")
+    dec_sha = data.get("decision_sha256")
+    if not isinstance(dec_sha, str) or not mcr.SHA256_RE.fullmatch(dec_sha.strip()):
+        raise ValueError(f"switch exit resolution missing or invalid 64-hex decision_sha256: {dec_sha!r}")
     if data.get("authorized_by") != "djbclark":
         raise ValueError(f"switch exit resolution authorized_by must be 'djbclark', got {data.get('authorized_by')!r}")
     expected_sid = HOST_DEPLOY_CONTRACTS[host]["expected_server_id"]
@@ -3445,6 +3410,66 @@ def _verify_switch_exit_resolution_receipt(
     return {**data, "resolution_sha256": digest}
 
 
+def _verify_authoritative_switch_resolution(
+    *,
+    controller_cmd: str,
+    controller_dir: str,
+    receipt: dict[str, Any],
+    max_age_minutes: float,
+    runner,
+) -> dict[str, Any]:
+    obs_rev = receipt["evidence"]["observed_revision"].strip().lower()
+    argv = [
+        *shlex.split(controller_cmd),
+        "controller-verify-switch-resolution",
+        "--control-dir", controller_dir,
+        "--resolution-id", receipt["resolution_id"].strip(),
+        "--resolution-sha256", receipt["resolution_sha256"].strip(),
+        "--question-card-id", receipt["question_card_id"].strip(),
+        "--decision-sha256", receipt["decision_sha256"].strip(),
+        "--host", receipt["host"],
+        "--rollout-id", receipt["rollout_id"],
+        "--grant-id", receipt["grant_id"],
+        "--switch-unit", receipt["switch_unit"],
+        "--observed-fence-state", receipt["observed_fence_state"],
+        "--resolution-disposition", receipt["disposition"],
+        "--observed-revision", obs_rev,
+        "--max-age-minutes", str(max_age_minutes),
+    ]
+    try:
+        proc = runner(argv, label="authoritative controller-verify-switch-resolution")
+        res = json.loads(proc.stdout or "")
+    except Exception as exc:
+        raise ValueError(
+            f"authoritative switch exit resolution verification failed: {exc}"
+        ) from exc
+    if not isinstance(res, dict) or res.get("ok") is not True or res.get("verified") is not True:
+        raise ValueError(
+            f"authoritative switch exit resolution verification returned invalid response: {res!r}"
+        )
+    for key, exp in (
+        ("resolution_id", receipt["resolution_id"].strip()),
+        ("resolution_sha256", receipt["resolution_sha256"].strip()),
+        ("question_card_id", receipt["question_card_id"].strip()),
+        ("authorized_by", "djbclark"),
+        ("decision_sha256", receipt["decision_sha256"].strip()),
+        ("host", receipt["host"]),
+        ("expected_server_id", receipt["expected_server_id"]),
+        ("rollout_id", receipt["rollout_id"]),
+        ("phase", "pre-activate"),
+        ("grant_id", receipt["grant_id"]),
+        ("switch_unit", receipt["switch_unit"]),
+        ("observed_fence_state", receipt["observed_fence_state"]),
+        ("disposition", receipt["disposition"]),
+        ("observed_revision", obs_rev),
+    ):
+        if res.get(key) != exp:
+            raise ValueError(
+                f"authoritative switch exit resolution {key} {res.get(key)!r} != expected {exp!r}"
+            )
+    return res
+
+
 def reconcile_consume_intent_file(
     intent_path: Path,
     *,
@@ -3457,6 +3482,7 @@ def reconcile_consume_intent_file(
     hostname_fn: Callable[[], str] = socket.gethostname,
     resolution_receipt_path: Path | None = None,
     resolution_max_age_minutes: float = DEFAULT_APPROVAL_MAX_AGE_MINUTES,
+    verify_revision_cmd: str = "nixos-version --configuration-revision",
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Replay authoritative failure reconciliation from a preserved intent journal.
@@ -3653,6 +3679,7 @@ def reconcile_consume_intent_file(
                     "resolution_receipt_path is only valid when reconciling an unresolved pre-activate switch"
                 )
             verified_resolution: dict[str, Any] | None = None
+            sw_exit_info: dict[str, Any] | None = None
             if need_switch_verify:
                 assert switch_unit is not None
                 assert switch_target_run_dir is not None
@@ -3667,8 +3694,15 @@ def reconcile_consume_intent_file(
                         max_age_minutes=resolution_max_age_minutes,
                         now=now,
                     )
+                    _verify_authoritative_switch_resolution(
+                        controller_cmd=controller_cmd,
+                        controller_dir=controller_dir,
+                        receipt=verified_resolution,
+                        max_age_minutes=resolution_max_age_minutes,
+                        runner=runner,
+                    )
                 try:
-                    _verify_promote_switch_exited(
+                    sw_exit_info = _verify_promote_switch_exited(
                         switch_unit=switch_unit,
                         host=host,
                         rollout_id=rollout_id,
@@ -3681,6 +3715,7 @@ def reconcile_consume_intent_file(
                         cgroup_probe=cgroup_probe,
                         allow_cancel_fence=True,
                         operator_resolution=verified_resolution,
+                        verify_revision_cmd=verify_revision_cmd,
                     )
                 except SwitchStillActiveError as sw_err:
                     try:
@@ -3754,12 +3789,21 @@ def reconcile_consume_intent_file(
             if switch_paseo_home is not None:
                 updated["switch_paseo_home"] = switch_paseo_home
             if verified_resolution is not None:
+                assert sw_exit_info is not None
+                live_obs_rev = sw_exit_info.get("live_observed_revision")
+                if not isinstance(live_obs_rev, str) or not REV_HEX_RE.fullmatch(live_obs_rev):
+                    raise ValueError(
+                        f"missing live_observed_revision after verified switch exit: {sw_exit_info!r}"
+                    )
                 updated["switch_exit_resolution"] = {
                     "resolution_id": verified_resolution["resolution_id"],
                     "question_card_id": verified_resolution["question_card_id"],
+                    "authorized_by": verified_resolution["authorized_by"],
+                    "decision_sha256": verified_resolution["decision_sha256"],
                     "disposition": verified_resolution["disposition"],
                     "observed_fence_state": verified_resolution["observed_fence_state"],
-                    "observed_revision": verified_resolution["evidence"]["observed_revision"],
+                    "approved_observed_revision": verified_resolution["evidence"]["observed_revision"],
+                    "live_observed_revision": live_obs_rev,
                     "resolution_sha256": verified_resolution["resolution_sha256"],
                 }
             updated.pop("last_fence_error", None)
@@ -5451,17 +5495,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--control-max-age-minutes", type=float, default=mcr.DEFAULT_CONTROL_MAX_AGE_MINUTES)
     parser.add_argument("--approval-max-age-minutes", type=float, default=DEFAULT_APPROVAL_MAX_AGE_MINUTES)
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--issue-switch-exit-resolution", default=None, type=Path)
     parser.add_argument("--reconcile-intent-file", default=None, type=Path)
-    parser.add_argument("--question-card-id", default=None)
-    parser.add_argument("--issued-by", default=None)
-    parser.add_argument("--authorized-by", default="djbclark")
-    parser.add_argument("--observed-fence-state", default=None, choices=sorted(AMBIGUOUS_SWITCH_FENCE_STATES))
-    parser.add_argument("--resolution-disposition", default=None, choices=sorted(SWITCH_EXIT_RESOLUTION_DISPOSITIONS))
-    parser.add_argument("--observed-revision", default=None)
-    parser.add_argument("--resolution-summary", default=None)
-    parser.add_argument("--journal-checked", action="store_true")
-    parser.add_argument("--process-tree-checked", action="store_true")
     parser.add_argument("--reason", default=None)
     parser.add_argument("--switch-exit-resolution", default=None, type=Path)
     parser.add_argument("--resolution-max-age-minutes", type=float, default=DEFAULT_APPROVAL_MAX_AGE_MINUTES)
@@ -5471,39 +5505,6 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        if args.issue_switch_exit_resolution is not None:
-            if args.switch_exit_resolution is not None:
-                raise ValueError("--switch-exit-resolution cannot be combined with --issue-switch-exit-resolution")
-            missing = [
-                flag for flag, val in (
-                    ("--reconcile-intent-file", args.reconcile_intent_file),
-                    ("--question-card-id", args.question_card_id),
-                    ("--issued-by", args.issued_by),
-                    ("--observed-fence-state", args.observed_fence_state),
-                    ("--resolution-disposition", args.resolution_disposition),
-                    ("--observed-revision", args.observed_revision),
-                    ("--resolution-summary", args.resolution_summary),
-                )
-                if val is None or (isinstance(val, str) and not val.strip())
-            ]
-            if missing:
-                raise ValueError(f"--issue-switch-exit-resolution missing required flag(s): {', '.join(missing)}")
-            result = issue_switch_exit_resolution_receipt(
-                out_path=args.issue_switch_exit_resolution,
-                intent_path=args.reconcile_intent_file,
-                question_card_id=args.question_card_id,
-                issued_by=args.issued_by,
-                observed_fence_state=args.observed_fence_state,
-                disposition=args.resolution_disposition,
-                observed_revision=args.observed_revision,
-                summary=args.resolution_summary,
-                journal_checked=bool(args.journal_checked),
-                process_tree_checked=bool(args.process_tree_checked),
-                authorized_by=args.authorized_by,
-            )
-            print(json.dumps(result, indent=2, sort_keys=True))
-            return 0
-
         if args.reconcile_intent_file is not None:
             missing = [
                 flag for flag, val in (
@@ -5522,6 +5523,7 @@ def main(argv: list[str] | None = None) -> int:
                 target_ssh=args.target_ssh,
                 resolution_receipt_path=args.switch_exit_resolution,
                 resolution_max_age_minutes=args.resolution_max_age_minutes,
+                verify_revision_cmd=args.verify_revision_cmd,
             )
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
