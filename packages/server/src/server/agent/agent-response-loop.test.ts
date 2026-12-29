@@ -5,9 +5,14 @@ import {
   generateStructuredAgentResponse,
   generateStructuredAgentResponseWithFallback,
   generateStructuredAgentResponseWithFallbackResult,
+  StructuredAgentAbortedError,
   StructuredAgentFallbackError,
   StructuredAgentResponseError,
+  StructuredAgentSchemaError,
   StructuredAgentTimeoutError,
+  CLEANUP_TIMEOUT_MS,
+  MAX_STRUCTURED_GENERATION_TIMEOUT_MS,
+  clampStructuredGenerationTimeoutMs,
   type AgentCaller,
 } from "./agent-response-loop.js";
 import type { AgentManager } from "./agent-manager.js";
@@ -498,5 +503,165 @@ describe("generateStructuredAgentResponseWithFallback", () => {
       model: "gpt-6-luna",
       attempts: [{ provider: "claude", model: "haiku", available: false, error: "expired" }],
     });
+  });
+
+  it("rejects $async, external $ref, over-deep, and oversized schemas before probing providers", async () => {
+    const manager = createManager([
+      { provider: "claude", available: true, error: null },
+      { provider: "codex", available: true, error: null },
+    ]);
+    const runner = vi.fn(async () => ({ ok: true }));
+
+    let deepSchema: Record<string, unknown> = { type: "string" };
+    for (let i = 0; i < 20; i += 1) {
+      deepSchema = { type: "object", properties: { child: deepSchema } };
+    }
+    const oversizedSchema = {
+      type: "object",
+      description: "x".repeat(70_000),
+    };
+
+    for (const badSchema of [
+      { $async: true, type: "object" },
+      { $ref: "https://example.com/schema.json" },
+      { $dynamicRef: "#node" },
+      deepSchema,
+      oversizedSchema,
+    ]) {
+      await expect(
+        generateStructuredAgentResponseWithFallbackResult({
+          manager,
+          cwd: "/tmp/project",
+          prompt: "Return JSON",
+          schema: badSchema,
+          providers: [{ provider: "claude" }, { provider: "codex" }],
+          runner,
+        }),
+      ).rejects.toBeInstanceOf(StructuredAgentSchemaError);
+    }
+
+    expect(manager.checkedProviders).toEqual([]);
+    expect(runner).not.toHaveBeenCalled();
+  });
+
+  it("aborts during availability probing and skips remaining fallbacks", async () => {
+    const delayedAvailable = (delayMs: number) =>
+      new Promise<{ available: boolean; error: string | null }>((resolve) => {
+        setTimeout(() => resolve({ available: true, error: null }), delayMs);
+      });
+    const controller = new AbortController();
+    const checkedProviders: string[] = [];
+    const manager = {
+      getProviderAvailability: vi.fn(async (provider: string) => {
+        checkedProviders.push(provider);
+        return await delayedAvailable(100);
+      }),
+    } as unknown as AgentManager;
+
+    const promise = generateStructuredAgentResponseWithFallbackResult({
+      manager,
+      cwd: "/tmp/project",
+      prompt: "Return JSON",
+      schema,
+      providers: [{ provider: "claude" }, { provider: "codex" }],
+      signal: controller.signal,
+    });
+    setTimeout(() => controller.abort(), 10);
+
+    await expect(promise).rejects.toBeInstanceOf(StructuredAgentAbortedError);
+    expect(checkedProviders).toEqual(["claude"]);
+  });
+
+  it("cleans up a late-created agent when aborted during createAgent", async () => {
+    const controller = new AbortController();
+    let resolveCreate!: (value: { id: string }) => void;
+    const closeAgent = vi.fn(async () => undefined);
+    const deleteAgentState = vi.fn(async () => undefined);
+    const manager = {
+      createAgent: vi.fn(
+        async () =>
+          await new Promise<{ id: string }>((resolve) => {
+            resolveCreate = resolve;
+          }),
+      ),
+      runAgent: vi.fn(),
+      closeAgent,
+      deleteAgentState,
+    } as unknown as AgentManager;
+
+    const promise = generateStructuredAgentResponse({
+      manager,
+      agentConfig: { provider: "codex", cwd: "/tmp/project", internal: true },
+      prompt: "Return JSON",
+      schema,
+      signal: controller.signal,
+      timeoutMs: 5_000,
+    });
+    controller.abort();
+    await expect(promise).rejects.toBeInstanceOf(StructuredAgentAbortedError);
+
+    resolveCreate({ id: "late-agent" });
+    await vi.waitFor(() => {
+      expect(closeAgent).toHaveBeenCalledWith("late-agent");
+      expect(deleteAgentState).toHaveBeenCalledWith("late-agent");
+    });
+  });
+
+  it("enforces the shared deadline during slow availability checks and bounds hanging cleanup", async () => {
+    vi.useFakeTimers();
+    try {
+      const delayedAvailable = (delayMs: number) =>
+        new Promise<{ available: boolean; error: string | null }>((resolve) => {
+          setTimeout(() => resolve({ available: true, error: null }), delayMs);
+        });
+      const slowManager = {
+        getProviderAvailability: vi.fn(async () => await delayedAvailable(500)),
+      } as unknown as AgentManager;
+
+      const fallbackPromise = generateStructuredAgentResponseWithFallbackResult({
+        manager: slowManager,
+        cwd: "/tmp/project",
+        prompt: "Return JSON",
+        schema,
+        providers: [{ provider: "claude" }, { provider: "codex" }],
+        timeoutMs: 50,
+      });
+      const fallbackExpectation = expect(fallbackPromise).rejects.toBeInstanceOf(
+        StructuredAgentFallbackError,
+      );
+      await vi.advanceTimersByTimeAsync(60);
+      await fallbackExpectation;
+
+      const closeAgent = vi.fn(async () => await new Promise<void>(() => undefined));
+      const deleteAgentState = vi.fn(async () => undefined);
+      const hangingCleanupManager = {
+        createAgent: vi.fn(async () => ({ id: "ephemeral-1" })),
+        runAgent: vi.fn(async () => ({ finalText: '{"summary":"ok"}', timeline: [] })),
+        closeAgent,
+        deleteAgentState,
+      } as unknown as AgentManager;
+
+      const genPromise = generateStructuredAgentResponse({
+        manager: hangingCleanupManager,
+        agentConfig: { provider: "codex", cwd: "/tmp/project", internal: true },
+        prompt: "Return JSON",
+        schema,
+        timeoutMs: 1_000,
+      });
+      const genExpectation = expect(genPromise).resolves.toEqual({ summary: "ok" });
+      await vi.advanceTimersByTimeAsync(CLEANUP_TIMEOUT_MS + 10);
+      await genExpectation;
+      expect(closeAgent).toHaveBeenCalledWith("ephemeral-1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clamps timeoutMs above MAX_STRUCTURED_GENERATION_TIMEOUT_MS", () => {
+    expect(clampStructuredGenerationTimeoutMs(99_999_999)).toBe(
+      MAX_STRUCTURED_GENERATION_TIMEOUT_MS,
+    );
+    expect(clampStructuredGenerationTimeoutMs(0)).toBe(1);
+    expect(clampStructuredGenerationTimeoutMs(Number.NaN)).toBe(300_000);
   });
 });

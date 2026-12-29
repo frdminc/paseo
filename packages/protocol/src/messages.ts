@@ -2095,7 +2095,7 @@ export const AgentGenerateStructuredRequestSchema = z.object({
   providers: z.array(MutableStructuredGenerationProviderSchema).optional(),
   fallbackToDaemonProviders: z.boolean().optional(),
   maxRetries: z.number().int().min(0).max(5).optional(),
-  timeoutMs: z.number().int().positive().optional(),
+  timeoutMs: z.number().int().positive().max(600_000).optional(),
   title: z.string().min(1).optional(),
 });
 

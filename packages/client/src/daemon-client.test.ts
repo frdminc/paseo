@@ -2920,6 +2920,16 @@ test("gates structured generation on the daemon capability and parses responses"
     model: "gpt-6-luna",
     attempts: [],
   });
+
+  const inFlightClose = client.generateStructuredAgentResponse({
+    cwd: "/repo",
+    prompt: "Summarize",
+    outputSchema: { type: "object" },
+    requestId: "sg-close",
+  });
+  await vi.waitFor(() => expect(mock.sent).toHaveLength(2));
+  client.close();
+  await expect(inFlightClose).rejects.toThrow("Daemon client closed");
 });
 
 test("sends and parses daemon config reload", async () => {

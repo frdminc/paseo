@@ -46,6 +46,33 @@ export interface StructuredGenerationAttempt {
 // `claude`) forever. Generous default so large prompts (e.g. 200k-char PR
 // patches) still complete while bounding any hang.
 export const DEFAULT_STRUCTURED_GENERATION_TIMEOUT_MS = 300_000;
+export const MAX_STRUCTURED_GENERATION_TIMEOUT_MS = 600_000;
+export const MAX_STRUCTURED_SCHEMA_BYTES = 65_536;
+export const MAX_STRUCTURED_SCHEMA_DEPTH = 16;
+export const MAX_STRUCTURED_SCHEMA_NODES = 512;
+export const MAX_STRUCTURED_SCHEMA_PATTERN_LENGTH = 256;
+export const CLEANUP_TIMEOUT_MS = 10_000;
+
+export function clampStructuredGenerationTimeoutMs(timeoutMs?: number): number {
+  if (timeoutMs === undefined || !Number.isFinite(timeoutMs)) {
+    return DEFAULT_STRUCTURED_GENERATION_TIMEOUT_MS;
+  }
+  return Math.min(Math.max(1, Math.trunc(timeoutMs)), MAX_STRUCTURED_GENERATION_TIMEOUT_MS);
+}
+
+export class StructuredAgentSchemaError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StructuredAgentSchemaError";
+  }
+}
+
+export class StructuredAgentAbortedError extends Error {
+  constructor(message = "Structured generation aborted") {
+    super(message);
+    this.name = "StructuredAgentAbortedError";
+  }
+}
 
 export class StructuredAgentTimeoutError extends Error {
   readonly timeoutMs: number;
@@ -102,6 +129,8 @@ export interface StructuredAgentGenerationOptions<T> {
   maxRetries?: number;
   schemaName?: string;
   timeoutMs?: number;
+  deadlineMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface StructuredAgentGenerationWithFallbackOptions<T> {
@@ -118,6 +147,8 @@ export interface StructuredAgentGenerationWithFallbackOptions<T> {
   maxRetries?: number;
   schemaName?: string;
   timeoutMs?: number;
+  deadlineMs?: number;
+  signal?: AbortSignal;
   logger?: StructuredGenerationLogger;
   runner?: <TResult>(options: StructuredAgentGenerationOptions<TResult>) => Promise<TResult>;
 }
@@ -159,20 +190,109 @@ function buildZodValidator<T>(schema: z.ZodType, schemaName: string): SchemaVali
   };
 }
 
+function validateStructuredSchemaProperty(key: string, entry: unknown): void {
+  if (key === "$async") {
+    throw new StructuredAgentSchemaError("Async JSON schemas are not supported");
+  }
+  if (key === "$dynamicRef" || key === "$recursiveRef") {
+    throw new StructuredAgentSchemaError("Dynamic JSON schema references are not supported");
+  }
+  if (key === "$ref" && (typeof entry !== "string" || !entry.startsWith("#/"))) {
+    throw new StructuredAgentSchemaError("External JSON schema references are not supported");
+  }
+  if (
+    key === "pattern" &&
+    typeof entry === "string" &&
+    entry.length > MAX_STRUCTURED_SCHEMA_PATTERN_LENGTH
+  ) {
+    throw new StructuredAgentSchemaError("JSON schema pattern exceeds maximum length");
+  }
+  if (
+    key === "patternProperties" &&
+    entry !== null &&
+    typeof entry === "object" &&
+    !Array.isArray(entry)
+  ) {
+    for (const patternKey of Object.keys(entry as Record<string, unknown>)) {
+      if (patternKey.length > MAX_STRUCTURED_SCHEMA_PATTERN_LENGTH) {
+        throw new StructuredAgentSchemaError("JSON schema pattern exceeds maximum length");
+      }
+    }
+  }
+}
+
+function walkStructuredJsonSchema(value: unknown, depth: number, state: { nodes: number }): void {
+  if (depth > MAX_STRUCTURED_SCHEMA_DEPTH) {
+    throw new StructuredAgentSchemaError("JSON schema exceeds maximum depth");
+  }
+  if (value === null || typeof value !== "object") {
+    return;
+  }
+  state.nodes += 1;
+  if (state.nodes > MAX_STRUCTURED_SCHEMA_NODES) {
+    throw new StructuredAgentSchemaError("JSON schema exceeds maximum node count");
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      walkStructuredJsonSchema(item, depth + 1, state);
+    }
+    return;
+  }
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    validateStructuredSchemaProperty(key, entry);
+    walkStructuredJsonSchema(entry, depth + 1, state);
+  }
+}
+
+export function validateStructuredJsonSchema(schema: JsonSchema): void {
+  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) {
+    throw new StructuredAgentSchemaError("JSON schema must be an object");
+  }
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(schema);
+  } catch {
+    throw new StructuredAgentSchemaError("Invalid JSON schema");
+  }
+  if (Buffer.byteLength(serialized, "utf8") > MAX_STRUCTURED_SCHEMA_BYTES) {
+    throw new StructuredAgentSchemaError("JSON schema exceeds maximum size");
+  }
+  walkStructuredJsonSchema(schema, 0, { nodes: 0 });
+}
+
 function buildJsonSchemaValidator<T>(schema: JsonSchema): SchemaValidator<T> {
+  validateStructuredJsonSchema(schema);
   const AjvConstructor = Ajv as unknown as {
     new (options?: AjvOptions): {
-      compile: (input: JsonSchema) => ((value: unknown) => boolean) & {
+      compile: (input: JsonSchema) => ((value: unknown) => unknown) & {
         errors?: ErrorObject[] | null;
+        $async?: unknown;
       };
     };
   };
   const ajv = new AjvConstructor({ allErrors: true, strict: false });
-  const validate = ajv.compile(schema);
+  let validate: ((value: unknown) => unknown) & {
+    errors?: ErrorObject[] | null;
+    $async?: unknown;
+  };
+  try {
+    validate = ajv.compile(schema);
+  } catch {
+    throw new StructuredAgentSchemaError("Invalid JSON schema");
+  }
+  if (validate.$async !== undefined) {
+    throw new StructuredAgentSchemaError("Async JSON schemas are not supported");
+  }
   return {
     jsonSchema: schema,
     validate: (value) => {
-      const ok = validate(value);
+      const ok: unknown = validate(value);
+      if (typeof ok !== "boolean") {
+        if (ok !== null && typeof (ok as PromiseLike<unknown>).then === "function") {
+          void Promise.resolve(ok).catch(() => undefined);
+        }
+        throw new StructuredAgentSchemaError("Async JSON schemas are not supported");
+      }
       if (ok) {
         return { ok: true, value: value as T };
       }
@@ -376,21 +496,118 @@ export async function getStructuredAgentResponse<T>(
   });
 }
 
+export async function raceWithDeadlineAndSignal<T>(
+  promise: Promise<T>,
+  deadlineMs: number,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<T> {
+  void promise.catch(() => undefined);
+  if (signal?.aborted) {
+    throw new StructuredAgentAbortedError();
+  }
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    throw new StructuredAgentTimeoutError(timeoutMs);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        const boundedDelay = Math.min(remainingMs, MAX_STRUCTURED_GENERATION_TIMEOUT_MS);
+        timer = setTimeout(() => reject(new StructuredAgentTimeoutError(timeoutMs)), boundedDelay);
+        if (signal) {
+          onAbort = () => reject(new StructuredAgentAbortedError());
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+async function cleanupAgentBounded(manager: AgentManager, agentId: string): Promise<void> {
+  const cleanup = (async () => {
+    try {
+      await manager.closeAgent(agentId);
+    } catch {
+      // ignore cleanup errors
+    } finally {
+      await manager.deleteAgentState(agentId).catch(() => undefined);
+    }
+  })();
+  void cleanup.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      cleanup,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, CLEANUP_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function generateStructuredAgentResponse<T>(
   options: StructuredAgentGenerationOptions<T>,
 ): Promise<T> {
-  const { manager, agentConfig, agentId, persistSession, prompt, schema, maxRetries, schemaName } =
-    options;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_STRUCTURED_GENERATION_TIMEOUT_MS;
-  const agent = await manager.createAgent(agentConfig, agentId, {
+  const {
+    manager,
+    agentConfig,
+    agentId,
+    persistSession,
+    prompt,
+    schema,
+    maxRetries,
+    schemaName,
+    signal,
+  } = options;
+  if (signal?.aborted) {
+    throw new StructuredAgentAbortedError();
+  }
+  // Pre-compile before launching any provider so invalid or async schemas fail once up front.
+  buildValidator(schema, schemaName ?? "Response");
+  const timeoutMs = clampStructuredGenerationTimeoutMs(options.timeoutMs);
+  const deadline = options.deadlineMs ?? Date.now() + timeoutMs;
+
+  let settledBeforeCreate = false;
+  const createPromise = manager.createAgent(agentConfig, agentId, {
     persistSession,
     workspaceId: undefined,
   });
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let timedOut = false;
+  void createPromise.then(
+    (created) => {
+      if (settledBeforeCreate) {
+        void cleanupAgentBounded(manager, created.id);
+      }
+      return undefined;
+    },
+    () => undefined,
+  );
+
+  let agent: Awaited<ReturnType<AgentManager["createAgent"]>>;
+  try {
+    agent = await raceWithDeadlineAndSignal(createPromise, deadline, timeoutMs, signal);
+  } catch (error) {
+    settledBeforeCreate = true;
+    throw error;
+  }
+
+  let stopped = false;
   try {
     const caller: AgentCaller = async (nextPrompt) => {
-      if (timedOut) {
+      if (signal?.aborted) {
+        throw new StructuredAgentAbortedError();
+      }
+      if (stopped || deadline - Date.now() <= 0) {
         throw new StructuredAgentTimeoutError(timeoutMs);
       }
       const result = await manager.runAgent(agent.id, nextPrompt);
@@ -401,9 +618,9 @@ export async function generateStructuredAgentResponse<T>(
       const lastAssistant = result.timeline.findLast((item) => item.type === "assistant_message");
       return lastAssistant?.text ?? "";
     };
-    // One deadline covers every retry, so a model that stalls or keeps returning
-    // invalid JSON cannot extend the run past the bound.
-    return await Promise.race([
+    // One deadline covers creation and every retry, so a model that stalls or
+    // keeps returning invalid JSON cannot extend the run past the bound.
+    return await raceWithDeadlineAndSignal(
       getStructuredAgentResponse({
         caller,
         prompt,
@@ -411,22 +628,16 @@ export async function generateStructuredAgentResponse<T>(
         maxRetries,
         schemaName,
       }),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          reject(new StructuredAgentTimeoutError(timeoutMs));
-        }, timeoutMs);
-      }),
-    ]);
+      deadline,
+      timeoutMs,
+      signal,
+    );
+  } catch (error) {
+    stopped = true;
+    throw error;
   } finally {
-    clearTimeout(timer);
-    try {
-      await manager.closeAgent(agent.id);
-    } catch {
-      // ignore cleanup errors
-    } finally {
-      await manager.deleteAgentState(agent.id).catch(() => undefined);
-    }
+    stopped = true;
+    await cleanupAgentBounded(manager, agent.id);
   }
 }
 
@@ -444,6 +655,92 @@ export interface StructuredAgentGenerationResult<T> {
   attempts: StructuredGenerationAttempt[];
 }
 
+async function probeCandidateAvailability(params: {
+  manager: AgentManager;
+  candidate: StructuredGenerationProvider;
+  deadline: number;
+  effectiveTimeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<{ ok: true } | { ok: false; skipped: boolean; error: string | null }> {
+  const { manager, candidate, deadline, effectiveTimeoutMs, signal } = params;
+  if (deadline - Date.now() <= 0) {
+    return { ok: false, skipped: true, error: "structured generation deadline exceeded" };
+  }
+  try {
+    const availabilityEntry = await raceWithDeadlineAndSignal(
+      manager.getProviderAvailability(candidate.provider),
+      deadline,
+      effectiveTimeoutMs,
+      signal,
+    );
+    if (!availabilityEntry.available) {
+      return { ok: false, skipped: false, error: availabilityEntry.error ?? null };
+    }
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof StructuredAgentAbortedError || signal?.aborted) {
+      throw new StructuredAgentAbortedError();
+    }
+    if (error instanceof StructuredAgentTimeoutError) {
+      return { ok: false, skipped: true, error: "structured generation deadline exceeded" };
+    }
+    throw error;
+  }
+}
+
+function isNonRetryableStructuredError(error: unknown, signal?: AbortSignal): boolean {
+  return (
+    error instanceof StructuredAgentAbortedError ||
+    error instanceof StructuredAgentSchemaError ||
+    signal?.aborted === true
+  );
+}
+
+function buildCandidateAgentConfig(
+  candidate: StructuredGenerationProvider,
+  cwd: string,
+  agentConfigOverrides: StructuredAgentGenerationWithFallbackOptions<unknown>["agentConfigOverrides"],
+): AgentSessionConfig {
+  return {
+    ...agentConfigOverrides,
+    provider: candidate.provider,
+    cwd,
+    ...(candidate.model ? { model: candidate.model } : {}),
+    ...(candidate.thinkingOptionId ? { thinkingOptionId: candidate.thinkingOptionId } : {}),
+  };
+}
+
+function recordProbeFailure(params: {
+  attempts: StructuredGenerationAttempt[];
+  candidate: StructuredGenerationProvider;
+  probe: { ok: false; skipped: boolean; error: string | null };
+  available?: boolean;
+  logger?: StructuredGenerationLogger;
+  schemaName?: string;
+}): void {
+  const { attempts, candidate, probe, available = false, logger, schemaName } = params;
+  attempts.push({
+    provider: candidate.provider,
+    model: candidate.model ?? null,
+    available,
+    error: probe.error,
+    ...(probe.skipped ? { skipped: true } : {}),
+  });
+  logger?.warn(
+    probe.skipped
+      ? { provider: candidate.provider, model: candidate.model, schemaName }
+      : {
+          provider: candidate.provider,
+          model: candidate.model,
+          schemaName,
+          reason: probe.error ?? "unavailable",
+        },
+    probe.skipped
+      ? "Structured generation: deadline spent, skipping remaining provider"
+      : "Structured generation: skipping unavailable provider",
+  );
+}
+
 export async function generateStructuredAgentResponseWithFallbackResult<T>(
   options: StructuredAgentGenerationWithFallbackOptions<T>,
 ): Promise<StructuredAgentGenerationResult<T>> {
@@ -458,9 +755,17 @@ export async function generateStructuredAgentResponseWithFallbackResult<T>(
     maxRetries,
     schemaName,
     timeoutMs,
+    deadlineMs,
+    signal,
     logger,
     runner,
   } = options;
+
+  if (signal?.aborted) {
+    throw new StructuredAgentAbortedError();
+  }
+  // Pre-compile schema once before probing or launching any provider.
+  buildValidator(schema, schemaName ?? "Response");
 
   if (providers.length === 0) {
     throw new StructuredAgentFallbackError([]);
@@ -468,52 +773,40 @@ export async function generateStructuredAgentResponseWithFallbackResult<T>(
 
   // One shared deadline across the whole waterfall so an outage or hang does
   // not multiply the wait across every fallback candidate.
-  const deadline = Date.now() + (timeoutMs ?? DEFAULT_STRUCTURED_GENERATION_TIMEOUT_MS);
+  const effectiveTimeoutMs = clampStructuredGenerationTimeoutMs(timeoutMs);
+  const deadline = deadlineMs ?? Date.now() + effectiveTimeoutMs;
 
   const runStructured =
     runner ??
     ((input: StructuredAgentGenerationOptions<T>) => generateStructuredAgentResponse<T>(input));
   const attempts: StructuredGenerationAttempt[] = [];
 
-  const recordDeadlineSkip = (candidate: StructuredGenerationProvider, available: boolean) => {
-    attempts.push({
-      provider: candidate.provider,
-      model: candidate.model ?? null,
-      available,
-      error: "structured generation deadline exceeded",
-      skipped: true,
-    });
-    logger?.warn(
-      { provider: candidate.provider, model: candidate.model, schemaName },
-      "Structured generation: deadline spent, skipping remaining provider",
-    );
-  };
-
   for (const candidate of providers) {
-    if (deadline - Date.now() <= 0) {
-      recordDeadlineSkip(candidate, false);
-      continue;
+    if (signal?.aborted) {
+      throw new StructuredAgentAbortedError();
     }
-
-    const availabilityEntry = await manager.getProviderAvailability(candidate.provider);
-    if (!availabilityEntry.available) {
-      const reason = availabilityEntry.error ?? "unavailable";
-      attempts.push({
-        provider: candidate.provider,
-        model: candidate.model ?? null,
-        available: false,
-        error: availabilityEntry.error ?? null,
-      });
-      logger?.warn(
-        { provider: candidate.provider, model: candidate.model, schemaName, reason },
-        "Structured generation: skipping unavailable provider",
-      );
+    const probe = await probeCandidateAvailability({
+      manager,
+      candidate,
+      deadline,
+      effectiveTimeoutMs,
+      signal,
+    });
+    if (!probe.ok) {
+      recordProbeFailure({ attempts, candidate, probe, logger, schemaName });
       continue;
     }
 
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) {
-      recordDeadlineSkip(candidate, true);
+      recordProbeFailure({
+        attempts,
+        candidate,
+        probe: { ok: false, skipped: true, error: "structured generation deadline exceeded" },
+        available: true,
+        logger,
+        schemaName,
+      });
       continue;
     }
 
@@ -526,13 +819,9 @@ export async function generateStructuredAgentResponseWithFallbackResult<T>(
         schemaName,
         persistSession,
         timeoutMs: remainingMs,
-        agentConfig: {
-          ...agentConfigOverrides,
-          provider: candidate.provider,
-          cwd,
-          ...(candidate.model ? { model: candidate.model } : {}),
-          ...(candidate.thinkingOptionId ? { thinkingOptionId: candidate.thinkingOptionId } : {}),
-        },
+        deadlineMs: deadline,
+        signal,
+        agentConfig: buildCandidateAgentConfig(candidate, cwd, agentConfigOverrides),
       });
       if (attempts.length > 0) {
         logger?.info(
@@ -552,6 +841,11 @@ export async function generateStructuredAgentResponseWithFallbackResult<T>(
         attempts,
       };
     } catch (error) {
+      if (isNonRetryableStructuredError(error, signal)) {
+        throw error instanceof StructuredAgentSchemaError
+          ? error
+          : new StructuredAgentAbortedError();
+      }
       attempts.push({
         provider: candidate.provider,
         model: candidate.model ?? null,
