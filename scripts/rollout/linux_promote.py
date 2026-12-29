@@ -44,8 +44,10 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -135,6 +137,8 @@ DEFAULT_MAX_CLOCK_SKEW_SECONDS = 300.0
 DEFAULT_MAX_CONTROLLER_ROUNDTRIP_SECONDS = 60.0
 DEFAULT_NIX_EVAL_BIN = "/run/current-system/sw/bin/nix"
 NIXOS_REBUILD_BIN = "/run/current-system/sw/bin/nixos-rebuild"
+SYSTEMD_RUN_BIN = "/run/current-system/sw/bin/systemd-run"
+SWITCH_UNIT_RE = re.compile(r"^paseo-promote-(?:vps-hub|dann)-[A-Za-z0-9_.-]+\.service$")
 ALLOWED_SWITCH_PRIVILEGE_PREFIXES = (
     (),
     ("sudo",),
@@ -192,6 +196,7 @@ class UncertainConsumeError(RuntimeError):
 UNRESOLVED_CONSUME_INTENT_STATES = frozenset({
     "consume_pending",
     "consumed",
+    "switch_pending",
     "complete_pending",
     "reconciliation_incomplete",
 })
@@ -204,6 +209,10 @@ TERMINAL_CONSUME_INTENT_STATES = frozenset({
 
 class ExistingConsumeIntentError(ValueError):
     """Raised when a consume-intent journal already exists for a grant and must be preserved/reconciled."""
+
+
+class SwitchStillActiveError(RuntimeError):
+    """Raised when target-side evidence cannot establish that the forward switch unit and descendants exited."""
 
 
 def _normalize_git_url(url: str) -> str:
@@ -460,6 +469,207 @@ def _render_pinned_upgrade_cmd(upgrade_cmd: str, pinned_flake_uri: str) -> str:
             f"pinned_flake_uri dir {flake_dir!r} != approved {contract['expected_flake_dir']!r} for {host!r}"
         )
     return shlex.join([*prefix, NIXOS_REBUILD_BIN, "switch", "--flake", pinned_flake_uri])
+
+
+def _make_promote_switch_unit(host: str, grant_id: str) -> str:
+    unit = f"paseo-promote-{host}-{grant_id}-{secrets.token_hex(6)}.service"
+    if not SWITCH_UNIT_RE.fullmatch(unit):
+        raise ValueError(f"generated invalid promote switch unit name: {unit!r}")
+    return unit
+
+
+def _build_transient_switch_argv(switch_argv: list[str], switch_unit: str) -> list[str]:
+    if not SWITCH_UNIT_RE.fullmatch(switch_unit):
+        raise ValueError(f"invalid promote switch unit name: {switch_unit!r}")
+    if NIXOS_REBUILD_BIN not in switch_argv:
+        raise ValueError(f"switch_argv missing {NIXOS_REBUILD_BIN!r}: {switch_argv!r}")
+    idx = switch_argv.index(NIXOS_REBUILD_BIN)
+    priv_prefix = switch_argv[:idx]
+    rebuild_cmd = switch_argv[idx:]
+    return [
+        *priv_prefix,
+        SYSTEMD_RUN_BIN,
+        "--wait",
+        "--pipe",
+        f"--unit={switch_unit}",
+        "--property=KillMode=control-group",
+        "--",
+        *rebuild_cmd,
+    ]
+
+
+def _default_cgroup_probe(control_group: str) -> dict[str, Any]:
+    cg_root = Path("/sys/fs/cgroup")
+    if not cg_root.is_dir() or not os.access(cg_root, os.R_OK | os.X_OK):
+        return {"status": "probe_error", "error": f"cgroup root {cg_root} inaccessible"}
+    rel = (control_group.strip() or "/system.slice/nixos-upgrade.service").lstrip("/")
+    cg_dir = cg_root / rel
+    try:
+        os.lstat(cg_dir)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT and os.access(cg_dir.parent, os.R_OK | os.X_OK):
+            return {"status": "absent"}
+        return {"status": "probe_error", "error": f"cannot stat cgroup {cg_dir}: {exc}"}
+    ev_path = cg_dir / "cgroup.events"
+    try:
+        ev_txt = ev_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {"status": "probe_error", "error": f"cannot read {ev_path}: {exc}"}
+    pop_vals: list[str] = []
+    for line in ev_txt.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "populated":
+            pop_vals.append(parts[1])
+    if len(pop_vals) != 1 or not pop_vals[0].isdigit():
+        return {"status": "probe_error", "error": f"invalid cgroup.events populated={pop_vals!r} in {ev_path}"}
+    populated = int(pop_vals[0])
+    if populated != 0:
+        return {"status": "populated", "populated": populated}
+    procs_path = cg_dir / "cgroup.procs"
+    try:
+        procs_txt = procs_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {"status": "probe_error", "error": f"cannot read {procs_path}: {exc}"}
+    procs = procs_txt.split()
+    if procs:
+        return {"status": "populated", "populated": 1, "procs": procs}
+    return {"status": "unpopulated", "populated": 0, "procs": []}
+
+
+def _make_remote_cgroup_probe(target_ssh: str, runner) -> Callable[[str], dict[str, Any]]:
+    remote_code = (
+        "import errno, json, os, pathlib, sys\n"
+        "cg_root = pathlib.Path('/sys/fs/cgroup')\n"
+        "if not cg_root.is_dir() or not os.access(cg_root, os.R_OK | os.X_OK):\n"
+        "    print(json.dumps({'status': 'probe_error', 'error': 'cgroup root inaccessible'})); sys.exit(0)\n"
+        "rel = (sys.argv[1].strip() or '/system.slice/nixos-upgrade.service').lstrip('/')\n"
+        "cg_dir = cg_root / rel\n"
+        "try:\n"
+        "    os.lstat(cg_dir)\n"
+        "except OSError as exc:\n"
+        "    if exc.errno == errno.ENOENT and os.access(cg_dir.parent, os.R_OK | os.X_OK):\n"
+        "        print(json.dumps({'status': 'absent'})); sys.exit(0)\n"
+        "    print(json.dumps({'status': 'probe_error', 'error': str(exc)})); sys.exit(0)\n"
+        "try:\n"
+        "    ev_txt = (cg_dir / 'cgroup.events').read_text(encoding='utf-8')\n"
+        "except OSError as exc:\n"
+        "    print(json.dumps({'status': 'probe_error', 'error': f'cgroup.events: {exc}'})); sys.exit(0)\n"
+        "pop_vals = [l.split()[1] for l in ev_txt.splitlines() if len(l.split()) == 2 and l.split()[0] == 'populated']\n"
+        "if len(pop_vals) != 1 or not pop_vals[0].isdigit():\n"
+        "    print(json.dumps({'status': 'probe_error', 'error': f'invalid populated={pop_vals!r}'})); sys.exit(0)\n"
+        "if int(pop_vals[0]) != 0:\n"
+        "    print(json.dumps({'status': 'populated', 'populated': int(pop_vals[0])})); sys.exit(0)\n"
+        "try:\n"
+        "    procs = (cg_dir / 'cgroup.procs').read_text(encoding='utf-8').split()\n"
+        "except OSError as exc:\n"
+        "    print(json.dumps({'status': 'probe_error', 'error': f'cgroup.procs: {exc}'})); sys.exit(0)\n"
+        "if procs:\n"
+        "    print(json.dumps({'status': 'populated', 'populated': 1, 'procs': procs})); sys.exit(0)\n"
+        "print(json.dumps({'status': 'unpopulated', 'populated': 0, 'procs': []}))\n"
+    )
+
+    def _probe(control_group: str) -> dict[str, Any]:
+        cmd = f"python3 -I -B -c {shlex.quote(remote_code)} {shlex.quote(control_group)}"
+        proc = runner(shlex.split(_wrap_ssh_cmd(target_ssh, cmd)), label="probe remote cgroup v2")
+        try:
+            data = json.loads(proc.stdout or "")
+        except json.JSONDecodeError as exc:
+            return {"status": "probe_error", "error": f"invalid JSON from remote cgroup probe: {exc}"}
+        return data if isinstance(data, dict) else {"status": "probe_error", "error": f"unexpected probe output: {data!r}"}
+
+    return _probe
+
+
+def _verify_promote_switch_exited(
+    *,
+    switch_unit: str,
+    host: str,
+    target_ssh: str | None,
+    runner,
+    cgroup_probe: Callable[[str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if not SWITCH_UNIT_RE.fullmatch(switch_unit) or not switch_unit.startswith(f"paseo-promote-{host}-"):
+        raise SwitchStillActiveError(f"invalid promote switch unit {switch_unit!r} for host {host!r}")
+    show_cmd = (
+        "systemctl show -p LoadState -p ActiveState -p SubState -p MainPID -p ControlPID "
+        f"-p ControlGroup -p Result -p InvocationID {shlex.quote(switch_unit)}"
+    )
+    if target_ssh:
+        show_cmd = _wrap_ssh_cmd(target_ssh, show_cmd)
+    try:
+        svc_proc = runner(shlex.split(show_cmd), label="check promote switch unit exited")
+    except Exception as exc:
+        raise SwitchStillActiveError(
+            f"cannot inspect promote switch unit {switch_unit!r}: {exc}"
+        ) from exc
+    svc_kv = _parse_systemd_kv(svc_proc.stdout or "")
+    try:
+        _require_keys(
+            svc_kv,
+            ("LoadState", "ActiveState", "SubState", "MainPID", "ControlPID", "ControlGroup"),
+            switch_unit,
+        )
+    except Exception as exc:
+        raise SwitchStillActiveError(
+            f"incomplete systemd state for promote switch unit {switch_unit!r}: {exc}"
+        ) from exc
+    main_pid = svc_kv["MainPID"].strip()
+    ctrl_pid = svc_kv["ControlPID"].strip()
+    if main_pid != "0" or ctrl_pid != "0":
+        raise SwitchStillActiveError(
+            f"promote switch unit {switch_unit!r} has non-zero PIDs "
+            f"MainPID={main_pid!r}, ControlPID={ctrl_pid!r}"
+        )
+    triple = (svc_kv["LoadState"], svc_kv["ActiveState"], svc_kv["SubState"])
+    if triple not in (
+        ("not-found", "inactive", "dead"),
+        ("loaded", "inactive", "dead"),
+        ("loaded", "failed", "failed"),
+    ):
+        raise SwitchStillActiveError(
+            f"promote switch unit {switch_unit!r} is still active or unsettled: "
+            f"LoadState={triple[0]!r}, ActiveState={triple[1]!r}, SubState={triple[2]!r}"
+        )
+    settled_failed = triple[1] == "failed" and triple[2] == "failed"
+    cg = svc_kv["ControlGroup"].strip()
+    if settled_failed or cg or cgroup_probe is not None or target_ssh is not None or sys.platform.startswith("linux"):
+        probe_fn = cgroup_probe or (_make_remote_cgroup_probe(target_ssh, runner) if target_ssh else _default_cgroup_probe)
+        target_cg = cg or f"/system.slice/{switch_unit}"
+        probe_res = probe_fn(target_cg)
+        status = probe_res.get("status") if isinstance(probe_res, dict) else "probe_error"
+        if status == "populated":
+            raise SwitchStillActiveError(
+                f"promote switch unit {switch_unit!r} cgroup {target_cg!r} still populated: {probe_res!r}"
+            )
+        if status not in ("absent", "unpopulated"):
+            raise SwitchStillActiveError(
+                f"cgroup probe failed for promote switch unit {switch_unit!r} ({target_cg!r}): {probe_res!r}"
+            )
+    jobs_cmd = "systemctl list-jobs --no-legend"
+    if target_ssh:
+        jobs_cmd = _wrap_ssh_cmd(target_ssh, jobs_cmd)
+    try:
+        jobs_proc = runner(shlex.split(jobs_cmd), label="check no queued promote switch jobs")
+    except Exception as exc:
+        raise SwitchStillActiveError(
+            f"cannot inspect queued systemd jobs for promote switch unit {switch_unit!r}: {exc}"
+        ) from exc
+    for line in (jobs_proc.stdout or "").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        if not SYSTEMD_JOB_LINE_RE.match(text):
+            raise SwitchStillActiveError(f"unparseable systemctl list-jobs line: {text!r}")
+        unit = text.split()[1]
+        if unit == switch_unit:
+            raise SwitchStillActiveError(f"queued systemd job remains for {switch_unit!r}: {text!r}")
+    return {
+        "switch_unit": switch_unit,
+        "load_state": triple[0],
+        "active_state": triple[1],
+        "sub_state": triple[2],
+        "result": svc_kv.get("Result", ""),
+    }
 
 
 def _run_with_optional_timeout(runner, argv: list[str], *, label: str, timeout: int):
@@ -2150,6 +2360,64 @@ def _consume_intent_lock(run_dir: Path):
             os.close(fd)
 
 
+def _open_lock_file_0600(lock_path: Path) -> int:
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RuntimeError(f"lock path is not a regular file: {lock_path}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _acquire_promote_run_lock(run_dir: Path, *, exclusive: bool) -> int:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = run_dir / ".promote-run.lock"
+    fd = _open_lock_file_0600(lock_path)
+    mode = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
+    try:
+        fcntl.flock(fd, mode)
+        return fd
+    except BlockingIOError as exc:
+        os.close(fd)
+        raise RuntimeError(
+            f"forward linux_promote launcher or replay is currently active in run_dir {run_dir}"
+        ) from exc
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _promote_grant_lock_path(run_dir: Path, phase: str, grant_id: str) -> Path:
+    if phase not in ("pre-promote", "pre-activate"):
+        raise ValueError(f"unsupported promote grant lock phase: {phase!r}")
+    if not isinstance(grant_id, str) or not CONSUME_INTENT_ID_RE.fullmatch(grant_id):
+        raise ValueError(f"invalid grant_id for promote grant lock path: {grant_id!r}")
+    return run_dir / f".promote-launcher-{phase}-{grant_id}.lock"
+
+
+def _acquire_promote_grant_lock(run_dir: Path, phase: str, grant_id: str) -> int:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    fd = _open_lock_file_0600(_promote_grant_lock_path(run_dir, phase, grant_id))
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _close_lock_fd(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def _reconcile_authoritative_failure(
     *,
     controller_cmd: str,
@@ -2253,96 +2521,283 @@ def reconcile_consume_intent_file(
     reason: str,
     runner=_run_cmd,
     control_state_path: Path | None = None,
+    target_ssh: str | None = None,
+    cgroup_probe: Callable[[str], dict[str, Any]] | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Replay authoritative failure reconciliation from a preserved generation-atomic intent journal."""
+    """Replay authoritative failure reconciliation from a preserved intent journal.
+
+    Serializes against live forward launchers via `.promote-run.lock` (LOCK_EX) and
+    per-grant `.promote-launcher-<phase>-<grant_id>.lock`, supports recovering verified
+    legacy R13 `consume_pending` intents (mapping positive `generation` to
+    `controller_generation` before migrating to the generation-atomic journal), and
+    keeps the controller `in_flight` slot fenced until target-side evidence proves any
+    launched transient switch unit and its descendants have exited.
+    """
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("reason must be a non-empty string")
-    with _consume_intent_lock(intent_path.parent):
-        intent = mcr._read_atomic_journal(intent_path, "consume intent receipt")
-        if intent.get("schema") != 1:
-            raise ValueError(f"unsupported consume intent schema: {intent.get('schema')!r}")
-        host = intent.get("host")
-        if host not in NIX_HOSTS:
-            raise ValueError(f"consume intent host must be one of {NIX_HOSTS!r}, got {host!r}")
-        phase = intent.get("phase")
-        if phase not in ("pre-promote", "pre-activate"):
-            raise ValueError(f"consume intent phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
-        for key in ("rollout_id", "grant_id", "controller_dir"):
-            val = intent.get(key)
-            if not isinstance(val, str) or not val.strip():
-                raise ValueError(f"consume intent missing non-empty {key!r}")
-        grant_id = intent["grant_id"].strip()
-        if not CONSUME_INTENT_ID_RE.fullmatch(grant_id):
-            raise ValueError(f"consume intent has invalid grant_id: {grant_id!r}")
-        ctrl_gen = intent.get("controller_generation")
-        if isinstance(ctrl_gen, bool) or type(ctrl_gen) is not int or ctrl_gen < 1:
-            raise ValueError(f"consume intent missing valid positive controller_generation: {ctrl_gen!r}")
-        consume_uncertain = intent.get("consume_uncertain")
-        if not isinstance(consume_uncertain, bool):
-            raise ValueError(f"consume intent consume_uncertain must be a bool, got {consume_uncertain!r}")
-        state = intent.get("state")
-        if state in TERMINAL_CONSUME_INTENT_STATES:
-            raise ValueError(
-                f"consume intent {intent_path} is in terminal state {state!r}; refusing replay reconciliation"
-            )
-        if state not in UNRESOLVED_CONSUME_INTENT_STATES:
-            raise ValueError(
-                f"consume intent {intent_path} has unrecognized state {state!r}; refusing replay reconciliation"
-            )
-        if state == "consume_pending" and consume_uncertain is not True:
-            raise ValueError("consume_pending intent must have consume_uncertain=true")
-        if state in ("consumed", "complete_pending") and consume_uncertain is not False:
-            raise ValueError(f"{state} intent must have consume_uncertain=false")
+    run_lock_fd = _acquire_promote_run_lock(intent_path.parent, exclusive=True)
+    grant_lock_fd: int | None = None
+    try:
+        with _consume_intent_lock(intent_path.parent):
+            raw_on_disk, _ = mcr._read_regular_json(intent_path, "consume intent receipt")
+            is_legacy_r13 = not any(k in raw_on_disk for k in mcr._JOURNAL_ENVELOPE_KEYS)
+            intent = mcr._read_atomic_journal(intent_path, "consume intent receipt")
+            if intent.get("schema") != 1:
+                raise ValueError(f"unsupported consume intent schema: {intent.get('schema')!r}")
+            host = intent.get("host")
+            if host not in NIX_HOSTS:
+                raise ValueError(f"consume intent host must be one of {NIX_HOSTS!r}, got {host!r}")
+            phase = intent.get("phase")
+            if phase not in ("pre-promote", "pre-activate"):
+                raise ValueError(f"consume intent phase must be 'pre-promote' or 'pre-activate', got {phase!r}")
+            for key in ("rollout_id", "grant_id", "controller_dir"):
+                val = intent.get(key)
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(f"consume intent missing non-empty {key!r}")
+            grant_id = intent["grant_id"].strip()
+            if not CONSUME_INTENT_ID_RE.fullmatch(grant_id):
+                raise ValueError(f"consume intent has invalid grant_id: {grant_id!r}")
+            consume_uncertain = intent.get("consume_uncertain")
+            if not isinstance(consume_uncertain, bool):
+                raise ValueError(f"consume intent consume_uncertain must be a bool, got {consume_uncertain!r}")
+            state = intent.get("state")
+            if state in TERMINAL_CONSUME_INTENT_STATES:
+                raise ValueError(
+                    f"consume intent {intent_path} is in terminal state {state!r}; refusing replay reconciliation"
+                )
+            if state not in UNRESOLVED_CONSUME_INTENT_STATES:
+                raise ValueError(
+                    f"consume intent {intent_path} has unrecognized state {state!r}; refusing replay reconciliation"
+                )
+            if is_legacy_r13:
+                raw_gen = intent.get("generation")
+                raw_ctrl_gen = intent.get("controller_generation")
+                if raw_ctrl_gen is None:
+                    if isinstance(raw_gen, bool) or type(raw_gen) is not int or raw_gen < 1:
+                        raise ValueError(
+                            f"legacy R13 consume intent missing valid positive generation: {raw_gen!r}"
+                        )
+                    ctrl_gen = raw_gen
+                else:
+                    if isinstance(raw_ctrl_gen, bool) or type(raw_ctrl_gen) is not int or raw_ctrl_gen < 1:
+                        raise ValueError(
+                            f"legacy R13 consume intent missing valid positive controller_generation: {raw_ctrl_gen!r}"
+                        )
+                    if raw_gen is not None and raw_gen != raw_ctrl_gen:
+                        raise ValueError(
+                            f"legacy R13 consume intent generation {raw_gen!r} disagrees with "
+                            f"controller_generation {raw_ctrl_gen!r}"
+                        )
+                    ctrl_gen = raw_ctrl_gen
+            else:
+                ctrl_gen = intent.get("controller_generation")
+                if isinstance(ctrl_gen, bool) or type(ctrl_gen) is not int or ctrl_gen < 1:
+                    raise ValueError(
+                        f"consume intent missing valid positive controller_generation: {ctrl_gen!r}"
+                    )
+            if state == "consume_pending" and consume_uncertain is not True:
+                raise ValueError("consume_pending intent must have consume_uncertain=true")
+            if state in ("consumed", "switch_pending", "complete_pending") and consume_uncertain is not False:
+                raise ValueError(f"{state} intent must have consume_uncertain=false")
 
-        rollout_id = intent["rollout_id"].strip()
-        controller_dir = intent["controller_dir"].strip()
-        auth_errors, rec_meta = _reconcile_authoritative_failure(
-            controller_cmd=controller_cmd,
-            controller_dir=controller_dir,
-            host=host,
-            rollout_id=rollout_id,
-            phase_name=phase,
-            gid=grant_id,
-            revoke_gen=ctrl_gen,
-            consume_uncertain=consume_uncertain,
-            reason=reason.strip(),
-            runner=runner,
-        )
-        base_payload = {
-            k: v for k, v in intent.items() if k not in ("generation", *mcr._JOURNAL_ENVELOPE_KEYS)
-        }
-        updated: dict[str, Any] = {
-            **base_payload,
-            **rec_meta,
-            "controller_generation": ctrl_gen,
-            "state": "reconciled_revoked" if not auth_errors else "reconciliation_incomplete",
-            "updated_at": mcr._format_utc(now or mcr._utc_now()),
-        }
-        if auth_errors:
-            updated["reconciliation_errors"] = list(auth_errors)
-        else:
-            updated.pop("reconciliation_errors", None)
-        committed = mcr._write_atomic_journal(intent_path, updated)
+            try:
+                grant_lock_fd = _acquire_promote_grant_lock(intent_path.parent, phase, grant_id)
+            except BlockingIOError as exc:
+                raise RuntimeError(
+                    f"forward linux_promote launcher holds active lock for {phase}/{grant_id}; refusing replay"
+                ) from exc
 
-    local_err: Exception | None = None
-    if control_state_path is not None:
-        try:
-            mcr.revoke_detached_control_state_snapshot(
-                control_state_path=control_state_path,
+            switch_launched = False
+            switch_exited = False
+            switch_unit: str | None = None
+            eff_ssh: str | None = target_ssh
+            need_switch_verify = False
+
+            if is_legacy_r13:
+                if phase == "pre-activate" and state != "consume_pending":
+                    raise ValueError(
+                        f"legacy R13 pre-activate intent in state {state!r} lacks target-side switch identity; "
+                        "verify target switch exit before manual reconciliation"
+                    )
+            else:
+                recorded_launched = intent.get("switch_launched")
+                recorded_exited = intent.get("switch_exited")
+                recorded_unit = intent.get("switch_unit")
+                recorded_ssh = intent.get("switch_target_ssh")
+                if recorded_ssh is not None and (not isinstance(recorded_ssh, str) or not recorded_ssh.strip()):
+                    raise ValueError(f"consume intent has invalid switch_target_ssh: {recorded_ssh!r}")
+                if target_ssh is not None and recorded_ssh is not None and target_ssh.strip() != recorded_ssh:
+                    raise ValueError(
+                        f"target_ssh {target_ssh!r} disagrees with recorded switch_target_ssh {recorded_ssh!r}"
+                    )
+                eff_ssh = target_ssh.strip() if isinstance(target_ssh, str) and target_ssh.strip() else recorded_ssh
+                if phase == "pre-activate":
+                    if not isinstance(recorded_launched, bool) or not isinstance(recorded_exited, bool):
+                        raise ValueError(
+                            f"pre-activate intent missing bool switch_launched/switch_exited: "
+                            f"{recorded_launched!r}/{recorded_exited!r}"
+                        )
+                    switch_launched = recorded_launched
+                    switch_exited = recorded_exited
+                    if state in ("consume_pending", "consumed"):
+                        if switch_launched is not False or switch_exited is not False or recorded_unit is not None:
+                            raise ValueError(
+                                f"{state} pre-activate intent has inconsistent switch fields: "
+                                f"launched={switch_launched!r}, exited={switch_exited!r}, unit={recorded_unit!r}"
+                            )
+                        need_switch_verify = False
+                        switch_unit = None
+                    elif state == "switch_pending":
+                        if (
+                            switch_launched is not True
+                            or switch_exited is not False
+                            or not isinstance(recorded_unit, str)
+                            or not SWITCH_UNIT_RE.fullmatch(recorded_unit)
+                            or not recorded_unit.startswith(f"paseo-promote-{host}-")
+                        ):
+                            raise ValueError(
+                                f"switch_pending pre-activate intent has invalid switch fields: "
+                                f"launched={switch_launched!r}, exited={switch_exited!r}, unit={recorded_unit!r}"
+                            )
+                        switch_unit = recorded_unit
+                        need_switch_verify = True
+                    elif state == "complete_pending":
+                        if (
+                            switch_launched is not False
+                            or switch_exited is not True
+                            or not isinstance(recorded_unit, str)
+                            or not SWITCH_UNIT_RE.fullmatch(recorded_unit)
+                            or not recorded_unit.startswith(f"paseo-promote-{host}-")
+                        ):
+                            raise ValueError(
+                                f"complete_pending pre-activate intent has invalid switch fields: "
+                                f"launched={switch_launched!r}, exited={switch_exited!r}, unit={recorded_unit!r}"
+                            )
+                        switch_unit = recorded_unit
+                        need_switch_verify = False
+                    elif state == "reconciliation_incomplete":
+                        need_switch_verify = bool(switch_launched or (recorded_unit is not None and not switch_exited))
+                        if need_switch_verify:
+                            if (
+                                not isinstance(recorded_unit, str)
+                                or not SWITCH_UNIT_RE.fullmatch(recorded_unit)
+                                or not recorded_unit.startswith(f"paseo-promote-{host}-")
+                            ):
+                                raise ValueError(
+                                    f"reconciliation_incomplete intent requires valid switch_unit for {host!r}, "
+                                    f"got {recorded_unit!r}"
+                                )
+                            switch_unit = recorded_unit
+                        else:
+                            switch_unit = recorded_unit
+
+            rollout_id = intent["rollout_id"].strip()
+            controller_dir = intent["controller_dir"].strip()
+            base_payload = {
+                k: v for k, v in intent.items() if k not in ("generation", *mcr._JOURNAL_ENVELOPE_KEYS)
+            }
+            if need_switch_verify:
+                assert switch_unit is not None
+                try:
+                    _verify_promote_switch_exited(
+                        switch_unit=switch_unit,
+                        host=host,
+                        target_ssh=eff_ssh,
+                        runner=runner,
+                        cgroup_probe=cgroup_probe,
+                    )
+                except SwitchStillActiveError as sw_err:
+                    try:
+                        _revoke_authoritative_controller(
+                            controller_cmd=controller_cmd,
+                            controller_dir=controller_dir,
+                            host=host,
+                            reason=reason.strip(),
+                            rollout_id=rollout_id,
+                            expect_rollout_id=rollout_id,
+                            expect_generation=ctrl_gen,
+                            runner=runner,
+                        )
+                    except Exception:
+                        pass
+                    mcr._write_atomic_journal(intent_path, {
+                        **base_payload,
+                        "controller_generation": ctrl_gen,
+                        "state": "switch_pending",
+                        "switch_launched": True,
+                        "switch_exited": False,
+                        "switch_unit": switch_unit,
+                        "switch_target_ssh": eff_ssh,
+                        "last_fence_error": str(sw_err)[:400],
+                        "updated_at": mcr._format_utc(now or mcr._utc_now()),
+                    })
+                    if control_state_path is not None:
+                        try:
+                            mcr.revoke_detached_control_state_snapshot(
+                                control_state_path=control_state_path,
+                                host=host,
+                                reason=reason.strip(),
+                                rollout_id=rollout_id,
+                                now=now,
+                            )
+                        except Exception:
+                            pass
+                    raise
+                switch_launched = False
+                switch_exited = True
+
+            auth_errors, rec_meta = _reconcile_authoritative_failure(
+                controller_cmd=controller_cmd,
+                controller_dir=controller_dir,
                 host=host,
-                reason=reason.strip(),
                 rollout_id=rollout_id,
-                now=now,
+                phase_name=phase,
+                gid=grant_id,
+                revoke_gen=ctrl_gen,
+                consume_uncertain=consume_uncertain,
+                reason=reason.strip(),
+                runner=runner,
             )
-        except Exception as err:
-            local_err = err
-    if auth_errors or local_err is not None:
-        parts = list(auth_errors)
-        if local_err is not None:
-            parts.append(f"local detached snapshot revoke failed: {local_err}")
-        raise RuntimeError(f"consume intent reconciliation incomplete for {intent_path}: " + "; ".join(parts))
-    return {"ok": True, **committed}
+            updated: dict[str, Any] = {
+                **base_payload,
+                **rec_meta,
+                "controller_generation": ctrl_gen,
+                "switch_launched": switch_launched,
+                "switch_exited": switch_exited,
+                "switch_unit": switch_unit,
+                "switch_target_ssh": eff_ssh,
+                "state": "reconciled_revoked" if not auth_errors else "reconciliation_incomplete",
+                "updated_at": mcr._format_utc(now or mcr._utc_now()),
+            }
+            updated.pop("last_fence_error", None)
+            if auth_errors:
+                updated["reconciliation_errors"] = list(auth_errors)
+            else:
+                updated.pop("reconciliation_errors", None)
+            committed = mcr._write_atomic_journal(intent_path, updated)
+
+        local_err: Exception | None = None
+        if control_state_path is not None:
+            try:
+                mcr.revoke_detached_control_state_snapshot(
+                    control_state_path=control_state_path,
+                    host=host,
+                    reason=reason.strip(),
+                    rollout_id=rollout_id,
+                    now=now,
+                )
+            except Exception as err:
+                local_err = err
+        if auth_errors or local_err is not None:
+            parts = list(auth_errors)
+            if local_err is not None:
+                parts.append(f"local detached snapshot revoke failed: {local_err}")
+            raise RuntimeError(f"consume intent reconciliation incomplete for {intent_path}: " + "; ".join(parts))
+        return {"ok": True, **committed}
+    finally:
+        _close_lock_fd(grant_lock_fd)
+        _close_lock_fd(run_lock_fd)
 
 
 @contextlib.contextmanager
@@ -2654,6 +3109,7 @@ def run_linux_promote(
     path_exists_fn: Callable[[str], bool] | None = None,
     stat_fn: Callable[[str], Any] | None = None,
     local_clock: Callable[[], dt.datetime] | None = None,
+    cgroup_probe: Callable[[str], dict[str, Any]] | None = None,
     pre_held_grants: dict[str, str] | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -3000,7 +3456,17 @@ def run_linux_promote(
     current_intent_created = False
     authoritative_generation: int = admission["control_generation"]
     consume_intent_files: dict[str, str] = {}
+    run_lock_fd: int | None = None
+    grant_lock_fd: int | None = None
+    active_switch_unit: str | None = None
+    active_switch_exited = False
     race_acc = approval["mutable_branch_race_acceptance"]
+
+    def _release_grant_lock() -> None:
+        nonlocal grant_lock_fd
+        fd = grant_lock_fd
+        grant_lock_fd = None
+        _close_lock_fd(fd)
 
     def _write_consume_intent_locked(
         phase: str,
@@ -3009,6 +3475,9 @@ def run_linux_promote(
         grant_id: str,
         controller_generation: int,
         consume_uncertain_flag: bool,
+        switch_launched: bool = False,
+        switch_exited: bool = False,
+        switch_unit: str | None = None,
         **extra: Any,
     ) -> Path:
         path = _consume_intent_path(run_dir, phase, grant_id)
@@ -3021,6 +3490,10 @@ def run_linux_promote(
             "grant_id": grant_id,
             "controller_generation": controller_generation,
             "consume_uncertain": consume_uncertain_flag,
+            "switch_launched": switch_launched,
+            "switch_exited": switch_exited,
+            "switch_unit": switch_unit,
+            "switch_target_ssh": eff_target_ssh if phase == "pre-activate" else None,
             "target_sha": target_sha,
             "pins_sha256": admitted_pins_sha,
             "rollout_scope": admitted_scope,
@@ -3040,6 +3513,9 @@ def run_linux_promote(
         grant_id: str,
         controller_generation: int,
         consume_uncertain_flag: bool,
+        switch_launched: bool = False,
+        switch_exited: bool = False,
+        switch_unit: str | None = None,
         **extra: Any,
     ) -> Path:
         with _consume_intent_lock(run_dir):
@@ -3049,35 +3525,50 @@ def run_linux_promote(
                 grant_id=grant_id,
                 controller_generation=controller_generation,
                 consume_uncertain_flag=consume_uncertain_flag,
+                switch_launched=switch_launched,
+                switch_exited=switch_exited,
+                switch_unit=switch_unit,
                 **extra,
             )
 
     def _on_before_consume(phase: str, grant_id: str, grant_gen: int | None) -> None:
-        nonlocal active_in_flight, consume_uncertain, authoritative_generation, current_intent_created
+        nonlocal active_in_flight, consume_uncertain, authoritative_generation, current_intent_created, grant_lock_fd
         eff_gen = grant_gen if grant_gen is not None else authoritative_generation
+        try:
+            new_fd = _acquire_promote_grant_lock(run_dir, phase, grant_id)
+        except BlockingIOError as exc:
+            raise ExistingConsumeIntentError(
+                f"refusing to reuse grant {grant_id!r} for phase {phase!r}: "
+                "another launcher or replay holds the per-grant lock"
+            ) from exc
         path = _consume_intent_path(run_dir, phase, grant_id)
         gen_dir = path.parent / f".{path.name}.generations"
-        with _consume_intent_lock(run_dir):
-            if path.exists() or path.is_symlink() or gen_dir.exists() or gen_dir.is_symlink():
-                existing_state = "unreadable"
-                try:
-                    existing_rec = mcr._read_atomic_journal(path, "existing consume intent")
-                    existing_state = repr(existing_rec.get("state"))
-                except Exception:
-                    pass
-                raise ExistingConsumeIntentError(
-                    f"refusing to reuse grant {grant_id!r} for phase {phase!r}: "
-                    f"existing consume intent {path} (state={existing_state}) "
-                    "must be preserved and reconciled before reusing this grant"
+        try:
+            with _consume_intent_lock(run_dir):
+                if path.exists() or path.is_symlink() or gen_dir.exists() or gen_dir.is_symlink():
+                    existing_state = "unreadable"
+                    try:
+                        existing_rec = mcr._read_atomic_journal(path, "existing consume intent")
+                        existing_state = repr(existing_rec.get("state"))
+                    except Exception:
+                        pass
+                    raise ExistingConsumeIntentError(
+                        f"refusing to reuse grant {grant_id!r} for phase {phase!r}: "
+                        f"existing consume intent {path} (state={existing_state}) "
+                        "must be preserved and reconciled before reusing this grant"
+                    )
+                authoritative_generation = eff_gen
+                _write_consume_intent_locked(
+                    phase,
+                    state="consume_pending",
+                    grant_id=grant_id,
+                    controller_generation=eff_gen,
+                    consume_uncertain_flag=True,
                 )
-            authoritative_generation = eff_gen
-            _write_consume_intent_locked(
-                phase,
-                state="consume_pending",
-                grant_id=grant_id,
-                controller_generation=eff_gen,
-                consume_uncertain_flag=True,
-            )
+        except BaseException:
+            _close_lock_fd(new_fd)
+            raise
+        grant_lock_fd = new_fd
         active_in_flight = (phase, grant_id, eff_gen)
         consume_uncertain = True
         current_intent_created = True
@@ -3115,6 +3606,7 @@ def run_linux_promote(
                 label="mirror remote promote-intent.json.sha256",
                 timeout=PRE_PUSH_PREP_TIMEOUT_SECONDS,
             )
+    run_lock_fd = _acquire_promote_run_lock(run_dir, exclusive=False)
     try:
         if mode in ("full", "coordinated", "promote-only"):
             assert deploy_repo is not None
@@ -3374,6 +3866,7 @@ def run_linux_promote(
                 outcome="succeeded",
                 observed_revision=verified_sha,
             )
+            _release_grant_lock()
             if mode == "promote-only":
                 receipt_obj = {
                     "schema": 1,
@@ -3566,15 +4059,38 @@ def run_linux_promote(
                 f"(before={pre_act_inv!r}, now={pre_start_info['service_invocation_id']!r})"
             )
         pre_start_utc = mcr._parse_utc(pre_start_info["target_utc"], "pre_start_target_utc")
+        switch_unit = _make_promote_switch_unit(host, pre_activate_consumed["grant_id"])
+        transient_switch_argv = _build_transient_switch_argv(switch_argv, switch_unit)
+        _write_consume_intent(
+            "pre-activate",
+            state="switch_pending",
+            grant_id=pre_activate_consumed["grant_id"],
+            controller_generation=pre_activate_consumed["generation"],
+            consume_uncertain_flag=False,
+            switch_launched=True,
+            switch_exited=False,
+            switch_unit=switch_unit,
+            pinned_flake_uri=pinned_flake_uri,
+        )
+        active_switch_unit = switch_unit
+        active_switch_exited = False
         exec_switch_argv = (
-            shlex.split(_wrap_ssh_cmd(eff_target_ssh, shlex.join(switch_argv)))
+            shlex.split(_wrap_ssh_cmd(eff_target_ssh, shlex.join(transient_switch_argv)))
             if eff_target_ssh
-            else switch_argv
+            else transient_switch_argv
         )
         runner(
             exec_switch_argv,
             label="pinned nixos-rebuild switch activation",
         )
+        _verify_promote_switch_exited(
+            switch_unit=switch_unit,
+            host=host,
+            target_ssh=eff_target_ssh,
+            runner=runner,
+            cgroup_probe=cgroup_probe,
+        )
+        active_switch_exited = True
         post_clock_proc = runner(shlex.split(eff_clock_cmd), label="read target UTC clock (post-activation)")
         post_start_utc = _parse_target_clock_epoch(post_clock_proc.stdout or "")
 
@@ -3644,6 +4160,9 @@ def run_linux_promote(
             grant_id=pre_activate_consumed["grant_id"],
             controller_generation=pre_activate_consumed["generation"],
             consume_uncertain_flag=False,
+            switch_launched=False,
+            switch_exited=True,
+            switch_unit=switch_unit,
             expected_outcome="succeeded",
             observed_revision=activated_rev,
         )
@@ -3660,6 +4179,7 @@ def run_linux_promote(
             runner=runner,
         )
         active_in_flight = None
+        active_switch_unit = None
         current_intent_created = False
         _write_consume_intent(
             "pre-activate",
@@ -3667,9 +4187,13 @@ def run_linux_promote(
             grant_id=pre_activate_consumed["grant_id"],
             controller_generation=pre_activate_consumed["generation"],
             consume_uncertain_flag=False,
+            switch_launched=False,
+            switch_exited=True,
+            switch_unit=switch_unit,
             outcome="succeeded",
             observed_revision=activated_rev,
         )
+        _release_grant_lock()
     except ExistingConsumeIntentError:
         raise
     except ControllerRefusedError as exc:
@@ -3713,6 +4237,61 @@ def run_linux_promote(
         gid_arg = active_in_flight[1] if active_in_flight is not None else None
         revoke_gen = active_in_flight[2] if active_in_flight is not None else authoritative_generation
         local_err: Exception | None = None
+        # R15 H1: keep controller in_flight fenced while a launched switch unit or its
+        # descendants may still be active (or cannot be verified exited on the target).
+        if active_switch_unit is not None and not active_switch_exited:
+            try:
+                _verify_promote_switch_exited(
+                    switch_unit=active_switch_unit,
+                    host=host,
+                    target_ssh=eff_target_ssh,
+                    runner=runner,
+                    cgroup_probe=cgroup_probe,
+                )
+                active_switch_exited = True
+            except SwitchStillActiveError as sw_err:
+                try:
+                    _revoke_authoritative_controller(
+                        controller_cmd=controller_cmd,
+                        controller_dir=controller_dir,
+                        host=host,
+                        reason=reason,
+                        rollout_id=rollout_id,
+                        expect_rollout_id=rollout_id,
+                        expect_generation=revoke_gen,
+                        runner=runner,
+                    )
+                except Exception:
+                    pass
+                if active_in_flight is not None:
+                    try:
+                        _write_consume_intent(
+                            active_in_flight[0],
+                            state="switch_pending",
+                            grant_id=active_in_flight[1],
+                            controller_generation=active_in_flight[2],
+                            consume_uncertain_flag=False,
+                            switch_launched=True,
+                            switch_exited=False,
+                            switch_unit=active_switch_unit,
+                            last_fence_error=str(sw_err)[:400],
+                        )
+                    except Exception:
+                        pass
+                try:
+                    mcr.revoke_detached_control_state_snapshot(
+                        control_state_path=control_state_path,
+                        host=host,
+                        reason=reason,
+                        rollout_id=rollout_id,
+                        now=now,
+                    )
+                except Exception:
+                    pass
+                raise SwitchStillActiveError(
+                    f"{exc}; controller slot kept fenced while switch {active_switch_unit!r} "
+                    f"active/unverified: {sw_err}"
+                ) from exc
         # R12/R13/R14 H1: reconcile an active or uncertain slot (including lost grant-consume replies)
         # by exact (rollout_id, host, phase, grant_id), preserving any committed outcome, and fall
         # back to a rollout/generation-guarded revoke independently of the local detached snapshot.
@@ -3739,6 +4318,9 @@ def run_linux_promote(
                     grant_id=active_in_flight[1],
                     controller_generation=active_in_flight[2],
                     consume_uncertain_flag=consume_uncertain,
+                    switch_launched=False,
+                    switch_exited=bool(active_switch_exited),
+                    switch_unit=active_switch_unit,
                     **intent_extra,
                 )
             except Exception:
@@ -3760,6 +4342,9 @@ def run_linux_promote(
         if local_err is not None:
             secondary.append(f"local detached snapshot revoke failed: {local_err}")
         raise RuntimeError(f"{exc}; " + "; ".join(secondary)) from exc
+    finally:
+        _release_grant_lock()
+        _close_lock_fd(run_lock_fd)
 
     return {
         "ok": True,
