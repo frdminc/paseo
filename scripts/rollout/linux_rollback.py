@@ -22,10 +22,13 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import socket
 import subprocess
@@ -43,6 +46,11 @@ SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 REV_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 ROLLBACK_MODES = ("full", "revert-only", "activate-only")
 REVERT_STRATEGIES = ("cas", "revert-commit")
+DEFAULT_ROLLBACK_SERVICE_STATE_CMD = (
+    "systemctl show -p LoadState -p ActiveState -p SubState -p MainPID -p ControlPID "
+    "-p ControlGroup -p Result -p InvocationID nixos-upgrade.service"
+)
+DEFAULT_RESET_FAILED_CMD = "systemctl reset-failed nixos-upgrade.service"
 
 
 def _verify_rollback_approval(
@@ -100,10 +108,18 @@ def _verify_rollback_approval(
         raise ValueError(
             f"rollback approval expired: age {age_s / 60.0:.2f}m exceeds {max_age_minutes:g}m"
         )
+    renew_claim_id = mcr._validate_rollback_token(data.get("renew_claim_id"), "renew_claim_id")
+    supersedes_sha = data.get("supersedes_approval_sha256")
+    if (renew_claim_id is None) != (supersedes_sha is None):
+        raise ValueError("rollback approval must specify renew_claim_id and supersedes_approval_sha256 together")
+    if supersedes_sha is not None and (not isinstance(supersedes_sha, str) or not mcr.SHA256_RE.fullmatch(supersedes_sha)):
+        raise ValueError(f"rollback approval invalid supersedes_approval_sha256: {supersedes_sha!r}")
     return {
         "approval_id": data["approval_id"].strip(),
         "question_card_id": data["question_card_id"].strip(),
         "approval_sha256": digest,
+        "renew_claim_id": renew_claim_id,
+        "supersedes_approval_sha256": supersedes_sha,
     }
 
 
@@ -127,11 +143,62 @@ def _revisions_match(obs: str, exp: str) -> bool:
     return bool(REV_HEX_RE.fullmatch(o) and REV_HEX_RE.fullmatch(e) and (o == e or e.startswith(o) or o.startswith(e)))
 
 
-def _verify_service_idle_before_hold(*, service_state_cmd: str, list_jobs_cmd: str, runner) -> None:
+def _default_cgroup_procs_reader(control_group: str) -> str:
+    procs_path = Path("/sys/fs/cgroup") / control_group.lstrip("/") / "cgroup.procs"
+    if not procs_path.exists():
+        return ""
+    return procs_path.read_text(encoding="utf-8")
+
+
+def _make_remote_cgroup_procs_reader(target_ssh: str, runner) -> Callable[[str], str]:
+    remote_code = (
+        "import pathlib, sys\n"
+        "p = pathlib.Path('/sys/fs/cgroup') / sys.argv[1].lstrip('/') / 'cgroup.procs'\n"
+        "if p.exists(): sys.stdout.write(p.read_text(encoding='utf-8'))\n"
+    )
+
+    def _read(control_group: str) -> str:
+        cmd = f"python3 -I -B -c {shlex.quote(remote_code)} {shlex.quote(control_group)}"
+        proc = runner(shlex.split(lp._wrap_ssh_cmd(target_ssh, cmd)), label="read remote cgroup.procs")
+        return proc.stdout or ""
+
+    return _read
+
+
+def _verify_service_idle_before_hold(
+    *,
+    service_state_cmd: str,
+    list_jobs_cmd: str,
+    runner,
+    cgroup_procs_reader: Callable[[str], str] | None = None,
+) -> dict[str, Any]:
     svc_proc = runner(shlex.split(service_state_cmd), label="check nixos-upgrade.service inactive")
     svc_kv = lp._parse_systemd_kv(svc_proc.stdout or "")
     lp._require_keys(svc_kv, ("LoadState", "ActiveState", "SubState"), "nixos-upgrade.service")
-    if svc_kv["LoadState"] != "loaded" or svc_kv["ActiveState"] != "inactive" or svc_kv["SubState"] != "dead":
+    if svc_kv["LoadState"] != "loaded":
+        raise ValueError(
+            f"refusing rollback timer hold; nixos-upgrade.service is LoadState={svc_kv['LoadState']!r} (expected 'loaded')"
+        )
+    main_pid = svc_kv.get("MainPID", "0").strip()
+    ctrl_pid = svc_kv.get("ControlPID", "0").strip()
+    if main_pid not in ("", "0") or ctrl_pid not in ("", "0"):
+        raise ValueError(
+            f"refusing rollback timer hold; nixos-upgrade.service has live PIDs MainPID={main_pid!r}, ControlPID={ctrl_pid!r}"
+        )
+    settled_failed = False
+    if svc_kv["ActiveState"] == "inactive" and svc_kv["SubState"] == "dead":
+        settled_failed = False
+    elif svc_kv["ActiveState"] == "failed" and svc_kv["SubState"] == "failed":
+        cg = svc_kv.get("ControlGroup", "").strip()
+        if cg:
+            reader = cgroup_procs_reader or _default_cgroup_procs_reader
+            cg_procs = "".join(reader(cg).split())
+            if cg_procs:
+                raise ValueError(
+                    f"refusing rollback timer hold; failed nixos-upgrade.service still has live cgroup PIDs in {cg!r}"
+                )
+        settled_failed = True
+    else:
         raise ValueError(
             f"refusing rollback timer hold; nixos-upgrade.service is LoadState={svc_kv['LoadState']!r}, "
             f"ActiveState={svc_kv['ActiveState']!r}, SubState={svc_kv['SubState']!r}"
@@ -146,6 +213,19 @@ def _verify_service_idle_before_hold(*, service_state_cmd: str, list_jobs_cmd: s
         unit = text.split()[1]
         if unit in ("nixos-upgrade.service", "nixos-upgrade.timer"):
             raise ValueError(f"refusing rollback timer hold; queued systemd job: {text!r}")
+    return {
+        "settled_failed": settled_failed,
+        "prior_result": svc_kv.get("Result", ""),
+        "prior_invocation_id": svc_kv.get("InvocationID", ""),
+    }
+
+
+def _verify_local_helper_sha(path: Path, expected_sha256: str, label: str) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"{label} missing or symlink: {path}")
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    if actual != expected_sha256:
+        raise ValueError(f"{label} sha256 mismatch: {actual} != {expected_sha256}")
 
 
 def _verify_timer_restored(
@@ -288,6 +368,8 @@ def _verify_revert_receipt(
     revert_strategy: str,
     approval_sha256: str,
     kit_manifest_sha256: str,
+    renew_claim_id: str | None = None,
+    supersedes_approval_sha256: str | None = None,
     unit_info: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     data, digest = mcr._read_regular_json(revert_receipt_path, "rollback revert receipt")
@@ -301,7 +383,6 @@ def _verify_revert_receipt(
         "previous_deploy_sha": previous_deploy_sha,
         "restored_sha": restored_sha,
         "revert_strategy": revert_strategy,
-        "approval_sha256": approval_sha256,
         "kit_manifest_sha256": kit_manifest_sha256,
     }
     for k, exp in checks.items():
@@ -309,8 +390,20 @@ def _verify_revert_receipt(
             raise ValueError(f"revert receipt {k} {data.get(k)!r} != expected {exp!r}")
     if lp._normalize_git_url(str(data.get("deploy_remote_url") or "")) != lp._normalize_git_url(deploy_remote_url):
         raise ValueError("revert receipt deploy_remote_url mismatch")
-    if not isinstance(data.get("rollback_claim_id"), str) or not data["rollback_claim_id"].strip():
+    rec_claim = data.get("rollback_claim_id")
+    if not isinstance(rec_claim, str) or not rec_claim.strip():
         raise ValueError("revert receipt missing non-empty rollback_claim_id")
+    rec_approval_sha = data.get("approval_sha256")
+    approval_ok = rec_approval_sha == approval_sha256 or (
+        renew_claim_id is not None
+        and supersedes_approval_sha256 is not None
+        and rec_claim.strip() == renew_claim_id
+        and rec_approval_sha == supersedes_approval_sha256
+    )
+    if not approval_ok:
+        raise ValueError(
+            f"revert receipt approval_sha256 {rec_approval_sha!r} != expected {approval_sha256!r}"
+        )
     if unit_info is not None:
         for rk, uk in (
             ("unit_flake_uri", "flake_uri"),
@@ -347,7 +440,7 @@ def _load_rollback_state(
         raise ValueError("rollback state checkpoint does not match current rollback parameters")
     if "promoted_sha" in data and data.get("promoted_sha") != promoted_sha:
         raise ValueError("rollback state checkpoint promoted_sha mismatch")
-    if data.get("phase") not in ("branch_restore_pending", "branch_restored", "verified"):
+    if data.get("phase") not in ("claim_pending", "claimed", "branch_restore_pending", "branch_restored", "verified"):
         raise ValueError(f"rollback state checkpoint has invalid phase {data.get('phase')!r}")
     return data
 
@@ -365,12 +458,39 @@ def _verify_rollback_claim_result(proc: subprocess.CompletedProcess) -> str:
     return owner["claim_id"].strip()
 
 
+def _end_authoritative_rollback_attempt(
+    *,
+    controller_cmd: str,
+    controller_dir: str,
+    host: str,
+    claim_id: str,
+    attempt_id: str,
+    outcome: str,
+    reason: str | None,
+    runner,
+) -> dict[str, Any]:
+    argv = [
+        *shlex.split(controller_cmd),
+        "controller-rollback-attempt-end",
+        "--control-dir", controller_dir,
+        "--host", host,
+        "--claim-id", claim_id,
+        "--attempt-id", attempt_id,
+        "--outcome", outcome,
+    ]
+    if reason:
+        argv.extend(["--reason", reason])
+    proc = runner(argv, label=f"authoritative controller-rollback-attempt-end ({outcome})")
+    return json.loads(proc.stdout or "{}")
+
+
 def _release_authoritative_rollback(
     *,
     controller_cmd: str,
     controller_dir: str,
     host: str,
     claim_id: str,
+    attempt_id: str | None = None,
     outcome: str,
     observed_revision: str,
     reason: str | None,
@@ -385,6 +505,8 @@ def _release_authoritative_rollback(
         "--outcome", outcome,
         "--observed-revision", observed_revision,
     ]
+    if attempt_id:
+        argv.extend(["--attempt-id", attempt_id])
     if reason:
         argv.extend(["--reason", reason])
     proc = runner(argv, label=f"authoritative controller-rollback-release ({outcome})")
@@ -424,20 +546,24 @@ def run_linux_rollback(
     target_run_dir: Path | None = None,
     target_kit_dir: Path | None = None,
     allow_stopped_daemon: bool = False,
-    upgrade_cmd: str = "systemctl start nixos-upgrade.service",
+    upgrade_cmd: str = lp.DEFAULT_PINNED_UPGRADE_CMD,
+    reset_failed_cmd: str = DEFAULT_RESET_FAILED_CMD,
     upgrade_unit_inspect_cmd: str = "systemctl cat nixos-upgrade.service",
     timer_hold_quiesce_cmd: str | None = None,
     timer_hold_restore_cmd: str | None = None,
     timer_state_cmd: str = lp.DEFAULT_TIMER_STATE_CMD,
-    service_state_cmd: str = lp.DEFAULT_SERVICE_STATE_CMD,
+    service_state_cmd: str = DEFAULT_ROLLBACK_SERVICE_STATE_CMD,
     list_jobs_cmd: str = "systemctl list-jobs --no-legend",
     verify_revision_cmd: str = "nixos-version --configuration-revision",
     service_info_cmd: str = lv.DEFAULT_SERVICE_INFO_CMD,
+    target_lock_file: Path | None = None,
+    supersede_attempt_id: str | None = None,
     approval_max_age_minutes: float = lp.DEFAULT_APPROVAL_MAX_AGE_MINUTES,
     python_bin: str = sys.executable,
     runner=lp._run_cmd,
     hostname_fn: Callable[[], str] = socket.gethostname,
     script_reader: Callable[[str], str] | None = None,
+    cgroup_procs_reader: Callable[[str], str] | None = None,
     dropin_reader: Callable[[str], str] = lp._default_dropin_reader,
     stat_fn: Callable[[str], Any] = os.lstat,
     now: dt.datetime | None = None,
@@ -448,6 +574,11 @@ def run_linux_rollback(
         raise ValueError(f"mode must be one of {ROLLBACK_MODES}, got {mode!r}")
     if revert_strategy not in REVERT_STRATEGIES:
         raise ValueError(f"revert_strategy must be one of {REVERT_STRATEGIES}, got {revert_strategy!r}")
+    if mode in ("full", "activate-only") and "{pinned_flake_uri}" not in upgrade_cmd:
+        raise ValueError(
+            "upgrade_cmd must include '{pinned_flake_uri}' for pinned-SHA rollback switch "
+            f"(refusing unpinned command {upgrade_cmd!r})"
+        )
     expected_branch = lp.HOST_DEPLOY_CONTRACTS[host]["deploy_branch"]
     if deploy_branch != expected_branch:
         raise ValueError(f"deploy_branch {deploy_branch!r} != expected {expected_branch!r} for {host!r}")
@@ -474,6 +605,11 @@ def run_linux_rollback(
         script_reader
         if script_reader is not None
         else (lp._make_remote_script_reader(eff_target_ssh, runner) if eff_target_ssh else lp._default_script_reader)
+    )
+    eff_cg_reader = (
+        cgroup_procs_reader
+        if cgroup_procs_reader is not None
+        else (_make_remote_cgroup_procs_reader(eff_target_ssh, runner) if eff_target_ssh else _default_cgroup_procs_reader)
     )
 
     effective_root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
@@ -540,7 +676,8 @@ def run_linux_rollback(
         lp._verify_remote_kit_manifest(
             target_ssh=eff_target_ssh,
             target_kit_dir=target_kit_dir,
-            kit_manifest_path=kit_manifest_path,
+            expected_manifest_sha256=kit_info["kit_manifest_sha256"],
+            expected_files=kit_info["files"],
             runner=runner,
         )
 
@@ -572,10 +709,11 @@ def run_linux_rollback(
         runner=runner,
         script_reader=eff_script_reader,
     )
-    _verify_service_idle_before_hold(
+    idle_info = _verify_service_idle_before_hold(
         service_state_cmd=lp._wrap_ssh_cmd(eff_target_ssh, service_state_cmd),
         list_jobs_cmd=lp._wrap_ssh_cmd(eff_target_ssh, list_jobs_cmd),
         runner=runner,
+        cgroup_procs_reader=eff_cg_reader,
     )
 
     revert_rec: dict[str, Any] | None = None
@@ -591,6 +729,8 @@ def run_linux_rollback(
             revert_strategy=revert_strategy,
             approval_sha256=approval["approval_sha256"],
             kit_manifest_sha256=kit_info["kit_manifest_sha256"],
+            renew_claim_id=approval.get("renew_claim_id"),
+            supersedes_approval_sha256=approval.get("supersedes_approval_sha256"),
             unit_info=unit_info,
         )
 
@@ -653,14 +793,46 @@ def run_linux_rollback(
             f"activate-only rollback requires remote {deploy_branch} head {restore_sha!r}, observed {remote_head!r}"
         )
 
-    # Determine resume claim ID from checkpoint (full/revert-only) or revert receipt (activate-only).
+    # Determine resume claim ID + persistent request_id + fenced attempt_id.
     resume_claim_id: str | None = None
     if mode == "activate-only" and revert_rec is not None:
         resume_claim_id = revert_rec["rollback_claim_id"]
     elif existing_state is not None and isinstance(existing_state.get("rollback_claim_id"), str):
         resume_claim_id = existing_state["rollback_claim_id"].strip() or None
+    claim_phase = "full" if mode == "full" else ("revert" if mode == "revert-only" else "activate")
+    is_claim_pending_retry = existing_state is not None and existing_state.get("phase") == "claim_pending"
+    if existing_state is not None and isinstance(existing_state.get("claim_request_id"), str) and existing_state["claim_request_id"].strip():
+        claim_request_id = existing_state["claim_request_id"].strip()
+    else:
+        claim_request_id = f"rbr_{secrets.token_hex(8)}"
+    if (
+        is_claim_pending_retry
+        and isinstance(existing_state.get("claim_attempt_id"), str)
+        and existing_state["claim_attempt_id"].strip()
+    ):
+        attempt_id = existing_state["claim_attempt_id"].strip()
+    else:
+        attempt_id = f"rba_{secrets.token_hex(8)}"
 
-    # Mandatory authoritative revocation + exclusive rollback_owner claim (requires in_flight == {})!
+    # Write-ahead caller request_id BEFORE claiming so post-commit response loss is recoverable.
+    if existing_state is None or existing_state.get("phase") == "claim_pending":
+        mcr._write_json_with_sidecar(rollback_state_path, {
+            "schema": 1,
+            "phase": "claim_pending",
+            "host": host,
+            "rollout_id": rollout_id.strip(),
+            "promoted_sha": promoted_sha,
+            "previous_deploy_sha": prev_sha,
+            "restored_sha": restore_sha,
+            "revert_strategy": revert_strategy,
+            "approval_sha256": approval["approval_sha256"],
+            "claim_request_id": claim_request_id,
+            "claim_attempt_id": attempt_id,
+            "rollback_claim_id": resume_claim_id,
+            "updated_at": mcr._format_utc(now or mcr._utc_now()),
+        })
+
+    # Mandatory authoritative revocation + exclusive fenced rollback_owner claim (requires in_flight == {})!
     claim_argv = [
         *shlex.split(controller_cmd),
         "controller-rollback-claim",
@@ -669,12 +841,35 @@ def run_linux_rollback(
         "--rollout-id", rollout_id.strip(),
         "--approval-sha256", approval["approval_sha256"],
         "--reason", f"live rollback started on {host} (approval {approval['approval_id']})",
+        "--request-id", claim_request_id,
+        "--phase", claim_phase,
+        "--attempt-id", attempt_id,
     ]
     if resume_claim_id:
         claim_argv.extend(["--resume-claim-id", resume_claim_id])
+    if approval.get("supersedes_approval_sha256"):
+        claim_argv.extend(["--supersedes-approval-sha256", approval["supersedes_approval_sha256"]])
+    if supersede_attempt_id and supersede_attempt_id.strip():
+        claim_argv.extend(["--supersede-attempt-id", supersede_attempt_id.strip()])
     claim_proc = runner(claim_argv, label="authoritative controller-rollback-claim")
     claim_id = _verify_rollback_claim_result(claim_proc)
     checkpoint_written = False
+    if existing_state is None or existing_state.get("phase") == "claim_pending":
+        mcr._write_json_with_sidecar(rollback_state_path, {
+            "schema": 1,
+            "phase": "claimed",
+            "host": host,
+            "rollout_id": rollout_id.strip(),
+            "promoted_sha": promoted_sha,
+            "previous_deploy_sha": prev_sha,
+            "restored_sha": restore_sha,
+            "revert_strategy": revert_strategy,
+            "approval_sha256": approval["approval_sha256"],
+            "claim_request_id": claim_request_id,
+            "claim_attempt_id": attempt_id,
+            "rollback_claim_id": claim_id,
+            "updated_at": mcr._format_utc(now or mcr._utc_now()),
+        })
     try:
         mcr.revoke_admission(
             control_state_path=control_state_path,
@@ -698,6 +893,8 @@ def run_linux_rollback(
                 "restored_sha": restore_sha,
                 "revert_strategy": revert_strategy,
                 "approval_sha256": approval["approval_sha256"],
+                "claim_request_id": claim_request_id,
+                "claim_attempt_id": attempt_id,
                 "rollback_claim_id": claim_id,
                 "updated_at": mcr._format_utc(now or mcr._utc_now()),
             })
@@ -714,6 +911,8 @@ def run_linux_rollback(
                 "restored_sha": restore_sha,
                 "revert_strategy": revert_strategy,
                 "approval_sha256": approval["approval_sha256"],
+                "claim_request_id": claim_request_id,
+                "claim_attempt_id": attempt_id,
                 "rollback_claim_id": claim_id,
                 "updated_at": mcr._format_utc(now or mcr._utc_now()),
             })
@@ -750,6 +949,8 @@ def run_linux_rollback(
                 "restored_sha": restore_sha,
                 "revert_strategy": revert_strategy,
                 "approval_sha256": approval["approval_sha256"],
+                "claim_request_id": claim_request_id,
+                "claim_attempt_id": attempt_id,
                 "rollback_claim_id": claim_id,
                 "updated_at": mcr._format_utc(now or mcr._utc_now()),
             })
@@ -761,8 +962,23 @@ def run_linux_rollback(
                     controller_dir=controller_dir,
                     host=host,
                     claim_id=claim_id,
+                    attempt_id=attempt_id,
                     outcome="aborted",
                     observed_revision="aborted",
+                    reason=str(exc),
+                    runner=runner,
+                )
+            except Exception:
+                pass
+        elif resume_claim_id is not None:
+            try:
+                _end_authoritative_rollback_attempt(
+                    controller_cmd=controller_cmd,
+                    controller_dir=controller_dir,
+                    host=host,
+                    claim_id=claim_id,
+                    attempt_id=attempt_id,
+                    outcome="failed",
                     reason=str(exc),
                     runner=runner,
                 )
@@ -782,6 +998,9 @@ def run_linux_rollback(
         "approval_id": approval["approval_id"],
         "kit_manifest_sha256": kit_info["kit_manifest_sha256"],
         "rollback_claim_id": claim_id,
+        "rollback_attempt_id": attempt_id,
+        "claim_request_id": claim_request_id,
+        "settled_failed_before_rollback": idle_info["settled_failed"],
         "branch_resumed_from_checkpoint": branch_already_restored,
     }
 
@@ -821,119 +1040,189 @@ def run_linux_rollback(
                 runner,
                 label="mirror remote revert-receipt.json.sha256",
             )
+        _end_authoritative_rollback_attempt(
+            controller_cmd=controller_cmd,
+            controller_dir=controller_dir,
+            host=host,
+            claim_id=claim_id,
+            attempt_id=attempt_id,
+            outcome="handed_off",
+            reason="revert-only complete; ready for activate-only",
+            runner=runner,
+        )
         return {**result, "revert_receipt": str(eff_revert_receipt)}
 
-    # Target activation with owner-bound rollback-only timer hold and unconditional finally restore!
+    # Target activation with fenced owner token, target-local flock across the full critical section,
+    # pinned helper verification, settled-failed reset, pinned-SHA switch, and unconditional restore!
+    fenced_owner = f"{claim_id}.{attempt_id}"
+    ready_rel = "scripts/rollout/fork10_wait_ready.py"
+    hold_rel = "scripts/rollout/nix_timer_hold.sh"
+    ready_sha = kit_info["files"].get(ready_rel)
+    hold_sha = kit_info["files"].get(hold_rel)
+    if not ready_sha or not hold_sha:
+        raise ValueError(f"kit manifest missing helper digests for {ready_rel!r} / {hold_rel!r}")
+    if timer_hold_quiesce_cmd is None or timer_hold_restore_cmd is None:
+        _verify_local_helper_sha(HERE / "nix_timer_hold.sh", hold_sha, "nix_timer_hold.sh")
     quiesce_argv = _append_owner_arg(
         timer_hold_quiesce_cmd or f"sudo /bin/sh {shlex.quote(str(HERE / 'nix_timer_hold.sh'))} quiesce",
-        claim_id,
+        fenced_owner,
     )
     restore_argv = _append_owner_arg(
         timer_hold_restore_cmd or f"sudo /bin/sh {shlex.quote(str(HERE / 'nix_timer_hold.sh'))} restore",
-        claim_id,
+        fenced_owner,
     )
-
-    _verify_service_idle_before_hold(
-        service_state_cmd=service_state_cmd,
-        list_jobs_cmd=list_jobs_cmd,
-        runner=runner,
+    pinned_restore_uri = lp._build_pinned_switch_flake_uri(
+        unit_info["flake_uri"],
+        restore_sha,
+        deploy_branch=deploy_branch,
     )
+    rendered_rb_upgrade_cmd = lp._render_pinned_upgrade_cmd(upgrade_cmd, pinned_restore_uri)
+    result["pinned_flake_uri"] = pinned_restore_uri
 
-    primary_error: BaseException | None = None
-    restore_error: Exception | None = None
-    quiesce_acquired = False
-    rb_before = run_dir / "readiness-rollback-before.json"
-    rb_after = run_dir / "readiness-rollback-after.json"
-    rb_verify = run_dir / "linux-verify-rollback-after.json"
+    eff_target_lock = target_lock_file or (paseo_home / ".paseo-rollout-rollback.lock")
+    lock_fd = os.open(str(eff_target_lock), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         try:
-            if lp._runner_accepts_allow_fail(runner):
-                q_proc = runner(quiesce_argv, label="rollback nix_timer_hold quiesce", allow_fail=True)
-            else:
-                q_proc = runner(quiesce_argv, label="rollback nix_timer_hold quiesce")
-        except BaseException:
-            # Ambiguous failure after invocation (timeout/signal/non-zero without exit code): assume hold may exist.
-            quiesce_acquired = True
-            raise
-        if q_proc.returncode in (3, 4):
-            # Explicit pre-write refusal (3=service active/queued, 4=held by another owner): NEVER steal/restore!
-            detail = ((q_proc.stderr or "") + "\n" + (q_proc.stdout or "")).strip()[:400]
-            raise RuntimeError(f"rollback nix_timer_hold quiesce refused (exit {q_proc.returncode}): {detail}")
-        if q_proc.returncode != 0:
-            quiesce_acquired = True
-            detail = ((q_proc.stderr or "") + "\n" + (q_proc.stdout or "")).strip()[:400]
-            raise RuntimeError(f"rollback nix_timer_hold quiesce exited {q_proc.returncode}: {detail}")
-        quiesce_acquired = True
-        lp._verify_scheduled_activation_excluded(
-            timer_state_cmd=timer_state_cmd,
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(
+                f"another rollback holds target lock {eff_target_lock}; refusing concurrent activation"
+            ) from exc
+        os.ftruncate(lock_fd, 0)
+        os.write(lock_fd, (json.dumps({
+            "claim_id": claim_id,
+            "attempt_id": attempt_id,
+            "pid": os.getpid(),
+            "started_at": mcr._format_utc(now or mcr._utc_now()),
+        }) + "\n").encode("utf-8"))
+        os.fsync(lock_fd)
+
+        idle_info = _verify_service_idle_before_hold(
             service_state_cmd=service_state_cmd,
             list_jobs_cmd=list_jobs_cmd,
             runner=runner,
-            dropin_reader=dropin_reader,
+            cgroup_procs_reader=eff_cg_reader,
         )
-        cap_proc = runner(
-            [
-                python_bin, "-I", "-B", str(HERE / "fork10_wait_ready.py"),
-                "--paseo-home", str(paseo_home),
-                "--capture",
-            ],
-            label="fork10_wait_ready rollback --capture",
-        )
-        mcr._atomic_write_0600(rb_before, (cap_proc.stdout or "").encode("utf-8"))
-        runner(shlex.split(upgrade_cmd), label="rollback nixos-upgrade activation")
-        wait_proc = runner(
-            [
-                python_bin, "-I", "-B", str(HERE / "fork10_wait_ready.py"),
-                "--paseo-home", str(paseo_home),
-                "--before", str(rb_before),
-            ],
-            label="fork10_wait_ready rollback --before",
-        )
-        mcr._atomic_write_0600(rb_after, (wait_proc.stdout or "").encode("utf-8"))
-        verify_receipt = lv.verify_linux_state(
-            before_path=baseline_file,
-            host=host,
-            paseo_home=paseo_home,
-            paseo_cli=paseo_cli,
-            expect_revision=restore_sha,
-            out_path=rb_verify,
-            rollback=True,
-            revision_cmd=verify_revision_cmd,
-            service_info_cmd=service_info_cmd,
-            runner=runner,
-        )
-        result["readiness_rollback_before"] = str(rb_before)
-        result["readiness_rollback_after"] = str(rb_after)
-        result["verify_receipt"] = str(rb_verify)
-        result["activated_revision"] = verify_receipt["configuration_revision"]
-    except BaseException as exc:
-        primary_error = exc
-        raise
-    finally:
-        if quiesce_acquired:
+        result["settled_failed_before_rollback"] = idle_info["settled_failed"]
+        if idle_info["settled_failed"]:
+            runner(shlex.split(reset_failed_cmd), label="reset failed nixos-upgrade.service")
+            result["reset_failed_executed"] = True
+        else:
+            result["reset_failed_executed"] = False
+
+        primary_error: BaseException | None = None
+        restore_error: Exception | None = None
+        quiesce_acquired = False
+        rb_before = run_dir / "readiness-rollback-before.json"
+        rb_after = run_dir / "readiness-rollback-after.json"
+        rb_verify = run_dir / "linux-verify-rollback-after.json"
+        try:
             try:
-                runner(restore_argv, label="rollback nix_timer_hold restore")
-                _verify_timer_restored(
-                    timer_state_cmd=timer_state_cmd,
-                    hold_dropin_path=lp.HOLD_DROPIN_PATH,
-                    runner=runner,
-                    stat_fn=stat_fn,
-                )
-                result["timer_restored"] = True
-            except Exception as r_exc:
-                restore_error = r_exc
-                if primary_error is None:
-                    raise RuntimeError(f"rollback timer restore failed: {r_exc}") from r_exc
-                raise RuntimeError(
-                    f"rollback failed ({primary_error}) AND timer restore failed ({restore_error}); "
-                    f"manual nix_timer_hold.sh restore --owner {claim_id} required"
-                ) from primary_error
+                if lp._runner_accepts_kwarg(runner, "allow_fail"):
+                    q_proc = runner(quiesce_argv, label="rollback nix_timer_hold quiesce", allow_fail=True)
+                else:
+                    q_proc = runner(quiesce_argv, label="rollback nix_timer_hold quiesce")
+            except BaseException:
+                # Ambiguous failure after invocation (timeout/signal/non-zero without exit code): assume hold may exist.
+                quiesce_acquired = True
+                raise
+            if q_proc.returncode in (3, 4):
+                # Explicit pre-write refusal (3=service active/queued, 4=held by another owner): NEVER steal/restore!
+                detail = ((q_proc.stderr or "") + "\n" + (q_proc.stdout or "")).strip()[:400]
+                raise RuntimeError(f"rollback nix_timer_hold quiesce refused (exit {q_proc.returncode}): {detail}")
+            if q_proc.returncode != 0:
+                quiesce_acquired = True
+                detail = ((q_proc.stderr or "") + "\n" + (q_proc.stdout or "")).strip()[:400]
+                raise RuntimeError(f"rollback nix_timer_hold quiesce exited {q_proc.returncode}: {detail}")
+            quiesce_acquired = True
+            lp._verify_scheduled_activation_excluded(
+                timer_state_cmd=timer_state_cmd,
+                service_state_cmd=service_state_cmd,
+                list_jobs_cmd=list_jobs_cmd,
+                runner=runner,
+                dropin_reader=dropin_reader,
+            )
+            cap_argv = lp._build_pinned_python_helper_argv(
+                python_bin,
+                HERE / "fork10_wait_ready.py",
+                ready_sha,
+                ["--paseo-home", str(paseo_home), "--capture"],
+            )
+            cap_proc = runner(cap_argv, label="fork10_wait_ready rollback --capture")
+            mcr._atomic_write_0600(rb_before, (cap_proc.stdout or "").encode("utf-8"))
+            runner(shlex.split(rendered_rb_upgrade_cmd), label="rollback pinned nixos-rebuild switch activation")
+            wait_argv = lp._build_pinned_python_helper_argv(
+                python_bin,
+                HERE / "fork10_wait_ready.py",
+                ready_sha,
+                ["--paseo-home", str(paseo_home), "--before", str(rb_before)],
+            )
+            wait_proc = runner(wait_argv, label="fork10_wait_ready rollback --before")
+            mcr._atomic_write_0600(rb_after, (wait_proc.stdout or "").encode("utf-8"))
+            verify_receipt = lv.verify_linux_state(
+                before_path=baseline_file,
+                host=host,
+                paseo_home=paseo_home,
+                paseo_cli=paseo_cli,
+                expect_revision=restore_sha,
+                out_path=rb_verify,
+                rollback=True,
+                revision_cmd=verify_revision_cmd,
+                service_info_cmd=service_info_cmd,
+                runner=runner,
+            )
+            result["readiness_rollback_before"] = str(rb_before)
+            result["readiness_rollback_after"] = str(rb_after)
+            result["verify_receipt"] = str(rb_verify)
+            result["activated_revision"] = verify_receipt["configuration_revision"]
+        except BaseException as exc:
+            primary_error = exc
+            raise
+        finally:
+            if quiesce_acquired:
+                try:
+                    runner(restore_argv, label="rollback nix_timer_hold restore")
+                    _verify_timer_restored(
+                        timer_state_cmd=timer_state_cmd,
+                        hold_dropin_path=lp.HOLD_DROPIN_PATH,
+                        runner=runner,
+                        stat_fn=stat_fn,
+                    )
+                    result["timer_restored"] = True
+                except Exception as r_exc:
+                    restore_error = r_exc
+                    if primary_error is None:
+                        raise RuntimeError(f"rollback timer restore failed: {r_exc}") from r_exc
+                    raise RuntimeError(
+                        f"rollback failed ({primary_error}) AND timer restore failed ({restore_error}); "
+                        f"manual nix_timer_hold.sh restore --owner {fenced_owner} required"
+                    ) from primary_error
+            if primary_error is not None:
+                try:
+                    _end_authoritative_rollback_attempt(
+                        controller_cmd=controller_cmd,
+                        controller_dir=controller_dir,
+                        host=host,
+                        claim_id=claim_id,
+                        attempt_id=attempt_id,
+                        outcome="failed",
+                        reason=str(primary_error),
+                        runner=runner,
+                    )
+                except Exception:
+                    pass
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
     _release_authoritative_rollback(
         controller_cmd=controller_cmd,
         controller_dir=controller_dir,
         host=host,
         claim_id=claim_id,
+        attempt_id=attempt_id,
         outcome="succeeded",
         observed_revision=result["activated_revision"],
         reason=None,
@@ -949,6 +1238,8 @@ def run_linux_rollback(
         "restored_sha": restore_sha,
         "revert_strategy": revert_strategy,
         "approval_sha256": approval["approval_sha256"],
+        "claim_request_id": claim_request_id,
+        "claim_attempt_id": attempt_id,
         "rollback_claim_id": claim_id,
         "updated_at": mcr._format_utc(now or mcr._utc_now()),
     })
@@ -981,15 +1272,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target-run-dir", type=Path, default=None, help="Remote run directory for mirroring revert-receipt.json")
     parser.add_argument("--target-kit-dir", type=Path, default=None, help="Remote scripts/rollout directory verified against kit manifest")
     parser.add_argument("--allow-stopped-daemon", action="store_true", default=False)
-    parser.add_argument("--upgrade-cmd", default="systemctl start nixos-upgrade.service")
+    parser.add_argument("--upgrade-cmd", default=lp.DEFAULT_PINNED_UPGRADE_CMD)
+    parser.add_argument("--reset-failed-cmd", default=DEFAULT_RESET_FAILED_CMD)
     parser.add_argument("--upgrade-unit-inspect-cmd", default="systemctl cat nixos-upgrade.service")
     parser.add_argument("--timer-hold-quiesce-cmd", default=None)
     parser.add_argument("--timer-hold-restore-cmd", default=None)
     parser.add_argument("--timer-state-cmd", default=lp.DEFAULT_TIMER_STATE_CMD)
-    parser.add_argument("--service-state-cmd", default=lp.DEFAULT_SERVICE_STATE_CMD)
+    parser.add_argument("--service-state-cmd", default=DEFAULT_ROLLBACK_SERVICE_STATE_CMD)
     parser.add_argument("--list-jobs-cmd", default="systemctl list-jobs --no-legend")
     parser.add_argument("--verify-revision-cmd", default="nixos-version --configuration-revision")
     parser.add_argument("--service-info-cmd", default=lv.DEFAULT_SERVICE_INFO_CMD)
+    parser.add_argument("--target-lock-file", type=Path, default=None)
+    parser.add_argument("--supersede-attempt-id", default=None)
     parser.add_argument("--approval-max-age-minutes", type=float, default=lp.DEFAULT_APPROVAL_MAX_AGE_MINUTES)
     return parser
 
@@ -1023,6 +1317,7 @@ def main(argv: list[str] | None = None) -> int:
             target_kit_dir=args.target_kit_dir,
             allow_stopped_daemon=args.allow_stopped_daemon,
             upgrade_cmd=args.upgrade_cmd,
+            reset_failed_cmd=args.reset_failed_cmd,
             upgrade_unit_inspect_cmd=args.upgrade_unit_inspect_cmd,
             timer_hold_quiesce_cmd=args.timer_hold_quiesce_cmd,
             timer_hold_restore_cmd=args.timer_hold_restore_cmd,
@@ -1031,6 +1326,8 @@ def main(argv: list[str] | None = None) -> int:
             list_jobs_cmd=args.list_jobs_cmd,
             verify_revision_cmd=args.verify_revision_cmd,
             service_info_cmd=args.service_info_cmd,
+            target_lock_file=args.target_lock_file,
+            supersede_attempt_id=args.supersede_attempt_id,
             approval_max_age_minutes=args.approval_max_age_minutes,
         )
         print(json.dumps(result, indent=2, sort_keys=True))

@@ -515,6 +515,7 @@ def verify_linux_state(
     expect_fork_build: str | None = None,
     expect_features: dict[str, bool] | None = None,
     expect_package_path: str | None = None,
+    pins_file: Path | None = None,
     rollback: bool = False,
     revision_cmd: str = "nixos-version --configuration-revision",
     service_info_cmd: str = DEFAULT_SERVICE_INFO_CMD,
@@ -522,6 +523,31 @@ def verify_linux_state(
 ) -> dict[str, Any]:
     if not REV_HEX_RE.fullmatch(expect_revision.strip()):
         raise ValueError(f"--expect-revision must be a hex commit SHA/prefix, got {expect_revision!r}")
+    resolved_package_path = expect_package_path.strip() if isinstance(expect_package_path, str) and expect_package_path.strip() else None
+    if pins_file is not None:
+        pins, _pins_sha = mcr.load_pins(pins_file)
+        mcr._verify_mandatory_sidecar(pins_file, _pins_sha, "pins file")
+        targets = pins.get("linux_deploy_targets")
+        if not isinstance(targets, dict) or host not in targets:
+            raise ValueError(f"pins_file missing linux_deploy_targets[{host!r}]")
+        spec = targets[host]
+        pin_sha = spec.get("target_sha")
+        if not isinstance(pin_sha, str) or not _revisions_match(expect_revision, pin_sha):
+            raise ValueError(
+                f"pins_file target_sha {pin_sha!r} does not match --expect-revision {expect_revision!r}"
+            )
+        pin_pkg = spec.get("evaluated_paseo_package_out_path")
+        if not isinstance(pin_pkg, str) or not pin_pkg.strip():
+            raise ValueError(f"pins_file missing evaluated_paseo_package_out_path for {host!r}")
+        if resolved_package_path is not None and resolved_package_path != pin_pkg.strip():
+            raise ValueError(
+                f"--expect-package-path {resolved_package_path!r} != pins_file evaluated_paseo_package_out_path {pin_pkg.strip()!r}"
+            )
+        resolved_package_path = pin_pkg.strip()
+    if not rollback and resolved_package_path is None:
+        raise ValueError(
+            "forward linux verification requires --pins-file or --expect-package-path to bind paseo.service ExecStart"
+        )
     before, before_sha = mcr._read_regular_json(before_path, "linux baseline")
     mcr._verify_mandatory_sidecar(before_path, before_sha, "linux baseline")
     validate_linux_baseline(before, host=host, paseo_home=paseo_home)
@@ -589,8 +615,8 @@ def verify_linux_state(
             actual_val = after["features"].get(key)
             if actual_val is not expected_bool:
                 failures.append(f"feature {key!r} is {actual_val!r}, expected {expected_bool!r}")
-        if expect_package_path is not None:
-            exp_prefix = expect_package_path.rstrip("/") + "/bin/"
+        if resolved_package_path is not None:
+            exp_prefix = resolved_package_path.rstrip("/") + "/bin/"
             obs_exec = after.get("service_exec_start_path") or ""
             if not obs_exec.startswith(exp_prefix):
                 failures.append(
@@ -612,6 +638,8 @@ def verify_linux_state(
         "configuration_revision": after["configuration_revision"],
         "server_id": after["server_id"],
         "service_user": after["service_user"],
+        "service_exec_start_path": after.get("service_exec_start_path"),
+        "expected_package_path": resolved_package_path,
         "daemon_version": after["daemon_version"],
         "fork_build": after["fork_build"],
         "features": after["features"],
@@ -640,6 +668,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--expect-fork-build", default=None)
     parser.add_argument("--expect-feature", action="append", default=[], metavar="KEY=true|false")
     parser.add_argument("--expect-package-path", default=None, help="Optional expected /nix/store/...-paseo-bin-... package prefix for paseo.service ExecStart")
+    parser.add_argument("--pins-file", type=Path, default=None, help="Optional admitted pins.json (+ .sha256) binding evaluated_paseo_package_out_path")
     parser.add_argument("--rollback", action="store_true", default=False)
     parser.add_argument("--revision-cmd", default="nixos-version --configuration-revision")
     parser.add_argument("--service-info-cmd", default=DEFAULT_SERVICE_INFO_CMD)
@@ -677,6 +706,7 @@ def main(argv: list[str] | None = None) -> int:
             expect_fork_build=args.expect_fork_build,
             expect_features=feats,
             expect_package_path=args.expect_package_path,
+            pins_file=args.pins_file,
             rollback=args.rollback,
             revision_cmd=args.revision_cmd,
             service_info_cmd=args.service_info_cmd,

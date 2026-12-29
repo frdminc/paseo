@@ -80,6 +80,7 @@ def _dummy_vars() -> dict[str, str]:
         "RACE_RECOVERY_DEADLINE_UTC": "2026-12-29T19:00:00Z",
         "PEER_SERVER_ID": "srv_3QHQeiJniWBD",
         "ROLLBACK_OWNER_ID": "rbc_0123456789abcdef",
+        "ATTEMPT_ID": "rba_0123456789abcdef",
         "QUIET_OVERRIDE_ID": "11111111-2222-3333-4444-555555555555",
         "TARGET_SSH": "dann",
         "PINS_SHA256": "c" * 64,

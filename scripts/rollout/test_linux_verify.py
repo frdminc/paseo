@@ -55,6 +55,7 @@ class LinuxVerifyTests(unittest.TestCase):
         service_home: str | None = None,
         main_pid: int = 1234,
         main_pid_seq: list[int] | None = None,
+        exec_start: str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15/bin/paseo-server",
     ):
         agent_list = agents if agents is not None else ["agt_1", "agt_2"]
         pid_seq = list(main_pid_seq) if main_pid_seq is not None else [main_pid]
@@ -83,7 +84,8 @@ class LinuxVerifyTests(unittest.TestCase):
                 return subprocess.CompletedProcess(
                     argv, 0,
                     f"{user_line}MainPID={mp}\nActiveState=active\nSubState=running\n"
-                    f"Environment=PASEO_HOME={eff_home} PATH=/usr/bin\n",
+                    f"Environment=PASEO_HOME={eff_home} PATH=/usr/bin\n"
+                    f"ExecStart={{ path={exec_start} ; argv[]={exec_start} ; }}\n",
                     "",
                 )
             if label == "paseo ls -a -g --background --json":
@@ -106,11 +108,62 @@ class LinuxVerifyTests(unittest.TestCase):
         self.assertEqual(snap["sqlite_quick_check"], {"paseo.db": "ok"})
         mcr._write_json_with_sidecar(baseline, snap)
 
-        # Forward verify passes with Fork 15 features and new agent added (subset OK)
+        # Forward verify passes with Fork 15 features, bound package path, and new agent added (subset OK)
         out_fwd = self.tmp / "after.json"
+        pkg_out = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15"
+        pins_path = self.tmp / "pins.json"
+        import base64
+        tarball_hex = "d" * 64
+        tarball_sri = "sha256-" + base64.b64encode(bytes.fromhex(tarball_hex)).decode("ascii")
+        mcr._write_json_with_sidecar(pins_path, {
+            "rollout_scope": "linux-only",
+            "rollout_id": "test-rollout",
+            "source_sha": "a" * 40,
+            "tree_sha": "b" * 40,
+            "new_version": "0.21.1",
+            "new_fork_build": "djbclark fork 15",
+            "paseo_nix_rev": "2" * 40,
+            "paseo_nix_tarball_sha256": tarball_hex,
+            "kit_manifest_sha256": "c" * 64,
+            "linux_deploy_remotes": {
+                "vps-hub": "https://github.com/djbclark/site-djbclark.git",
+                "dann": "https://github.com/djbclark/site-dann.git",
+            },
+            "linux_deploy_targets": {
+                "vps-hub": {
+                    "target_sha": self.new_rev,
+                    "deploy_branch": "deploy-vps-hub",
+                    "deploy_remote_url": "https://github.com/djbclark/site-djbclark.git",
+                    "flake_lock_path": "nixos/flake.lock",
+                    "paseo_nix_rev": "2" * 40,
+                    "paseo_nix_nar_hash": tarball_sri,
+                    "paseo_nix_tarball_sha256": tarball_hex,
+                    "evaluated_paseo_package_out_path": pkg_out,
+                    "evaluated_paseo_package_drv": pkg_out + ".drv",
+                    "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                    "evaluated_paseo_src_sri": tarball_sri,
+                    "evaluated_toplevel_ci_run": "https://example.invalid/run/1",
+                },
+                "dann": {
+                    "target_sha": self.new_rev,
+                    "deploy_branch": "deploy-dann",
+                    "deploy_remote_url": "https://github.com/djbclark/site-dann.git",
+                    "flake_lock_path": "nixos/flake.lock",
+                    "paseo_nix_rev": "2" * 40,
+                    "paseo_nix_nar_hash": tarball_sri,
+                    "paseo_nix_tarball_sha256": tarball_hex,
+                    "evaluated_paseo_package_out_path": pkg_out,
+                    "evaluated_paseo_package_drv": pkg_out + ".drv",
+                    "evaluated_paseo_src_url": "https://example.invalid/paseo.tar.gz",
+                    "evaluated_paseo_src_sri": tarball_sri,
+                    "evaluated_toplevel_ci_run": "https://example.invalid/run/2",
+                },
+            },
+        })
         res_fwd = lv.verify_linux_state(
             before_path=baseline, host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
             expect_revision=self.new_rev, out_path=out_fwd,
+            pins_file=pins_path,
             expect_version="0.21.1", expect_fork_build="djbclark fork 15",
             expect_features={"crossTabTimelineSearch": True, "pluginSourcePinning": True},
             runner=self._runner(
@@ -121,6 +174,47 @@ class LinuxVerifyTests(unittest.TestCase):
         )
         self.assertTrue(res_fwd["ok"])
         self.assertEqual(res_fwd["mode"], "forward")
+        self.assertEqual(res_fwd["expected_package_path"], pkg_out)
+
+        # R4-M2: missing both --pins-file and --expect-package-path fails closed in forward mode
+        with self.assertRaisesRegex(ValueError, "requires --pins-file or --expect-package-path"):
+            lv.verify_linux_state(
+                before_path=baseline, host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
+                expect_revision=self.new_rev, out_path=self.tmp / "missing-pkg.json",
+                runner=self._runner(rev=self.new_rev, fork_build="djbclark fork 15"),
+            )
+
+        # R4-M2: matching version/fork/features but different ExecStart package fails closed
+        with self.assertRaisesRegex(ValueError, "ExecStart path .* does not start with expected package prefix"):
+            lv.verify_linux_state(
+                before_path=baseline, host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
+                expect_revision=self.new_rev, out_path=self.tmp / "wrong-pkg.json",
+                pins_file=pins_path,
+                expect_version="0.21.1", expect_fork_build="djbclark fork 15",
+                expect_features={"crossTabTimelineSearch": True, "pluginSourcePinning": True},
+                runner=self._runner(
+                    rev=self.new_rev, fork_build="djbclark fork 15",
+                    features={"crossTabTimelineSearch": True, "pluginSourcePinning": True},
+                    exec_start="/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-paseo-bin-0.21.1-fork15/bin/paseo-server",
+                ),
+            )
+
+        # R4-M2: mismatched pins target_sha and tampered pins sidecar fail closed
+        with self.assertRaisesRegex(ValueError, "does not match --expect-revision"):
+            lv.verify_linux_state(
+                before_path=baseline, host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
+                expect_revision=self.old_rev, out_path=self.tmp / "bad-pin-rev.json",
+                pins_file=pins_path,
+                runner=self._runner(rev=self.old_rev),
+            )
+        pins_path.with_name("pins.json.sha256").write_text("0" * 64 + "  pins.json\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "digest mismatch|sidecar"):
+            lv.verify_linux_state(
+                before_path=baseline, host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
+                expect_revision=self.new_rev, out_path=self.tmp / "bad-pin-sha.json",
+                pins_file=pins_path,
+                runner=self._runner(rev=self.new_rev),
+            )
 
         # Rollback verify passes on old Fork 13 without Fork 15 features
         out_rb = self.tmp / "rb-after.json"
@@ -140,10 +234,12 @@ class LinuxVerifyTests(unittest.TestCase):
         )
         mcr._write_json_with_sidecar(baseline, snap)
 
+        pkg_out = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15"
         with self.assertRaisesRegex(ValueError, "not running/reachable"):
             lv.verify_linux_state(
                 before_path=baseline, host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
                 expect_revision=self.new_rev, out_path=self.tmp / "x.json",
+                expect_package_path=pkg_out,
                 runner=self._runner(rev=self.new_rev, connected="not_probed"),
             )
 
@@ -151,6 +247,7 @@ class LinuxVerifyTests(unittest.TestCase):
             lv.verify_linux_state(
                 before_path=baseline, host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
                 expect_revision=self.new_rev, out_path=self.tmp / "x.json",
+                expect_package_path=pkg_out,
                 runner=self._runner(rev=self.new_rev, agents=["agt_1"]),
             )
 
@@ -158,6 +255,7 @@ class LinuxVerifyTests(unittest.TestCase):
             lv.verify_linux_state(
                 before_path=baseline, host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
                 expect_revision=self.new_rev, out_path=self.tmp / "x.json",
+                expect_package_path=pkg_out,
                 expect_features={"crossTabTimelineSearch": True},
                 runner=self._runner(rev=self.new_rev, features={"crossTabTimelineSearch": False}),
             )
@@ -167,6 +265,7 @@ class LinuxVerifyTests(unittest.TestCase):
             lv.verify_linux_state(
                 before_path=baseline, host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
                 expect_revision=self.new_rev, out_path=self.tmp / "x.json",
+                expect_package_path=pkg_out,
                 runner=self._runner(rev=self.new_rev),
             )
 
@@ -177,11 +276,13 @@ class LinuxVerifyTests(unittest.TestCase):
             runner=self._runner(rev=self.old_rev),
         )
         # Missing sidecar MUST fail closed
+        pkg_out = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15"
         baseline.write_text(json.dumps(snap), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "sidecar"):
             lv.verify_linux_state(
                 before_path=baseline, host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
                 expect_revision=self.new_rev, out_path=self.tmp / "x.json",
+                expect_package_path=pkg_out,
                 runner=self._runner(rev=self.new_rev),
             )
         mcr._write_json_with_sidecar(baseline, snap)
@@ -215,6 +316,7 @@ class LinuxVerifyTests(unittest.TestCase):
             lv.verify_linux_state(
                 before_path=bad_agents_base, host="vps-hub", paseo_home=self.home, paseo_cli=self.cli,
                 expect_revision=self.new_rev, out_path=self.tmp / "x.json",
+                expect_package_path=pkg_out,
                 runner=self._runner(rev=self.new_rev),
             )
 
@@ -244,7 +346,8 @@ class LinuxVerifyTests(unittest.TestCase):
             rc = lv.main([
                 "--verify", "--before", str(no_side), "--host", "vps-hub",
                 "--paseo-home", str(self.home), "--paseo-cli", str(self.cli),
-                "--expect-revision", self.new_rev, "--out", str(self.tmp / "out.json"),
+                "--expect-revision", self.new_rev, "--expect-package-path", pkg_out,
+                "--out", str(self.tmp / "out.json"),
             ])
         self.assertEqual(rc, 1)
         self.assertFalse(json.loads(err_buf.getvalue())["ok"])

@@ -104,20 +104,146 @@ verify_dropin_quiesced() {
 LOCK_HELD=0
 WROTE_DROPIN=0
 
-release_lock() {
-  if [ "$LOCK_HELD" -eq 1 ]; then
-    rmdir "$LOCK_DIR" 2>/dev/null || true
-    LOCK_HELD=0
+acquire_lock() {
+  acq_mode="${1:-quiesce}"
+  force_reclaim="${2:-0}"
+  mkdir -p -m 0755 "$DROPIN_DIR"
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    # Brief wait in case the creator is between mkdir and meta write.
+    meta_wait=0
+    while [ ! -f "$LOCK_DIR/meta" ] && [ "$meta_wait" -lt 2 ]; do
+      sleep 0.1 2>/dev/null || sleep 1
+      meta_wait=$((meta_wait + 1))
+    done
+    if [ "$acq_mode" != "restore" ]; then
+      echo "nix_timer_hold: another nix_timer_hold operation holds $LOCK_DIR (if stale, run restore --force-recover)" >&2
+      exit 4
+    fi
+    holder_pid=""
+    holder_starttime=""
+    if [ -f "$LOCK_DIR/meta" ] && [ ! -L "$LOCK_DIR/meta" ]; then
+      holder_pid="$(sed -n 's/^pid=//p' "$LOCK_DIR/meta" 2>/dev/null | head -n 1 || true)"
+      holder_starttime="$(sed -n 's/^starttime=//p' "$LOCK_DIR/meta" 2>/dev/null | head -n 1 || true)"
+    fi
+    stale_ok=0
+    if [ -n "$holder_pid" ]; then
+      if is_holder_live "$holder_pid" "$holder_starttime"; then
+        echo "nix_timer_hold: refusing lock reclaim; holder pid=$holder_pid is still live" >&2
+        exit 4
+      fi
+      stale_ok=1
+    elif [ "$force_reclaim" -eq 1 ]; then
+      stale_ok=1
+    fi
+    if [ "$stale_ok" -ne 1 ]; then
+      echo "nix_timer_hold: another nix_timer_hold operation holds $LOCK_DIR without verifiable stale metadata (use restore --force-recover)" >&2
+      exit 4
+    fi
+    stale_dir="$LOCK_DIR.stale.$$"
+    if ! mv "$LOCK_DIR" "$stale_dir" 2>/dev/null; then
+      echo "nix_timer_hold: lock reclaim race on $LOCK_DIR; aborting" >&2
+      exit 4
+    fi
+    rm -rf "$stale_dir"
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+      echo "nix_timer_hold: another nix_timer_hold operation reclaimed $LOCK_DIR" >&2
+      exit 4
+    fi
+  fi
+  LOCK_HELD=1
+  my_start="$(read_proc_starttime "$$")"
+  tmp_meta="$LOCK_DIR/meta.tmp.$$"
+  printf 'pid=%s\nowner=%s\nstarttime=%s\n' "$$" "${OWNER_ID:-force-recover}" "$my_start" > "$tmp_meta"
+  chmod 0644 "$tmp_meta"
+  mv -f "$tmp_meta" "$LOCK_DIR/meta"
+}
+
+read_proc_starttime() {
+  rp_pid="${1:-}"
+  case "$rp_pid" in
+    ""|*[!0-9]*) return 0 ;;
+  esac
+  if [ -r "/proc/$rp_pid/stat" ]; then
+    awk '{
+      pos = index($0, ") ")
+      if (pos == 0) exit 0
+      rest = substr($0, pos + 2)
+      n = split(rest, f, " ")
+      if (n >= 20) print f[20]
+    }' "/proc/$rp_pid/stat" 2>/dev/null || true
   fi
 }
 
-acquire_lock() {
-  mkdir -p -m 0755 "$DROPIN_DIR"
-  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    echo "nix_timer_hold: another nix_timer_hold operation holds $LOCK_DIR" >&2
-    exit 4
+is_holder_live() {
+  ih_pid="${1:-}"
+  ih_start="${2:-}"
+  case "$ih_pid" in
+    ""|0|*[!0-9]*) return 0 ;;
+  esac
+  if ! kill -0 "$ih_pid" 2>/dev/null && ! ps -p "$ih_pid" >/dev/null 2>&1; then
+    return 1
   fi
-  LOCK_HELD=1
+  if [ -n "$ih_start" ] && [ -r "/proc/$ih_pid/stat" ]; then
+    cur_start="$(read_proc_starttime "$ih_pid")"
+    if [ -n "$cur_start" ] && [ "$cur_start" != "$ih_start" ]; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
+check_service_idle_or_settled_failed() {
+  svc_load="$(systemctl show -p LoadState --value nixos-upgrade.service)"
+  svc_active="$(systemctl show -p ActiveState --value nixos-upgrade.service)"
+  svc_sub="$(systemctl show -p SubState --value nixos-upgrade.service)"
+  svc_main_pid="$(systemctl show -p MainPID --value nixos-upgrade.service)"
+  svc_ctrl_pid="$(systemctl show -p ControlPID --value nixos-upgrade.service)"
+  svc_cg="$(systemctl show -p ControlGroup --value nixos-upgrade.service)"
+  if [ "$svc_load" != "loaded" ]; then
+    echo "nix_timer_hold: refusing quiesce; nixos-upgrade.service LoadState=$svc_load (expected loaded)" >&2
+    exit 3
+  fi
+  case "$svc_main_pid" in
+    ""|"0") ;;
+    *)
+      echo "nix_timer_hold: refusing quiesce; nixos-upgrade.service MainPID=$svc_main_pid" >&2
+      exit 3
+      ;;
+  esac
+  case "$svc_ctrl_pid" in
+    ""|"0") ;;
+    *)
+      echo "nix_timer_hold: refusing quiesce; nixos-upgrade.service ControlPID=$svc_ctrl_pid" >&2
+      exit 3
+      ;;
+  esac
+  if [ "$svc_active" = "inactive" ] && [ "$svc_sub" = "dead" ]; then
+    :
+  elif [ "$svc_active" = "failed" ] && [ "$svc_sub" = "failed" ]; then
+    if [ -n "$svc_cg" ] && [ -r "/sys/fs/cgroup${svc_cg}/cgroup.procs" ]; then
+      cg_pids="$(tr -d '[:space:]' < "/sys/fs/cgroup${svc_cg}/cgroup.procs" || true)"
+      if [ -n "$cg_pids" ]; then
+        echo "nix_timer_hold: refusing quiesce; failed nixos-upgrade.service still has cgroup PIDs in $svc_cg" >&2
+        exit 3
+      fi
+    fi
+  else
+    echo "nix_timer_hold: refusing quiesce; nixos-upgrade.service is ActiveState=$svc_active SubState=$svc_sub" >&2
+    exit 3
+  fi
+  jobs_out="$(systemctl list-jobs --no-legend)"
+  queued="$(printf '%s\n' "$jobs_out" | grep -E '(^|[[:space:]])nixos-upgrade\.(service|timer)([[:space:]]|$)' || true)"
+  if [ -n "$queued" ]; then
+    echo "nix_timer_hold: refusing quiesce; queued nixos-upgrade job: $queued" >&2
+    exit 3
+  fi
+}
+
+release_lock() {
+  if [ "$LOCK_HELD" -eq 1 ]; then
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+    LOCK_HELD=0
+  fi
 }
 
 restore_timer() {
@@ -213,7 +339,7 @@ case "${1:-}" in
     fi
     systemctl show -p LoadState -p ActiveState -p SubState -p DropInPaths -p TimersCalendar -p NextElapseUSecRealtime -p NextElapseUSecMonotonic nixos-upgrade.timer
     echo "---"
-    systemctl show -p LoadState -p ActiveState -p SubState nixos-upgrade.service
+    systemctl show -p LoadState -p ActiveState -p SubState -p MainPID -p ControlPID -p ControlGroup -p Result nixos-upgrade.service
     echo "---"
     jobs_out="$(systemctl list-jobs --no-legend)"
     printf '%s\n' "$jobs_out" | grep -E '(^|[[:space:]])nixos-upgrade\.(service|timer)([[:space:]]|$)' || true
@@ -226,21 +352,11 @@ case "${1:-}" in
     OWNER_ID="$3"
     validate_owner "$OWNER_ID"
 
-    # Refuse before touching drop-in or lock if an upgrade is already running or queued.
-    svc_active="$(systemctl show -p ActiveState --value nixos-upgrade.service)"
-    svc_sub="$(systemctl show -p SubState --value nixos-upgrade.service)"
-    if [ "$svc_active" != "inactive" ] || [ "$svc_sub" != "dead" ]; then
-      echo "nix_timer_hold: refusing quiesce; nixos-upgrade.service is ActiveState=$svc_active SubState=$svc_sub" >&2
-      exit 3
-    fi
-    jobs_out="$(systemctl list-jobs --no-legend)"
-    queued="$(printf '%s\n' "$jobs_out" | grep -E '(^|[[:space:]])nixos-upgrade\.(service|timer)([[:space:]]|$)' || true)"
-    if [ -n "$queued" ]; then
-      echo "nix_timer_hold: refusing quiesce; queued nixos-upgrade job: $queued" >&2
-      exit 3
-    fi
+    # Refuse before touching drop-in or lock if an upgrade is active, queued, or has live cgroup PIDs.
+    # A settled ActiveState=failed/SubState=failed unit with zero PIDs/jobs is allowed for rollback recovery.
+    check_service_idle_or_settled_failed
 
-    acquire_lock
+    acquire_lock quiesce 0
     trap cleanup_on_exit EXIT
     trap 'cleanup_on_signal INT' INT
     trap 'cleanup_on_signal TERM' TERM
@@ -248,32 +364,17 @@ case "${1:-}" in
 
     EXPECTED_DROPIN="$(expected_dropin_for "$OWNER_ID")"
     if [ -e "$DROPIN_FILE" ] || [ -L "$DROPIN_FILE" ] || [ -e "$OWNER_FILE" ] || [ -L "$OWNER_FILE" ]; then
-      if [ -f "$OWNER_FILE" ] && [ ! -L "$OWNER_FILE" ] && [ -f "$DROPIN_FILE" ] && [ ! -L "$DROPIN_FILE" ]; then
+      if [ -f "$OWNER_FILE" ] && [ ! -L "$OWNER_FILE" ]; then
         existing_owner="$(cat "$OWNER_FILE")"
-        existing_dropin="$(cat "$DROPIN_FILE")"
-        if [ "$existing_owner" = "$OWNER_ID" ] && [ "$existing_dropin" = "$EXPECTED_DROPIN" ] && verify_dropin_quiesced; then
-          exit 0
-        fi
-        echo "nix_timer_hold: refusing quiesce; hold owned by '$existing_owner' (requested '$OWNER_ID')" >&2
-        exit 4
+        echo "nix_timer_hold: refusing quiesce; hold already present with owner '$existing_owner' (requested '$OWNER_ID')" >&2
+      else
+        echo "nix_timer_hold: refusing quiesce; unrecognized existing drop-in or owner file at $DROPIN_DIR" >&2
       fi
-      echo "nix_timer_hold: refusing quiesce; unrecognized existing drop-in or owner file at $DROPIN_DIR" >&2
       exit 4
     fi
 
     # Re-check service/jobs inside the lock before writing drop-in.
-    svc_active="$(systemctl show -p ActiveState --value nixos-upgrade.service)"
-    svc_sub="$(systemctl show -p SubState --value nixos-upgrade.service)"
-    if [ "$svc_active" != "inactive" ] || [ "$svc_sub" != "dead" ]; then
-      echo "nix_timer_hold: refusing quiesce; nixos-upgrade.service is ActiveState=$svc_active SubState=$svc_sub" >&2
-      exit 3
-    fi
-    jobs_out="$(systemctl list-jobs --no-legend)"
-    queued="$(printf '%s\n' "$jobs_out" | grep -E '(^|[[:space:]])nixos-upgrade\.(service|timer)([[:space:]]|$)' || true)"
-    if [ -n "$queued" ]; then
-      echo "nix_timer_hold: refusing quiesce; queued nixos-upgrade job: $queued" >&2
-      exit 3
-    fi
+    check_service_idle_or_settled_failed
 
     TMP_OWNER="$OWNER_FILE.tmp.$$"
     printf '%s\n' "$OWNER_ID" > "$TMP_OWNER"
@@ -310,7 +411,7 @@ case "${1:-}" in
       exit 2
     fi
 
-    acquire_lock
+    acquire_lock restore "$FORCE_RECOVER"
     trap 'release_lock; rmdir "$DROPIN_DIR" 2>/dev/null || true' EXIT
     trap 'trap - INT TERM HUP EXIT; release_lock; rmdir "$DROPIN_DIR" 2>/dev/null || true; exit 143' INT TERM HUP
 

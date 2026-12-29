@@ -39,6 +39,7 @@ import datetime as dt
 import errno
 import fcntl
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -129,6 +130,9 @@ DEFAULT_MAX_PROBE_RTT_SECONDS = 30.0
 DEFAULT_MAX_CLOCK_SKEW_SECONDS = 300.0
 DEFAULT_MAX_CONTROLLER_ROUNDTRIP_SECONDS = 60.0
 DEFAULT_NIX_EVAL_BIN = "/run/current-system/sw/bin/nix"
+DEFAULT_PINNED_UPGRADE_CMD = "/run/current-system/sw/bin/nixos-rebuild switch --flake {pinned_flake_uri}"
+GIT_PUSH_TIMEOUT_SECONDS = 120
+MIN_PRE_PUSH_DEADLINE_SLACK_SECONDS = 600.0
 MIN_SANE_EPOCH = 0
 MAX_SANE_EPOCH = 4102444800
 NIX_EVAL_APPLY_EXPR = (
@@ -245,6 +249,100 @@ def _resolve_root_flake_input(lock_data: dict[str, Any], input_name: str, lock_p
 
 def _runner_accepts_allow_fail(runner) -> bool:
     return runner is _run_cmd
+
+
+def _build_pinned_switch_flake_uri(
+    flake_uri: str,
+    target_sha: str,
+    *,
+    deploy_branch: str | None = None,
+) -> str:
+    """Derive an immutable commit-pinned flake URI for `nixos-rebuild switch --flake`."""
+    if not SHA40_RE.fullmatch(target_sha):
+        raise ValueError(f"target_sha must be 40-char lowercase hex for pinned switch: {target_sha!r}")
+    if "#" not in flake_uri:
+        raise ValueError(f"flake URI missing #<host> attribute fragment: {flake_uri!r}")
+    base_and_q, attr = flake_uri.strip().rsplit("#", 1)
+    if not attr.strip():
+        raise ValueError(f"flake URI has empty #<host> attribute fragment: {flake_uri!r}")
+    if "?" in base_and_q:
+        base, query_str = base_and_q.split("?", 1)
+        qs = parse_qs(query_str, keep_blank_values=True)
+    else:
+        base, qs = base_and_q, {}
+    dir_vals = qs.get("dir", [])
+    flake_dir = _validate_flake_dir(dir_vals[0]) if dir_vals else ""
+    params: list[str] = []
+    if base.startswith(("github:", "gitlab:")):
+        provider, rest = base.split(":", 1)
+        parts = [p for p in rest.split("/") if p]
+        if len(parts) < 2:
+            raise ValueError(f"malformed {provider}: flake URI {flake_uri!r}")
+        pinned_base = f"{provider}:{parts[0]}/{parts[1]}/{target_sha}"
+    else:
+        pinned_base = base
+        params.append(f"rev={target_sha}")
+    if flake_dir:
+        params.append(f"dir={flake_dir}")
+    query = f"?{'&'.join(params)}" if params else ""
+    pinned = f"{pinned_base}{query}#{attr.strip()}"
+    if target_sha not in pinned:
+        raise ValueError(f"pinned flake URI {pinned!r} does not contain target_sha {target_sha!r}")
+    if deploy_branch and deploy_branch in pinned:
+        raise ValueError(f"pinned flake URI {pinned!r} must not reference mutable branch {deploy_branch!r}")
+    return pinned
+
+
+def _render_pinned_upgrade_cmd(upgrade_cmd: str, pinned_flake_uri: str) -> str:
+    """Render upgrade command with a required `{pinned_flake_uri}` placeholder."""
+    if not isinstance(upgrade_cmd, str) or "{pinned_flake_uri}" not in upgrade_cmd:
+        raise ValueError(
+            "upgrade_cmd must include '{pinned_flake_uri}' for pinned-SHA nixos-rebuild switch "
+            f"(refusing unpinned command {upgrade_cmd!r})"
+        )
+    return upgrade_cmd.replace("{pinned_flake_uri}", shlex.quote(pinned_flake_uri))
+
+
+_PINNED_PY_BOOTSTRAP = (
+    "import hashlib, pathlib, stat, sys\n"
+    "p = pathlib.Path(sys.argv[1])\n"
+    "exp = sys.argv[2]\n"
+    "if p.is_symlink(): raise SystemExit(f'symlink forbidden: {p}')\n"
+    "st = p.lstat()\n"
+    "if not stat.S_ISREG(st.st_mode): raise SystemExit(f'non-regular helper: {p}')\n"
+    "raw = p.read_bytes()\n"
+    "obs = hashlib.sha256(raw).hexdigest()\n"
+    "if obs != exp: raise SystemExit(f'helper sha256 mismatch for {p}: {obs} != {exp}')\n"
+    "sys.argv = [str(p), *sys.argv[3:]]\n"
+    "exec(compile(raw, str(p), 'exec'), {'__name__': '__main__', '__file__': str(p)})\n"
+)
+
+
+def _build_pinned_python_helper_argv(
+    python_bin: str,
+    script_path: Path,
+    expected_sha256: str,
+    helper_args: list[str],
+) -> list[str]:
+    """Execute a rollout Python helper only after verifying its exact SHA-256 at invocation."""
+    if not isinstance(expected_sha256, str) or not mcr.SHA256_RE.fullmatch(expected_sha256):
+        raise ValueError(f"invalid expected SHA-256 for helper {script_path}: {expected_sha256!r}")
+    return [
+        python_bin, "-I", "-B", "-c", _PINNED_PY_BOOTSTRAP,
+        str(script_path), expected_sha256, *helper_args,
+    ]
+
+
+def _runner_accepts_kwarg(runner, kwarg: str) -> bool:
+    if runner is _run_cmd:
+        return True
+    try:
+        sig = inspect.signature(runner)
+    except (TypeError, ValueError):
+        return False
+    return kwarg in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
 
 
 def _build_nix_eval_flake_attr(flake_uri: str, target_sha: str, host: str) -> str:
@@ -503,6 +601,7 @@ def _verify_race_acceptance_window(
     race_acceptance: dict[str, Any],
     collision_info: dict[str, Any],
     min_timer_margin_seconds: float,
+    min_deadline_slack_seconds: float = MIN_PRE_PUSH_DEADLINE_SLACK_SECONDS,
 ) -> None:
     deadline_utc = mcr._parse_utc(
         race_acceptance.get("recovery_deadline_utc"),
@@ -510,10 +609,17 @@ def _verify_race_acceptance_window(
     )
     target_utc = mcr._parse_utc(collision_info["target_utc"], "target_utc")
     next_elapse_utc = mcr._parse_utc(collision_info["next_elapse_utc"], "next_elapse_utc")
-    if deadline_utc <= target_utc:
+    remaining = (deadline_utc - target_utc).total_seconds()
+    if remaining <= 0:
         raise ValueError(
             f"mutable-branch race recovery_deadline_utc {mcr._format_utc(deadline_utc)} "
             f"already passed on target clock {mcr._format_utc(target_utc)}"
+        )
+    if remaining < min_deadline_slack_seconds:
+        raise ValueError(
+            f"mutable-branch race recovery_deadline_utc {mcr._format_utc(deadline_utc)} has only "
+            f"{remaining:.0f}s remaining on target clock {mcr._format_utc(target_utc)}; "
+            f"requires >= {min_deadline_slack_seconds:.0f}s slack before publication push"
         )
     buffer_required = min_timer_margin_seconds / 2.0
     if (next_elapse_utc - deadline_utc).total_seconds() < buffer_required:
@@ -586,19 +692,19 @@ def _verify_remote_kit_manifest(
     *,
     target_ssh: str,
     target_kit_dir: Path,
-    kit_manifest_path: Path,
+    expected_manifest_sha256: str,
+    expected_files: dict[str, str],
     runner,
 ) -> dict[str, Any]:
     if target_kit_dir.name != "rollout" or target_kit_dir.parent.name != "scripts":
         raise ValueError(
             f"--target-kit-dir must end in scripts/rollout, got {str(target_kit_dir)!r}"
         )
-    target_repo_root = target_kit_dir.parent.parent
-    manifest, manifest_sha = mcr._read_regular_json(kit_manifest_path, "kit manifest")
-    mcr._verify_mandatory_sidecar(kit_manifest_path, manifest_sha, "kit manifest")
-    expected_files = manifest.get("files")
+    if not isinstance(expected_manifest_sha256, str) or not mcr.SHA256_RE.fullmatch(expected_manifest_sha256):
+        raise ValueError(f"invalid expected_manifest_sha256: {expected_manifest_sha256!r}")
     if not isinstance(expected_files, dict) or not expected_files:
-        raise ValueError("kit manifest missing non-empty files map")
+        raise ValueError("admission kit manifest snapshot missing non-empty files map")
+    target_repo_root = target_kit_dir.parent.parent
     remote_code = (
         "import hashlib, json, pathlib, stat, sys\n"
         "root = pathlib.Path(sys.argv[1]).resolve()\n"
@@ -640,7 +746,7 @@ def _verify_remote_kit_manifest(
             f"remote target kit mismatch on {target_ssh!r} at {str(target_repo_root)!r}: "
             f"missing={missing}, extra={extra}, mismatched={mismatched}"
         )
-    return {"target_repo_root": str(target_repo_root), "kit_manifest_sha256": manifest_sha, "file_count": len(remote_files)}
+    return {"target_repo_root": str(target_repo_root), "kit_manifest_sha256": expected_manifest_sha256, "file_count": len(remote_files)}
 
 
 def _write_remote_file_0600(
@@ -1489,47 +1595,49 @@ def _verify_remote_host_identity(
     return observed_sid
 
 
-def _verify_post_activation_service(
+def _verify_no_concurrent_upgrade_during_switch(
     *,
-    post_service_state_cmd: str,
+    service_state_cmd: str,
+    list_jobs_cmd: str,
     pre_start_invocation_id: str,
-    pre_start_target_utc: dt.datetime,
-    post_start_target_utc: dt.datetime | None = None,
+    pinned_flake_uri: str,
+    started_at_utc: dt.datetime,
+    finished_at_utc: dt.datetime,
     runner,
-) -> dict[str, str]:
-    proc = runner(shlex.split(post_service_state_cmd), label="verify nixos-upgrade.service post-activation")
+) -> dict[str, Any]:
+    """Verify nixos-upgrade.timer did not start or queue a job during pinned-SHA switch."""
+    proc = runner(shlex.split(service_state_cmd), label="verify nixos-upgrade.service unchanged post-switch")
     kv = _parse_systemd_kv(proc.stdout or "")
-    _require_keys(kv, REQUIRED_POST_SERVICE_KEYS, "nixos-upgrade.service (post-activation)")
+    _require_keys(kv, REQUIRED_SERVICE_KEYS, "nixos-upgrade.service (post-switch)")
     if kv["LoadState"] != "loaded" or kv["ActiveState"] != "inactive" or kv["SubState"] != "dead":
         raise RuntimeError(
-            f"nixos-upgrade.service post-activation state LoadState={kv['LoadState']!r}, "
+            f"nixos-upgrade.service changed during pinned-SHA switch: LoadState={kv['LoadState']!r}, "
             f"ActiveState={kv['ActiveState']!r}, SubState={kv['SubState']!r} (expected loaded/inactive/dead)"
         )
-    if kv["Result"] != "success":
-        raise RuntimeError(f"nixos-upgrade.service post-activation Result={kv['Result']!r} (expected 'success')")
     after_inv = kv["InvocationID"].strip()
-    if not after_inv:
-        raise RuntimeError("nixos-upgrade.service post-activation InvocationID is empty")
-    if after_inv == pre_start_invocation_id:
+    if after_inv != pre_start_invocation_id:
         raise RuntimeError(
-            f"nixos-upgrade.service InvocationID did not advance ({after_inv!r}); "
-            "activation did not start a fresh job"
+            f"unexpected_activation: nixos-upgrade.service InvocationID changed during pinned-SHA switch "
+            f"(before={pre_start_invocation_id!r}, after={after_inv!r})"
         )
-    exec_start_utc = _parse_systemd_utc_timestamp(kv["ExecMainStartTimestamp"])
-    if exec_start_utc < (pre_start_target_utc - dt.timedelta(seconds=2)):
-        raise RuntimeError(
-            f"nixos-upgrade.service ExecMainStartTimestamp {mcr._format_utc(exec_start_utc)} precedes "
-            f"pre-start {mcr._format_utc(pre_start_target_utc)}; joined a pre-existing running upgrade!"
-        )
-    if post_start_target_utc is not None and exec_start_utc > (post_start_target_utc + dt.timedelta(seconds=2)):
-        raise RuntimeError(
-            f"nixos-upgrade.service ExecMainStartTimestamp {mcr._format_utc(exec_start_utc)} follows "
-            f"post-activation target clock {mcr._format_utc(post_start_target_utc)}"
-        )
+    jobs_proc = runner(shlex.split(list_jobs_cmd), label="verify zero queued nixos-upgrade jobs post-switch")
+    for line in (jobs_proc.stdout or "").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        if not SYSTEMD_JOB_LINE_RE.match(text):
+            raise RuntimeError(f"unparseable systemctl list-jobs line post-switch: {text!r}")
+        unit = text.split()[1]
+        if unit in ("nixos-upgrade.service", "nixos-upgrade.timer"):
+            raise RuntimeError(f"queued nixos-upgrade job observed post-switch: {text!r}")
     return {
-        "invocation_id": after_inv,
-        "result": kv["Result"],
-        "exec_main_start_utc": mcr._format_utc(exec_start_utc),
+        "activation_method": "pinned-sha-nixos-rebuild-switch",
+        "pinned_flake_uri": pinned_flake_uri,
+        "upgrade_service_unchanged": True,
+        "pre_start_invocation_id": pre_start_invocation_id,
+        "post_activation_invocation_id": after_inv,
+        "started_at_utc": mcr._format_utc(started_at_utc),
+        "finished_at_utc": mcr._format_utc(finished_at_utc),
     }
 
 
@@ -2030,7 +2138,7 @@ def run_linux_promote(
     promote_receipt_path: Path | None = None,
     promote_receipt_max_age_minutes: float = DEFAULT_PROMOTE_RECEIPT_MAX_AGE_MINUTES,
     quiet_operator_message_id: str | None = None,
-    upgrade_cmd: str = "systemctl start nixos-upgrade.service",
+    upgrade_cmd: str = DEFAULT_PINNED_UPGRADE_CMD,
     upgrade_unit_inspect_cmd: str = "systemctl cat nixos-upgrade.service",
     timer_state_cmd: str = DEFAULT_TIMER_STATE_CMD,
     service_state_cmd: str = DEFAULT_SERVICE_STATE_CMD,
@@ -2086,6 +2194,11 @@ def run_linux_promote(
             f"promote_receipt_max_age_minutes ({promote_receipt_max_age_minutes:g}m) must be <= "
             f"one quarter of min_timer_margin_seconds ({min_timer_margin_seconds / 240.0:.2f}m)"
         )
+    if mode in ("full", "coordinated", "activate-only") and "{pinned_flake_uri}" not in upgrade_cmd:
+        raise ValueError(
+            "upgrade_cmd must include '{pinned_flake_uri}' for pinned-SHA nixos-rebuild switch "
+            f"(refusing unpinned command {upgrade_cmd!r})"
+        )
     quiet_override_uuid = _normalize_quiet_override_id(quiet_operator_message_id)
 
     # Gate 1: Explicit scope/receipt contract; load pins ONCE through admission verifier (no disk re-read!)
@@ -2121,6 +2234,8 @@ def run_linux_promote(
     admitted_pins = admission["pins"]
     admitted_pins_sha = admission["pins_sha256"]
     admitted_scope = admission["rollout_scope"]
+    admitted_manifest_sha = admission["kit_manifest_sha256"]
+    admitted_manifest_files = admission["kit_manifest_files"]
     expected_remote_url = _expected_remote_url_from_pins_obj(admitted_pins, host)
     eff_read_remote_url = expected_remote_url
     if read_remote_url is not None and read_remote_url.strip():
@@ -2179,7 +2294,8 @@ def run_linux_promote(
         _verify_remote_kit_manifest(
             target_ssh=eff_target_ssh,
             target_kit_dir=target_kit_dir,
-            kit_manifest_path=kit_manifest_path,
+            expected_manifest_sha256=admitted_manifest_sha,
+            expected_files=admitted_manifest_files,
             runner=runner,
         )
     else:
@@ -2199,6 +2315,11 @@ def run_linux_promote(
         upgrade_unit_inspect_cmd=eff_unit_cmd,
         runner=runner,
         script_reader=eff_script_reader,
+    )
+    pinned_flake_uri = _build_pinned_switch_flake_uri(
+        unit_info["flake_uri"],
+        target_sha,
+        deploy_branch=deploy_branch,
     )
 
     eff_promote_receipt = promote_receipt_path or (run_dir / "promote-receipt.json")
@@ -2292,15 +2413,26 @@ def run_linux_promote(
     eff_target_run = target_run_dir if eff_target_ssh and target_run_dir is not None else run_dir
     eff_target_kit = target_kit_dir if eff_target_ssh and target_kit_dir is not None else HERE
     eff_target_py = target_python_bin or ("python3" if eff_target_ssh else python_bin)
-    quiet_inner = [
-        eff_target_py, "-I", "-B", str(eff_target_kit / "fork10_quiet_gate.py"),
+    quiet_rel = "scripts/rollout/fork10_quiet_gate.py"
+    ready_rel = "scripts/rollout/fork10_wait_ready.py"
+    quiet_sha = admitted_manifest_files.get(quiet_rel)
+    ready_sha = admitted_manifest_files.get(ready_rel)
+    if not quiet_sha or not ready_sha:
+        raise ValueError(f"admission kit manifest missing helper digests for {quiet_rel!r} / {ready_rel!r}")
+    quiet_args = [
         "--run-dir", str(eff_target_run),
         "--paseo-home", str(paseo_home),
         "--paseo-cli", str(paseo_cli),
         "--check",
     ]
     if quiet_override_uuid is not None:
-        quiet_inner.extend(["--operator-message-id", quiet_override_uuid])
+        quiet_args.extend(["--operator-message-id", quiet_override_uuid])
+    quiet_inner = _build_pinned_python_helper_argv(
+        eff_target_py,
+        eff_target_kit / "fork10_quiet_gate.py",
+        quiet_sha,
+        quiet_args,
+    )
     quiet_argv = (
         shlex.split(_wrap_ssh_cmd(eff_target_ssh, shlex.join(quiet_inner)))
         if eff_target_ssh
@@ -2346,6 +2478,7 @@ def run_linux_promote(
 
     before_path = run_dir / "readiness-before.json"
     after_path = run_dir / "readiness-after.json"
+    intent_path = run_dir / "promote-intent.json"
     pre_promote_sha_path: Path | None = None
     target_pre_promote_sha_path: str | None = None
     target_readiness_before_path: str | None = None
@@ -2354,8 +2487,41 @@ def run_linux_promote(
     pre_activate_consumed: dict[str, Any] | None = None
     verified_sha: str | None = None
     activated_rev: str | None = None
-    post_svc_info: dict[str, str] | None = None
+    post_svc_info: dict[str, Any] | None = None
     active_in_flight: tuple[str, str] | None = None
+    race_acc = approval["mutable_branch_race_acceptance"]
+
+    def _write_promote_intent(phase: str, **extra: Any) -> None:
+        payload = {
+            "schema": 1,
+            "phase": phase,
+            "host": host,
+            "rollout_id": admission["rollout_id"],
+            "deploy_branch": deploy_branch,
+            "target_sha": target_sha,
+            "pinned_flake_uri": pinned_flake_uri,
+            "recovery_owner": race_acc["recovery_owner"],
+            "recovery_deadline_utc": race_acc["recovery_deadline_utc"],
+            "updated_at": mcr._format_utc(now or mcr._utc_now()),
+            **extra,
+        }
+        mcr._write_json_with_sidecar(intent_path, payload)
+        if eff_target_ssh:
+            intent_sidecar = intent_path.with_name(intent_path.name + ".sha256")
+            _write_remote_file_0600(
+                eff_target_ssh,
+                str(eff_target_run / intent_path.name),
+                intent_path.read_bytes(),
+                runner,
+                label="mirror remote promote-intent.json",
+            )
+            _write_remote_file_0600(
+                eff_target_ssh,
+                str(eff_target_run / intent_sidecar.name),
+                intent_sidecar.read_bytes(),
+                runner,
+                label="mirror remote promote-intent.json.sha256",
+            )
     try:
         if mode in ("full", "coordinated", "promote-only"):
             assert deploy_repo is not None
@@ -2451,20 +2617,31 @@ def run_linux_promote(
             )
             if collision_info["service_invocation_id"] != pre_push_inv:
                 raise RuntimeError("unexpected_activation: nixos-upgrade.service InvocationID changed during pre-promote grant")
-            # Enforce fast-forward ancestry AND CAS lease against saved previous_deploy_sha.
+            # Enforce fast-forward ancestry, write-ahead intent, timeout-bounded CAS push, and post-push deadline check.
             runner(
                 ["git", "-C", str(deploy_repo), "merge-base", "--is-ancestor", prev_sha, target_sha],
                 label="verify fast-forward ancestry from previous_deploy_sha",
             )
-            runner(
-                [
-                    "git", "-C", str(deploy_repo), "push",
-                    f"--force-with-lease=refs/heads/{deploy_branch}:{prev_sha}",
-                    observed_remote_url,
-                    f"{target_sha}:refs/heads/{deploy_branch}",
-                ],
-                label="deploy branch promotion push",
-            )
+            _write_promote_intent("push_pending", previous_deploy_sha=prev_sha)
+            push_argv = [
+                "git", "-C", str(deploy_repo), "push",
+                f"--force-with-lease=refs/heads/{deploy_branch}:{prev_sha}",
+                observed_remote_url,
+                f"{target_sha}:refs/heads/{deploy_branch}",
+            ]
+            try:
+                if _runner_accepts_kwarg(runner, "timeout"):
+                    runner(push_argv, label="deploy branch promotion push", timeout=GIT_PUSH_TIMEOUT_SECONDS)
+                else:
+                    runner(push_argv, label="deploy branch promotion push")
+            except BaseException as push_exc:
+                _write_promote_intent(
+                    "ambiguous_push",
+                    previous_deploy_sha=prev_sha,
+                    error=str(push_exc)[:400],
+                    recovery_action=f"verify remote {deploy_branch} via git ls-remote; revert to {prev_sha} if pushed",
+                )
+                raise
             verified_sha = _verify_remote_deploy_sha(
                 deploy_repo=deploy_repo,
                 push_url=observed_remote_url,
@@ -2472,6 +2649,53 @@ def run_linux_promote(
                 expected_sha=target_sha,
                 runner=runner,
             )
+            post_push_clock = runner(shlex.split(eff_clock_cmd), label="read target UTC clock (post-push)")
+            post_push_utc = _parse_target_clock_epoch(post_push_clock.stdout or "")
+            deadline_utc = mcr._parse_utc(
+                race_acc["recovery_deadline_utc"],
+                "mutable_branch_race_acceptance.recovery_deadline_utc",
+            )
+            if post_push_utc > deadline_utc:
+                _write_promote_intent(
+                    "deadline_exceeded",
+                    previous_deploy_sha=prev_sha,
+                    verified_remote_sha=verified_sha,
+                    post_push_target_utc=mcr._format_utc(post_push_utc),
+                    recovery_action=(
+                        f"owner {race_acc['recovery_owner']} must verify or revert {deploy_branch} "
+                        f"to {prev_sha} before NextElapseUSecRealtime"
+                    ),
+                )
+                raise RuntimeError(
+                    f"deploy branch {deploy_branch} pushed at {mcr._format_utc(post_push_utc)}, "
+                    f"past recovery_deadline_utc {mcr._format_utc(deadline_utc)}; "
+                    f"owner {race_acc['recovery_owner']} must revert to {prev_sha} or reconcile"
+                )
+            _write_promote_intent(
+                "pushed",
+                previous_deploy_sha=prev_sha,
+                verified_remote_sha=verified_sha,
+                post_push_target_utc=mcr._format_utc(post_push_utc),
+            )
+            if eff_target_ssh:
+                pins_bytes = pins_file.read_bytes()
+                if hashlib.sha256(pins_bytes).hexdigest() != admitted_pins_sha:
+                    raise RuntimeError("pins_file changed after admission; refusing to mirror stale pins to target")
+                pins_sidecar_bytes = f"{admitted_pins_sha}  {pins_file.name}\n".encode("utf-8")
+                _write_remote_file_0600(
+                    eff_target_ssh,
+                    str(eff_target_run / pins_file.name),
+                    pins_bytes,
+                    runner,
+                    label="mirror remote pins.json",
+                )
+                _write_remote_file_0600(
+                    eff_target_ssh,
+                    str(eff_target_run / (pins_file.name + ".sha256")),
+                    pins_sidecar_bytes,
+                    runner,
+                    label="mirror remote pins.json.sha256",
+                )
             _complete_authoritative_operation(
                 controller_cmd=controller_cmd,
                 controller_dir=controller_dir,
@@ -2591,11 +2815,12 @@ def run_linux_promote(
             min_timer_margin_seconds,
         )
         runner(quiet_argv, label="fork10_quiet_gate --check (pre-upgrade)")
-        cap_inner = [
-            eff_target_py, "-I", "-B", str(eff_target_kit / "fork10_wait_ready.py"),
-            "--paseo-home", str(paseo_home),
-            "--capture",
-        ]
+        cap_inner = _build_pinned_python_helper_argv(
+            eff_target_py,
+            eff_target_kit / "fork10_wait_ready.py",
+            ready_sha,
+            ["--paseo-home", str(paseo_home), "--capture"],
+        )
         cap_argv = (
             shlex.split(_wrap_ssh_cmd(eff_target_ssh, shlex.join(cap_inner)))
             if eff_target_ssh
@@ -2662,23 +2887,30 @@ def run_linux_promote(
                 f"(before={pre_act_inv!r}, now={pre_start_info['service_invocation_id']!r})"
             )
         pre_start_utc = mcr._parse_utc(pre_start_info["target_utc"], "pre_start_target_utc")
-        runner(shlex.split(eff_upgrade_cmd), label="nixos-upgrade activation")
+        rendered_upgrade_cmd = _render_pinned_upgrade_cmd(upgrade_cmd, pinned_flake_uri)
+        runner(
+            shlex.split(_wrap_ssh_cmd(eff_target_ssh, rendered_upgrade_cmd)),
+            label="pinned nixos-rebuild switch activation",
+        )
         post_clock_proc = runner(shlex.split(eff_clock_cmd), label="read target UTC clock (post-activation)")
         post_start_utc = _parse_target_clock_epoch(post_clock_proc.stdout or "")
 
-        # Step D: Verify fresh invocation ran cleanly, readiness wait, configuration-revision, ExecStart & branch head
-        post_svc_info = _verify_post_activation_service(
-            post_service_state_cmd=eff_post_svc_cmd,
+        # Step D: Verify timer did not fire concurrently, readiness wait, configuration-revision, ExecStart & branch head
+        post_svc_info = _verify_no_concurrent_upgrade_during_switch(
+            service_state_cmd=eff_svc_cmd,
+            list_jobs_cmd=eff_jobs_cmd,
             pre_start_invocation_id=pre_start_info["service_invocation_id"],
-            pre_start_target_utc=pre_start_utc,
-            post_start_target_utc=post_start_utc,
+            pinned_flake_uri=pinned_flake_uri,
+            started_at_utc=pre_start_utc,
+            finished_at_utc=post_start_utc,
             runner=runner,
         )
-        wait_inner = [
-            eff_target_py, "-I", "-B", str(eff_target_kit / "fork10_wait_ready.py"),
-            "--paseo-home", str(paseo_home),
-            "--before", str(eff_target_run / "readiness-before.json"),
-        ]
+        wait_inner = _build_pinned_python_helper_argv(
+            eff_target_py,
+            eff_target_kit / "fork10_wait_ready.py",
+            ready_sha,
+            ["--paseo-home", str(paseo_home), "--before", str(eff_target_run / "readiness-before.json")],
+        )
         wait_argv = (
             shlex.split(_wrap_ssh_cmd(eff_target_ssh, shlex.join(wait_inner)))
             if eff_target_ssh
@@ -2717,6 +2949,11 @@ def run_linux_promote(
             deploy_branch=deploy_branch,
             expected_sha=target_sha,
             runner=runner,
+        )
+        _write_promote_intent(
+            "activated",
+            activated_revision=activated_rev,
+            verified_remote_sha=verified_sha or target_sha,
         )
         _complete_authoritative_operation(
             controller_cmd=controller_cmd,
@@ -2780,6 +3017,8 @@ def run_linux_promote(
         "deploy_remote_url": observed_remote_url,
         "deploy_branch": deploy_branch,
         "flake_uri": unit_info["flake_uri"],
+        "pinned_flake_uri": pinned_flake_uri,
+        "promote_intent_file": str(intent_path),
         "target_binding": target_binding,
         "promoted_sha": verified_sha or target_sha,
         "activated_revision": activated_rev,
@@ -2829,7 +3068,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--promote-receipt", type=Path, default=None)
     parser.add_argument("--promote-receipt-max-age-minutes", type=float, default=DEFAULT_PROMOTE_RECEIPT_MAX_AGE_MINUTES)
     parser.add_argument("--quiet-operator-message-id", default=None)
-    parser.add_argument("--upgrade-cmd", default="systemctl start nixos-upgrade.service")
+    parser.add_argument("--upgrade-cmd", default=DEFAULT_PINNED_UPGRADE_CMD)
     parser.add_argument("--upgrade-unit-inspect-cmd", default="systemctl cat nixos-upgrade.service")
     parser.add_argument("--timer-state-cmd", default=DEFAULT_TIMER_STATE_CMD)
     parser.add_argument("--service-state-cmd", default=DEFAULT_SERVICE_STATE_CMD)

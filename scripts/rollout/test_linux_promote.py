@@ -44,6 +44,8 @@ class LinuxPromoteTests(unittest.TestCase):
         (self.repo / "docs" / "rollout" / "lessons.md").write_text("# lessons\n", encoding="utf-8")
         (self.repo / "scripts" / "rollout" / "cs.sh").write_text("#!/bin/sh\n", encoding="utf-8")
         (self.repo / "scripts" / "rollout" / "linux_promote.py").write_text("# ok\n", encoding="utf-8")
+        (self.repo / "scripts" / "rollout" / "fork10_quiet_gate.py").write_text("# quiet\n", encoding="utf-8")
+        (self.repo / "scripts" / "rollout" / "fork10_wait_ready.py").write_text("# ready\n", encoding="utf-8")
 
         # Real bare remotes + local deploy checkouts for vps-hub and dann
         self.bare_vps = self.tmp / "remote-site-djbclark.git"
@@ -376,13 +378,13 @@ class LinuxPromoteTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, host_tz + "\n", "")
             if label == "read target UTC clock":
                 return subprocess.CompletedProcess(argv, 0, default_target_epoch + "\n", "")
+            if label == "read target UTC clock (post-push)":
+                return subprocess.CompletedProcess(argv, 0, str(int(default_target_epoch) + 5) + "\n", "")
             if label == "read target UTC clock (post-activation)":
                 return subprocess.CompletedProcess(argv, 0, str(int(default_target_epoch) + 10) + "\n", "")
-            if label == "check nixos-upgrade.service inactive":
+            if label in ("check nixos-upgrade.service inactive", "verify nixos-upgrade.service unchanged post-switch"):
                 return subprocess.CompletedProcess(argv, 0, effective_service, "")
-            if label == "verify nixos-upgrade.service post-activation":
-                return subprocess.CompletedProcess(argv, 0, default_post_service, "")
-            if label == "check no queued nixos-upgrade jobs":
+            if label in ("check no queued nixos-upgrade jobs", "verify zero queued nixos-upgrade jobs post-switch"):
                 return subprocess.CompletedProcess(argv, 0, list_jobs, "")
             if label == "check not already activated":
                 return subprocess.CompletedProcess(argv, 0, effective_pre_rev + "\n", "")
@@ -633,7 +635,7 @@ class LinuxPromoteTests(unittest.TestCase):
                         now=self.now,
                     )
                 self.assertNotIn("deploy branch promotion push", calls)
-                self.assertNotIn("nixos-upgrade activation", calls)
+                self.assertNotIn("pinned nixos-rebuild switch activation", calls)
 
     def test_linux_only_mode_and_active_timer_outside_reboot_window(self) -> None:
         # Missing receipt_path under non-linux-only pins MUST fail closed
@@ -933,7 +935,7 @@ class LinuxPromoteTests(unittest.TestCase):
             mode="activate-only",
             read_remote_url=str(self.bare_dann),
             promote_receipt_path=prom_rec,
-            upgrade_cmd="echo upgrade",
+            upgrade_cmd="echo upgrade {pinned_flake_uri}",
             apply=True,
             runner=self._hybrid_runner(host="dann", unit_text=dann_dir_unit, activated_rev=lin_sha),
             hostname_fn=lambda: "dann",
@@ -1048,7 +1050,7 @@ class LinuxPromoteTests(unittest.TestCase):
             controller_cmd=self.controller_cmd,
             controller_dir=str(self.auth_ctrl),
             repo_root=self.repo,
-            upgrade_cmd="echo upgrade",
+            upgrade_cmd="echo upgrade {pinned_flake_uri}",
             apply=True,
             runner=self._hybrid_runner(host="vps-hub", calls=calls),
             hostname_fn=lambda: "vps-hub.example.org",
@@ -1094,7 +1096,7 @@ class LinuxPromoteTests(unittest.TestCase):
         idx_quiet2 = calls.index("fork10_quiet_gate --check (pre-upgrade)")
         idx_capture = calls.index("fork10_wait_ready --capture")
         idx_consume_act = calls.index("authoritative controller-consume (pre-activate)")
-        idx_upgrade = calls.index("nixos-upgrade activation")
+        idx_upgrade = calls.index("pinned nixos-rebuild switch activation")
         self.assertLess(idx_quiet2, idx_consume_act)
         self.assertLess(idx_capture, idx_consume_act)
         self.assertLess(idx_consume_act, idx_upgrade)
@@ -1249,7 +1251,7 @@ class LinuxPromoteTests(unittest.TestCase):
         )
         self.assertEqual(g_vps["generation"], g_dann["generation"])
 
-        with self.assertRaisesRegex(RuntimeError, "injected failure at nixos-upgrade activation"):
+        with self.assertRaisesRegex(RuntimeError, "injected failure at pinned nixos-rebuild switch activation"):
             lp.run_linux_promote(
                 host="vps-hub",
                 run_dir=self.vps_run,
@@ -1268,7 +1270,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 controller_dir=str(self.auth_ctrl),
                 repo_root=self.repo,
                 apply=True,
-                runner=self._hybrid_runner(host="vps-hub", fail_label="nixos-upgrade activation"),
+                runner=self._hybrid_runner(host="vps-hub", fail_label="pinned nixos-rebuild switch activation"),
                 hostname_fn=lambda: "vps-hub",
                 dropin_reader=lambda _p: self.valid_dropin_body,
                 local_clock=self.safe_local_clock,
@@ -1308,7 +1310,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 now=self.now,
             )
         self.assertNotIn("deploy branch promotion push", dann_calls)
-        self.assertNotIn("nixos-upgrade activation", dann_calls)
+        self.assertNotIn("pinned nixos-rebuild switch activation", dann_calls)
         auth_state = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
         self.assertEqual(auth_state["revoked_by_host"], "vps-hub")
 
@@ -1679,7 +1681,7 @@ class LinuxPromoteTests(unittest.TestCase):
             )
         self.assertTrue(revoked_during_lookup[0])
         self.assertNotIn("deploy branch promotion push", calls)
-        self.assertNotIn("nixos-upgrade activation", calls)
+        self.assertNotIn("pinned nixos-rebuild switch activation", calls)
         # Remote deploy branch MUST STILL BE AT S0 (never moved to S1!)
         remote_head = subprocess.run(
             ["git", "--git-dir", str(self.bare_vps), "rev-parse", "refs/heads/deploy-vps-hub"],
@@ -1727,7 +1729,7 @@ class LinuxPromoteTests(unittest.TestCase):
             )
 
         self.assertNotIn("deploy branch promotion push", calls)
-        self.assertNotIn("nixos-upgrade activation", calls)
+        self.assertNotIn("pinned nixos-rebuild switch activation", calls)
 
         local_state = json.loads((self.vps_ctrl / "control_state.json").read_text(encoding="utf-8"))
         auth_state = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
@@ -1881,42 +1883,36 @@ class LinuxPromoteTests(unittest.TestCase):
                 local_clock=self.safe_local_clock,
             )
 
-        # 2. R2-H2: Unchanged InvocationID & pre-existing ExecMainStartTimestamp detected
-        with self.assertRaisesRegex(RuntimeError, "did not advance"):
-            lp._verify_post_activation_service(
-                post_service_state_cmd=lp.DEFAULT_POST_SERVICE_STATE_CMD,
-                pre_start_invocation_id="inv-same",
-                pre_start_target_utc=dt.datetime(2026, 12, 11, 14, 0, 0, tzinfo=dt.timezone.utc),
+        # 2. R4-H1: Pinned-SHA switch verifies nixos-upgrade.service stayed idle with unchanged InvocationID
+        t0 = dt.datetime(2026, 12, 11, 14, 0, 0, tzinfo=dt.timezone.utc)
+        t1 = dt.datetime(2026, 12, 11, 14, 0, 10, tzinfo=dt.timezone.utc)
+        with self.assertRaisesRegex(RuntimeError, "InvocationID changed during pinned-SHA switch"):
+            lp._verify_no_concurrent_upgrade_during_switch(
+                service_state_cmd=lp.DEFAULT_SERVICE_STATE_CMD,
+                list_jobs_cmd="systemctl list-jobs --no-legend",
+                pre_start_invocation_id="inv-before",
+                pinned_flake_uri=f"github:djbclark/site-djbclark/{self.target_sha}?dir=nixos#vps-hub",
+                started_at_utc=t0,
+                finished_at_utc=t1,
                 runner=lambda argv, **kw: subprocess.CompletedProcess(
                     argv, 0,
-                    "LoadState=loaded\nActiveState=inactive\nSubState=dead\n"
-                    "InvocationID=inv-same\nResult=success\nExecMainStartTimestamp=Fri 2026-12-11 14:00:05 UTC\n",
+                    "LoadState=loaded\nActiveState=inactive\nSubState=dead\nInvocationID=inv-timer-fired\n",
                     "",
                 ),
             )
-        with self.assertRaisesRegex(RuntimeError, "joined a pre-existing running upgrade"):
-            lp._verify_post_activation_service(
-                post_service_state_cmd=lp.DEFAULT_POST_SERVICE_STATE_CMD,
-                pre_start_invocation_id="inv-old",
-                pre_start_target_utc=dt.datetime(2026, 12, 11, 14, 0, 0, tzinfo=dt.timezone.utc),
-                runner=lambda argv, **kw: subprocess.CompletedProcess(
+        with self.assertRaisesRegex(RuntimeError, "queued nixos-upgrade job"):
+            lp._verify_no_concurrent_upgrade_during_switch(
+                service_state_cmd=lp.DEFAULT_SERVICE_STATE_CMD,
+                list_jobs_cmd="systemctl list-jobs --no-legend",
+                pre_start_invocation_id="inv-before",
+                pinned_flake_uri=f"github:djbclark/site-djbclark/{self.target_sha}?dir=nixos#vps-hub",
+                started_at_utc=t0,
+                finished_at_utc=t1,
+                runner=lambda argv, *, label, **kw: subprocess.CompletedProcess(
                     argv, 0,
-                    "LoadState=loaded\nActiveState=inactive\nSubState=dead\n"
-                    "InvocationID=inv-new\nResult=success\nExecMainStartTimestamp=Fri 2026-12-11 13:50:00 UTC\n",
-                    "",
-                ),
-            )
-
-        # 2b. R3-H2: empty ExecMainStartTimestamp fails closed; R3-L1: out-of-range epoch raises ValueError
-        with self.assertRaisesRegex(ValueError, "missing or empty systemd UTC timestamp"):
-            lp._verify_post_activation_service(
-                post_service_state_cmd=lp.DEFAULT_POST_SERVICE_STATE_CMD,
-                pre_start_invocation_id="inv-old",
-                pre_start_target_utc=dt.datetime(2026, 12, 11, 14, 0, 0, tzinfo=dt.timezone.utc),
-                runner=lambda argv, **kw: subprocess.CompletedProcess(
-                    argv, 0,
-                    "LoadState=loaded\nActiveState=inactive\nSubState=dead\n"
-                    "InvocationID=inv-new\nResult=success\nExecMainStartTimestamp=\n",
+                    "123 nixos-upgrade.service start running\n"
+                    if "list-jobs" in argv
+                    else "LoadState=loaded\nActiveState=inactive\nSubState=dead\nInvocationID=inv-before\n",
                     "",
                 ),
             )
@@ -2243,6 +2239,122 @@ class LinuxPromoteTests(unittest.TestCase):
             ])
         self.assertEqual(rc_ov, 1)
         self.assertFalse(json.loads(err_buf.getvalue())["ok"])
+
+    def test_r5_pinned_switch_deadline_slack_intent_and_manifest_snapshot_helpers(self) -> None:
+        # R4-H1: pinned flake URI builder & unpinned command refusal
+        uri = lp._build_pinned_switch_flake_uri(
+            "github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub",
+            self.target_sha,
+            deploy_branch="deploy-vps-hub",
+        )
+        self.assertEqual(uri, f"github:djbclark/site-djbclark/{self.target_sha}?dir=nixos#vps-hub")
+        with self.assertRaisesRegex(ValueError, "refusing unpinned command"):
+            lp._render_pinned_upgrade_cmd("systemctl start nixos-upgrade.service", uri)
+        self.assertIn(self.target_sha, lp._render_pinned_upgrade_cmd(lp.DEFAULT_PINNED_UPGRADE_CMD, uri))
+
+        # R4-H1: 1-second remaining race deadline refused (< 600s slack)
+        with self.assertRaisesRegex(ValueError, "requires >= 600s slack"):
+            lp._verify_race_acceptance_window(
+                {"recovery_deadline_utc": "2026-12-11T14:00:01Z"},
+                {"target_utc": "2026-12-11T14:00:00Z", "next_elapse_utc": "2026-12-11T20:00:00Z"},
+                3600.0,
+            )
+
+        # Snapshot ADMITTED control state before timeout_push_runner revokes it
+        saved_vps_cs = (self.vps_ctrl / "control_state.json").read_bytes()
+        saved_vps_sha = (self.vps_ctrl / "control_state.json.sha256").read_bytes()
+        saved_auth_cs = (self.auth_ctrl / "control_state.json").read_bytes()
+        saved_auth_sha = (self.auth_ctrl / "control_state.json.sha256").read_bytes()
+
+        # R4-H1: push timeout records promote-intent.json phase='ambiguous_push'
+        amb_run = self.tmp / "amb-push-run"
+        amb_run.mkdir(mode=0o700)
+        base_r = self._hybrid_runner(host="vps-hub")
+
+        def timeout_push_runner(argv, *, label, **kw):
+            if label == "deploy branch promotion push":
+                self.assertEqual(kw.get("timeout"), lp.GIT_PUSH_TIMEOUT_SECONDS)
+                raise subprocess.TimeoutExpired(argv, lp.GIT_PUSH_TIMEOUT_SECONDS)
+            return base_r(argv, label=label, **kw)
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=amb_run, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=timeout_push_runner,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        amb_intent = json.loads((amb_run / "promote-intent.json").read_text(encoding="utf-8"))
+        self.assertEqual(amb_intent["phase"], "ambiguous_push")
+        self.assertEqual(amb_intent["previous_deploy_sha"], self.prev_sha)
+
+        # Restore ADMITTED control state for deadline_exceeded scenario
+        (self.vps_ctrl / "control_state.json").write_bytes(saved_vps_cs)
+        (self.vps_ctrl / "control_state.json.sha256").write_bytes(saved_vps_sha)
+        (self.auth_ctrl / "control_state.json").write_bytes(saved_auth_cs)
+        (self.auth_ctrl / "control_state.json.sha256").write_bytes(saved_auth_sha)
+
+        # R4-H1: post-push clock past deadline records phase='deadline_exceeded'
+        dl_run = self.tmp / "dl-exceeded-run"
+        dl_run.mkdir(mode=0o700)
+        late_epoch = str(int(dt.datetime(2026, 12, 11, 19, 5, 0, tzinfo=dt.timezone.utc).timestamp()))
+
+        def late_push_runner(argv, *, label, **kw):
+            if label == "read target UTC clock (post-push)":
+                return subprocess.CompletedProcess(argv, 0, late_epoch + "\n", "")
+            return base_r(argv, label=label, **kw)
+
+        with self.assertRaisesRegex(RuntimeError, "past recovery_deadline_utc"):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=dl_run, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=late_push_runner,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        dl_intent = json.loads((dl_run / "promote-intent.json").read_text(encoding="utf-8"))
+        self.assertEqual(dl_intent["phase"], "deadline_exceeded")
+
+        # R4-M1: _verify_remote_kit_manifest uses passed snapshot (ignores disk refresh)
+        # and _build_pinned_python_helper_argv enforces SHA-256 at invocation
+        expected_map = {".ade/rollout.toml": "a" * 64}
+        with self.assertRaisesRegex(ValueError, "remote target kit mismatch"):
+            lp._verify_remote_kit_manifest(
+                target_ssh="dann",
+                target_kit_dir=Path("/r/scripts/rollout"),
+                expected_manifest_sha256="b" * 64,
+                expected_files=expected_map,
+                runner=lambda argv, **kw: subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"files": {".ade/rollout.toml": "c" * 64}}), ""
+                ),
+            )
+        helper_py = self.tmp / "tiny_helper.py"
+        helper_py.write_text("import sys; print('OK:' + sys.argv[1])\n", encoding="utf-8")
+        good_sha = hashlib.sha256(helper_py.read_bytes()).hexdigest()
+        ok_proc = subprocess.run(
+            lp._build_pinned_python_helper_argv(sys.executable, helper_py, good_sha, ["arg1"]),
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stderr)
+        self.assertEqual(ok_proc.stdout.strip(), "OK:arg1")
+        helper_py.write_text("print('TAMPERED')\n", encoding="utf-8")
+        bad_proc = subprocess.run(
+            lp._build_pinned_python_helper_argv(sys.executable, helper_py, good_sha, ["arg1"]),
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(bad_proc.returncode, 0)
+        self.assertIn("sha256 mismatch", bad_proc.stderr)
 
 
 if __name__ == "__main__":

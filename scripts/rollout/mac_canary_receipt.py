@@ -491,6 +491,7 @@ def verify_kit_manifest(
         "ok": True,
         "kit_manifest_sha256": digest,
         "file_count": len(actual_files),
+        "files": dict(expected_files),
     }
 
 
@@ -1500,6 +1501,7 @@ def verify_linux_admission(
         "pins": pins,
         "pins_sha256": pins_sha,
         "release_record_sha256": release_rec["_sha256"],
+        "kit_manifest_files": dict(kit_info["files"]),
         **ctrl_info,
         **kit_info,
     }
@@ -1646,6 +1648,7 @@ def verify_downstream_admission(
         "receipt_sha256": digest,
         "receipt_age_seconds": round(max(0.0, prod_age), 2),
         "final_observation_age_seconds": round(max(0.0, obs_age), 2),
+        "kit_manifest_files": dict(kit_info["files"]),
         **ctrl_info,
         **kit_info,
     }
@@ -1929,6 +1932,22 @@ def revoke_admission(
     return {**state, "control_state_sha256": digest}
 
 
+_ROLLBACK_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+
+
+def _validate_rollback_token(raw: str | None, label: str) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"{label} must be a string")
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if not _ROLLBACK_TOKEN_RE.fullmatch(cleaned):
+        raise ValueError(f"{label} contains invalid characters: {raw!r}")
+    return cleaned
+
+
 def claim_controller_rollback(
     *,
     control_dir: Path,
@@ -1937,25 +1956,40 @@ def claim_controller_rollback(
     approval_sha256: str,
     reason: str,
     resume_claim_id: str | None = None,
+    request_id: str | None = None,
+    supersedes_approval_sha256: str | None = None,
+    phase: str = "full",
+    attempt_id: str | None = None,
+    supersede_attempt_id: str | None = None,
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
-    """Revoke forward admission and acquire the single exclusive rollback_owner claim.
+    """Revoke forward admission and acquire the single exclusive, fenced rollback_owner claim.
 
     Refuses while any forward operation remains in `in_flight` (must reconcile via
-    `controller-complete` first). If another rollback claim is active, refuses unless
-    `resume_claim_id` matches the exact owner `(claim_id, host, rollout_id, approval_sha256)`.
+    `controller-complete` first). Supports idempotent post-commit response-loss recovery
+    via persistent caller `request_id`, approved renewal of an expired split handoff via
+    `supersedes_approval_sha256`, and single-attempt execution fencing via `attempt_id`
+    (refusing concurrent resumes unless explicitly superseding a dead attempt).
     """
     if host not in DOWNSTREAM_HOSTS:
         raise ValueError(f"host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
+    if phase not in ("full", "revert", "activate"):
+        raise ValueError(f"phase must be 'full', 'revert', or 'activate', got {phase!r}")
     if not isinstance(rollout_id, str) or not rollout_id.strip():
         raise ValueError("rollout_id must be a non-empty string")
     if not isinstance(approval_sha256, str) or not SHA256_RE.fullmatch(approval_sha256):
         raise ValueError(f"approval_sha256 must be 64-char lowercase hex, got {approval_sha256!r}")
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("reason must be a non-empty string")
+    if supersedes_approval_sha256 is not None and not SHA256_RE.fullmatch(supersedes_approval_sha256):
+        raise ValueError(f"supersedes_approval_sha256 must be 64-char lowercase hex, got {supersedes_approval_sha256!r}")
     rid = rollout_id.strip()
-    clean_resume = resume_claim_id.strip() if isinstance(resume_claim_id, str) and resume_claim_id.strip() else None
+    clean_resume = _validate_rollback_token(resume_claim_id, "resume_claim_id")
+    clean_request = _validate_rollback_token(request_id, "request_id")
+    clean_attempt = _validate_rollback_token(attempt_id, "attempt_id")
+    clean_supersede_att = _validate_rollback_token(supersede_attempt_id, "supersede_attempt_id")
+    clean_supersedes = supersedes_approval_sha256.strip() if isinstance(supersedes_approval_sha256, str) and supersedes_approval_sha256.strip() else None
 
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
@@ -1992,35 +2026,119 @@ def claim_controller_rollback(
         if existing_owner is not None:
             if not isinstance(existing_owner, dict):
                 raise ValueError("controller state rollback_owner must be an object or null")
-            if (
-                clean_resume is not None
-                and existing_owner.get("claim_id") == clean_resume
-                and existing_owner.get("host") == host
+            owner_id = existing_owner.get("claim_id")
+            id_match = (
+                existing_owner.get("host") == host
                 and existing_owner.get("rollout_id") == rid
-                and existing_owner.get("approval_sha256") == approval_sha256
-            ):
-                return {
-                    "schema": SCHEMA,
-                    "ok": True,
-                    "status": "REVOKED",
-                    "revoked": True,
-                    "resumed": True,
-                    "generation": state.get("generation"),
-                    "rollback_owner": existing_owner,
-                    "control_state_sha256": current_digest,
-                }
-            raise ValueError(
-                f"rollback already owned by claim {existing_owner.get('claim_id')!r} "
-                f"on host {existing_owner.get('host')!r}"
+                and (
+                    (clean_resume is not None and owner_id == clean_resume)
+                    or (clean_request is not None and existing_owner.get("request_id") == clean_request)
+                )
             )
+            if not id_match:
+                raise ValueError(
+                    f"rollback already owned by claim {owner_id!r} "
+                    f"on host {existing_owner.get('host')!r}"
+                )
+
+            mutated = False
+            superseded_list = list(existing_owner.get("superseded_approval_sha256s") or [])
+            approval_ok = existing_owner.get("approval_sha256") == approval_sha256
+            if not approval_ok and clean_supersedes is not None and clean_resume == owner_id:
+                if existing_owner.get("approval_sha256") == clean_supersedes:
+                    superseded_list.append(clean_supersedes)
+                    existing_owner["approval_sha256"] = approval_sha256
+                    existing_owner["superseded_approval_sha256s"] = superseded_list
+                    existing_owner["renewed_at"] = now_str
+                    approval_ok = True
+                    mutated = True
+            elif approval_ok and clean_supersedes is not None and clean_supersedes in superseded_list:
+                approval_ok = True
+            if not approval_ok:
+                raise ValueError(
+                    f"rollback claim {owner_id!r} approval_sha256 mismatch "
+                    f"(active={existing_owner.get('approval_sha256')!r}, requested={approval_sha256!r})"
+                )
+
+            ended_list = list(existing_owner.get("ended_attempts") or [])
+            cur_att = existing_owner.get("active_attempt")
+            cur_seq = existing_owner.get("fence_seq") if type(existing_owner.get("fence_seq")) is int else 1
+            if clean_attempt is not None:
+                if isinstance(cur_att, dict):
+                    if cur_att.get("attempt_id") == clean_attempt and cur_att.get("phase") == phase:
+                        pass
+                    elif clean_supersede_att is not None and cur_att.get("attempt_id") == clean_supersede_att:
+                        ended_list.append({
+                            **cur_att,
+                            "outcome": "superseded",
+                            "ended_at": now_str,
+                        })
+                        cur_seq += 1
+                        existing_owner["fence_seq"] = cur_seq
+                        existing_owner["active_attempt"] = {
+                            "attempt_id": clean_attempt,
+                            "phase": phase,
+                            "fence_seq": cur_seq,
+                            "started_at": now_str,
+                        }
+                        existing_owner["ended_attempts"] = ended_list
+                        mutated = True
+                    else:
+                        raise ValueError(
+                            f"rollback claim {owner_id!r} already has active attempt "
+                            f"{cur_att.get('attempt_id')!r} (phase={cur_att.get('phase')!r}); "
+                            "refusing concurrent resume"
+                        )
+                elif cur_att is None:
+                    cur_seq += 1
+                    existing_owner["fence_seq"] = cur_seq
+                    existing_owner["active_attempt"] = {
+                        "attempt_id": clean_attempt,
+                        "phase": phase,
+                        "fence_seq": cur_seq,
+                        "started_at": now_str,
+                    }
+                    mutated = True
+                else:
+                    raise ValueError("controller state rollback_owner.active_attempt must be an object or null")
+
+            if mutated:
+                state["rollback_owner"] = existing_owner
+                state["updated_at"] = now_str
+                current_digest = _write_json_with_sidecar(cs_path, state)
+            return {
+                "schema": SCHEMA,
+                "ok": True,
+                "status": "REVOKED",
+                "revoked": True,
+                "resumed": True,
+                "generation": state.get("generation"),
+                "rollback_owner": existing_owner,
+                "control_state_sha256": current_digest,
+            }
 
         claim_id = f"rbc_{secrets.token_hex(8)}"
-        owner_obj = {
+        active_att = (
+            {
+                "attempt_id": clean_attempt,
+                "phase": phase,
+                "fence_seq": 1,
+                "started_at": now_str,
+            }
+            if clean_attempt is not None
+            else None
+        )
+        owner_obj: dict[str, Any] = {
             "claim_id": claim_id,
             "host": host,
             "rollout_id": rid,
             "generation": state.get("generation"),
             "approval_sha256": approval_sha256,
+            "request_id": clean_request,
+            "fence_seq": 1,
+            "active_attempt": active_att,
+            "superseded_approval_sha256s": [],
+            "ended_attempts": [],
             "claimed_at": now_str,
         }
         state["rollback_owner"] = owner_obj
@@ -2038,6 +2156,79 @@ def claim_controller_rollback(
     }
 
 
+def end_controller_rollback_attempt(
+    *,
+    control_dir: Path,
+    host: str,
+    claim_id: str,
+    attempt_id: str,
+    outcome: str,
+    reason: str | None = None,
+    now: dt.datetime | None = None,
+    clock: Callable[[], dt.datetime] | None = None,
+) -> dict[str, Any]:
+    """Clear the fenced active_attempt on rollback_owner while retaining the claim."""
+    if host not in DOWNSTREAM_HOSTS:
+        raise ValueError(f"host must be one of {DOWNSTREAM_HOSTS}, got {host!r}")
+    if outcome not in ("handed_off", "failed", "aborted"):
+        raise ValueError(f"outcome must be 'handed_off', 'failed', or 'aborted', got {outcome!r}")
+    clean_claim = _validate_rollback_token(claim_id, "claim_id")
+    clean_attempt = _validate_rollback_token(attempt_id, "attempt_id")
+    if not clean_claim or not clean_attempt:
+        raise ValueError("claim_id and attempt_id must be non-empty strings")
+
+    cs_path = control_dir / "control_state.json"
+    with _control_lock(control_dir):
+        state, digest = _read_regular_json(cs_path, "controller state")
+        _verify_mandatory_sidecar(cs_path, digest, "controller state")
+        owner = state.get("rollback_owner")
+        if not isinstance(owner, dict):
+            raise ValueError("no active rollback_owner claim")
+        if owner.get("claim_id") != clean_claim or owner.get("host") != host:
+            raise ValueError(
+                f"rollback_owner mismatch: active={owner.get('claim_id')!r}/{owner.get('host')!r}, "
+                f"requested={clean_claim!r}/{host!r}"
+            )
+        ended = list(owner.get("ended_attempts") or [])
+        cur_att = owner.get("active_attempt")
+        if cur_att is None:
+            if ended and ended[-1].get("attempt_id") == clean_attempt:
+                return {
+                    "schema": SCHEMA,
+                    "ok": True,
+                    "status": "ATTEMPT_ENDED",
+                    "idempotent_retry": True,
+                    "rollback_owner": owner,
+                    "control_state_sha256": digest,
+                }
+            raise ValueError(f"no active attempt {clean_attempt!r} on rollback claim {clean_claim!r}")
+        if not isinstance(cur_att, dict) or cur_att.get("attempt_id") != clean_attempt:
+            raise ValueError(
+                f"active attempt mismatch: active={cur_att.get('attempt_id') if isinstance(cur_att, dict) else cur_att!r}, "
+                f"requested={clean_attempt!r}"
+            )
+        now_str = _format_utc(_now_utc(clock, now))
+        ended.append({
+            **cur_att,
+            "outcome": outcome,
+            "reason": reason.strip() if isinstance(reason, str) and reason.strip() else None,
+            "ended_at": now_str,
+        })
+        owner["active_attempt"] = None
+        owner["ended_attempts"] = ended
+        state["rollback_owner"] = owner
+        state["updated_at"] = now_str
+        new_digest = _write_json_with_sidecar(cs_path, state)
+    return {
+        "schema": SCHEMA,
+        "ok": True,
+        "status": "ATTEMPT_ENDED",
+        "idempotent_retry": False,
+        "rollback_owner": owner,
+        "control_state_sha256": new_digest,
+    }
+
+
 def release_controller_rollback(
     *,
     control_dir: Path,
@@ -2045,6 +2236,7 @@ def release_controller_rollback(
     claim_id: str,
     outcome: str,
     observed_revision: str,
+    attempt_id: str | None = None,
     reason: str | None = None,
     now: dt.datetime | None = None,
     clock: Callable[[], dt.datetime] | None = None,
@@ -2058,6 +2250,7 @@ def release_controller_rollback(
         raise ValueError("claim_id must be a non-empty string")
     if not isinstance(observed_revision, str) or not observed_revision.strip():
         raise ValueError("observed_revision must be a non-empty string")
+    clean_attempt = _validate_rollback_token(attempt_id, "attempt_id")
 
     cs_path = control_dir / "control_state.json"
     with _control_lock(control_dir):
@@ -2071,6 +2264,17 @@ def release_controller_rollback(
                 f"rollback_owner mismatch: active={owner.get('claim_id')!r}/{owner.get('host')!r}, "
                 f"requested={claim_id.strip()!r}/{host!r}"
             )
+        cur_att = owner.get("active_attempt")
+        if isinstance(cur_att, dict) and clean_attempt is not None and cur_att.get("attempt_id") != clean_attempt:
+            raise ValueError(
+                f"rollback attempt fence mismatch: active={cur_att.get('attempt_id')!r}, "
+                f"requested={clean_attempt!r}"
+            )
+        if isinstance(cur_att, dict) and clean_attempt is None:
+            raise ValueError(
+                f"rollback claim {claim_id.strip()!r} has active attempt {cur_att.get('attempt_id')!r}; "
+                "--attempt-id is required to release"
+            )
         current = _now_utc(clock, now)
         now_str = _format_utc(current)
         completed = list(_validate_completed_list(state.get("completed_operations"), "controller state completed_operations"))
@@ -2078,6 +2282,7 @@ def release_controller_rollback(
             "host": host,
             "phase": "rollback",
             "claim_id": claim_id.strip(),
+            "attempt_id": clean_attempt,
             "generation": owner.get("generation"),
             "outcome": outcome,
             "observed_revision": observed_revision.strip(),
@@ -2199,6 +2404,8 @@ def issue_approval_receipt(
     pins_sha256: str | None = None,
     action: str = "promote",
     previous_deploy_sha: str | None = None,
+    renew_claim_id: str | None = None,
+    supersedes_approval_sha256: str | None = None,
     accept_mutable_branch_race: bool = False,
     race_recovery_owner: str | None = None,
     race_recovery_deadline_utc: str | None = None,
@@ -2213,13 +2420,26 @@ def issue_approval_receipt(
         raise ValueError(f"target_sha must be 40-char lowercase hex, got {target_sha!r}")
     if pins_sha256 is not None and not SHA256_RE.fullmatch(pins_sha256):
         raise ValueError(f"pins_sha256 must be 64-char lowercase hex, got {pins_sha256!r}")
+    clean_renew = _validate_rollback_token(renew_claim_id, "renew_claim_id")
+    clean_supersedes = (
+        supersedes_approval_sha256.strip()
+        if isinstance(supersedes_approval_sha256, str) and supersedes_approval_sha256.strip()
+        else None
+    )
+    if (clean_renew is None) != (clean_supersedes is None):
+        raise ValueError("--renew-claim-id and --supersedes-approval-sha256 must be specified together")
+    if clean_supersedes is not None and not SHA256_RE.fullmatch(clean_supersedes):
+        raise ValueError(f"supersedes_approval_sha256 must be 64-char lowercase hex, got {supersedes_approval_sha256!r}")
     if action == "rollback":
         if not previous_deploy_sha or not SHA1_HEX40_RE.fullmatch(previous_deploy_sha):
             raise ValueError("rollback approval requires 40-char lowercase hex previous_deploy_sha")
         if accept_mutable_branch_race or race_recovery_owner or race_recovery_deadline_utc or race_acceptance_reason:
             raise ValueError("mutable-branch race acceptance flags are only valid for action='promote'")
-    elif previous_deploy_sha is not None and not SHA1_HEX40_RE.fullmatch(previous_deploy_sha):
-        raise ValueError("previous_deploy_sha must be 40-char lowercase hex")
+    else:
+        if clean_renew is not None or clean_supersedes is not None:
+            raise ValueError("--renew-claim-id and --supersedes-approval-sha256 are only valid for action='rollback'")
+        if previous_deploy_sha is not None and not SHA1_HEX40_RE.fullmatch(previous_deploy_sha):
+            raise ValueError("previous_deploy_sha must be 40-char lowercase hex")
     race_obj: dict[str, Any] | None = None
     any_race_flag = bool(accept_mutable_branch_race or race_recovery_owner or race_recovery_deadline_utc or race_acceptance_reason)
     if action == "promote" and any_race_flag:
@@ -2271,6 +2491,9 @@ def issue_approval_receipt(
         receipt["pins_sha256"] = pins_sha256
     if previous_deploy_sha is not None:
         receipt["previous_deploy_sha"] = previous_deploy_sha
+    if clean_renew is not None and clean_supersedes is not None:
+        receipt["renew_claim_id"] = clean_renew
+        receipt["supersedes_approval_sha256"] = clean_supersedes
     if race_obj is not None:
         receipt["mutable_branch_race_acceptance"] = race_obj
     digest = _write_json_with_sidecar(out_path, receipt)
@@ -2598,6 +2821,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_apr.add_argument("--pins-sha256", default=None)
     p_apr.add_argument("--action", default="promote", choices=("promote", "rollback"))
     p_apr.add_argument("--previous-deploy-sha", default=None)
+    p_apr.add_argument("--renew-claim-id", default=None)
+    p_apr.add_argument("--supersedes-approval-sha256", default=None)
     p_apr.add_argument("--accept-mutable-branch-race", action="store_true", default=False)
     p_apr.add_argument("--race-recovery-owner", default=None)
     p_apr.add_argument("--race-recovery-deadline-utc", default=None)
@@ -2715,18 +2940,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--reason", required=True)
     p_cr.add_argument("--rollout-id", default=None)
 
-    p_rbc = sub.add_parser("controller-rollback-claim", help="Revoke admission and acquire exclusive rollback_owner claim after in_flight drains.")
+    p_rbc = sub.add_parser("controller-rollback-claim", help="Revoke admission and acquire exclusive fenced rollback_owner claim after in_flight drains.")
     p_rbc.add_argument("--control-dir", required=True, type=Path)
     p_rbc.add_argument("--host", required=True, choices=DOWNSTREAM_HOSTS)
     p_rbc.add_argument("--rollout-id", required=True)
     p_rbc.add_argument("--approval-sha256", required=True)
     p_rbc.add_argument("--reason", required=True)
     p_rbc.add_argument("--resume-claim-id", default=None)
+    p_rbc.add_argument("--request-id", default=None)
+    p_rbc.add_argument("--supersedes-approval-sha256", default=None)
+    p_rbc.add_argument("--phase", default="full", choices=("full", "revert", "activate"))
+    p_rbc.add_argument("--attempt-id", default=None)
+    p_rbc.add_argument("--supersede-attempt-id", default=None)
+
+    p_rba = sub.add_parser("controller-rollback-attempt-end", help="End a fenced rollback attempt while retaining rollback_owner.")
+    p_rba.add_argument("--control-dir", required=True, type=Path)
+    p_rba.add_argument("--host", required=True, choices=DOWNSTREAM_HOSTS)
+    p_rba.add_argument("--claim-id", required=True)
+    p_rba.add_argument("--attempt-id", required=True)
+    p_rba.add_argument("--outcome", required=True, choices=("handed_off", "failed", "aborted"))
+    p_rba.add_argument("--reason", default=None)
 
     p_rbr = sub.add_parser("controller-rollback-release", help="Release an active rollback_owner claim with terminal outcome.")
     p_rbr.add_argument("--control-dir", required=True, type=Path)
     p_rbr.add_argument("--host", required=True, choices=DOWNSTREAM_HOSTS)
     p_rbr.add_argument("--claim-id", required=True)
+    p_rbr.add_argument("--attempt-id", default=None)
     p_rbr.add_argument("--outcome", required=True, choices=("succeeded", "aborted"))
     p_rbr.add_argument("--observed-revision", required=True)
     p_rbr.add_argument("--reason", default=None)
@@ -2778,6 +3017,8 @@ def main(argv: list[str] | None = None) -> int:
                 pins_sha256=args.pins_sha256,
                 action=args.action,
                 previous_deploy_sha=args.previous_deploy_sha,
+                renew_claim_id=args.renew_claim_id,
+                supersedes_approval_sha256=args.supersedes_approval_sha256,
                 accept_mutable_branch_race=args.accept_mutable_branch_race,
                 race_recovery_owner=args.race_recovery_owner,
                 race_recovery_deadline_utc=args.race_recovery_deadline_utc,
@@ -2914,12 +3155,27 @@ def main(argv: list[str] | None = None) -> int:
                 approval_sha256=args.approval_sha256,
                 reason=args.reason,
                 resume_claim_id=args.resume_claim_id,
+                request_id=args.request_id,
+                supersedes_approval_sha256=args.supersedes_approval_sha256,
+                phase=args.phase,
+                attempt_id=args.attempt_id,
+                supersede_attempt_id=args.supersede_attempt_id,
+            )
+        elif args.cmd == "controller-rollback-attempt-end":
+            result = end_controller_rollback_attempt(
+                control_dir=args.control_dir,
+                host=args.host,
+                claim_id=args.claim_id,
+                attempt_id=args.attempt_id,
+                outcome=args.outcome,
+                reason=args.reason,
             )
         elif args.cmd == "controller-rollback-release":
             result = release_controller_rollback(
                 control_dir=args.control_dir,
                 host=args.host,
                 claim_id=args.claim_id,
+                attempt_id=args.attempt_id,
                 outcome=args.outcome,
                 observed_revision=args.observed_revision,
                 reason=args.reason,
