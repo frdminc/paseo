@@ -3546,6 +3546,7 @@ def _finalize_reconciled_intent_with_local_cleanup(
     clean_payload.pop("reconciliation_errors", None)
     now_str = mcr._format_utc(now or mcr._utc_now())
     if control_state_path is None:
+        clean_payload.pop("local_cleanup_control_state_path", None)
         committed = mcr._write_atomic_journal(intent_path, {
             **clean_payload,
             "state": "reconciled_revoked",
@@ -3553,8 +3554,10 @@ def _finalize_reconciled_intent_with_local_cleanup(
         })
         return {"ok": True, **committed}
 
+    canonical_cs = str(control_state_path.resolve())
     pending_payload = {
         **clean_payload,
+        "local_cleanup_control_state_path": canonical_cs,
         "state": "local_cleanup_pending",
         "updated_at": now_str,
     }
@@ -3586,8 +3589,10 @@ def _finalize_reconciled_intent_with_local_cleanup(
             f"consume intent reconciliation incomplete for {intent_path}: "
             f"local detached snapshot revoke failed: {err}"
         ) from err
+    terminal_payload = dict(clean_payload)
+    terminal_payload.pop("local_cleanup_control_state_path", None)
     committed = mcr._write_atomic_journal(intent_path, {
-        **clean_payload,
+        **terminal_payload,
         "state": "reconciled_revoked",
         "updated_at": mcr._format_utc(now or mcr._utc_now()),
     })
@@ -3901,6 +3906,26 @@ def reconcile_consume_intent_file(
                 k: v for k, v in intent.items() if k not in ("generation", *mcr._JOURNAL_ENVELOPE_KEYS)
             }
             if state == "local_cleanup_pending":
+                recorded_cs_raw = intent.get("local_cleanup_control_state_path")
+                if (
+                    not isinstance(recorded_cs_raw, str)
+                    or not recorded_cs_raw.strip()
+                    or not Path(recorded_cs_raw.strip()).is_absolute()
+                ):
+                    raise ValueError(
+                        "local_cleanup_pending intent missing valid absolute local_cleanup_control_state_path"
+                    )
+                recorded_cs = Path(recorded_cs_raw.strip()).resolve()
+                if control_state_path is None:
+                    raise ValueError(
+                        f"local_cleanup_pending intent requires --control-state {str(recorded_cs)!r}; "
+                        "refusing to skip scheduled local cleanup"
+                    )
+                if control_state_path.resolve() != recorded_cs:
+                    raise ValueError(
+                        f"control_state_path {str(control_state_path.resolve())!r} disagrees with "
+                        f"local_cleanup_pending target {str(recorded_cs)!r}"
+                    )
                 rec_action = intent.get("reconciled_action")
                 if rec_action not in (
                     "recovered_committed_completion",
@@ -5784,6 +5809,8 @@ def run_linux_promote(
             intent_extra: dict[str, Any] = dict(rec_meta)
             if auth_errors:
                 intent_extra["reconciliation_errors"] = list(auth_errors)
+            else:
+                intent_extra["local_cleanup_control_state_path"] = str(control_state_path.resolve())
             try:
                 _write_consume_intent(
                     active_in_flight[0],

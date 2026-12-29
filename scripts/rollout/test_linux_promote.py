@@ -8372,6 +8372,507 @@ class LinuxPromoteTests(unittest.TestCase):
                 out_path=ev_l1, claude_config_dir=claude_cfg_l1,
             )
 
+    def test_r24_m1_m2_m3_locked_install_orderings_pending_path_binding_and_torn_pair_recovery(self) -> None:
+        import threading
+        from unittest import mock
+
+        class _HardCrash(BaseException):
+            pass
+
+        def _snap_auth(name: str) -> Path:
+            dest = self.tmp / f"r24-snap-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(self.auth_ctrl / "control_state.json", dest / "control_state.json")
+            shutil.copy2(self.auth_ctrl / "control_state.json.sha256", dest / "control_state.json.sha256")
+            if (self.auth_ctrl / ".control_state.json.generations").exists():
+                shutil.copytree(
+                    self.auth_ctrl / ".control_state.json.generations",
+                    dest / ".control_state.json.generations",
+                )
+            return dest
+
+        def _reset_state(snap: Path) -> None:
+            shutil.copy2(snap / "control_state.json", self.auth_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.auth_ctrl / "control_state.json.sha256")
+            gen_dst = self.auth_ctrl / ".control_state.json.generations"
+            if gen_dst.exists():
+                shutil.rmtree(gen_dst)
+            if (snap / ".control_state.json.generations").exists():
+                shutil.copytree(snap / ".control_state.json.generations", gen_dst)
+            shutil.copy2(snap / "control_state.json", self.vps_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.vps_ctrl / "control_state.json.sha256")
+            g = self.vps_ctrl / ".control_state.json.generations"
+            if g.exists():
+                shutil.rmtree(g)
+            wi = mcr._detached_write_intent_path(self.vps_ctrl / "control_state.json")
+            if wi.exists():
+                wi.unlink()
+            for sub in ("approvals", "switch-resolutions"):
+                p = self.auth_ctrl / sub
+                if p.exists():
+                    shutil.rmtree(p)
+            subprocess.run(
+                ["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+                check=True,
+            )
+
+        def _snap_intent(intent_path: Path, name: str) -> Path:
+            dest = self.tmp / f"r24-intent-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(intent_path, dest / intent_path.name)
+            gdir = intent_path.parent / f".{intent_path.name}.generations"
+            if gdir.exists():
+                shutil.copytree(gdir, dest / gdir.name)
+            return dest
+
+        def _restore_intent(intent_path: Path, snap_dir: Path) -> None:
+            shutil.copy2(snap_dir / intent_path.name, intent_path)
+            gdir = intent_path.parent / f".{intent_path.name}.generations"
+            if gdir.exists():
+                shutil.rmtree(gdir)
+            src_g = snap_dir / gdir.name
+            if src_g.exists():
+                shutil.copytree(src_g, gdir)
+
+        base_vps = self._hybrid_runner(host="vps-hub")
+        run_dir = self.tmp / "r24"
+        run_dir.mkdir(mode=0o700)
+
+        def _crash_runner(argv, *, label, **kw):
+            if label == "pinned nixos-rebuild switch activation":
+                raise _HardCrash("simulated crash")
+            return base_vps(argv, label=label, **kw)
+
+        with self.assertRaises(_HardCrash):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=run_dir, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=_crash_runner,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        intent_path = sorted(run_dir.glob("consume-intent-pre-activate-*.json"))[0]
+        intent = mcr._read_atomic_journal(intent_path, "r24-intent")
+        sw_unit = intent["switch_unit"]
+        grant_id = intent["grant_id"]
+        agent_id = "01e043c2-daa2-4bcf-b66f-3cad14f88df5"
+        res_file = run_dir / "switch-exit-resolution.json"
+        mcr._atomic_write_0600(
+            run_dir / f".promote-switch-{sw_unit}.json",
+            (json.dumps({
+                "schema": 1,
+                "host": "vps-hub",
+                "rollout_id": self.rollout_id,
+                "grant_id": grant_id,
+                "switch_unit": sw_unit,
+                "state": "exited_nonzero",
+                "returncode": 1,
+                "launcher_pid": os.getpid(),
+                "updated_at": mcr._format_utc(mcr._utc_now()),
+            }, sort_keys=True) + "\n").encode("utf-8"),
+        )
+        snap = _snap_auth("in-flight")
+        intent_snap = _snap_intent(intent_path, "pre-replay")
+        _reset_state(snap)
+        _restore_intent(intent_path, intent_snap)
+
+        self._ingest_signed_switch_card(
+            run_dir, question_card_id="qc-r24", host="vps-hub", grant_id=grant_id, switch_unit=sw_unit
+        )
+        mcr.authorize_switch_exit_resolution(
+            control_dir=self.auth_ctrl, out_path=res_file, intent_path=intent_path,
+            question_card_id="qc-r24", issued_by=agent_id,
+            observed_fence_state="exited_nonzero", disposition="unsubmitted_pre_launch_refusal",
+            observed_revision=self.prev_sha, summary="testing R24 locked install, path binding, and torn pair recovery",
+            journal_checked=True, process_tree_checked=True,
+        )
+        short_live = self.prev_sha[:12]
+
+        def _drop_after_commit(argv, *, label, **kw):
+            if label == "verify promote switch target revision":
+                return subprocess.CompletedProcess(argv, 0, short_live + "\n", "")
+            out = base_vps(argv, label=label, **kw)
+            if label.startswith("authoritative controller-complete"):
+                raise _HardCrash("drop reply after commit")
+            return out
+
+        with self.assertRaises(_HardCrash):
+            lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="lost completion reply for r24",
+                runner=_drop_after_commit,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub", cgroup_probe=lambda _cg: {"status": "absent"},
+                resolution_receipt_path=res_file,
+            )
+        stale_bytes = (self.vps_ctrl / "control_state.json").read_bytes()
+        stale_sha_bytes = (self.vps_ctrl / "control_state.json.sha256").read_bytes()
+        revoked_gen = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["generation"]
+        mcr.readmit_control_state(
+            control_state_path=self.auth_ctrl / "control_state.json",
+            pins_file=self.auth_ctrl / "pins.json",
+            from_revoked_generation=revoked_gen,
+            recovery_reason="readmit for r24 tests",
+            admitted_hosts=["vps-hub"],
+            expected_canary_run_dir=self.pins["expected_canary_run_dir"],
+            repo_root=self.repo,
+        )
+        incoming_gen3 = run_dir / "incoming-control_state.json"
+        incoming_gen3_sha = incoming_gen3.with_name(incoming_gen3.name + ".sha256")
+        gen3_bytes = (self.auth_ctrl / "control_state.json").read_bytes()
+        gen3_digest = mcr._sha256_bytes(gen3_bytes)
+        mcr._atomic_write_0600(incoming_gen3, gen3_bytes)
+        mcr._atomic_write_0600(incoming_gen3_sha, f"{gen3_digest}  {incoming_gen3.name}\n".encode("utf-8"))
+        gen3_obj = json.loads(gen3_bytes.decode("utf-8"))
+        gen3_num = gen3_obj["generation"]
+        mcr.revoke_switch_approval(
+            control_dir=self.auth_ctrl, question_card_id="qc-r24", reason="revoked post-readmit"
+        )
+
+        def _lookup_only(argv, *, label, **kw):
+            if label == "authoritative controller-lookup-completion":
+                return lp._run_cmd(argv, label=label, **kw)
+            raise AssertionError(f"forbidden call during historical recovery: {label}")
+
+        def _forbid_all(argv, *, label, **kw):
+            raise AssertionError(f"forbidden call during local_cleanup_pending retry: {label}")
+
+        # ---- M1: install-detached-control-state validation negatives ----
+        dest_cs = self.vps_ctrl / "control_state.json"
+        dest_sha = dest_cs.with_name(dest_cs.name + ".sha256")
+        with self.assertRaisesRegex(ValueError, "generation-journaled controller directory"):
+            mcr.install_detached_control_state_snapshot(
+                source_path=incoming_gen3, dest_path=self.auth_ctrl / "control_state.json",
+                expect_rollout_id=self.rollout_id,
+            )
+        bad_src = run_dir / "bad-incoming.json"
+        bad_src_sha = bad_src.with_name(bad_src.name + ".sha256")
+        mcr._atomic_write_0600(bad_src, gen3_bytes)
+        mcr._atomic_write_0600(bad_src_sha, f"{'0' * 64}  {bad_src.name}\n".encode("utf-8"))
+        with self.assertRaises(ValueError):
+            mcr.install_detached_control_state_snapshot(
+                source_path=bad_src, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+            )
+        # Install gen 3, then refuse older gen 1 downgrade.
+        mcr.install_detached_control_state_snapshot(
+            source_path=incoming_gen3, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+        )
+        old_src = run_dir / "old-incoming.json"
+        old_src_sha = old_src.with_name(old_src.name + ".sha256")
+        mcr._atomic_write_0600(old_src, stale_bytes)
+        mcr._atomic_write_0600(old_src_sha, f"{mcr._sha256_bytes(stale_bytes)}  {old_src.name}\n".encode("utf-8"))
+        with self.assertRaisesRegex(ValueError, "older detached snapshot generation"):
+            mcr.install_detached_control_state_snapshot(
+                source_path=old_src, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+            )
+        # Refuse same-generation ADMITTED over REVOKED.
+        same_rev = {**gen3_obj, "status": "REVOKED", "revoked": True}
+        rev_src = run_dir / "same-rev.json"
+        rev_bytes = mcr._canonical_json_bytes(same_rev)
+        mcr._atomic_write_0600(rev_src, rev_bytes)
+        mcr._atomic_write_0600(rev_src.with_name(rev_src.name + ".sha256"), f"{mcr._sha256_bytes(rev_bytes)}  {rev_src.name}\n".encode("utf-8"))
+        mcr.install_detached_control_state_snapshot(
+            source_path=rev_src, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+        )
+        with self.assertRaisesRegex(ValueError, "REVOKED detached snapshot"):
+            mcr.install_detached_control_state_snapshot(
+                source_path=incoming_gen3, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+            )
+
+        orig_rev_hook = mcr._DETACHED_REVOKE_LOCK_HOOK
+        orig_inst_hook = mcr._DETACHED_INSTALL_LOCK_HOOK
+        try:
+            # ---- M1 Ordering 1: Revoke holds lock first; Install waits on lock and lands gen 3 second ----
+            dest_cs.write_bytes(stale_bytes)
+            dest_sha.write_bytes(stale_sha_bytes)
+            t1_inside = threading.Event()
+            t1_release = threading.Event()
+            t2_before = threading.Event()
+            t2_inside = threading.Event()
+            errs1: list[BaseException] = []
+
+            def _rev_hook_1(stage: str, p: Path) -> None:
+                if stage == "inside_lock_after_read" and p == dest_cs:
+                    t1_inside.set()
+                    t1_release.wait(timeout=5.0)
+
+            def _inst_hook_1(stage: str, p: Path) -> None:
+                if p == dest_cs and stage == "before_lock":
+                    t2_before.set()
+                elif p == dest_cs and stage == "inside_lock":
+                    t2_inside.set()
+
+            mcr._DETACHED_REVOKE_LOCK_HOOK = _rev_hook_1
+            mcr._DETACHED_INSTALL_LOCK_HOOK = _inst_hook_1
+
+            def _run_rev_1() -> None:
+                try:
+                    mcr.revoke_detached_control_state_snapshot(
+                        control_state_path=dest_cs, host="vps-hub", reason="ordering 1 revoke",
+                        rollout_id=self.rollout_id, detached_only=True,
+                        authoritative_control_dir=self.auth_ctrl,
+                        expect_rollout_id=self.rollout_id, max_generation=intent["controller_generation"],
+                    )
+                except BaseException as exc:
+                    errs1.append(exc)
+
+            def _run_inst_1() -> None:
+                try:
+                    mcr.install_detached_control_state_snapshot(
+                        source_path=incoming_gen3, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+                    )
+                except BaseException as exc:
+                    errs1.append(exc)
+
+            th1 = threading.Thread(target=_run_rev_1)
+            th2 = threading.Thread(target=_run_inst_1)
+            th1.start()
+            self.assertTrue(t1_inside.wait(timeout=5.0))
+            th2.start()
+            self.assertTrue(t2_before.wait(timeout=5.0))
+            self.assertFalse(t2_inside.wait(timeout=0.05))
+            self.assertTrue(th2.is_alive())
+            t1_release.set()
+            th1.join(timeout=5.0)
+            th2.join(timeout=5.0)
+            self.assertEqual(errs1, [])
+            final1, sha1 = mcr._read_regular_json(dest_cs, "ord1 final")
+            mcr._verify_mandatory_sidecar(dest_cs, sha1, "ord1 final")
+            self.assertEqual(final1["status"], "ADMITTED")
+            self.assertEqual(final1["generation"], gen3_num)
+
+            # ---- M1 Ordering 2: Install holds lock first; Revoke waits on lock and skips gen 3 second ----
+            dest_cs.write_bytes(stale_bytes)
+            dest_sha.write_bytes(stale_sha_bytes)
+            _restore_intent(intent_path, intent_snap)
+            o2_t1_inside = threading.Event()
+            o2_t1_release = threading.Event()
+            o2_t2_before = threading.Event()
+            o2_t2_inside = threading.Event()
+            errs2: list[BaseException] = []
+
+            def _inst_hook_2(stage: str, p: Path) -> None:
+                if stage == "inside_lock" and p == dest_cs:
+                    o2_t1_inside.set()
+                    o2_t1_release.wait(timeout=5.0)
+
+            def _rev_hook_2(stage: str, p: Path) -> None:
+                if p == dest_cs and stage == "before_lock":
+                    o2_t2_before.set()
+                elif p == dest_cs and stage == "inside_lock_after_read":
+                    o2_t2_inside.set()
+
+            mcr._DETACHED_INSTALL_LOCK_HOOK = _inst_hook_2
+            mcr._DETACHED_REVOKE_LOCK_HOOK = _rev_hook_2
+
+            def _run_inst_2() -> None:
+                try:
+                    mcr.install_detached_control_state_snapshot(
+                        source_path=incoming_gen3, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+                    )
+                except BaseException as exc:
+                    errs2.append(exc)
+
+            def _run_rev_2() -> None:
+                try:
+                    lp.reconcile_consume_intent_file(
+                        intent_path, controller_cmd=self.controller_cmd,
+                        reason="ordering 2 revoke", runner=_lookup_only,
+                        control_state_path=dest_cs, resolution_receipt_path=res_file,
+                        now=mcr._utc_now() + dt.timedelta(hours=2),
+                    )
+                except BaseException as exc:
+                    errs2.append(exc)
+
+            th1 = threading.Thread(target=_run_inst_2)
+            th2 = threading.Thread(target=_run_rev_2)
+            th1.start()
+            self.assertTrue(o2_t1_inside.wait(timeout=5.0))
+            th2.start()
+            self.assertTrue(o2_t2_before.wait(timeout=5.0))
+            self.assertFalse(o2_t2_inside.wait(timeout=0.05))
+            self.assertTrue(th2.is_alive())
+            o2_t1_release.set()
+            th1.join(timeout=5.0)
+            th2.join(timeout=5.0)
+            self.assertEqual(errs2, [])
+            final2, sha2 = mcr._read_regular_json(dest_cs, "ord2 final")
+            mcr._verify_mandatory_sidecar(dest_cs, sha2, "ord2 final")
+            self.assertEqual(final2["status"], "ADMITTED")
+            self.assertEqual(final2["generation"], gen3_num)
+            self.assertEqual(dest_cs.read_bytes(), gen3_bytes)
+
+            # ---- M2: local_cleanup_pending binds exact local_cleanup_control_state_path ----
+            mcr._DETACHED_INSTALL_LOCK_HOOK = None
+            mcr._DETACHED_REVOKE_LOCK_HOOK = None
+            _restore_intent(intent_path, intent_snap)
+            dest_cs.write_bytes(stale_bytes)
+            dest_sha.write_bytes(stale_sha_bytes)
+            with mock.patch.object(
+                mcr, "revoke_detached_control_state_snapshot",
+                side_effect=OSError("r24 m2 transient error"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "r24 m2 transient error"):
+                    lp.reconcile_consume_intent_file(
+                        intent_path, controller_cmd=self.controller_cmd,
+                        reason="r24 m2 first fail", runner=_lookup_only,
+                        control_state_path=dest_cs, resolution_receipt_path=res_file,
+                        now=mcr._utc_now() + dt.timedelta(hours=2),
+                    )
+            cp = mcr._read_atomic_journal(intent_path, "r24-m2-cp")
+            self.assertEqual(cp["state"], "local_cleanup_pending")
+            self.assertEqual(cp["local_cleanup_control_state_path"], str(dest_cs.resolve()))
+
+            # Omitted --control-state rejected.
+            with self.assertRaisesRegex(ValueError, "requires --control-state"):
+                lp.reconcile_consume_intent_file(
+                    intent_path, controller_cmd=self.controller_cmd,
+                    reason="r24 m2 omitted path", runner=_forbid_all,
+                    control_state_path=None, resolution_receipt_path=res_file,
+                )
+            self.assertEqual(mcr._read_atomic_journal(intent_path, "r24-m2-still1")["state"], "local_cleanup_pending")
+            self.assertEqual(dest_cs.read_bytes(), stale_bytes)
+
+            # Different --control-state rejected.
+            other_dir = self.tmp / "r24-other-ctrl"
+            other_dir.mkdir(mode=0o700)
+            other_cs = other_dir / "control_state.json"
+            other_cs.write_bytes(stale_bytes)
+            other_cs.with_name(other_cs.name + ".sha256").write_bytes(stale_sha_bytes)
+            with self.assertRaisesRegex(ValueError, "disagrees with local_cleanup_pending target"):
+                lp.reconcile_consume_intent_file(
+                    intent_path, controller_cmd=self.controller_cmd,
+                    reason="r24 m2 wrong path", runner=_forbid_all,
+                    control_state_path=other_cs, resolution_receipt_path=res_file,
+                )
+            self.assertEqual(mcr._read_atomic_journal(intent_path, "r24-m2-still2")["state"], "local_cleanup_pending")
+            self.assertEqual(dest_cs.read_bytes(), stale_bytes)
+            self.assertEqual(other_cs.read_bytes(), stale_bytes)
+
+            # Exact original path succeeds with zero controller/target calls.
+            rec_m2 = lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="r24 m2 exact path retry", runner=_forbid_all,
+                control_state_path=dest_cs, resolution_receipt_path=res_file,
+            )
+            self.assertTrue(rec_m2["ok"])
+            self.assertEqual(rec_m2["state"], "reconciled_revoked")
+            self.assertEqual(json.loads(dest_cs.read_text(encoding="utf-8"))["status"], "REVOKED")
+
+            # No-snapshot path (control_state_path=None from initial switch_pending) still works cleanly.
+            _restore_intent(intent_path, intent_snap)
+            rec_nosnap = lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="r24 m2 no snapshot path", runner=_lookup_only,
+                control_state_path=None, resolution_receipt_path=res_file,
+                now=mcr._utc_now() + dt.timedelta(hours=2),
+            )
+            self.assertTrue(rec_nosnap["ok"])
+            self.assertEqual(rec_nosnap["state"], "reconciled_revoked")
+
+            # ---- M3a: interrupted revoke between JSON and .sha256 repairs cleanly on retry ----
+            _restore_intent(intent_path, intent_snap)
+            dest_cs.write_bytes(stale_bytes)
+            dest_sha.write_bytes(stale_sha_bytes)
+
+            def _crash_rev_torn(stage: str, p: Path) -> None:
+                if stage == "after_json_before_sha" and p == dest_cs:
+                    raise _HardCrash("simulated crash between JSON and sha256 on revoke")
+
+            mcr._DETACHED_REVOKE_LOCK_HOOK = _crash_rev_torn
+            with self.assertRaises(_HardCrash):
+                lp.reconcile_consume_intent_file(
+                    intent_path, controller_cmd=self.controller_cmd,
+                    reason="r24 m3a crash mid-revoke", runner=_lookup_only,
+                    control_state_path=dest_cs, resolution_receipt_path=res_file,
+                    now=mcr._utc_now() + dt.timedelta(hours=2),
+                )
+            mcr._DETACHED_REVOKE_LOCK_HOOK = None
+            self.assertTrue(mcr._detached_write_intent_path(dest_cs).is_file())
+            self.assertEqual(mcr._read_atomic_journal(intent_path, "r24-m3a-cp")["state"], "local_cleanup_pending")
+            self.assertEqual(dest_sha.read_bytes(), stale_sha_bytes)
+            self.assertEqual(json.loads(dest_cs.read_text(encoding="utf-8"))["status"], "REVOKED")
+
+            rec_m3a = lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="r24 m3a repair torn revoke pair", runner=_forbid_all,
+                control_state_path=dest_cs, resolution_receipt_path=res_file,
+            )
+            self.assertTrue(rec_m3a["ok"])
+            self.assertEqual(rec_m3a["state"], "reconciled_revoked")
+            self.assertFalse(mcr._detached_write_intent_path(dest_cs).exists())
+            repaired_rev, repaired_rev_sha = mcr._read_regular_json(dest_cs, "m3a repaired")
+            mcr._verify_mandatory_sidecar(dest_cs, repaired_rev_sha, "m3a repaired")
+            self.assertEqual(repaired_rev["status"], "REVOKED")
+
+            # ---- M3b: interrupted install between JSON and .sha256 repairs & preserves newer gen 3 ----
+            _restore_intent(intent_path, intent_snap)
+            dest_cs.write_bytes(stale_bytes)
+            dest_sha.write_bytes(stale_sha_bytes)
+
+            def _crash_inst_torn(stage: str, p: Path) -> None:
+                if stage == "after_json_before_sha" and p == dest_cs:
+                    raise _HardCrash("simulated crash between JSON and sha256 on install")
+
+            mcr._DETACHED_INSTALL_LOCK_HOOK = _crash_inst_torn
+            with self.assertRaises(_HardCrash):
+                mcr.install_detached_control_state_snapshot(
+                    source_path=incoming_gen3, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+                )
+            mcr._DETACHED_INSTALL_LOCK_HOOK = None
+            self.assertTrue(mcr._detached_write_intent_path(dest_cs).is_file())
+            self.assertEqual(dest_sha.read_bytes(), stale_sha_bytes)
+
+            rec_m3b = lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="r24 m3b repair torn install and preserve gen3", runner=_lookup_only,
+                control_state_path=dest_cs, resolution_receipt_path=res_file,
+                now=mcr._utc_now() + dt.timedelta(hours=2),
+            )
+            self.assertTrue(rec_m3b["ok"])
+            self.assertEqual(rec_m3b["state"], "reconciled_revoked")
+            self.assertFalse(mcr._detached_write_intent_path(dest_cs).exists())
+            repaired_inst, repaired_inst_sha = mcr._read_regular_json(dest_cs, "m3b repaired")
+            mcr._verify_mandatory_sidecar(dest_cs, repaired_inst_sha, "m3b repaired")
+            self.assertEqual(repaired_inst["status"], "ADMITTED")
+            self.assertEqual(repaired_inst["generation"], gen3_num)
+
+            # ---- M3c: unmanaged corrupt pair (no write-intent marker) stays pending until refreshed ----
+            _restore_intent(intent_path, intent_snap)
+            dest_cs.write_bytes(stale_bytes)
+            dest_sha.write_bytes(f"{'e' * 64}  {dest_cs.name}\n".encode("utf-8"))
+            with self.assertRaisesRegex(RuntimeError, "install-detached-control-state"):
+                lp.reconcile_consume_intent_file(
+                    intent_path, controller_cmd=self.controller_cmd,
+                    reason="r24 m3c unmanaged corrupt pair", runner=_lookup_only,
+                    control_state_path=dest_cs, resolution_receipt_path=res_file,
+                    now=mcr._utc_now() + dt.timedelta(hours=2),
+                )
+            self.assertEqual(mcr._read_atomic_journal(intent_path, "r24-m3c-cp")["state"], "local_cleanup_pending")
+            mcr.install_detached_control_state_snapshot(
+                source_path=incoming_gen3, dest_path=dest_cs, expect_rollout_id=self.rollout_id,
+            )
+            rec_m3c = lp.reconcile_consume_intent_file(
+                intent_path, controller_cmd=self.controller_cmd,
+                reason="r24 m3c retry after refresh", runner=_forbid_all,
+                control_state_path=dest_cs, resolution_receipt_path=res_file,
+            )
+            self.assertTrue(rec_m3c["ok"])
+            self.assertEqual(rec_m3c["state"], "reconciled_revoked")
+            self.assertEqual(dest_cs.read_bytes(), gen3_bytes)
+        finally:
+            mcr._DETACHED_REVOKE_LOCK_HOOK = orig_rev_hook
+            mcr._DETACHED_INSTALL_LOCK_HOOK = orig_inst_hook
+
 
 if __name__ == "__main__":
     unittest.main()

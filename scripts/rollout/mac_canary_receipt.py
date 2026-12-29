@@ -2686,6 +2686,237 @@ def revoke_admission(
 
 
 _DETACHED_REVOKE_LOCK_HOOK: Callable[[str, Path], None] | None = None
+_DETACHED_INSTALL_LOCK_HOOK: Callable[[str, Path], None] | None = None
+_DETACHED_WRITE_INTENT_KEYS = frozenset({
+    "schema",
+    "kind",
+    "op",
+    "target_name",
+    "target_sha256",
+    "rollout_id",
+    "generation",
+    "status",
+})
+
+
+def _detached_write_intent_path(cs_path: Path) -> Path:
+    return cs_path.parent / f".{cs_path.name}.write-intent.json"
+
+
+def _reconcile_detached_write_intent_locked(cs_path: Path) -> str | None:
+    """Repair an interrupted detached JSON/sidecar write under `_control_lock`."""
+    intent_path = _detached_write_intent_path(cs_path)
+    sha_path = cs_path.with_name(cs_path.name + ".sha256")
+    if intent_path.is_symlink():
+        raise ValueError(f"detached snapshot write-intent must not be a symlink: {intent_path}")
+    if cs_path.is_symlink():
+        raise ValueError(f"controller state path must not be a symlink: {cs_path}")
+    if sha_path.is_symlink():
+        raise ValueError(f"controller state sha256 sidecar must not be a symlink: {sha_path}")
+    if not intent_path.exists():
+        return None
+    _require_private_regular_file(intent_path, "detached snapshot write-intent")
+    data, _marker_sha = _read_regular_json(intent_path, "detached snapshot write-intent")
+    if set(data.keys()) != _DETACHED_WRITE_INTENT_KEYS | {"record_sha256"}:
+        raise ValueError(f"invalid detached snapshot write-intent keys: {sorted(data.keys())!r}")
+    rec_sha = data.get("record_sha256")
+    if not isinstance(rec_sha, str) or not SHA256_RE.fullmatch(rec_sha):
+        raise ValueError(f"invalid detached snapshot write-intent record_sha256: {rec_sha!r}")
+    body = {k: v for k, v in data.items() if k != "record_sha256"}
+    if _sha256_bytes(_canonical_json_bytes(body)) != rec_sha:
+        raise ValueError("detached snapshot write-intent record_sha256 mismatch")
+    if body.get("schema") != SCHEMA or body.get("kind") != "detached_snapshot_write_intent":
+        raise ValueError(f"invalid detached snapshot write-intent schema/kind: {body!r}")
+    if body.get("op") not in ("revoke", "install"):
+        raise ValueError(f"invalid detached snapshot write-intent op: {body.get('op')!r}")
+    if body.get("target_name") != cs_path.name:
+        raise ValueError(
+            f"detached snapshot write-intent target_name {body.get('target_name')!r} != {cs_path.name!r}"
+        )
+    target_sha = body.get("target_sha256")
+    if not isinstance(target_sha, str) or not SHA256_RE.fullmatch(target_sha):
+        raise ValueError(f"invalid detached snapshot write-intent target_sha256: {target_sha!r}")
+
+    if cs_path.exists():
+        if not stat.S_ISREG(cs_path.lstat().st_mode):
+            raise ValueError(f"controller state path is not a regular file: {cs_path}")
+        cur_sha = _sha256_bytes(cs_path.read_bytes())
+        if cur_sha == target_sha:
+            expected_sidecar = f"{target_sha}  {cs_path.name}\n".encode("utf-8")
+            needs_sidecar = True
+            if sha_path.exists() and stat.S_ISREG(sha_path.lstat().st_mode):
+                try:
+                    needs_sidecar = sha_path.read_bytes() != expected_sidecar
+                except OSError:
+                    needs_sidecar = True
+            if needs_sidecar:
+                _atomic_write_0600(sha_path, expected_sidecar)
+            intent_path.unlink()
+            _fsync_dir(cs_path.parent)
+            return "repaired_sidecar"
+
+    if not cs_path.exists() and not sha_path.exists():
+        intent_path.unlink()
+        _fsync_dir(cs_path.parent)
+        return "cleaned_aborted_intent"
+    try:
+        _prior_data, prior_sha = _read_regular_json(cs_path, "detached controller state")
+        _verify_mandatory_sidecar(cs_path, prior_sha, "detached controller state")
+    except ValueError as exc:
+        raise ValueError(
+            f"detached snapshot pair is corrupt and does not match write intent {target_sha!r}: {exc}"
+        ) from exc
+    intent_path.unlink()
+    _fsync_dir(cs_path.parent)
+    return "cleaned_aborted_intent"
+
+
+def _write_detached_snapshot_pair_locked(
+    cs_path: Path,
+    raw_bytes: bytes,
+    digest: str,
+    *,
+    op: str,
+    rollout_id: str,
+    generation: int,
+    status: str,
+    hook: Callable[[str, Path], None] | None = None,
+) -> str:
+    """Publish a detached two-file snapshot with a self-verifying write-intent marker under `_control_lock`."""
+    intent_path = _detached_write_intent_path(cs_path)
+    sha_path = cs_path.with_name(cs_path.name + ".sha256")
+    if cs_path.is_symlink():
+        raise ValueError(f"controller state path must not be a symlink: {cs_path}")
+    if sha_path.is_symlink():
+        raise ValueError(f"controller state sha256 sidecar must not be a symlink: {sha_path}")
+    if intent_path.is_symlink():
+        raise ValueError(f"detached snapshot write-intent must not be a symlink: {intent_path}")
+    body = {
+        "schema": SCHEMA,
+        "kind": "detached_snapshot_write_intent",
+        "op": op,
+        "target_name": cs_path.name,
+        "target_sha256": digest,
+        "rollout_id": rollout_id,
+        "generation": generation,
+        "status": status,
+    }
+    envelope = {**body, "record_sha256": _sha256_bytes(_canonical_json_bytes(body))}
+    _atomic_write_0600(intent_path, _canonical_json_bytes(envelope))
+    _atomic_write_0600(cs_path, raw_bytes)
+    if hook is not None:
+        hook("after_json_before_sha", cs_path)
+    _atomic_write_0600(sha_path, f"{digest}  {cs_path.name}\n".encode("utf-8"))
+    intent_path.unlink()
+    _fsync_dir(cs_path.parent)
+    return digest
+
+
+def install_detached_control_state_snapshot(
+    *,
+    source_path: Path,
+    dest_path: Path,
+    expect_rollout_id: str | None = None,
+    allow_older_generation: bool = False,
+) -> dict[str, Any]:
+    """Validate and install a detached two-file snapshot under the destination `.control.lock`."""
+    clean_expect_rollout: str | None = None
+    if expect_rollout_id is not None:
+        if not isinstance(expect_rollout_id, str) or not expect_rollout_id.strip():
+            raise ValueError("expect_rollout_id must be a non-empty string")
+        clean_expect_rollout = expect_rollout_id.strip()
+    src_sha_path = source_path.with_name(source_path.name + ".sha256")
+    if source_path.is_symlink():
+        raise ValueError(f"incoming detached controller state must not be a symlink: {source_path}")
+    if src_sha_path.is_symlink():
+        raise ValueError(f"incoming detached controller state sidecar must not be a symlink: {src_sha_path}")
+    src_raw = _read_regular_bytes(source_path, "incoming detached controller state")
+    src_digest = _sha256_bytes(src_raw)
+    _verify_mandatory_sidecar(source_path, src_digest, "incoming detached controller state")
+    try:
+        src_data = json.loads(src_raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"incoming detached controller state is invalid UTF-8 JSON: {exc}") from exc
+    if not isinstance(src_data, dict):
+        raise ValueError("incoming detached controller state must be a JSON object")
+    if src_data.get("schema") != SCHEMA:
+        raise ValueError(f"unsupported incoming detached snapshot schema: {src_data.get('schema')!r}")
+    incoming_status = src_data.get("status")
+    if incoming_status not in ("ADMITTED", "REVOKED"):
+        raise ValueError(f"incoming detached snapshot status must be ADMITTED or REVOKED, got {incoming_status!r}")
+    if src_data.get("authoritative_state_indeterminate") is True:
+        raise ValueError("refusing to install indeterminate detached controller snapshot")
+    incoming_gen = src_data.get("generation")
+    if isinstance(incoming_gen, bool) or type(incoming_gen) is not int or incoming_gen < 1:
+        raise ValueError(f"incoming detached snapshot generation must be an int >= 1, got {incoming_gen!r}")
+    incoming_rollout_raw = src_data.get("rollout_id")
+    if not isinstance(incoming_rollout_raw, str) or not incoming_rollout_raw.strip():
+        raise ValueError(f"incoming detached snapshot missing non-empty rollout_id: {incoming_rollout_raw!r}")
+    incoming_rollout = incoming_rollout_raw.strip()
+    if clean_expect_rollout is not None and incoming_rollout != clean_expect_rollout:
+        raise ValueError(
+            f"incoming detached snapshot rollout_id {incoming_rollout!r} != expected {clean_expect_rollout!r}"
+        )
+    if not isinstance(src_data.get("in_flight"), dict) or not isinstance(src_data.get("completed_operations"), list):
+        raise ValueError("incoming detached snapshot missing valid in_flight dict or completed_operations list")
+    if source_path.resolve() == dest_path.resolve():
+        raise ValueError(f"incoming detached snapshot source and dest must differ: {dest_path}")
+
+    if _DETACHED_INSTALL_LOCK_HOOK is not None:
+        _DETACHED_INSTALL_LOCK_HOOK("before_lock", dest_path)
+    with _control_lock(dest_path.parent):
+        dest_sha = dest_path.with_name(dest_path.name + ".sha256")
+        dest_gen_dir = dest_path.parent / f".{dest_path.name}.generations"
+        dest_intent = _detached_write_intent_path(dest_path)
+        if dest_path.is_symlink():
+            raise ValueError(f"controller state path must not be a symlink: {dest_path}")
+        if dest_sha.is_symlink():
+            raise ValueError(f"controller state sha256 sidecar must not be a symlink: {dest_sha}")
+        if dest_gen_dir.is_symlink():
+            raise ValueError(f"controller state generations directory must not be a symlink: {dest_gen_dir}")
+        if dest_intent.is_symlink():
+            raise ValueError(f"detached snapshot write-intent must not be a symlink: {dest_intent}")
+        if dest_gen_dir.exists():
+            raise ValueError(
+                f"refusing detached snapshot install into generation-journaled controller directory: {dest_gen_dir}"
+            )
+        if _DETACHED_INSTALL_LOCK_HOOK is not None:
+            _DETACHED_INSTALL_LOCK_HOOK("inside_lock", dest_path)
+        _reconcile_detached_write_intent_locked(dest_path)
+        if not allow_older_generation and (dest_path.exists() or dest_sha.exists()):
+            try:
+                existing_dest, existing_sha = _read_regular_json(dest_path, "existing detached controller state")
+                _verify_mandatory_sidecar(dest_path, existing_sha, "existing detached controller state")
+            except ValueError:
+                existing_dest = None
+            if isinstance(existing_dest, dict) and existing_dest.get("rollout_id") == incoming_rollout:
+                existing_gen = existing_dest.get("generation")
+                if type(existing_gen) is int and incoming_gen < existing_gen:
+                    raise ValueError(
+                        f"refusing to install older detached snapshot generation {incoming_gen} "
+                        f"over generation {existing_gen} for rollout_id={incoming_rollout!r}"
+                    )
+                if (
+                    type(existing_gen) is int
+                    and incoming_gen == existing_gen
+                    and existing_dest.get("status") == "REVOKED"
+                    and incoming_status == "ADMITTED"
+                ):
+                    raise ValueError(
+                        f"refusing to overwrite REVOKED detached snapshot at generation {existing_gen} "
+                        "with same-generation ADMITTED snapshot"
+                    )
+        _write_detached_snapshot_pair_locked(
+            dest_path,
+            src_raw,
+            src_digest,
+            op="install",
+            rollout_id=incoming_rollout,
+            generation=incoming_gen,
+            status=incoming_status,
+            hook=_DETACHED_INSTALL_LOCK_HOOK,
+        )
+    return {**src_data, "ok": True, "installed": True, "control_state_sha256": src_digest, "dest": str(dest_path)}
 
 
 def revoke_detached_control_state_snapshot(
@@ -2765,6 +2996,7 @@ def revoke_detached_control_state_snapshot(
                 clock=clock,
             )
 
+        _reconcile_detached_write_intent_locked(control_state_path)
         has_snapshot = control_state_path.exists() or sha_path.exists()
         if detached_only and not has_snapshot:
             return {
@@ -2818,11 +3050,13 @@ def revoke_detached_control_state_snapshot(
             and revoke_corrupt_only_if_revoked
             and authoritative_status != "REVOKED"
         ):
-            return {
-                "ok": True,
-                "skipped": True,
-                "skip_reason": "corrupt_snapshot_ignored_non_revoked",
-            }
+            raise ValueError(
+                f"detached controller snapshot is corrupt while authoritative controller status is "
+                f"{authoritative_status!r}; refresh via install-detached-control-state before retrying: "
+                f"{indeterminate_err}"
+            )
+        if _DETACHED_REVOKE_LOCK_HOOK is not None:
+            _DETACHED_REVOKE_LOCK_HOOK("inside_lock_after_read", control_state_path)
 
         if indeterminate_err is None and has_snapshot and isinstance(existing, dict):
             if (
@@ -2898,7 +3132,18 @@ def revoke_detached_control_state_snapshot(
             }
             if "rollout_scope" in existing:
                 state["rollout_scope"] = existing["rollout_scope"]
-        digest = _write_json_with_sidecar(control_state_path, state)
+        raw_state = _canonical_json_bytes(state)
+        digest = _sha256_bytes(raw_state)
+        _write_detached_snapshot_pair_locked(
+            control_state_path,
+            raw_state,
+            digest,
+            op="revoke",
+            rollout_id=str(state.get("rollout_id") or "unknown"),
+            generation=int(state["generation"]),
+            status=str(state["status"]),
+            hook=_DETACHED_REVOKE_LOCK_HOOK,
+        )
     return {**state, "ok": True, "skipped": False, "control_state_sha256": digest}
 
 
@@ -6506,6 +6751,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--expect-rollout-id", default=None)
     p_cr.add_argument("--expect-generation", type=int, default=None)
 
+    p_idcs = sub.add_parser(
+        "install-detached-control-state",
+        help="Validate and install a detached two-file control_state.json snapshot under destination .control.lock.",
+    )
+    p_idcs.add_argument("--source", required=True, type=Path)
+    p_idcs.add_argument("--dest", required=True, type=Path)
+    p_idcs.add_argument("--expect-rollout-id", default=None)
+    p_idcs.add_argument("--allow-older-generation", action="store_true")
+
     p_isa = sub.add_parser(
         "controller-ingest-switch-approval",
         help="Authenticate an SSH-signed Paseo question-card event and store its derived approval decision.",
@@ -6835,6 +7089,13 @@ def main(argv: list[str] | None = None) -> int:
                 rollout_id=args.rollout_id,
                 expect_rollout_id=args.expect_rollout_id,
                 expect_generation=args.expect_generation,
+            )
+        elif args.cmd == "install-detached-control-state":
+            result = install_detached_control_state_snapshot(
+                source_path=args.source,
+                dest_path=args.dest,
+                expect_rollout_id=args.expect_rollout_id,
+                allow_older_generation=bool(args.allow_older_generation),
             )
         elif args.cmd == "controller-ingest-switch-approval":
             result = ingest_switch_approval_event(
