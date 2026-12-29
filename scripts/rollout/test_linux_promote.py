@@ -14,12 +14,14 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -255,11 +257,13 @@ class LinuxPromoteTests(unittest.TestCase):
         (self.vps_home / "paseo.pid").write_text(
             json.dumps({"pid": 4001, "serverId": "srv_N-kMZYxz7uv1"}), encoding="utf-8"
         )
+        (self.vps_home / "server-id").write_text("srv_N-kMZYxz7uv1\n", encoding="utf-8")
         self.dann_home = self.tmp / "dann-service-home"
         self.dann_home.mkdir()
         (self.dann_home / "paseo.pid").write_text(
             json.dumps({"pid": 5001, "serverId": "srv_DIviLykMZPIM"}), encoding="utf-8"
         )
+        (self.dann_home / "server-id").write_text("srv_DIviLykMZPIM\n", encoding="utf-8")
 
         self.eval_out = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paseo-bin-0.21.1-fork15"
         self.eval_drv = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-paseo-bin-0.21.1-fork15.drv"
@@ -409,6 +413,37 @@ class LinuxPromoteTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, effective_service, "")
             if label in ("check no queued nixos-upgrade jobs", "verify zero queued nixos-upgrade jobs post-switch"):
                 return subprocess.CompletedProcess(argv, 0, list_jobs, "")
+            if label == "verify promote switch target identity":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"ok": True, "hostname": host, "server_id": expected_sid}),
+                    "",
+                )
+            if label == "fence promote switch launch":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"status": "exited", "state": "exited", "returncode": 0}),
+                    "",
+                )
+            if label == "pinned nixos-rebuild switch activation":
+                if argv and argv[0] != "ssh" and len(argv) >= 13 and argv[4] == lp._TARGET_SWITCH_LAUNCHER_CODE:
+                    fence_dir = Path(argv[5])
+                    sw_unit = argv[6]
+                    fence_dir.mkdir(parents=True, exist_ok=True)
+                    state_path = fence_dir / f".promote-switch-{sw_unit}.json"
+                    payload = {
+                        "schema": 1,
+                        "host": argv[7],
+                        "rollout_id": argv[8],
+                        "grant_id": argv[9],
+                        "switch_unit": sw_unit,
+                        "state": "exited",
+                        "returncode": 0,
+                        "launcher_pid": os.getpid(),
+                        "updated_at": mcr._format_utc(self.now),
+                    }
+                    mcr._atomic_write_0600(state_path, (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+                return subprocess.CompletedProcess(argv, 0, '{"status":"ready"}', "")
             if label == "check promote switch unit exited":
                 return subprocess.CompletedProcess(
                     argv, 0,
@@ -3756,6 +3791,20 @@ class LinuxPromoteTests(unittest.TestCase):
 
         def runner_h1b(argv, *, label, **kw):
             if label == "pinned nixos-rebuild switch activation":
+                if len(argv) >= 13 and argv[4] == lp._TARGET_SWITCH_LAUNCHER_CODE:
+                    mcr._atomic_write_0600(
+                        Path(argv[5]) / f".promote-switch-{argv[6]}.json",
+                        (json.dumps({
+                            "schema": 1,
+                            "host": argv[7],
+                            "rollout_id": argv[8],
+                            "grant_id": argv[9],
+                            "switch_unit": argv[6],
+                            "state": "submitting",
+                            "launcher_pid": os.getpid(),
+                            "updated_at": mcr._format_utc(self.now),
+                        }, sort_keys=True) + "\n").encode("utf-8"),
+                    )
                 raise _HardCrash("simulated worker death while switch unit runs")
             return base_h1b(argv, label=label, **kw)
 
@@ -3800,6 +3849,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 ),
                 control_state_path=self.vps_ctrl / "control_state.json",
                 cgroup_probe=lambda _cg: {"status": "populated", "populated": 1},
+                hostname_fn=lambda: "vps-hub",
                 now=self.now,
             )
         auth_fenced1 = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
@@ -3827,6 +3877,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 ),
                 control_state_path=self.vps_ctrl / "control_state.json",
                 cgroup_probe=lambda _cg: {"status": "populated", "populated": 1},
+                hostname_fn=lambda: "vps-hub",
                 now=self.now,
             )
         self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
@@ -3846,6 +3897,7 @@ class LinuxPromoteTests(unittest.TestCase):
             ),
             control_state_path=self.vps_ctrl / "control_state.json",
             cgroup_probe=lambda _cg: {"status": "unpopulated", "populated": 0, "procs": []},
+            hostname_fn=lambda: "vps-hub",
             now=self.now,
         )
         self.assertTrue(rec_h1b["ok"])
@@ -3868,6 +3920,20 @@ class LinuxPromoteTests(unittest.TestCase):
 
         def runner_h1c(argv, *, label, **kw):
             if label == "pinned nixos-rebuild switch activation":
+                if len(argv) >= 13 and argv[4] == lp._TARGET_SWITCH_LAUNCHER_CODE:
+                    mcr._atomic_write_0600(
+                        Path(argv[5]) / f".promote-switch-{argv[6]}.json",
+                        (json.dumps({
+                            "schema": 1,
+                            "host": argv[7],
+                            "rollout_id": argv[8],
+                            "grant_id": argv[9],
+                            "switch_unit": argv[6],
+                            "state": "submitting",
+                            "launcher_pid": os.getpid(),
+                            "updated_at": mcr._format_utc(self.now),
+                        }, sort_keys=True) + "\n").encode("utf-8"),
+                    )
                 raise subprocess.TimeoutExpired(cmd=argv, timeout=30)
             if label == "check promote switch unit exited":
                 return subprocess.CompletedProcess(
@@ -3903,12 +3969,29 @@ class LinuxPromoteTests(unittest.TestCase):
                 approval_sha256="5" * 64, reason="blocked after timeout while active", now=self.now,
             )
         intent_h1c = sorted(run_h1c.glob("consume-intent-pre-activate-*.json"))[0]
+        rec_h1c_pre = mcr._read_atomic_journal(intent_h1c, "h1c-pre")
+        mcr._atomic_write_0600(
+            run_h1c / f".promote-switch-{rec_h1c_pre['switch_unit']}.json",
+            (json.dumps({
+                "schema": 1,
+                "host": "vps-hub",
+                "rollout_id": self.rollout_id,
+                "grant_id": rec_h1c_pre["grant_id"],
+                "switch_unit": rec_h1c_pre["switch_unit"],
+                "state": "exited",
+                "returncode": 1,
+                "launcher_pid": os.getpid(),
+                "updated_at": mcr._format_utc(self.now),
+            }, sort_keys=True) + "\n").encode("utf-8"),
+        )
         rec_h1c = lp.reconcile_consume_intent_file(
             intent_h1c, controller_cmd=self.controller_cmd,
             reason="replay after timed-out switch exited",
             runner=self._hybrid_runner(host="vps-hub"),
             control_state_path=self.vps_ctrl / "control_state.json",
-            cgroup_probe=lambda _cg: {"status": "absent"}, now=self.now,
+            cgroup_probe=lambda _cg: {"status": "absent"},
+            hostname_fn=lambda: "vps-hub",
+            now=self.now,
         )
         self.assertTrue(rec_h1c["ok"])
         self.assertEqual(json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"], {})
@@ -4023,6 +4106,700 @@ class LinuxPromoteTests(unittest.TestCase):
                 runner=_forbid_m1, now=self.now,
             )
         self.assertEqual(m1_bad_calls, [])
+
+    def test_r16_h1_h2_m1_target_identity_launch_fence_and_probe_error_revocation(self) -> None:
+        class _HardCrash(BaseException):
+            pass
+
+        def _snap_auth(name: str) -> Path:
+            dest = self.tmp / f"r16-snap-{name}"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            shutil.copy2(self.auth_ctrl / "control_state.json", dest / "control_state.json")
+            shutil.copy2(self.auth_ctrl / "control_state.json.sha256", dest / "control_state.json.sha256")
+            if (self.auth_ctrl / ".control_state.json.generations").exists():
+                shutil.copytree(
+                    self.auth_ctrl / ".control_state.json.generations",
+                    dest / ".control_state.json.generations",
+                )
+            return dest
+
+        def _reset_state(snap: Path) -> None:
+            shutil.copy2(snap / "control_state.json", self.auth_ctrl / "control_state.json")
+            shutil.copy2(snap / "control_state.json.sha256", self.auth_ctrl / "control_state.json.sha256")
+            gen_dst = self.auth_ctrl / ".control_state.json.generations"
+            if gen_dst.exists():
+                shutil.rmtree(gen_dst)
+            if (snap / ".control_state.json.generations").exists():
+                shutil.copytree(snap / ".control_state.json.generations", gen_dst)
+            for ctrl_dst in (self.vps_ctrl, self.dann_ctrl):
+                shutil.copy2(snap / "control_state.json", ctrl_dst / "control_state.json")
+                shutil.copy2(snap / "control_state.json.sha256", ctrl_dst / "control_state.json.sha256")
+                g = ctrl_dst / ".control_state.json.generations"
+                if g.exists():
+                    shutil.rmtree(g)
+            subprocess.run(
+                ["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(self.dann_deploy_repo), "push", "--force", "-q", str(self.bare_dann), f"{self.prev_sha}:refs/heads/deploy-dann"],
+                check=True,
+            )
+
+        def _crash_at_switch(host: str, run_dir: Path, *, mode: str = "full", target_ssh: str | None = None,
+                             target_run_dir: Path | None = None, target_kit_dir: Path | None = None,
+                             paseo_home: Path | None = None, deploy_repo: Path | None = None,
+                             approval_file: Path | None = None, ctrl_dir: Path | None = None,
+                             capture_argv: list[list[str]] | None = None) -> Path:
+            eff_ctrl = ctrl_dir or (self.vps_ctrl if host == "vps-hub" else self.dann_ctrl)
+            eff_home = paseo_home or (self.vps_home if host == "vps-hub" else self.dann_home)
+            eff_repo = deploy_repo or (self.deploy_repo if host == "vps-hub" else self.dann_deploy_repo)
+            eff_appr = approval_file or (self.vps_approval if host == "vps-hub" else self.dann_approval)
+            base_r = self._hybrid_runner(host=host)
+            km_data = json.loads((eff_ctrl / "kit-manifest.json").read_text(encoding="utf-8"))
+            expected_sid = lp.HOST_DEPLOY_CONTRACTS[host]["expected_server_id"]
+
+            def _r(argv, *, label, **kw):
+                if label == "pinned nixos-rebuild switch activation":
+                    if capture_argv is not None:
+                        capture_argv.append(list(argv))
+                    raise _HardCrash("simulated launcher death before switch submission")
+                if argv[0] == "ssh":
+                    if label == "verify remote hostname":
+                        return subprocess.CompletedProcess(argv, 0, f"{host}\n", "")
+                    if label == "verify remote target kit manifest":
+                        return subprocess.CompletedProcess(argv, 0, json.dumps({"files": km_data["files"]}), "")
+                    if label == "verify remote paseo.service":
+                        return subprocess.CompletedProcess(
+                            argv, 0,
+                            f"User={host}\nMainPID=5001\nActiveState=active\nSubState=running\nEnvironment=PASEO_HOME={eff_home}\n",
+                            "",
+                        )
+                    if label == "read remote paseo.pid":
+                        return subprocess.CompletedProcess(argv, 0, json.dumps({"pid": 5001, "serverId": expected_sid}), "")
+                    if label == "verify remote daemon server_id":
+                        return subprocess.CompletedProcess(
+                            argv, 0,
+                            json.dumps({"localDaemon": "running", "connectedDaemon": "reachable", "serverId": expected_sid, "pid": 5001}),
+                            "",
+                        )
+                    if label == "read remote nixos-upgrade script":
+                        branch = lp.HOST_DEPLOY_CONTRACTS[host]["deploy_branch"]
+                        repo_slug = "frdminc/site-djbclark" if host == "vps-hub" else "djbclark/site-dann"
+                        return subprocess.CompletedProcess(
+                            argv, 0,
+                            f"#!/bin/sh\nnixos-rebuild switch --flake 'github:{repo_slug}/{branch}?dir=nixos#{host}'\n",
+                            "",
+                        )
+                    if label.startswith("remote lstat "):
+                        return subprocess.CompletedProcess(argv, 0, "ENOENT\n", "")
+                    if label == "write remote readiness-before.json" or label.startswith("mirror remote "):
+                        return subprocess.CompletedProcess(argv, 0, "", "")
+                return base_r(argv, label=label, **kw)
+
+            kwargs: dict = dict(
+                host=host, run_dir=run_dir, paseo_home=eff_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=eff_repo, deploy_branch=lp.HOST_DEPLOY_CONTRACTS[host]["deploy_branch"],
+                deploy_remote="origin", target_sha=self.target_sha, approval_file=eff_appr,
+                receipt_path=eff_ctrl / "mac-canary-pass.json",
+                pins_file=eff_ctrl / "pins.json", control_state_path=eff_ctrl / "control_state.json",
+                kit_manifest_path=eff_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, mode=mode, apply=True, runner=_r,
+                hostname_fn=lambda: host, local_clock=self.safe_local_clock, now=self.now,
+            )
+            if target_ssh is not None:
+                kwargs.update(
+                    target_ssh=target_ssh,
+                    target_run_dir=target_run_dir,
+                    target_kit_dir=target_kit_dir,
+                )
+            with self.assertRaises(_HardCrash):
+                lp.run_linux_promote(**kwargs)
+            return sorted(run_dir.glob("consume-intent-pre-activate-*.json"))[0]
+
+        snap = _snap_auth("base")
+
+        # ---- H1a: wrong remote SSH host on null-SSH intent leaves slot intact & preserves switch_target_ssh=None ----
+        _reset_state(snap)
+        run_h1a = self.tmp / "r16-h1a"
+        run_h1a.mkdir(mode=0o700)
+        intent_h1a = _crash_at_switch("vps-hub", run_h1a)
+        self.assertIsNone(mcr._read_atomic_journal(intent_h1a, "h1a-pre")["switch_target_ssh"])
+        h1a_seen: list[str] = []
+        base_vps = self._hybrid_runner(host="vps-hub")
+
+        def _wrong_ssh_dann(argv, *, label, **kw):
+            h1a_seen.append(label)
+            if label == "verify promote switch target identity":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"ok": True, "hostname": "dann", "server_id": "srv_DIviLykMZPIM"}),
+                    "",
+                )
+            if label in ("fence promote switch launch", "check promote switch unit exited", "probe remote cgroup v2", "check no queued promote switch jobs"):
+                raise AssertionError(f"wrong host must fail before {label}")
+            return base_vps(argv, label=label, **kw)
+
+        with self.assertRaises(lp.SwitchStillActiveError):
+            lp.reconcile_consume_intent_file(
+                intent_h1a, controller_cmd=self.controller_cmd,
+                reason="wrong remote host probe on null-SSH intent",
+                runner=_wrong_ssh_dann,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                target_ssh="dann", now=self.now,
+            )
+        for forbidden in ("fence promote switch launch", "check promote switch unit exited", "probe remote cgroup v2", "check no queued promote switch jobs"):
+            self.assertNotIn(forbidden, h1a_seen)
+        auth_h1a = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_h1a["status"], "REVOKED")
+        self.assertIn("vps-hub", auth_h1a["in_flight"])
+        self.assertIsNone(mcr._read_atomic_journal(intent_h1a, "h1a-post")["switch_target_ssh"])
+        with self.assertRaisesRegex(ValueError, "in_flight"):
+            mcr.claim_controller_rollback(
+                control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+                approval_sha256="a" * 64, reason="blocked after wrong-host replay", now=self.now,
+            )
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            mcr.issue_controller_grant(
+                control_dir=self.auth_ctrl, host="dann", target_sha=self.target_sha,
+                phase="pre-promote", repo_root=self.repo, now=self.now,
+            )
+
+        def _right_ssh_vps(argv, *, label, **kw):
+            if label == "verify promote switch target identity":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"ok": True, "hostname": "vps-hub", "server_id": "srv_N-kMZYxz7uv1"}),
+                    "",
+                )
+            if label == "fence promote switch launch":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"status": "cancelled", "state": "cancelled", "newly_cancelled": True}),
+                    "",
+                )
+            return base_vps(argv, label=label, **kw)
+
+        rec_h1a = lp.reconcile_consume_intent_file(
+            intent_h1a, controller_cmd=self.controller_cmd,
+            reason="right remote host recovery on null-SSH intent",
+            runner=_right_ssh_vps,
+            control_state_path=self.vps_ctrl / "control_state.json",
+            target_ssh="vps-hub", now=self.now,
+        )
+        self.assertTrue(rec_h1a["ok"])
+        self.assertEqual(rec_h1a["state"], "reconciled_revoked")
+        self.assertIsNone(rec_h1a["switch_target_ssh"])
+        self.assertEqual(rec_h1a["reconciled_via_ssh"], "vps-hub")
+        rb_h1a = mcr.claim_controller_rollback(
+            control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+            approval_sha256="a" * 64, reason="unblocked after right-host replay", now=self.now,
+        )
+        self.assertTrue(rb_h1a["ok"])
+
+        # ---- H1b: wrong local hostname and wrong local server-id leave slot intact ----
+        _reset_state(snap)
+        run_h1b = self.tmp / "r16-h1b"
+        run_h1b.mkdir(mode=0o700)
+        intent_h1b = _crash_at_switch("vps-hub", run_h1b)
+
+        def _forbid_systemd(argv, *, label, **kw):
+            if label in ("check promote switch unit exited", "check no queued promote switch jobs"):
+                raise AssertionError(f"local identity mismatch must stop before {label}")
+            return base_vps(argv, label=label, **kw)
+
+        with self.assertRaises(lp.SwitchStillActiveError):
+            lp.reconcile_consume_intent_file(
+                intent_h1b, controller_cmd=self.controller_cmd,
+                reason="wrong local hostname",
+                runner=_forbid_systemd,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "mac", now=self.now,
+            )
+        self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
+
+        sid_file = self.vps_home / "server-id"
+        orig_sid = sid_file.read_text(encoding="utf-8")
+        try:
+            sid_file.write_text("srv_WRONG\n", encoding="utf-8")
+            with self.assertRaises(lp.SwitchStillActiveError):
+                lp.reconcile_consume_intent_file(
+                    intent_h1b, controller_cmd=self.controller_cmd,
+                    reason="wrong local server-id",
+                    runner=_forbid_systemd,
+                    control_state_path=self.vps_ctrl / "control_state.json",
+                    hostname_fn=lambda: "vps-hub", now=self.now,
+                )
+        finally:
+            sid_file.write_text(orig_sid, encoding="utf-8")
+        self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
+
+        # ---- H1c: misdirected remote SSH alias on coordinated dann intent leaves slot intact ----
+        _reset_state(snap)
+        run_h1c = self.tmp / "r16-h1c"
+        run_h1c.mkdir(mode=0o700)
+        dann_target_run = self.tmp / "r16-h1c-dann-run"
+        dann_target_run.mkdir(mode=0o700)
+        dann_target_kit = self.tmp / "r16-h1c-dann-repo" / "scripts" / "rollout"
+        intent_h1c = _crash_at_switch(
+            "dann", run_h1c, mode="coordinated", target_ssh="dann",
+            target_run_dir=dann_target_run, target_kit_dir=dann_target_kit,
+        )
+        self.assertEqual(mcr._read_atomic_journal(intent_h1c, "h1c-pre")["switch_target_ssh"], "dann")
+        base_dann = self._hybrid_runner(host="dann")
+
+        def _misdirected_alias(argv, *, label, **kw):
+            if label == "verify promote switch target identity":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"ok": True, "hostname": "vps-hub", "server_id": "srv_N-kMZYxz7uv1"}),
+                    "",
+                )
+            if label in ("fence promote switch launch", "check promote switch unit exited", "probe remote cgroup v2", "check no queued promote switch jobs"):
+                raise AssertionError(f"misdirected alias must stop before {label}")
+            return base_dann(argv, label=label, **kw)
+
+        with self.assertRaises(lp.SwitchStillActiveError):
+            lp.reconcile_consume_intent_file(
+                intent_h1c, controller_cmd=self.controller_cmd,
+                reason="misdirected ssh dann alias",
+                runner=_misdirected_alias,
+                control_state_path=self.dann_ctrl / "control_state.json",
+                now=self.now,
+            )
+        auth_h1c = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_h1c["status"], "REVOKED")
+        self.assertIn("dann", auth_h1c["in_flight"])
+        self.assertEqual(mcr._read_atomic_journal(intent_h1c, "h1c-post")["switch_target_ssh"], "dann")
+
+        # ---- H2a: REAL delayed launcher blocked before target lock exits 97 after replay cancels fence ----
+        _reset_state(snap)
+        run_h2a = self.tmp / "r16-h2a"
+        run_h2a.mkdir(mode=0o700)
+        captured_h2a: list[list[str]] = []
+        intent_h2a = _crash_at_switch("vps-hub", run_h2a, capture_argv=captured_h2a)
+        rec_h2a_pre = mcr._read_atomic_journal(intent_h2a, "h2a-pre")
+        gate_h2a = run_h2a / "release-delayed.gate"
+        sentinel_h2a = run_h2a / "switch-ran.sentinel"
+        wrapper_h2a = (
+            "import pathlib, socket, sys, time\n"
+            "gate = pathlib.Path(sys.argv[1])\n"
+            "code = sys.argv[2]\n"
+            "rest = sys.argv[3:]\n"
+            "while not gate.exists(): time.sleep(0.02)\n"
+            "socket.gethostname = lambda: 'vps-hub'\n"
+            "sys.argv = ['launcher', *rest]\n"
+            "exec(compile(code, 'launcher', 'exec'), {'__name__': '__main__'})\n"
+        )
+        inner_h2a = [
+            sys.executable, "-I", "-B", "-c",
+            "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('ran\\n', encoding='utf-8')",
+            str(sentinel_h2a),
+        ]
+        fenced_h2a = lp._build_fenced_switch_argv(
+            python_bin=sys.executable,
+            fence_dir=str(run_h2a),
+            switch_unit=rec_h2a_pre["switch_unit"],
+            host="vps-hub",
+            rollout_id=self.rollout_id,
+            grant_id=rec_h2a_pre["grant_id"],
+            paseo_home=str(self.vps_home),
+            transient_switch_argv=inner_h2a,
+        )
+        proc_h2a = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", wrapper_h2a, str(gate_h2a), fenced_h2a[4], *fenced_h2a[5:]],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            rec_h2a = lp.reconcile_consume_intent_file(
+                intent_h2a, controller_cmd=self.controller_cmd,
+                reason="cancel delayed launcher before registration",
+                runner=self._hybrid_runner(host="vps-hub"),
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub",
+                cgroup_probe=lambda _cg: {"status": "absent"},
+                now=self.now,
+            )
+            self.assertTrue(rec_h2a["ok"])
+            self.assertEqual(rec_h2a["state"], "reconciled_revoked")
+            self.assertEqual(json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"], {})
+            gate_h2a.write_text("go\n", encoding="utf-8")
+            _out_h2a, err_h2a = proc_h2a.communicate(timeout=15)
+        finally:
+            if proc_h2a.poll() is None:
+                proc_h2a.kill()
+                proc_h2a.communicate(timeout=5)
+        self.assertEqual(proc_h2a.returncode, 97, err_h2a)
+        self.assertIn("CANCELLED", err_h2a)
+        self.assertFalse(sentinel_h2a.exists())
+
+        # ---- H2b: REAL launcher holding LOCK_EX before unit registration blocks replay until exited ----
+        _reset_state(snap)
+        run_h2b = self.tmp / "r16-h2b"
+        run_h2b.mkdir(mode=0o700)
+        intent_h2b = _crash_at_switch("vps-hub", run_h2b)
+        rec_h2b_pre = mcr._read_atomic_journal(intent_h2b, "h2b-pre")
+        started_h2b = run_h2b / "started.flag"
+        release_h2b = run_h2b / "release.flag"
+        finished_h2b = run_h2b / "finished.flag"
+        wrapper_h2b = (
+            "import socket, sys\n"
+            "code = sys.argv[1]\n"
+            "rest = sys.argv[2:]\n"
+            "socket.gethostname = lambda: 'vps-hub'\n"
+            "sys.argv = ['launcher', *rest]\n"
+            "exec(compile(code, 'launcher', 'exec'), {'__name__': '__main__'})\n"
+        )
+        inner_h2b = [
+            sys.executable, "-I", "-B", "-c",
+            "import pathlib, sys, time\n"
+            "pathlib.Path(sys.argv[1]).write_text('s\\n', encoding='utf-8')\n"
+            "rel = pathlib.Path(sys.argv[2])\n"
+            "while not rel.exists():\n"
+            "    time.sleep(0.02)\n"
+            "pathlib.Path(sys.argv[3]).write_text('f\\n', encoding='utf-8')\n",
+            str(started_h2b), str(release_h2b), str(finished_h2b),
+        ]
+        fenced_h2b = lp._build_fenced_switch_argv(
+            python_bin=sys.executable,
+            fence_dir=str(run_h2b),
+            switch_unit=rec_h2b_pre["switch_unit"],
+            host="vps-hub",
+            rollout_id=self.rollout_id,
+            grant_id=rec_h2b_pre["grant_id"],
+            paseo_home=str(self.vps_home),
+            transient_switch_argv=inner_h2b,
+        )
+        state_h2b = run_h2b / f".promote-switch-{rec_h2b_pre['switch_unit']}.json"
+        proc_h2b = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", wrapper_h2b, fenced_h2b[4], *fenced_h2b[5:]],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if proc_h2b.poll() is not None:
+                    break
+                if started_h2b.exists() and state_h2b.is_file():
+                    if json.loads(state_h2b.read_text(encoding="utf-8")).get("state") == "submitting":
+                        break
+                time.sleep(0.02)
+            if not started_h2b.exists():
+                out_dbg, err_dbg = proc_h2b.communicate(timeout=5)
+                self.fail(f"H2b launcher failed before start (rc={proc_h2b.returncode}): out={out_dbg!r} err={err_dbg!r}")
+            self.assertEqual(json.loads(state_h2b.read_text(encoding="utf-8"))["state"], "submitting")
+            with self.assertRaisesRegex(lp.SwitchStillActiveError, "locked_active"):
+                lp.reconcile_consume_intent_file(
+                    intent_h2b, controller_cmd=self.controller_cmd,
+                    reason="replay while launcher holds target lock",
+                    runner=self._hybrid_runner(host="vps-hub"),
+                    control_state_path=self.vps_ctrl / "control_state.json",
+                    hostname_fn=lambda: "vps-hub",
+                    cgroup_probe=lambda _cg: {"status": "absent"},
+                    now=self.now,
+                )
+            self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
+            with self.assertRaisesRegex(ValueError, "in_flight"):
+                mcr.claim_controller_rollback(
+                    control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+                    approval_sha256="b" * 64, reason="blocked while launcher locked", now=self.now,
+                )
+            release_h2b.write_text("go\n", encoding="utf-8")
+            _out_h2b, err_h2b = proc_h2b.communicate(timeout=15)
+        finally:
+            if proc_h2b.poll() is None:
+                proc_h2b.kill()
+                proc_h2b.communicate(timeout=5)
+            else:
+                if proc_h2b.stdout is not None and not proc_h2b.stdout.closed:
+                    proc_h2b.stdout.close()
+                if proc_h2b.stderr is not None and not proc_h2b.stderr.closed:
+                    proc_h2b.stderr.close()
+        self.assertEqual(proc_h2b.returncode, 0, err_h2b)
+        self.assertTrue(finished_h2b.exists())
+        self.assertEqual(json.loads(state_h2b.read_text(encoding="utf-8"))["state"], "exited")
+        rec_h2b = lp.reconcile_consume_intent_file(
+            intent_h2b, controller_cmd=self.controller_cmd,
+            reason="replay after launcher wrote exited",
+            runner=self._hybrid_runner(host="vps-hub"),
+            control_state_path=self.vps_ctrl / "control_state.json",
+            hostname_fn=lambda: "vps-hub",
+            cgroup_probe=lambda _cg: {"status": "absent"},
+            now=self.now,
+        )
+        self.assertTrue(rec_h2b["ok"])
+        self.assertEqual(rec_h2b["state"], "reconciled_revoked")
+        self.assertEqual(json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"], {})
+
+        # ---- H2c: dead launcher in 'submitting' with absent unit (or empty InvocationID) stays fenced ----
+        _reset_state(snap)
+        run_h2c = self.tmp / "r16-h2c"
+        run_h2c.mkdir(mode=0o700)
+        intent_h2c = _crash_at_switch("vps-hub", run_h2c)
+        rec_h2c_pre = mcr._read_atomic_journal(intent_h2c, "h2c-pre")
+        mcr._atomic_write_0600(
+            run_h2c / f".promote-switch-{rec_h2c_pre['switch_unit']}.json",
+            (json.dumps({
+                "schema": 1,
+                "host": "vps-hub",
+                "rollout_id": self.rollout_id,
+                "grant_id": rec_h2c_pre["grant_id"],
+                "switch_unit": rec_h2c_pre["switch_unit"],
+                "state": "submitting",
+                "launcher_pid": 999999,
+                "updated_at": mcr._format_utc(self.now),
+            }, sort_keys=True) + "\n").encode("utf-8"),
+        )
+        with self.assertRaisesRegex(lp.SwitchStillActiveError, "indeterminate"):
+            lp.reconcile_consume_intent_file(
+                intent_h2c, controller_cmd=self.controller_cmd,
+                reason="dead launcher submitting with not-found unit",
+                runner=self._hybrid_runner(host="vps-hub"),
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub",
+                cgroup_probe=lambda _cg: {"status": "absent"},
+                now=self.now,
+            )
+        auth_h2c = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_h2c["status"], "REVOKED")
+        self.assertIn("vps-hub", auth_h2c["in_flight"])
+        with self.assertRaisesRegex(ValueError, "in_flight"):
+            mcr.claim_controller_rollback(
+                control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+                approval_sha256="c" * 64, reason="blocked while submitting indeterminate", now=self.now,
+            )
+
+        def _empty_inv_runner(argv, *, label, **kw):
+            if label == "check promote switch unit exited":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    "LoadState=loaded\nActiveState=inactive\nSubState=dead\n"
+                    "MainPID=0\nControlPID=0\nControlGroup=\nResult=\nInvocationID=\n",
+                    "",
+                )
+            return base_vps(argv, label=label, **kw)
+
+        with self.assertRaisesRegex(lp.SwitchStillActiveError, "indeterminate"):
+            lp.reconcile_consume_intent_file(
+                intent_h2c, controller_cmd=self.controller_cmd,
+                reason="dead launcher submitting with empty InvocationID",
+                runner=_empty_inv_runner,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub",
+                cgroup_probe=lambda _cg: {"status": "absent"},
+                now=self.now,
+            )
+        self.assertIn("vps-hub", json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))["in_flight"])
+
+        # ---- M1a: malformed systemctl show output in replay normalizes to SwitchStillActiveError & revokes ----
+        _reset_state(snap)
+        run_m1a = self.tmp / "r16-m1a"
+        run_m1a.mkdir(mode=0o700)
+        intent_m1a = _crash_at_switch("vps-hub", run_m1a)
+
+        def _malformed_show_runner(argv, *, label, **kw):
+            if label == "check promote switch unit exited":
+                return subprocess.CompletedProcess(argv, 0, "MALFORMED_LINE_NO_EQUALS\n", "")
+            return base_vps(argv, label=label, **kw)
+
+        with self.assertRaises(lp.SwitchStillActiveError) as cm_m1a:
+            lp.reconcile_consume_intent_file(
+                intent_m1a, controller_cmd=self.controller_cmd,
+                reason="malformed systemctl show on replay",
+                runner=_malformed_show_runner,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                hostname_fn=lambda: "vps-hub",
+                now=self.now,
+            )
+        self.assertIsInstance(cm_m1a.exception.__cause__, ValueError)
+        auth_m1a = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_m1a["status"], "REVOKED")
+        self.assertIn("vps-hub", auth_m1a["in_flight"])
+        self.assertEqual(json.loads((self.vps_ctrl / "control_state.json").read_text(encoding="utf-8"))["status"], "REVOKED")
+        self.assertTrue(mcr._read_atomic_journal(intent_m1a, "m1a-post").get("last_fence_error"))
+        with self.assertRaisesRegex(ValueError, "in_flight"):
+            mcr.claim_controller_rollback(
+                control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+                approval_sha256="d" * 64, reason="blocked on malformed show", now=self.now,
+            )
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            mcr.issue_controller_grant(
+                control_dir=self.auth_ctrl, host="dann", target_sha=self.target_sha,
+                phase="pre-promote", repo_root=self.repo, now=self.now,
+            )
+
+        # ---- M1b: remote cgroup probe TimeoutExpired in replay normalizes to SwitchStillActiveError & revokes ----
+        _reset_state(snap)
+        run_m1b = self.tmp / "r16-m1b"
+        run_m1b.mkdir(mode=0o700)
+        intent_m1b = _crash_at_switch("vps-hub", run_m1b)
+
+        def _timeout_cg_runner(argv, *, label, **kw):
+            if label == "verify promote switch target identity":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"ok": True, "hostname": "vps-hub", "server_id": "srv_N-kMZYxz7uv1"}),
+                    "",
+                )
+            if label == "fence promote switch launch":
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"status": "cancelled", "state": "cancelled"}),
+                    "",
+                )
+            if label == "probe remote cgroup v2":
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=30)
+            return base_vps(argv, label=label, **kw)
+
+        with self.assertRaises(lp.SwitchStillActiveError) as cm_m1b:
+            lp.reconcile_consume_intent_file(
+                intent_m1b, controller_cmd=self.controller_cmd,
+                reason="remote cgroup timeout on replay",
+                runner=_timeout_cg_runner,
+                control_state_path=self.vps_ctrl / "control_state.json",
+                target_ssh="vps-hub", now=self.now,
+            )
+        self.assertIsInstance(cm_m1b.exception.__cause__, subprocess.TimeoutExpired)
+        auth_m1b = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_m1b["status"], "REVOKED")
+        self.assertIn("vps-hub", auth_m1b["in_flight"])
+        self.assertEqual(json.loads((self.vps_ctrl / "control_state.json").read_text(encoding="utf-8"))["status"], "REVOKED")
+        self.assertTrue(mcr._read_atomic_journal(intent_m1b, "m1b-post").get("last_fence_error"))
+        with self.assertRaisesRegex(ValueError, "in_flight"):
+            mcr.claim_controller_rollback(
+                control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+                approval_sha256="e" * 64, reason="blocked on cgroup timeout", now=self.now,
+            )
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            mcr.issue_controller_grant(
+                control_dir=self.auth_ctrl, host="dann", target_sha=self.target_sha,
+                phase="pre-promote", repo_root=self.repo, now=self.now,
+            )
+
+        # ---- M1c: malformed systemctl show output in run_linux_promote in-process handler (post-switch & switch-failure) ----
+        for case_name, fail_switch in (("post-switch", False), ("switch-failure", True)):
+            _reset_state(snap)
+            run_m1c = self.tmp / f"r16-m1c-{case_name}"
+            run_m1c.mkdir(mode=0o700)
+
+            def _make_m1c_runner(do_fail: bool):
+                def _r(argv, *, label, **kw):
+                    if label == "pinned nixos-rebuild switch activation" and do_fail:
+                        raise RuntimeError("injected switch failure")
+                    if label == "check promote switch unit exited":
+                        return subprocess.CompletedProcess(argv, 0, "MALFORMED_LINE_NO_EQUALS\n", "")
+                    return base_vps(argv, label=label, **kw)
+                return _r
+
+            with self.assertRaises(lp.SwitchStillActiveError) as cm_m1c:
+                lp.run_linux_promote(
+                    host="vps-hub", run_dir=run_m1c, paseo_home=self.vps_home,
+                    paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                    deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                    target_sha=self.target_sha, approval_file=self.vps_approval,
+                    receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                    pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                    kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                    controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                    repo_root=self.repo, apply=True, runner=_make_m1c_runner(fail_switch),
+                    hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+                )
+            if fail_switch:
+                self.assertIsInstance(cm_m1c.exception.__cause__, RuntimeError)
+                self.assertIn("MALFORMED_LINE_NO_EQUALS", str(cm_m1c.exception))
+            else:
+                self.assertIsInstance(cm_m1c.exception.__cause__, ValueError)
+            auth_m1c = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(auth_m1c["status"], "REVOKED")
+            self.assertIn("vps-hub", auth_m1c["in_flight"])
+            self.assertEqual(json.loads((self.vps_ctrl / "control_state.json").read_text(encoding="utf-8"))["status"], "REVOKED")
+            with self.assertRaisesRegex(ValueError, "in_flight"):
+                mcr.claim_controller_rollback(
+                    control_dir=self.auth_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+                    approval_sha256="f" * 64, reason=f"blocked on {case_name}", now=self.now,
+                )
+            with self.assertRaisesRegex(ValueError, "revoked"):
+                mcr.issue_controller_grant(
+                    control_dir=self.auth_ctrl, host="dann", target_sha=self.target_sha,
+                    phase="pre-promote", repo_root=self.repo, now=self.now,
+                )
+
+        # ---- M1d: remote cgroup timeout in coordinated run_linux_promote in-process handler ----
+        _reset_state(snap)
+        run_m1d = self.tmp / "r16-m1d"
+        run_m1d.mkdir(mode=0o700)
+        dann_m1d_run = self.tmp / "r16-m1d-dann-run"
+        dann_m1d_run.mkdir(mode=0o700)
+        dann_m1d_kit = self.tmp / "r16-m1d-dann-repo" / "scripts" / "rollout"
+        km_dann = json.loads((self.dann_ctrl / "kit-manifest.json").read_text(encoding="utf-8"))
+
+        def _coord_cg_timeout(argv, *, label, **kw):
+            if argv[0] == "ssh":
+                if label == "verify remote hostname":
+                    return subprocess.CompletedProcess(argv, 0, "dann\n", "")
+                if label == "verify remote target kit manifest":
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"files": km_dann["files"]}), "")
+                if label == "verify remote paseo.service":
+                    return subprocess.CompletedProcess(
+                        argv, 0,
+                        f"User=dann\nMainPID=5001\nActiveState=active\nSubState=running\nEnvironment=PASEO_HOME={self.dann_home}\n",
+                        "",
+                    )
+                if label == "read remote paseo.pid":
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"pid": 5001, "serverId": "srv_DIviLykMZPIM"}), "")
+                if label == "verify remote daemon server_id":
+                    return subprocess.CompletedProcess(
+                        argv, 0,
+                        json.dumps({"localDaemon": "running", "connectedDaemon": "reachable", "serverId": "srv_DIviLykMZPIM", "pid": 5001}),
+                        "",
+                    )
+                if label == "read remote nixos-upgrade script":
+                    return subprocess.CompletedProcess(
+                        argv, 0,
+                        "#!/bin/sh\nnixos-rebuild switch --flake 'github:djbclark/site-dann/deploy-dann?dir=nixos#dann'\n",
+                        "",
+                    )
+                if label.startswith("remote lstat "):
+                    return subprocess.CompletedProcess(argv, 0, "ENOENT\n", "")
+                if label == "write remote readiness-before.json" or label.startswith("mirror remote "):
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if label == "probe remote cgroup v2":
+                    raise subprocess.TimeoutExpired(cmd=argv, timeout=30)
+            return base_dann(argv, label=label, **kw)
+
+        with self.assertRaises(lp.SwitchStillActiveError) as cm_m1d:
+            lp.run_linux_promote(
+                host="dann", run_dir=run_m1d, paseo_home=self.dann_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.dann_deploy_repo, deploy_branch="deploy-dann", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.dann_approval,
+                receipt_path=self.dann_ctrl / "mac-canary-pass.json",
+                pins_file=self.dann_ctrl / "pins.json", control_state_path=self.dann_ctrl / "control_state.json",
+                kit_manifest_path=self.dann_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, mode="coordinated",
+                target_ssh="dann", target_run_dir=dann_m1d_run, target_kit_dir=dann_m1d_kit,
+                apply=True, runner=_coord_cg_timeout, local_clock=self.safe_local_clock, now=self.now,
+            )
+        self.assertIsInstance(cm_m1d.exception.__cause__, subprocess.TimeoutExpired)
+        auth_m1d = json.loads((self.auth_ctrl / "control_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_m1d["status"], "REVOKED")
+        self.assertIn("dann", auth_m1d["in_flight"])
+        self.assertEqual(json.loads((self.dann_ctrl / "control_state.json").read_text(encoding="utf-8"))["status"], "REVOKED")
+        with self.assertRaisesRegex(ValueError, "in_flight"):
+            mcr.claim_controller_rollback(
+                control_dir=self.auth_ctrl, host="dann", rollout_id=self.rollout_id,
+                approval_sha256="1" * 64, reason="blocked on coordinated cgroup timeout", now=self.now,
+            )
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            mcr.issue_controller_grant(
+                control_dir=self.auth_ctrl, host="vps-hub", target_sha=self.target_sha,
+                phase="pre-promote", repo_root=self.repo, now=self.now,
+            )
 
 
 if __name__ == "__main__":

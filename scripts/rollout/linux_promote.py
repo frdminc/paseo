@@ -42,7 +42,7 @@ import hashlib
 import inspect
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shlex
@@ -50,6 +50,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable
 from urllib.parse import parse_qs
@@ -536,10 +537,501 @@ def _default_cgroup_probe(control_group: str) -> dict[str, Any]:
     return {"status": "unpopulated", "populated": 0, "procs": []}
 
 
-def _make_remote_cgroup_probe(target_ssh: str, runner) -> Callable[[str], dict[str, Any]]:
+def _validate_target_abs_path(raw: Any, label: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{label} must be a non-empty absolute path string, got {raw!r}")
+    val = raw.strip()
+    if any(ch in val for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"{label} contains forbidden control characters: {raw!r}")
+    if not val.startswith("/"):
+        raise ValueError(f"{label} must be an absolute path: {raw!r}")
+    if ".." in PurePosixPath(val).parts:
+        raise ValueError(f"{label} must not contain '..' segments: {raw!r}")
+    return val
+
+
+_TARGET_SWITCH_LAUNCHER_CODE = (
+    "import datetime as dt, errno, fcntl, json, os, pathlib, signal, socket, stat, subprocess, sys, tempfile\n"
+    "args = sys.argv[1:]\n"
+    "if len(args) < 9 or args[7] != '--':\n"
+    "    sys.stderr.write(json.dumps({'ok': False, 'status': 'BAD_ARGS', 'error': 'malformed launcher args'}) + '\\n')\n"
+    "    sys.exit(96)\n"
+    "fence_dir, switch_unit, expected_host, rollout_id, grant_id, paseo_home, expected_sid = args[:7]\n"
+    "cmd = args[8:]\n"
+    "obs_host = (socket.gethostname() or '').strip().split('.', 1)[0]\n"
+    "if obs_host != expected_host:\n"
+    "    sys.stderr.write(json.dumps({'ok': False, 'status': 'IDENTITY_MISMATCH', 'error': f'hostname {obs_host!r} != {expected_host!r}'}) + '\\n')\n"
+    "    sys.exit(96)\n"
+    "sid_path = pathlib.Path(paseo_home) / 'server-id'\n"
+    "try:\n"
+    "    if sid_path.is_symlink() or not sid_path.is_file():\n"
+    "        raise ValueError(f'missing or non-regular server-id: {sid_path}')\n"
+    "    obs_sid = sid_path.read_text(encoding='utf-8').strip()\n"
+    "except Exception as exc:\n"
+    "    sys.stderr.write(json.dumps({'ok': False, 'status': 'IDENTITY_MISMATCH', 'error': str(exc)}) + '\\n')\n"
+    "    sys.exit(96)\n"
+    "if obs_sid != expected_sid:\n"
+    "    sys.stderr.write(json.dumps({'ok': False, 'status': 'IDENTITY_MISMATCH', 'error': f'server-id {obs_sid!r} != {expected_sid!r}'}) + '\\n')\n"
+    "    sys.exit(96)\n"
+    "fence_path = pathlib.Path(fence_dir)\n"
+    "if fence_path.is_symlink() or not fence_path.is_dir():\n"
+    "    sys.stderr.write(json.dumps({'ok': False, 'status': 'FENCE_ERROR', 'error': f'invalid fence dir: {fence_dir!r}'}) + '\\n')\n"
+    "    sys.exit(96)\n"
+    "lock_path = fence_path / f'.promote-switch-{switch_unit}.lock'\n"
+    "state_path = fence_path / f'.promote-switch-{switch_unit}.json'\n"
+    "flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)\n"
+    "try:\n"
+    "    lock_fd = os.open(str(lock_path), flags, 0o600)\n"
+    "    if not stat.S_ISREG(os.fstat(lock_fd).st_mode):\n"
+    "        os.close(lock_fd)\n"
+    "        raise ValueError(f'fence lock is not a regular file: {lock_path}')\n"
+    "except Exception as exc:\n"
+    "    sys.stderr.write(json.dumps({'ok': False, 'status': 'FENCE_ERROR', 'error': str(exc)}) + '\\n')\n"
+    "    sys.exit(96)\n"
+    "try:\n"
+    "    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "except BlockingIOError:\n"
+    "    os.close(lock_fd)\n"
+    "    sys.stderr.write(json.dumps({'ok': False, 'status': 'LOCK_BUSY', 'error': 'switch fence lock busy'}) + '\\n')\n"
+    "    sys.exit(98)\n"
+    "def _write_state(payload):\n"
+    "    raw = (json.dumps(payload, sort_keys=True) + '\\n').encode('utf-8')\n"
+    "    fd, tmp_name = tempfile.mkstemp(prefix=f'.{state_path.name}.', suffix='.tmp', dir=str(fence_path))\n"
+    "    try:\n"
+    "        os.fchmod(fd, 0o600)\n"
+    "        with os.fdopen(fd, 'wb') as fh:\n"
+    "            fh.write(raw); fh.flush(); os.fsync(fh.fileno())\n"
+    "        os.replace(tmp_name, state_path)\n"
+    "        dfd = os.open(str(fence_path), os.O_RDONLY)\n"
+    "        try:\n"
+    "            os.fsync(dfd)\n"
+    "        except OSError as exc:\n"
+    "            if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):\n"
+    "                raise\n"
+    "        finally:\n"
+    "            os.close(dfd)\n"
+    "    except BaseException:\n"
+    "        try: os.unlink(tmp_name)\n"
+    "        except OSError: pass\n"
+    "        raise\n"
+    "def _utc():\n"
+    "    return dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')\n"
+    "try:\n"
+    "    if state_path.is_symlink() or state_path.exists():\n"
+    "        status = 'ALREADY_EXISTS'\n"
+    "        detail = f'switch fence state already exists: {state_path}'\n"
+    "        if not state_path.is_symlink() and state_path.is_file():\n"
+    "            try:\n"
+    "                cur = json.loads(state_path.read_text(encoding='utf-8'))\n"
+    "                if isinstance(cur, dict) and cur.get('state') == 'cancelled':\n"
+    "                    status = 'CANCELLED'\n"
+    "                    detail = f'switch launch cancelled by fence: {switch_unit}'\n"
+    "            except Exception:\n"
+    "                pass\n"
+    "        sys.stderr.write(json.dumps({'ok': False, 'status': status, 'error': detail}) + '\\n')\n"
+    "        sys.exit(97)\n"
+    "    base = {\n"
+    "        'schema': 1,\n"
+    "        'host': expected_host,\n"
+    "        'rollout_id': rollout_id,\n"
+    "        'grant_id': grant_id,\n"
+    "        'switch_unit': switch_unit,\n"
+    "        'launcher_pid': os.getpid(),\n"
+    "    }\n"
+    "    _write_state({**base, 'state': 'submitting', 'updated_at': _utc()})\n"
+    "    if hasattr(signal, 'SIGHUP'):\n"
+    "        signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+    "    proc = subprocess.run(cmd, check=False)\n"
+    "    _write_state({**base, 'state': 'exited', 'returncode': int(proc.returncode), 'updated_at': _utc()})\n"
+    "    sys.exit(int(proc.returncode))\n"
+    "finally:\n"
+    "    try: fcntl.flock(lock_fd, fcntl.LOCK_UN)\n"
+    "    finally: os.close(lock_fd)\n"
+)
+
+
+def _build_fenced_switch_argv(
+    *,
+    python_bin: str,
+    fence_dir: str,
+    switch_unit: str,
+    host: str,
+    rollout_id: str,
+    grant_id: str,
+    paseo_home: str,
+    transient_switch_argv: list[str],
+) -> list[str]:
+    if not SWITCH_UNIT_RE.fullmatch(switch_unit) or not switch_unit.startswith(f"paseo-promote-{host}-"):
+        raise ValueError(f"invalid promote switch unit {switch_unit!r} for host {host!r}")
+    if host not in HOST_DEPLOY_CONTRACTS:
+        raise ValueError(f"unknown NixOS host {host!r}")
+    clean_fence_dir = _validate_target_abs_path(fence_dir, "switch fence_dir")
+    clean_home = _validate_target_abs_path(paseo_home, "switch paseo_home")
+    if not isinstance(rollout_id, str) or not rollout_id.strip():
+        raise ValueError(f"invalid rollout_id for fenced switch: {rollout_id!r}")
+    if not isinstance(grant_id, str) or not CONSUME_INTENT_ID_RE.fullmatch(grant_id):
+        raise ValueError(f"invalid grant_id for fenced switch: {grant_id!r}")
+    return [
+        python_bin, "-I", "-B", "-c", _TARGET_SWITCH_LAUNCHER_CODE,
+        clean_fence_dir,
+        switch_unit,
+        host,
+        rollout_id.strip(),
+        grant_id.strip(),
+        clean_home,
+        HOST_DEPLOY_CONTRACTS[host]["expected_server_id"],
+        "--",
+        *transient_switch_argv,
+    ]
+
+
+_TARGET_SWITCH_IDENTITY_CODE = (
+    "import json, pathlib, socket, sys\n"
+    "paseo_home = pathlib.Path(sys.argv[1])\n"
+    "obs_host = (socket.gethostname() or '').strip().split('.', 1)[0]\n"
+    "sid_path = paseo_home / 'server-id'\n"
+    "try:\n"
+    "    if sid_path.is_symlink() or not sid_path.is_file():\n"
+    "        raise ValueError(f'missing or non-regular server-id: {sid_path}')\n"
+    "    obs_sid = sid_path.read_text(encoding='utf-8').strip()\n"
+    "except Exception as exc:\n"
+    "    print(json.dumps({'ok': False, 'hostname': obs_host, 'error': str(exc)}))\n"
+    "    sys.exit(0)\n"
+    "print(json.dumps({'ok': True, 'hostname': obs_host, 'server_id': obs_sid}))\n"
+)
+
+
+def _verify_promote_switch_target_identity(
+    *,
+    host: str,
+    paseo_home: str,
+    target_ssh: str | None,
+    runner,
+    hostname_fn: Callable[[], str],
+) -> dict[str, str]:
+    try:
+        if host not in HOST_DEPLOY_CONTRACTS:
+            raise ValueError(f"unknown NixOS host {host!r}")
+        expected_sid = HOST_DEPLOY_CONTRACTS[host]["expected_server_id"]
+        clean_home = _validate_target_abs_path(paseo_home, "switch_paseo_home")
+        if target_ssh:
+            cmd = f"python3 -I -B -c {shlex.quote(_TARGET_SWITCH_IDENTITY_CODE)} {shlex.quote(clean_home)}"
+            proc = runner(
+                shlex.split(_wrap_ssh_cmd(target_ssh, cmd)),
+                label="verify promote switch target identity",
+            )
+            data = json.loads(proc.stdout or "")
+            if not isinstance(data, dict) or data.get("ok") is False:
+                raise ValueError(f"remote identity probe failed: {data!r}")
+            obs_host = str(data.get("hostname") or "").strip().split(".", 1)[0]
+            obs_sid = str(data.get("server_id") or "").strip()
+        else:
+            obs_host = (hostname_fn() or "").strip().split(".", 1)[0]
+            sid_path = Path(clean_home) / "server-id"
+            if sid_path.is_symlink() or not sid_path.is_file():
+                raise ValueError(f"missing or non-regular local server-id: {sid_path}")
+            obs_sid = sid_path.read_text(encoding="utf-8").strip()
+        if obs_host != host:
+            raise ValueError(f"target hostname {obs_host!r} != expected {host!r}")
+        if obs_sid != expected_sid:
+            raise ValueError(f"target server-id {obs_sid!r} != expected {expected_sid!r}")
+        return {"hostname": obs_host, "server_id": obs_sid}
+    except SwitchStillActiveError:
+        raise
+    except Exception as exc:
+        raise SwitchStillActiveError(
+            f"cannot verify target host identity for {host!r}: {exc}"
+        ) from exc
+
+
+def _local_probe_or_cancel_switch_fence(
+    *,
+    fence_dir: str,
+    switch_unit: str,
+    expected_host: str,
+    rollout_id: str,
+    grant_id: str,
+    paseo_home: str,
+    expected_sid: str,
+    allow_cancel: bool,
+    hostname_fn: Callable[[], str],
+) -> dict[str, Any]:
+    obs_host = (hostname_fn() or "").strip().split(".", 1)[0]
+    if obs_host != expected_host:
+        return {"status": "identity_mismatch", "error": f"hostname {obs_host!r} != expected {expected_host!r}"}
+    sid_path = Path(paseo_home) / "server-id"
+    try:
+        if sid_path.is_symlink() or not sid_path.is_file():
+            return {"status": "identity_mismatch", "error": f"missing or non-regular server-id: {sid_path}"}
+        obs_sid = sid_path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        return {"status": "identity_mismatch", "error": f"cannot read server-id {sid_path}: {exc}"}
+    if obs_sid != expected_sid:
+        return {"status": "identity_mismatch", "error": f"server-id {obs_sid!r} != expected {expected_sid!r}"}
+    fence_path = Path(fence_dir)
+    if fence_path.is_symlink() or not fence_path.is_dir():
+        return {"status": "probe_error", "error": f"invalid switch fence dir: {fence_dir!r}"}
+    lock_path = fence_path / f".promote-switch-{switch_unit}.lock"
+    state_path = fence_path / f".promote-switch-{switch_unit}.json"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        lock_fd = os.open(str(lock_path), flags, 0o600)
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            os.close(lock_fd)
+            return {"status": "probe_error", "error": f"switch fence lock is not a regular file: {lock_path}"}
+    except OSError as exc:
+        return {"status": "probe_error", "error": f"cannot open switch fence lock {lock_path}: {exc}"}
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"status": "locked_active", "error": "target-side switch launcher holds active fence lock"}
+        if state_path.is_symlink():
+            return {"status": "probe_error", "error": f"switch fence state is a symlink: {state_path}"}
+        if state_path.exists():
+            if not state_path.is_file():
+                return {"status": "probe_error", "error": f"switch fence state is not a regular file: {state_path}"}
+            try:
+                data = json.loads(state_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return {"status": "probe_error", "error": f"invalid switch fence JSON {state_path}: {exc}"}
+            if (
+                not isinstance(data, dict)
+                or data.get("schema") != 1
+                or data.get("host") != expected_host
+                or data.get("rollout_id") != rollout_id
+                or data.get("grant_id") != grant_id
+                or data.get("switch_unit") != switch_unit
+            ):
+                return {"status": "probe_error", "error": f"switch fence binding mismatch: {data!r}"}
+            st = data.get("state")
+            if st == "exited":
+                rc = data.get("returncode")
+                if type(rc) is not int:
+                    return {"status": "probe_error", "error": f"switch fence exited missing int returncode: {rc!r}"}
+                return {"status": "exited", "state": "exited", "returncode": rc}
+            if st == "cancelled":
+                return {"status": "cancelled", "state": "cancelled"}
+            if st == "submitting":
+                return {"status": "submitting", "state": "submitting", "launcher_pid": data.get("launcher_pid")}
+            return {"status": "probe_error", "error": f"unexpected switch fence state: {st!r}"}
+        if not allow_cancel:
+            return {"status": "missing", "error": "switch fence state absent after switch invocation"}
+        payload = {
+            "schema": 1,
+            "host": expected_host,
+            "rollout_id": rollout_id,
+            "grant_id": grant_id,
+            "switch_unit": switch_unit,
+            "state": "cancelled",
+            "updated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{state_path.name}.", suffix=".tmp", dir=str(fence_path))
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, state_path)
+            dfd = os.open(str(fence_path), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+                    raise
+            finally:
+                os.close(dfd)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return {"status": "cancelled", "state": "cancelled", "newly_cancelled": True}
+    except OSError as exc:
+        return {"status": "probe_error", "error": f"switch fence probe OS error: {exc}"}
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+_TARGET_SWITCH_FENCE_PROBE_CODE = (
+    "import datetime as dt, errno, fcntl, json, os, pathlib, socket, stat, sys, tempfile\n"
+    "fence_dir, switch_unit, expected_host, rollout_id, grant_id, paseo_home, expected_sid, allow_cancel_s = sys.argv[1:9]\n"
+    "allow_cancel = allow_cancel_s == '1'\n"
+    "def _emit(obj): print(json.dumps(obj, sort_keys=True)); sys.exit(0)\n"
+    "obs_host = (socket.gethostname() or '').strip().split('.', 1)[0]\n"
+    "if obs_host != expected_host:\n"
+    "    _emit({'status': 'identity_mismatch', 'error': f'hostname {obs_host!r} != expected {expected_host!r}'})\n"
+    "sid_path = pathlib.Path(paseo_home) / 'server-id'\n"
+    "try:\n"
+    "    if sid_path.is_symlink() or not sid_path.is_file():\n"
+    "        _emit({'status': 'identity_mismatch', 'error': f'missing or non-regular server-id: {sid_path}'})\n"
+    "    obs_sid = sid_path.read_text(encoding='utf-8').strip()\n"
+    "except OSError as exc:\n"
+    "    _emit({'status': 'identity_mismatch', 'error': f'cannot read server-id {sid_path}: {exc}'})\n"
+    "if obs_sid != expected_sid:\n"
+    "    _emit({'status': 'identity_mismatch', 'error': f'server-id {obs_sid!r} != expected {expected_sid!r}'})\n"
+    "fence_path = pathlib.Path(fence_dir)\n"
+    "if fence_path.is_symlink() or not fence_path.is_dir():\n"
+    "    _emit({'status': 'probe_error', 'error': f'invalid switch fence dir: {fence_dir!r}'})\n"
+    "lock_path = fence_path / f'.promote-switch-{switch_unit}.lock'\n"
+    "state_path = fence_path / f'.promote-switch-{switch_unit}.json'\n"
+    "flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)\n"
+    "try:\n"
+    "    lock_fd = os.open(str(lock_path), flags, 0o600)\n"
+    "    if not stat.S_ISREG(os.fstat(lock_fd).st_mode):\n"
+    "        os.close(lock_fd)\n"
+    "        _emit({'status': 'probe_error', 'error': f'switch fence lock is not a regular file: {lock_path}'})\n"
+    "except OSError as exc:\n"
+    "    _emit({'status': 'probe_error', 'error': f'cannot open switch fence lock {lock_path}: {exc}'})\n"
+    "try:\n"
+    "    try:\n"
+    "        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "    except BlockingIOError:\n"
+    "        _emit({'status': 'locked_active', 'error': 'target-side switch launcher holds active fence lock'})\n"
+    "    if state_path.is_symlink():\n"
+    "        _emit({'status': 'probe_error', 'error': f'switch fence state is a symlink: {state_path}'})\n"
+    "    if state_path.exists():\n"
+    "        if not state_path.is_file():\n"
+    "            _emit({'status': 'probe_error', 'error': f'switch fence state is not a regular file: {state_path}'})\n"
+    "        try:\n"
+    "            data = json.loads(state_path.read_text(encoding='utf-8'))\n"
+    "        except Exception as exc:\n"
+    "            _emit({'status': 'probe_error', 'error': f'invalid switch fence JSON {state_path}: {exc}'})\n"
+    "        if (\n"
+    "            not isinstance(data, dict)\n"
+    "            or data.get('schema') != 1\n"
+    "            or data.get('host') != expected_host\n"
+    "            or data.get('rollout_id') != rollout_id\n"
+    "            or data.get('grant_id') != grant_id\n"
+    "            or data.get('switch_unit') != switch_unit\n"
+    "        ):\n"
+    "            _emit({'status': 'probe_error', 'error': f'switch fence binding mismatch: {data!r}'})\n"
+    "        st = data.get('state')\n"
+    "        if st == 'exited':\n"
+    "            rc = data.get('returncode')\n"
+    "            if type(rc) is not int:\n"
+    "                _emit({'status': 'probe_error', 'error': f'switch fence exited missing int returncode: {rc!r}'})\n"
+    "            _emit({'status': 'exited', 'state': 'exited', 'returncode': rc})\n"
+    "        if st == 'cancelled':\n"
+    "            _emit({'status': 'cancelled', 'state': 'cancelled'})\n"
+    "        if st == 'submitting':\n"
+    "            _emit({'status': 'submitting', 'state': 'submitting', 'launcher_pid': data.get('launcher_pid')})\n"
+    "        _emit({'status': 'probe_error', 'error': f'unexpected switch fence state: {st!r}'})\n"
+    "    if not allow_cancel:\n"
+    "        _emit({'status': 'missing', 'error': 'switch fence state absent after switch invocation'})\n"
+    "    payload = {\n"
+    "        'schema': 1,\n"
+    "        'host': expected_host,\n"
+    "        'rollout_id': rollout_id,\n"
+    "        'grant_id': grant_id,\n"
+    "        'switch_unit': switch_unit,\n"
+    "        'state': 'cancelled',\n"
+    "        'updated_at': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),\n"
+    "    }\n"
+    "    raw = (json.dumps(payload, sort_keys=True) + '\\n').encode('utf-8')\n"
+    "    fd, tmp_name = tempfile.mkstemp(prefix=f'.{state_path.name}.', suffix='.tmp', dir=str(fence_path))\n"
+    "    try:\n"
+    "        os.fchmod(fd, 0o600)\n"
+    "        with os.fdopen(fd, 'wb') as fh:\n"
+    "            fh.write(raw); fh.flush(); os.fsync(fh.fileno())\n"
+    "        os.replace(tmp_name, state_path)\n"
+    "        dfd = os.open(str(fence_path), os.O_RDONLY)\n"
+    "        try:\n"
+    "            os.fsync(dfd)\n"
+    "        except OSError as exc:\n"
+    "            if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):\n"
+    "                raise\n"
+    "        finally:\n"
+    "            os.close(dfd)\n"
+    "    except BaseException:\n"
+    "        try: os.unlink(tmp_name)\n"
+    "        except OSError: pass\n"
+    "        raise\n"
+    "    _emit({'status': 'cancelled', 'state': 'cancelled', 'newly_cancelled': True})\n"
+    "except OSError as exc:\n"
+    "    _emit({'status': 'probe_error', 'error': f'switch fence probe OS error: {exc}'})\n"
+    "finally:\n"
+    "    try: fcntl.flock(lock_fd, fcntl.LOCK_UN)\n"
+    "    finally: os.close(lock_fd)\n"
+)
+
+
+def _probe_or_cancel_switch_fence(
+    *,
+    fence_dir: str,
+    switch_unit: str,
+    host: str,
+    rollout_id: str,
+    grant_id: str,
+    paseo_home: str,
+    target_ssh: str | None,
+    runner,
+    hostname_fn: Callable[[], str],
+    allow_cancel: bool,
+) -> dict[str, Any]:
+    try:
+        expected_sid = HOST_DEPLOY_CONTRACTS[host]["expected_server_id"]
+        if target_ssh:
+            cmd = " ".join([
+                "python3 -I -B -c",
+                shlex.quote(_TARGET_SWITCH_FENCE_PROBE_CODE),
+                shlex.quote(fence_dir),
+                shlex.quote(switch_unit),
+                shlex.quote(host),
+                shlex.quote(rollout_id),
+                shlex.quote(grant_id),
+                shlex.quote(paseo_home),
+                shlex.quote(expected_sid),
+                "1" if allow_cancel else "0",
+            ])
+            proc = runner(shlex.split(_wrap_ssh_cmd(target_ssh, cmd)), label="fence promote switch launch")
+            data = json.loads(proc.stdout or "")
+            if not isinstance(data, dict):
+                raise ValueError(f"unexpected remote fence probe output: {data!r}")
+            return data
+        return _local_probe_or_cancel_switch_fence(
+            fence_dir=fence_dir,
+            switch_unit=switch_unit,
+            expected_host=host,
+            rollout_id=rollout_id,
+            grant_id=grant_id,
+            paseo_home=paseo_home,
+            expected_sid=expected_sid,
+            allow_cancel=allow_cancel,
+            hostname_fn=hostname_fn,
+        )
+    except SwitchStillActiveError:
+        raise
+    except Exception as exc:
+        raise SwitchStillActiveError(
+            f"switch fence probe failed for {switch_unit!r} on {host!r}: {exc}"
+        ) from exc
+
+
+def _make_remote_cgroup_probe(
+    target_ssh: str,
+    runner,
+    *,
+    expected_host: str | None = None,
+) -> Callable[[str], dict[str, Any]]:
+    host_check = ""
+    if expected_host:
+        host_check = (
+            "import socket\n"
+            f"obs_host = (socket.gethostname() or '').strip().split('.', 1)[0]\n"
+            f"if obs_host != {expected_host!r}:\n"
+            f"    print(json.dumps({{'status': 'probe_error', 'error': f'wrong host {{obs_host!r}} != {expected_host!r}'}})); sys.exit(0)\n"
+        )
     remote_code = (
         "import errno, json, os, pathlib, sys\n"
-        "cg_root = pathlib.Path('/sys/fs/cgroup')\n"
+        + host_check
+        + "cg_root = pathlib.Path('/sys/fs/cgroup')\n"
         "if not cg_root.is_dir() or not os.access(cg_root, os.R_OK | os.X_OK):\n"
         "    print(json.dumps({'status': 'probe_error', 'error': 'cgroup root inaccessible'})); sys.exit(0)\n"
         "rel = (sys.argv[1].strip() or '/system.slice/nixos-upgrade.service').lstrip('/')\n"
@@ -584,12 +1076,58 @@ def _verify_promote_switch_exited(
     *,
     switch_unit: str,
     host: str,
+    rollout_id: str,
+    grant_id: str,
+    switch_target_run_dir: str,
+    switch_paseo_home: str,
     target_ssh: str | None,
     runner,
+    hostname_fn: Callable[[], str] = socket.gethostname,
     cgroup_probe: Callable[[str], dict[str, Any]] | None = None,
+    allow_cancel_fence: bool = True,
 ) -> dict[str, Any]:
-    if not SWITCH_UNIT_RE.fullmatch(switch_unit) or not switch_unit.startswith(f"paseo-promote-{host}-"):
-        raise SwitchStillActiveError(f"invalid promote switch unit {switch_unit!r} for host {host!r}")
+    # Stage 0: validate identifiers and target paths
+    try:
+        if not SWITCH_UNIT_RE.fullmatch(switch_unit) or not switch_unit.startswith(f"paseo-promote-{host}-"):
+            raise ValueError(f"invalid promote switch unit {switch_unit!r} for host {host!r}")
+        clean_fence_dir = _validate_target_abs_path(switch_target_run_dir, "switch_target_run_dir")
+        clean_home = _validate_target_abs_path(switch_paseo_home, "switch_paseo_home")
+    except Exception as exc:
+        raise SwitchStillActiveError(f"invalid switch exit check parameters: {exc}") from exc
+
+    # Stage 1 (H1): verify target host identity over the actual probe transport before any fence/systemd/cgroup check
+    _verify_promote_switch_target_identity(
+        host=host,
+        paseo_home=clean_home,
+        target_ssh=target_ssh,
+        runner=runner,
+        hostname_fn=hostname_fn,
+    )
+
+    # Stage 2 (H2): verify or atomically cancel the target-side launch fence
+    fence_res = _probe_or_cancel_switch_fence(
+        fence_dir=clean_fence_dir,
+        switch_unit=switch_unit,
+        host=host,
+        rollout_id=rollout_id,
+        grant_id=grant_id,
+        paseo_home=clean_home,
+        target_ssh=target_ssh,
+        runner=runner,
+        hostname_fn=hostname_fn,
+        allow_cancel=allow_cancel_fence,
+    )
+    fence_status = fence_res.get("status")
+    if fence_status not in ("exited", "cancelled", "submitting"):
+        raise SwitchStillActiveError(
+            f"switch launch fence not settled for {switch_unit!r}: {fence_res!r}"
+        )
+    if not allow_cancel_fence and (fence_status != "exited" or fence_res.get("returncode") != 0):
+        raise SwitchStillActiveError(
+            f"switch launch fence did not confirm clean exit for {switch_unit!r}: {fence_res!r}"
+        )
+
+    # Stage 3 (M1): inspect systemd unit and parse strictly inside SwitchStillActiveError normalization
     show_cmd = (
         "systemctl show -p LoadState -p ActiveState -p SubState -p MainPID -p ControlPID "
         f"-p ControlGroup -p Result -p InvocationID {shlex.quote(switch_unit)}"
@@ -598,21 +1136,19 @@ def _verify_promote_switch_exited(
         show_cmd = _wrap_ssh_cmd(target_ssh, show_cmd)
     try:
         svc_proc = runner(shlex.split(show_cmd), label="check promote switch unit exited")
-    except Exception as exc:
-        raise SwitchStillActiveError(
-            f"cannot inspect promote switch unit {switch_unit!r}: {exc}"
-        ) from exc
-    svc_kv = _parse_systemd_kv(svc_proc.stdout or "")
-    try:
+        svc_kv = _parse_systemd_kv(svc_proc.stdout or "")
         _require_keys(
             svc_kv,
             ("LoadState", "ActiveState", "SubState", "MainPID", "ControlPID", "ControlGroup"),
             switch_unit,
         )
+    except SwitchStillActiveError:
+        raise
     except Exception as exc:
         raise SwitchStillActiveError(
-            f"incomplete systemd state for promote switch unit {switch_unit!r}: {exc}"
+            f"cannot inspect promote switch unit {switch_unit!r}: {exc}"
         ) from exc
+
     main_pid = svc_kv["MainPID"].strip()
     ctrl_pid = svc_kv["ControlPID"].strip()
     if main_pid != "0" or ctrl_pid != "0":
@@ -621,50 +1157,83 @@ def _verify_promote_switch_exited(
             f"MainPID={main_pid!r}, ControlPID={ctrl_pid!r}"
         )
     triple = (svc_kv["LoadState"], svc_kv["ActiveState"], svc_kv["SubState"])
-    if triple not in (
-        ("not-found", "inactive", "dead"),
-        ("loaded", "inactive", "dead"),
-        ("loaded", "failed", "failed"),
-    ):
-        raise SwitchStillActiveError(
-            f"promote switch unit {switch_unit!r} is still active or unsettled: "
-            f"LoadState={triple[0]!r}, ActiveState={triple[1]!r}, SubState={triple[2]!r}"
-        )
-    settled_failed = triple[1] == "failed" and triple[2] == "failed"
     cg = svc_kv["ControlGroup"].strip()
+    inv_id = svc_kv.get("InvocationID", "").strip()
+    if fence_status == "cancelled":
+        if triple != ("not-found", "inactive", "dead") or cg != "":
+            raise SwitchStillActiveError(
+                f"cancelled promote switch unit {switch_unit!r} unexpectedly observed in systemd: "
+                f"triple={triple!r}, ControlGroup={cg!r}"
+            )
+    elif fence_status == "submitting":
+        if triple not in (("loaded", "inactive", "dead"), ("loaded", "failed", "failed")) or not inv_id:
+            raise SwitchStillActiveError(
+                f"promote switch unit {switch_unit!r} launch is indeterminate while fence is 'submitting': "
+                f"triple={triple!r}, InvocationID={inv_id!r}"
+            )
+    else:
+        if triple not in (
+            ("not-found", "inactive", "dead"),
+            ("loaded", "inactive", "dead"),
+            ("loaded", "failed", "failed"),
+        ):
+            raise SwitchStillActiveError(
+                f"promote switch unit {switch_unit!r} is still active or unsettled: "
+                f"LoadState={triple[0]!r}, ActiveState={triple[1]!r}, SubState={triple[2]!r}"
+            )
+
+    # Stage 4 (M1): normalize all cgroup probe operational errors to SwitchStillActiveError
+    settled_failed = triple[1] == "failed" and triple[2] == "failed"
     if settled_failed or cg or cgroup_probe is not None or target_ssh is not None or sys.platform.startswith("linux"):
-        probe_fn = cgroup_probe or (_make_remote_cgroup_probe(target_ssh, runner) if target_ssh else _default_cgroup_probe)
+        probe_fn = cgroup_probe or (
+            _make_remote_cgroup_probe(target_ssh, runner, expected_host=host)
+            if target_ssh
+            else _default_cgroup_probe
+        )
         target_cg = cg or f"/system.slice/{switch_unit}"
-        probe_res = probe_fn(target_cg)
+        try:
+            probe_res = probe_fn(target_cg)
+        except SwitchStillActiveError:
+            raise
+        except Exception as exc:
+            raise SwitchStillActiveError(
+                f"cgroup probe failed for promote switch unit {switch_unit!r} ({target_cg!r}): {exc}"
+            ) from exc
         status = probe_res.get("status") if isinstance(probe_res, dict) else "probe_error"
         if status == "populated":
             raise SwitchStillActiveError(
                 f"promote switch unit {switch_unit!r} cgroup {target_cg!r} still populated: {probe_res!r}"
             )
-        if status not in ("absent", "unpopulated"):
+        allowed_statuses = ("absent",) if fence_status == "cancelled" else ("absent", "unpopulated")
+        if status not in allowed_statuses:
             raise SwitchStillActiveError(
                 f"cgroup probe failed for promote switch unit {switch_unit!r} ({target_cg!r}): {probe_res!r}"
             )
+
+    # Stage 5 (M1): inspect queued systemd jobs
     jobs_cmd = "systemctl list-jobs --no-legend"
     if target_ssh:
         jobs_cmd = _wrap_ssh_cmd(target_ssh, jobs_cmd)
     try:
         jobs_proc = runner(shlex.split(jobs_cmd), label="check no queued promote switch jobs")
+        for line in (jobs_proc.stdout or "").splitlines():
+            text = line.strip()
+            if not text:
+                continue
+            if not SYSTEMD_JOB_LINE_RE.match(text):
+                raise ValueError(f"unparseable systemctl list-jobs line: {text!r}")
+            unit = text.split()[1]
+            if unit == switch_unit:
+                raise SwitchStillActiveError(f"queued systemd job remains for {switch_unit!r}: {text!r}")
+    except SwitchStillActiveError:
+        raise
     except Exception as exc:
         raise SwitchStillActiveError(
             f"cannot inspect queued systemd jobs for promote switch unit {switch_unit!r}: {exc}"
         ) from exc
-    for line in (jobs_proc.stdout or "").splitlines():
-        text = line.strip()
-        if not text:
-            continue
-        if not SYSTEMD_JOB_LINE_RE.match(text):
-            raise SwitchStillActiveError(f"unparseable systemctl list-jobs line: {text!r}")
-        unit = text.split()[1]
-        if unit == switch_unit:
-            raise SwitchStillActiveError(f"queued systemd job remains for {switch_unit!r}: {text!r}")
     return {
         "switch_unit": switch_unit,
+        "fence_state": fence_status,
         "load_state": triple[0],
         "active_state": triple[1],
         "sub_state": triple[2],
@@ -2523,6 +3092,7 @@ def reconcile_consume_intent_file(
     control_state_path: Path | None = None,
     target_ssh: str | None = None,
     cgroup_probe: Callable[[str], dict[str, Any]] | None = None,
+    hostname_fn: Callable[[], str] = socket.gethostname,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Replay authoritative failure reconciliation from a preserved intent journal.
@@ -2531,11 +3101,14 @@ def reconcile_consume_intent_file(
     per-grant `.promote-launcher-<phase>-<grant_id>.lock`, supports recovering verified
     legacy R13 `consume_pending` intents (mapping positive `generation` to
     `controller_generation` before migrating to the generation-atomic journal), and
-    keeps the controller `in_flight` slot fenced until target-side evidence proves any
-    launched transient switch unit and its descendants have exited.
+    keeps the controller `in_flight` slot fenced until target-side identity, launch fence,
+    systemd unit, cgroup v2 descendant, and `list-jobs` evidence prove any switch launch
+    is cancelled or fully exited.
     """
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("reason must be a non-empty string")
+    if target_ssh is not None and (not isinstance(target_ssh, str) or not target_ssh.strip()):
+        raise ValueError(f"target_ssh must be a non-empty string when provided, got {target_ssh!r}")
     run_lock_fd = _acquire_promote_run_lock(intent_path.parent, exclusive=True)
     grant_lock_fd: int | None = None
     try:
@@ -2611,7 +3184,10 @@ def reconcile_consume_intent_file(
             switch_launched = False
             switch_exited = False
             switch_unit: str | None = None
-            eff_ssh: str | None = target_ssh
+            recorded_ssh: str | None = None
+            eff_ssh: str | None = target_ssh.strip() if target_ssh is not None else None
+            switch_target_run_dir: str | None = None
+            switch_paseo_home: str | None = None
             need_switch_verify = False
 
             if is_legacy_r13:
@@ -2627,11 +3203,13 @@ def reconcile_consume_intent_file(
                 recorded_ssh = intent.get("switch_target_ssh")
                 if recorded_ssh is not None and (not isinstance(recorded_ssh, str) or not recorded_ssh.strip()):
                     raise ValueError(f"consume intent has invalid switch_target_ssh: {recorded_ssh!r}")
-                if target_ssh is not None and recorded_ssh is not None and target_ssh.strip() != recorded_ssh:
+                if recorded_ssh is not None:
+                    recorded_ssh = recorded_ssh.strip()
+                if eff_ssh is not None and recorded_ssh is not None and eff_ssh != recorded_ssh:
                     raise ValueError(
-                        f"target_ssh {target_ssh!r} disagrees with recorded switch_target_ssh {recorded_ssh!r}"
+                        f"target_ssh {eff_ssh!r} disagrees with recorded switch_target_ssh {recorded_ssh!r}"
                     )
-                eff_ssh = target_ssh.strip() if isinstance(target_ssh, str) and target_ssh.strip() else recorded_ssh
+                eff_ssh = eff_ssh if eff_ssh is not None else recorded_ssh
                 if phase == "pre-activate":
                     if not isinstance(recorded_launched, bool) or not isinstance(recorded_exited, bool):
                         raise ValueError(
@@ -2691,6 +3269,15 @@ def reconcile_consume_intent_file(
                             switch_unit = recorded_unit
                         else:
                             switch_unit = recorded_unit
+                    if need_switch_verify:
+                        switch_target_run_dir = _validate_target_abs_path(
+                            intent.get("switch_target_run_dir"),
+                            "switch_target_run_dir",
+                        )
+                        switch_paseo_home = _validate_target_abs_path(
+                            intent.get("switch_paseo_home"),
+                            "switch_paseo_home",
+                        )
 
             rollout_id = intent["rollout_id"].strip()
             controller_dir = intent["controller_dir"].strip()
@@ -2699,13 +3286,21 @@ def reconcile_consume_intent_file(
             }
             if need_switch_verify:
                 assert switch_unit is not None
+                assert switch_target_run_dir is not None
+                assert switch_paseo_home is not None
                 try:
                     _verify_promote_switch_exited(
                         switch_unit=switch_unit,
                         host=host,
+                        rollout_id=rollout_id,
+                        grant_id=grant_id,
+                        switch_target_run_dir=switch_target_run_dir,
+                        switch_paseo_home=switch_paseo_home,
                         target_ssh=eff_ssh,
                         runner=runner,
+                        hostname_fn=hostname_fn,
                         cgroup_probe=cgroup_probe,
+                        allow_cancel_fence=True,
                     )
                 except SwitchStillActiveError as sw_err:
                     try:
@@ -2728,7 +3323,9 @@ def reconcile_consume_intent_file(
                         "switch_launched": True,
                         "switch_exited": False,
                         "switch_unit": switch_unit,
-                        "switch_target_ssh": eff_ssh,
+                        "switch_target_ssh": recorded_ssh,
+                        "switch_target_run_dir": switch_target_run_dir,
+                        "switch_paseo_home": switch_paseo_home,
                         "last_fence_error": str(sw_err)[:400],
                         "updated_at": mcr._format_utc(now or mcr._utc_now()),
                     })
@@ -2766,10 +3363,16 @@ def reconcile_consume_intent_file(
                 "switch_launched": switch_launched,
                 "switch_exited": switch_exited,
                 "switch_unit": switch_unit,
-                "switch_target_ssh": eff_ssh,
+                "switch_target_ssh": recorded_ssh,
                 "state": "reconciled_revoked" if not auth_errors else "reconciliation_incomplete",
                 "updated_at": mcr._format_utc(now or mcr._utc_now()),
             }
+            if eff_ssh is not None:
+                updated["reconciled_via_ssh"] = eff_ssh
+            if switch_target_run_dir is not None:
+                updated["switch_target_run_dir"] = switch_target_run_dir
+            if switch_paseo_home is not None:
+                updated["switch_paseo_home"] = switch_paseo_home
             updated.pop("last_fence_error", None)
             if auth_errors:
                 updated["reconciliation_errors"] = list(auth_errors)
@@ -3494,6 +4097,9 @@ def run_linux_promote(
             "switch_exited": switch_exited,
             "switch_unit": switch_unit,
             "switch_target_ssh": eff_target_ssh if phase == "pre-activate" else None,
+            "switch_target_run_dir": str(eff_target_run) if phase == "pre-activate" else None,
+            "switch_paseo_home": str(paseo_home) if phase == "pre-activate" else None,
+            "expected_server_id": HOST_DEPLOY_CONTRACTS[host]["expected_server_id"],
             "target_sha": target_sha,
             "pins_sha256": admitted_pins_sha,
             "rollout_scope": admitted_scope,
@@ -4074,10 +4680,20 @@ def run_linux_promote(
         )
         active_switch_unit = switch_unit
         active_switch_exited = False
+        fenced_switch_argv = _build_fenced_switch_argv(
+            python_bin=eff_target_py,
+            fence_dir=str(eff_target_run),
+            switch_unit=switch_unit,
+            host=host,
+            rollout_id=admission["rollout_id"],
+            grant_id=pre_activate_consumed["grant_id"],
+            paseo_home=str(paseo_home),
+            transient_switch_argv=transient_switch_argv,
+        )
         exec_switch_argv = (
-            shlex.split(_wrap_ssh_cmd(eff_target_ssh, shlex.join(transient_switch_argv)))
+            shlex.split(_wrap_ssh_cmd(eff_target_ssh, shlex.join(fenced_switch_argv)))
             if eff_target_ssh
-            else transient_switch_argv
+            else fenced_switch_argv
         )
         runner(
             exec_switch_argv,
@@ -4086,9 +4702,15 @@ def run_linux_promote(
         _verify_promote_switch_exited(
             switch_unit=switch_unit,
             host=host,
+            rollout_id=admission["rollout_id"],
+            grant_id=pre_activate_consumed["grant_id"],
+            switch_target_run_dir=str(eff_target_run),
+            switch_paseo_home=str(paseo_home),
             target_ssh=eff_target_ssh,
             runner=runner,
+            hostname_fn=hostname_fn,
             cgroup_probe=cgroup_probe,
+            allow_cancel_fence=False,
         )
         active_switch_exited = True
         post_clock_proc = runner(shlex.split(eff_clock_cmd), label="read target UTC clock (post-activation)")
@@ -4237,19 +4859,31 @@ def run_linux_promote(
         gid_arg = active_in_flight[1] if active_in_flight is not None else None
         revoke_gen = active_in_flight[2] if active_in_flight is not None else authoritative_generation
         local_err: Exception | None = None
-        # R15 H1: keep controller in_flight fenced while a launched switch unit or its
+        # R15/R16 H1/H2/M1: keep controller in_flight fenced while a launched switch unit or its
         # descendants may still be active (or cannot be verified exited on the target).
         if active_switch_unit is not None and not active_switch_exited:
-            try:
-                _verify_promote_switch_exited(
-                    switch_unit=active_switch_unit,
-                    host=host,
-                    target_ssh=eff_target_ssh,
-                    runner=runner,
-                    cgroup_probe=cgroup_probe,
-                )
-                active_switch_exited = True
-            except SwitchStillActiveError as sw_err:
+            sw_err: SwitchStillActiveError | None = None
+            if isinstance(exc, SwitchStillActiveError):
+                sw_err = exc
+            else:
+                try:
+                    _verify_promote_switch_exited(
+                        switch_unit=active_switch_unit,
+                        host=host,
+                        rollout_id=rollout_id,
+                        grant_id=gid_arg or "",
+                        switch_target_run_dir=str(eff_target_run),
+                        switch_paseo_home=str(paseo_home),
+                        target_ssh=eff_target_ssh,
+                        runner=runner,
+                        hostname_fn=hostname_fn,
+                        cgroup_probe=cgroup_probe,
+                        allow_cancel_fence=True,
+                    )
+                    active_switch_exited = True
+                except SwitchStillActiveError as probe_err:
+                    sw_err = probe_err
+            if sw_err is not None:
                 try:
                     _revoke_authoritative_controller(
                         controller_cmd=controller_cmd,
@@ -4288,6 +4922,12 @@ def run_linux_promote(
                     )
                 except Exception:
                     pass
+                if isinstance(exc, SwitchStillActiveError):
+                    cause = exc.__cause__ if exc.__cause__ is not None else exc
+                    raise SwitchStillActiveError(
+                        f"controller slot kept fenced while switch {active_switch_unit!r} "
+                        f"active/unverified: {sw_err}"
+                    ) from cause
                 raise SwitchStillActiveError(
                     f"{exc}; controller slot kept fenced while switch {active_switch_unit!r} "
                     f"active/unverified: {sw_err}"
