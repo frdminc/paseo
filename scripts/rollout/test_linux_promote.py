@@ -50,6 +50,8 @@ class LinuxPromoteTests(unittest.TestCase):
         # Real bare remotes + local deploy checkouts for vps-hub and dann
         self.bare_vps = self.tmp / "remote-site-djbclark.git"
         self.bare_dann = self.tmp / "remote-site-dann.git"
+        self.vps_url = "https://github.com/frdminc/site-djbclark.git"
+        self.dann_url = "https://github.com/djbclark/site-dann.git"
         subprocess.run(["git", "init", "--bare", "-q", str(self.bare_vps)], check=True)
         subprocess.run(["git", "init", "--bare", "-q", str(self.bare_dann)], check=True)
 
@@ -58,7 +60,7 @@ class LinuxPromoteTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.deploy_repo), "init", "-q"], check=True)
         subprocess.run(["git", "-C", str(self.deploy_repo), "config", "user.email", "t@example.com"], check=True)
         subprocess.run(["git", "-C", str(self.deploy_repo), "config", "user.name", "Test"], check=True)
-        subprocess.run(["git", "-C", str(self.deploy_repo), "remote", "add", "origin", str(self.bare_vps)], check=True)
+        subprocess.run(["git", "-C", str(self.deploy_repo), "remote", "add", "origin", self.vps_url], check=True)
         (self.deploy_repo / "flake.nix").write_text("{ version = 0; }\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.deploy_repo), "add", "."], check=True)
         subprocess.run(["git", "-C", str(self.deploy_repo), "commit", "-q", "-m", "prior deployed v0.19.3"], check=True)
@@ -67,7 +69,7 @@ class LinuxPromoteTests(unittest.TestCase):
             capture_output=True, text=True, check=True,
         ).stdout.strip()
         subprocess.run(
-            ["git", "-C", str(self.deploy_repo), "push", "-q", "origin", f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+            ["git", "-C", str(self.deploy_repo), "push", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
             check=True,
         )
         (self.deploy_repo / "flake.nix").write_text("{ version = 1; }\n", encoding="utf-8")
@@ -81,11 +83,11 @@ class LinuxPromoteTests(unittest.TestCase):
         self.dann_deploy_repo = self.tmp / "site-dann"
         shutil.copytree(self.deploy_repo, self.dann_deploy_repo)
         subprocess.run(
-            ["git", "-C", str(self.dann_deploy_repo), "remote", "set-url", "origin", str(self.bare_dann)],
+            ["git", "-C", str(self.dann_deploy_repo), "remote", "set-url", "origin", self.dann_url],
             check=True,
         )
         subprocess.run(
-            ["git", "-C", str(self.dann_deploy_repo), "push", "-q", "origin", f"{self.prev_sha}:refs/heads/deploy-dann"],
+            ["git", "-C", str(self.dann_deploy_repo), "push", "-q", str(self.bare_dann), f"{self.prev_sha}:refs/heads/deploy-dann"],
             check=True,
         )
 
@@ -95,7 +97,7 @@ class LinuxPromoteTests(unittest.TestCase):
         self.vps_unit_script.write_text(
             "#!/nix/store/fake-bash/bin/bash\n"
             "set -e\n"
-            f"/nix/store/fake-nixos-rebuild/bin/nixos-rebuild switch --flake 'git+file://{self.bare_vps}?ref=deploy-vps-hub#vps-hub' --refresh\n",
+            "/nix/store/fake-nixos-rebuild/bin/nixos-rebuild switch --flake 'github:frdminc/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub' --refresh\n",
             encoding="utf-8",
         )
         self.dann_unit_script = self.tmp / "nix-store-dann-unit-script-nixos-upgrade-start" / "bin" / "nixos-upgrade-start"
@@ -103,7 +105,7 @@ class LinuxPromoteTests(unittest.TestCase):
         self.dann_unit_script.write_text(
             "#!/nix/store/fake-bash/bin/bash\n"
             "set -e\n"
-            f"/nix/store/fake-nixos-rebuild/bin/nixos-rebuild switch --flake 'git+file://{self.bare_dann}?ref=deploy-dann#dann' --refresh\n",
+            "/nix/store/fake-nixos-rebuild/bin/nixos-rebuild switch --flake 'github:djbclark/site-dann/deploy-dann?dir=nixos#dann' --refresh\n",
             encoding="utf-8",
         )
 
@@ -150,11 +152,11 @@ class LinuxPromoteTests(unittest.TestCase):
             "kit_manifest_sha256": km["kit_manifest_sha256"],
             "expected_canary_run_dir": mrun,
             "linux_deploy_remotes": {
-                "vps-hub": str(self.bare_vps),
-                "dann": str(self.bare_dann),
+                "vps-hub": self.vps_url,
+                "dann": self.dann_url,
             },
         }
-        (self.auth_ctrl / "pins.json").write_text(json.dumps(self.pins), encoding="utf-8")
+        mcr._write_json_with_sidecar(self.auth_ctrl / "pins.json", self.pins)
         mcr.write_control_state(
             control_state_path=self.auth_ctrl / "control_state.json",
             pins_file=self.auth_ctrl / "pins.json",
@@ -252,7 +254,7 @@ class LinuxPromoteTests(unittest.TestCase):
             question_card_id="qc-vps-hub-01",
             issued_by="bigmac-lead",
             host="vps-hub",
-            deploy_remote_url=str(self.bare_vps),
+            deploy_remote_url=self.vps_url,
             deploy_branch="deploy-vps-hub",
             target_sha=self.target_sha,
             rollout_id=self.rollout_id,
@@ -267,7 +269,7 @@ class LinuxPromoteTests(unittest.TestCase):
             question_card_id="qc-dann-01",
             issued_by="bigmac-lead",
             host="dann",
-            deploy_remote_url=str(self.bare_dann),
+            deploy_remote_url=self.dann_url,
             deploy_branch="deploy-dann",
             target_sha=self.target_sha,
             rollout_id=self.rollout_id,
@@ -361,7 +363,13 @@ class LinuxPromoteTests(unittest.TestCase):
             if fail_label and label == fail_label:
                 raise RuntimeError(f"injected failure at {label}")
             if argv[0] == "git" or "controller-" in label:
-                return lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+                mapped = argv
+                if argv[0] == "git" and any(a in ("push", "ls-remote") for a in argv):
+                    mapped = [
+                        str(self.bare_vps) if a == self.vps_url else (str(self.bare_dann) if a == self.dann_url else a)
+                        for a in argv
+                    ]
+                return lp._run_cmd(mapped, label=label, capture=capture, timeout=timeout, env=env)
             if label == "verify local daemon server_id":
                 return subprocess.CompletedProcess(
                     argv, 0,
@@ -725,13 +733,13 @@ class LinuxPromoteTests(unittest.TestCase):
         vps_dir_script = self.tmp / "nix-store-vps-dir" / "nixos-upgrade-start"
         vps_dir_script.parent.mkdir(parents=True)
         vps_dir_script.write_text(
-            f"#!/bin/sh\nnixos-rebuild switch --flake 'git+file://{self.bare_vps}?ref=deploy-vps-hub&dir=nixos#vps-hub'\n",
+            "#!/bin/sh\nnixos-rebuild switch --flake 'github:frdminc/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub'\n",
             encoding="utf-8",
         )
         dann_dir_script = self.tmp / "nix-store-dann-dir" / "nixos-upgrade-start"
         dann_dir_script.parent.mkdir(parents=True)
         dann_dir_script.write_text(
-            f"#!/bin/sh\nnixos-rebuild switch --flake 'git+file://{self.bare_dann}?ref=deploy-dann&dir=nixos#dann'\n",
+            "#!/bin/sh\nnixos-rebuild switch --flake 'github:djbclark/site-dann/deploy-dann?dir=nixos#dann'\n",
             encoding="utf-8",
         )
         vps_dir_unit = f"[Service]\nExecStart={vps_dir_script}\n"
@@ -751,12 +759,12 @@ class LinuxPromoteTests(unittest.TestCase):
             "paseo_nix_tarball_sha256": tarball_hex,
             "kit_manifest_sha256": km["kit_manifest_sha256"],
             "linux_deploy_remotes": {
-                "vps-hub": str(self.bare_vps),
-                "dann": str(self.bare_dann),
+                "vps-hub": self.vps_url,
+                "dann": self.dann_url,
             },
             "linux_deploy_targets": {
                 "vps-hub": {
-                    "deploy_remote_url": str(self.bare_vps),
+                    "deploy_remote_url": self.vps_url,
                     "deploy_branch": "deploy-vps-hub",
                     "target_sha": lin_sha,
                     "flake_lock_path": "nixos/flake.lock",
@@ -770,7 +778,7 @@ class LinuxPromoteTests(unittest.TestCase):
                     "evaluated_toplevel_ci_run": "https://github.com/frdminc/site-djbclark/actions/runs/1",
                 },
                 "dann": {
-                    "deploy_remote_url": str(self.bare_dann),
+                    "deploy_remote_url": self.dann_url,
                     "deploy_branch": "deploy-dann",
                     "target_sha": lin_sha,
                     "flake_lock_path": "nixos/flake.lock",
@@ -785,8 +793,8 @@ class LinuxPromoteTests(unittest.TestCase):
                 },
             },
         }
-        (linux_auth / "pins.json").write_text(json.dumps(linux_pins), encoding="utf-8")
-        _, linux_pins_sha = mcr.load_pins(linux_auth / "pins.json", linux_only=True)
+        mcr._write_json_with_sidecar(linux_auth / "pins.json", linux_pins)
+        _, linux_pins_sha = mcr.load_pins(linux_auth / "pins.json", linux_only=True, require_sidecar=True)
         mcr.write_control_state(
             control_state_path=linux_auth / "control_state.json",
             pins_file=linux_auth / "pins.json",
@@ -800,7 +808,7 @@ class LinuxPromoteTests(unittest.TestCase):
             question_card_id="qc-linux-01",
             issued_by="mac-lead",
             host="vps-hub",
-            deploy_remote_url=str(self.bare_vps),
+            deploy_remote_url=self.vps_url,
             deploy_branch="deploy-vps-hub",
             target_sha=lin_sha,
             rollout_id=self.rollout_id,
@@ -869,14 +877,14 @@ class LinuxPromoteTests(unittest.TestCase):
         # Split promote-only + activate-only flow for pushless dann
         dann_repo = self.tmp / "dann-lin-repo"
         shutil.copytree(lin_repo, dann_repo)
-        subprocess.run(["git", "-C", str(dann_repo), "remote", "set-url", "origin", str(self.bare_dann)], check=True)
+        subprocess.run(["git", "-C", str(dann_repo), "remote", "set-url", "origin", self.dann_url], check=True)
         dann_appr = self.dann_run / "dann-lin-approval.json"
         mcr.issue_approval_receipt(
             out_path=dann_appr,
             question_card_id="qc-dann-lin-01",
             issued_by="mac-lead",
             host="dann",
-            deploy_remote_url=str(self.bare_dann),
+            deploy_remote_url=self.dann_url,
             deploy_branch="deploy-dann",
             target_sha=lin_sha,
             rollout_id=self.rollout_id,
@@ -933,9 +941,9 @@ class LinuxPromoteTests(unittest.TestCase):
             controller_dir=str(linux_auth),
             repo_root=lin_repo_root,
             mode="activate-only",
-            read_remote_url=str(self.bare_dann),
+            read_remote_url=self.dann_url,
             promote_receipt_path=prom_rec,
-            upgrade_cmd="echo upgrade {pinned_flake_uri}",
+            upgrade_cmd=lp.DEFAULT_PINNED_UPGRADE_CMD,
             apply=True,
             runner=self._hybrid_runner(host="dann", unit_text=dann_dir_unit, activated_rev=lin_sha),
             hostname_fn=lambda: "dann",
@@ -1050,7 +1058,7 @@ class LinuxPromoteTests(unittest.TestCase):
             controller_cmd=self.controller_cmd,
             controller_dir=str(self.auth_ctrl),
             repo_root=self.repo,
-            upgrade_cmd="echo upgrade {pinned_flake_uri}",
+            upgrade_cmd=lp.DEFAULT_PINNED_UPGRADE_CMD,
             apply=True,
             runner=self._hybrid_runner(host="vps-hub", calls=calls),
             hostname_fn=lambda: "vps-hub.example.org",
@@ -1543,7 +1551,7 @@ class LinuxPromoteTests(unittest.TestCase):
             check=True,
         )
         subprocess.run(
-            ["git", "-C", str(self.deploy_repo), "remote", "set-url", "--push", "origin", str(self.bare_vps)],
+            ["git", "-C", str(self.deploy_repo), "remote", "set-url", "--push", "origin", self.vps_url],
             check=True,
         )
 
@@ -1574,7 +1582,7 @@ class LinuxPromoteTests(unittest.TestCase):
         self.assertTrue(res["ok"])
         rec = json.loads(Path(res["pre_promote_deploy_sha_file"]).read_text(encoding="utf-8"))
         self.assertEqual(rec["previous_deploy_sha"], self.prev_sha)
-        self.assertEqual(rec["deploy_remote_url"], str(self.bare_vps))
+        self.assertEqual(rec["deploy_remote_url"], self.vps_url)
         # Approved push URL now has S1; unrelated fetch URL stays completely empty
         self.assertEqual(
             subprocess.run(
@@ -1972,7 +1980,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 if label == "read remote nixos-upgrade script":
                     return subprocess.CompletedProcess(
                         argv, 0,
-                        f"#!/bin/sh\nnixos-rebuild switch --flake 'git+file://{self.bare_dann}?ref=deploy-dann#dann'\n",
+                        "#!/bin/sh\nnixos-rebuild switch --flake 'github:djbclark/site-dann/deploy-dann?dir=nixos#dann'\n",
                         "",
                     )
                 if label.startswith("remote lstat "):
@@ -2149,7 +2157,7 @@ class LinuxPromoteTests(unittest.TestCase):
         (ff_repo / "race.txt").write_text("intervening\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(ff_repo), "add", "race.txt"], check=True)
         subprocess.run(["git", "-C", str(ff_repo), "commit", "-q", "-m", "intervening ff"], check=True)
-        subprocess.run(["git", "-C", str(ff_repo), "push", "-q", "origin", "HEAD:refs/heads/deploy-vps-hub"], check=True)
+        subprocess.run(["git", "-C", str(ff_repo), "push", "-q", str(self.bare_vps), "HEAD:refs/heads/deploy-vps-hub"], check=True)
         racer_sha = subprocess.run(["git", "-C", str(ff_repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
         with self.assertRaises(RuntimeError):
             lp._run_cmd(
@@ -2162,14 +2170,14 @@ class LinuxPromoteTests(unittest.TestCase):
                 label="cas push vs intervening ff",
             )
         # Restore bare_vps back to prev_sha for remaining assertions
-        subprocess.run(["git", "-C", str(self.deploy_repo), "push", "--force", "-q", "origin", f"{self.prev_sha}:refs/heads/deploy-vps-hub"], check=True)
+        subprocess.run(["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"], check=True)
         self.assertNotEqual(racer_sha, self.prev_sha)
 
         # (d) Changed unit_info on second unit inspection rejected before activation
         unit_calls = {"n": 0}
         alt_script = self.tmp / "alt-unit-script"
         alt_script.write_text(
-            f"#!/bin/sh\nnixos-rebuild switch --flake 'git+file://{self.bare_vps}?ref=deploy-vps-hub&dir=other#vps-hub'\n",
+            "#!/bin/sh\nnixos-rebuild switch --flake 'github:frdminc/site-djbclark/deploy-vps-hub?dir=other#vps-hub'\n",
             encoding="utf-8",
         )
         base_r = self._hybrid_runner(host="vps-hub")
@@ -2248,7 +2256,7 @@ class LinuxPromoteTests(unittest.TestCase):
             deploy_branch="deploy-vps-hub",
         )
         self.assertEqual(uri, f"github:djbclark/site-djbclark/{self.target_sha}?dir=nixos#vps-hub")
-        with self.assertRaisesRegex(ValueError, "refusing unpinned command"):
+        with self.assertRaisesRegex(ValueError, "must be exactly"):
             lp._render_pinned_upgrade_cmd("systemctl start nixos-upgrade.service", uri)
         self.assertIn(self.target_sha, lp._render_pinned_upgrade_cmd(lp.DEFAULT_PINNED_UPGRADE_CMD, uri))
 
@@ -2355,6 +2363,219 @@ class LinuxPromoteTests(unittest.TestCase):
         )
         self.assertNotEqual(bad_proc.returncode, 0)
         self.assertIn("sha256 mismatch", bad_proc.stderr)
+
+    def test_r6_h1_m1_m4_regressions(self) -> None:
+        # H1: reject wrapper, wrong binary, extra flags, wrong GitHub repo, and non-dir=nixos BEFORE controller/push
+        for bad_cmd in (
+            "echo upgrade {pinned_flake_uri}",
+            "/run/current-system/sw/bin/nixos-rebuild switch --impure --flake {pinned_flake_uri}",
+            "/usr/bin/nixos-rebuild switch --flake {pinned_flake_uri}",
+            "sudo /run/current-system/sw/bin/nixos-rebuild switch --flake {pinned_flake_uri} --rollback",
+            "sudo /run/current-system/sw/bin/nixos-rebuild switch --flake {pinned_flake_uri}; true",
+        ):
+            with self.subTest(bad_cmd=bad_cmd):
+                calls: list[str] = []
+                with self.assertRaises(ValueError):
+                    lp.run_linux_promote(
+                        host="vps-hub", run_dir=self.vps_run, paseo_home=self.vps_home,
+                        paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                        deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                        target_sha=self.target_sha, approval_file=self.vps_approval,
+                        receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                        pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                        kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                        controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                        repo_root=self.repo, upgrade_cmd=bad_cmd, apply=True,
+                        runner=self._hybrid_runner(host="vps-hub", calls=calls),
+                        hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+                    )
+                self.assertEqual(calls, [])
+
+        for ok_prefix in ("", "sudo ", "sudo -n ", "/run/wrappers/bin/sudo ", "/run/wrappers/bin/sudo -n "):
+            cmd = f"{ok_prefix}/run/current-system/sw/bin/nixos-rebuild switch --flake {{pinned_flake_uri}}"
+            uri = f"github:frdminc/site-djbclark/{self.target_sha}?dir=nixos#vps-hub"
+            rendered = lp._render_pinned_upgrade_cmd(cmd, uri)
+            self.assertIn(uri, rendered)
+
+        with self.assertRaisesRegex(ValueError, "not approved"):
+            lp._extract_approved_github_repo("https://github.com/evil/site-djbclark.git", "vps-hub")
+        with self.assertRaisesRegex(ValueError, "flake_dir"):
+            lp._build_approved_switch_argv(
+                upgrade_cmd=lp.DEFAULT_PINNED_UPGRADE_CMD,
+                host="vps-hub",
+                deploy_remote_url=self.vps_url,
+                deploy_branch="deploy-vps-hub",
+                target_sha=self.target_sha,
+                unit_info={
+                    "canonical_repo": "github.com/frdminc/site-djbclark",
+                    "flake_dir": "other",
+                    "flake_attr": "vps-hub",
+                    "deploy_branch": "deploy-vps-hub",
+                    "flake_uri": "github:frdminc/site-djbclark/deploy-vps-hub?dir=other#vps-hub",
+                },
+            )
+
+        # M4: missing pins.json.sha256 fails closed at Gate 1 BEFORE any controller call or push
+        missing_sidecar_ctrl = self.tmp / "m4-ctrl"
+        shutil.copytree(self.vps_ctrl, missing_sidecar_ctrl)
+        (missing_sidecar_ctrl / "pins.json.sha256").unlink()
+        m4_calls: list[str] = []
+        with self.assertRaisesRegex(ValueError, "pins file sha256 sidecar does not exist"):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=self.vps_run, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=missing_sidecar_ctrl / "mac-canary-pass.json",
+                pins_file=missing_sidecar_ctrl / "pins.json",
+                control_state_path=missing_sidecar_ctrl / "control_state.json",
+                kit_manifest_path=missing_sidecar_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True,
+                runner=self._hybrid_runner(host="vps-hub", calls=m4_calls),
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        self.assertEqual(m4_calls, [])
+
+        # M4: canonical pins snapshot + sidecar created in run_dir on successful full run
+        m4_run = self.tmp / "m4-ok-run"
+        m4_run.mkdir(mode=0o700)
+        ok_res = lp.run_linux_promote(
+            host="vps-hub", run_dir=m4_run, paseo_home=self.vps_home,
+            paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+            deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+            target_sha=self.target_sha, approval_file=self.vps_approval,
+            receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+            pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+            kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+            controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+            repo_root=self.repo, apply=True, runner=self._hybrid_runner(host="vps-hub"),
+            hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+        )
+        snap_p = Path(ok_res["pins_snapshot_file"])
+        self.assertTrue(snap_p.is_file())
+        self.assertTrue(snap_p.with_name(snap_p.name + ".sha256").is_file())
+
+        # M1: target clock advancing during pre-push preparation blocks BEFORE git push;
+        # and bounded push timeout reflects remaining - PRE_PUSH_RECOVERY_RESERVE_SECONDS.
+        saved_vps_cs = (self.vps_ctrl / "control_state.json").read_bytes()
+        saved_vps_sha = (self.vps_ctrl / "control_state.json.sha256").read_bytes()
+        saved_auth_cs = (self.auth_ctrl / "control_state.json").read_bytes()
+        saved_auth_sha = (self.auth_ctrl / "control_state.json.sha256").read_bytes()
+        m1_approval = self.tmp / "m1-tight-approval.json"
+        mcr.issue_approval_receipt(
+            out_path=m1_approval,
+            question_card_id="qc-vps-hub-m1",
+            issued_by="bigmac-lead",
+            host="vps-hub",
+            deploy_remote_url=self.vps_url,
+            deploy_branch="deploy-vps-hub",
+            target_sha=self.target_sha,
+            rollout_id=self.rollout_id,
+            accept_mutable_branch_race=True,
+            race_recovery_owner="01e043c2-daa2-4bcf-b66f-3cad14f88df5",
+            race_recovery_deadline_utc="2026-12-11T14:10:30Z",
+            now=self.now,
+        )
+        subprocess.run(["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"], check=True)
+        for case_name, late_offset, expect_push, expect_timeout in (
+            ("exhausted during prep", 40, False, None),  # 590s left (< 600s slack) -> blocked pre-push
+            ("tight budget", 0, True, 120),              # 630s left -> 630-480=150 -> capped at 120
+            ("exact 600s budget", 30, True, 120),        # 600s left -> 600-480=120
+        ):
+            (self.vps_ctrl / "control_state.json").write_bytes(saved_vps_cs)
+            (self.vps_ctrl / "control_state.json.sha256").write_bytes(saved_vps_sha)
+            (self.auth_ctrl / "control_state.json").write_bytes(saved_auth_cs)
+            (self.auth_ctrl / "control_state.json.sha256").write_bytes(saved_auth_sha)
+            subprocess.run(["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"], check=True)
+            m1_run = self.tmp / f"m1-{case_name.replace(' ', '-')}"
+            m1_run.mkdir(mode=0o700)
+            m1_calls: list[str] = []
+            seen_push_to: list[int | None] = []
+            base_m1 = self._hybrid_runner(host="vps-hub", calls=m1_calls)
+            clk_count = {"n": 0}
+            base_epoch = int(dt.datetime(2026, 12, 11, 14, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+
+            def m1_runner(argv, *, label, _off=late_offset, _base=base_m1, _cnt=clk_count, _seen=seen_push_to, **kw):
+                if label == "read target UTC clock":
+                    _cnt["n"] += 1
+                    if _cnt["n"] >= 4:  # post-intent pre-push clock re-probe
+                        return subprocess.CompletedProcess(argv, 0, str(base_epoch + _off) + "\n", "")
+                if label == "deploy branch promotion push":
+                    _seen.append(kw.get("timeout"))
+                return _base(argv, label=label, **kw)
+
+            with self.subTest(m1=case_name):
+                if not expect_push:
+                    with self.assertRaisesRegex(ValueError, "requires >= 600s slack"):
+                        lp.run_linux_promote(
+                            host="vps-hub", run_dir=m1_run, paseo_home=self.vps_home,
+                            paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                            deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                            target_sha=self.target_sha, approval_file=m1_approval,
+                            receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                            pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                            kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                            controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                            repo_root=self.repo, apply=True, runner=m1_runner,
+                            hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+                        )
+                    self.assertNotIn("deploy branch promotion push", m1_calls)
+                else:
+                    lp.run_linux_promote(
+                        host="vps-hub", run_dir=m1_run, paseo_home=self.vps_home,
+                        paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                        deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                        target_sha=self.target_sha, approval_file=m1_approval,
+                        receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                        pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                        kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                        controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                        repo_root=self.repo, apply=True, runner=m1_runner,
+                        hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+                    )
+                    self.assertEqual(seen_push_to, [expect_timeout])
+
+        # Also verify a sub-120s push_budget (remaining=600s, reserve=550s -> 50s push timeout)
+        (self.vps_ctrl / "control_state.json").write_bytes(saved_vps_cs)
+        (self.vps_ctrl / "control_state.json.sha256").write_bytes(saved_vps_sha)
+        (self.auth_ctrl / "control_state.json").write_bytes(saved_auth_cs)
+        (self.auth_ctrl / "control_state.json.sha256").write_bytes(saved_auth_sha)
+        subprocess.run(["git", "-C", str(self.deploy_repo), "push", "--force", "-q", str(self.bare_vps), f"{self.prev_sha}:refs/heads/deploy-vps-hub"], check=True)
+        m1_sub_run = self.tmp / "m1-sub120"
+        m1_sub_run.mkdir(mode=0o700)
+        seen_sub: list[int | None] = []
+        cnt_sub = {"n": 0}
+        base_epoch = int(dt.datetime(2026, 12, 11, 14, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+        base_sub = self._hybrid_runner(host="vps-hub")
+
+        def m1_sub_runner(argv, *, label, **kw):
+            if label == "read target UTC clock":
+                cnt_sub["n"] += 1
+                if cnt_sub["n"] >= 4:
+                    return subprocess.CompletedProcess(argv, 0, str(base_epoch + 30) + "\n", "")  # 600s left
+            if label == "deploy branch promotion push":
+                seen_sub.append(kw.get("timeout"))
+            return base_sub(argv, label=label, **kw)
+
+        orig_reserve = lp.PRE_PUSH_RECOVERY_RESERVE_SECONDS
+        lp.PRE_PUSH_RECOVERY_RESERVE_SECONDS = 550.0
+        try:
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=m1_sub_run, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=m1_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json", control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True, runner=m1_sub_runner,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+            self.assertEqual(seen_sub, [50])
+        finally:
+            lp.PRE_PUSH_RECOVERY_RESERVE_SECONDS = orig_reserve
 
 
 if __name__ == "__main__":

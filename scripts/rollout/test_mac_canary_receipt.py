@@ -745,7 +745,7 @@ class MacCanaryReceiptTests(unittest.TestCase):
                 },
             },
         }
-        linux_pins_path.write_text(json.dumps(linux_pins), encoding="utf-8")
+        mcr._write_json_with_sidecar(linux_pins_path, linux_pins)
         linux_cs = linux_ctrl / "control_state.json"
 
         # M2: reject 41..63 hex git SHA, bad version/fork_build, extra keys, extra remote key, NaN age
@@ -796,6 +796,26 @@ class MacCanaryReceiptTests(unittest.TestCase):
             admitted_hosts=["vps-hub", "dann"],
             now=self.t0,
         )
+        # M4: missing pins.json.sha256 fails closed in verify_linux_admission and load_pins(require_sidecar=True)
+        linux_pins_sidecar = linux_pins_path.with_name(linux_pins_path.name + ".sha256")
+        saved_sidecar = linux_pins_sidecar.read_bytes()
+        linux_pins_sidecar.unlink()
+        try:
+            with self.assertRaisesRegex(ValueError, "pins file sha256 sidecar does not exist"):
+                mcr.load_pins(linux_pins_path, linux_only=True, require_sidecar=True)
+            with self.assertRaisesRegex(ValueError, "pins file sha256 sidecar does not exist"):
+                mcr.verify_linux_admission(
+                    host="vps-hub",
+                    pins_file=linux_pins_path,
+                    control_state_path=linux_cs,
+                    kit_manifest_path=linux_ctrl / "kit-manifest.json",
+                    repo_root=self.repo,
+                    expect_rollout_id="paseo-v0.21.1-fork15-linux",
+                    now=self.t0 + dt.timedelta(minutes=2),
+                )
+        finally:
+            linux_pins_sidecar.write_bytes(saved_sidecar)
+
         verdict = mcr.verify_linux_admission(
             host="vps-hub",
             pins_file=linux_pins_path,
@@ -971,6 +991,34 @@ class MacCanaryReceiptTests(unittest.TestCase):
             now=self.t0 + dt.timedelta(minutes=3, seconds=30),
         )
         self.assertEqual(rel["status"], "RELEASED")
+        # H2: matching retry of completed release is idempotent; conflicting retry fails closed
+        rel_retry = mcr.release_controller_rollback(
+            control_dir=linux_ctrl, host="vps-hub", claim_id=cid,
+            outcome="succeeded", observed_revision=sha,
+            now=self.t0 + dt.timedelta(minutes=3, seconds=31),
+        )
+        self.assertTrue(rel_retry["idempotent_retry"])
+        with self.assertRaisesRegex(ValueError, "different outcome/attempt/revision"):
+            mcr.release_controller_rollback(
+                control_dir=linux_ctrl, host="vps-hub", claim_id=cid,
+                outcome="aborted", observed_revision="aborted",
+                now=self.t0 + dt.timedelta(minutes=3, seconds=32),
+            )
+        # H2: resuming a completed claim or unmatched stale resume_claim_id is refused
+        with self.assertRaisesRegex(ValueError, "already completed"):
+            mcr.claim_controller_rollback(
+                control_dir=linux_ctrl, host="vps-hub",
+                rollout_id="paseo-v0.21.1-fork15-linux",
+                approval_sha256=apr_sha, reason="replay completed",
+                resume_claim_id=cid, now=self.t0 + dt.timedelta(minutes=3, seconds=33),
+            )
+        with self.assertRaisesRegex(ValueError, "stale resume_claim_id"):
+            mcr.claim_controller_rollback(
+                control_dir=linux_ctrl, host="vps-hub",
+                rollout_id="paseo-v0.21.1-fork15-linux",
+                approval_sha256=apr_sha, reason="unknown stale",
+                resume_claim_id="rbc_doesnotexist", now=self.t0 + dt.timedelta(minutes=3, seconds=34),
+            )
 
         # Revoked state fails closed
         mcr.revoke_admission(

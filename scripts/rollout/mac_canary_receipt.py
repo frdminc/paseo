@@ -660,8 +660,15 @@ def _validate_linux_deploy_targets(
     return validated
 
 
-def load_pins(pins_file: Path, *, linux_only: bool = False) -> tuple[dict[str, Any], str]:
+def load_pins(
+    pins_file: Path,
+    *,
+    linux_only: bool = False,
+    require_sidecar: bool = False,
+) -> tuple[dict[str, Any], str]:
     pins, digest = _read_regular_json(pins_file, "pins file")
+    if require_sidecar:
+        _verify_mandatory_sidecar(pins_file, digest, "pins file")
     raw_scope = pins.get("rollout_scope")
     is_linux_only = linux_only or (raw_scope == "linux-only")
     if is_linux_only:
@@ -1472,7 +1479,7 @@ def verify_linux_admission(
 ) -> dict[str, Any]:
     if host not in LINUX_HOSTS:
         raise ValueError(f"linux-only admission host must be one of {LINUX_HOSTS}, got {host!r}")
-    pins, pins_sha = load_pins(pins_file, linux_only=True)
+    pins, pins_sha = load_pins(pins_file, linux_only=True, require_sidecar=True)
     effective_root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
     kit_info = verify_kit_manifest(
         repo_root=effective_root,
@@ -2023,6 +2030,25 @@ def claim_controller_rollback(
                 f"{sorted(in_flight.keys())}; reconcile via controller-complete first"
             )
         existing_owner = state.get("rollback_owner")
+        completed_list = _validate_completed_list(
+            state.get("completed_operations"), "controller state completed_operations"
+        )
+        if existing_owner is None:
+            for rec in completed_list:
+                if rec.get("phase") != "rollback" or rec.get("host") != host:
+                    continue
+                if (clean_resume is not None and rec.get("claim_id") == clean_resume) or (
+                    clean_request is not None and rec.get("request_id") == clean_request
+                ):
+                    raise ValueError(
+                        f"rollback claim {rec.get('claim_id')!r} already completed "
+                        f"(outcome={rec.get('outcome')!r}); refusing duplicate rollback claim"
+                    )
+            if clean_resume is not None:
+                raise ValueError(
+                    f"stale resume_claim_id {clean_resume!r} has no active rollback_owner; "
+                    "refusing unmatched resume"
+                )
         if existing_owner is not None:
             if not isinstance(existing_owner, dict):
                 raise ValueError("controller state rollback_owner must be an object or null")
@@ -2090,6 +2116,10 @@ def claim_controller_rollback(
                             "refusing concurrent resume"
                         )
                 elif cur_att is None:
+                    if any(isinstance(e, dict) and e.get("attempt_id") == clean_attempt for e in ended_list):
+                        raise ValueError(
+                            f"rollback attempt {clean_attempt!r} already ended; refusing replay"
+                        )
                     cur_seq += 1
                     existing_owner["fence_seq"] = cur_seq
                     existing_owner["active_attempt"] = {
@@ -2257,7 +2287,34 @@ def release_controller_rollback(
         state, digest = _read_regular_json(cs_path, "controller state")
         _verify_mandatory_sidecar(cs_path, digest, "controller state")
         owner = state.get("rollback_owner")
+        completed = list(_validate_completed_list(state.get("completed_operations"), "controller state completed_operations"))
         if not isinstance(owner, dict):
+            for rec in completed:
+                if (
+                    rec.get("phase") == "rollback"
+                    and rec.get("host") == host
+                    and rec.get("claim_id") == claim_id.strip()
+                ):
+                    if (
+                        rec.get("outcome") == outcome
+                        and rec.get("observed_revision") == observed_revision.strip()
+                        and (clean_attempt is None or rec.get("attempt_id") == clean_attempt)
+                    ):
+                        return {
+                            "schema": SCHEMA,
+                            "ok": True,
+                            "status": "RELEASED",
+                            "idempotent_retry": True,
+                            "controller_status": state.get("status"),
+                            "generation": state.get("generation"),
+                            "record": rec,
+                            "control_state_sha256": digest,
+                        }
+                    raise ValueError(
+                        f"rollback claim {claim_id.strip()!r} already completed with different "
+                        f"outcome/attempt/revision (recorded={rec.get('outcome')!r}/"
+                        f"{rec.get('attempt_id')!r}/{rec.get('observed_revision')!r})"
+                    )
             raise ValueError("no active rollback_owner claim to release")
         if owner.get("claim_id") != claim_id.strip() or owner.get("host") != host:
             raise ValueError(
@@ -2277,11 +2334,12 @@ def release_controller_rollback(
             )
         current = _now_utc(clock, now)
         now_str = _format_utc(current)
-        completed = list(_validate_completed_list(state.get("completed_operations"), "controller state completed_operations"))
         record = {
             "host": host,
+            "rollout_id": owner.get("rollout_id"),
             "phase": "rollback",
             "claim_id": claim_id.strip(),
+            "request_id": owner.get("request_id"),
             "attempt_id": clean_attempt,
             "generation": owner.get("generation"),
             "outcome": outcome,

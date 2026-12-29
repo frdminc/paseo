@@ -11,40 +11,47 @@
 # Persistent=false in /run/systemd/system/nixos-upgrade.timer.d/99-paseo-rollout-hold.conf
 # effectively prevents nixos-upgrade.timer from arming or firing during a live rollback.
 #
-# Ownership lock: quiesce and restore require --owner <claim_id> (except operator
-# recovery via `restore --force-recover`). Refuses exit 3 if nixos-upgrade.service
-# is active or queued; refuses exit 4 if held by another owner or unrecognized drop-in.
+# Serialization: ALL quiesce and restore operations (including --force-recover) share
+# persistent kernel-backed flock(2) lock files (never unlinked or renamed) so timer
+# recovery can NEVER overlap an active rollback switch or another recoverer. Before
+# re-enabling the timer, restore also verifies no recorded switch PID/PGID is alive
+# and that nixos-upgrade.service has explicit zero PIDs and an absent/unpopulated
+# cgroup v2 hierarchy (cgroup.events populated=0 and empty cgroup.procs).
 #
 # Usage:
 #   sudo /bin/sh "$KIT/nix_timer_hold.sh" status
-#   sudo /bin/sh "$KIT/nix_timer_hold.sh" quiesce --owner <claim_id>
-#   sudo /bin/sh "$KIT/nix_timer_hold.sh" restore --owner <claim_id>
-#   sudo /bin/sh "$KIT/nix_timer_hold.sh" restore --force-recover
+#   sudo /bin/sh "$KIT/nix_timer_hold.sh" quiesce --owner <claim_id> [--lock-file <abs_path>]
+#   sudo /bin/sh "$KIT/nix_timer_hold.sh" restore --owner <claim_id> [--lock-file <abs_path>]
+#   sudo /bin/sh "$KIT/nix_timer_hold.sh" restore --force-recover [--lock-file <abs_path>]
 set -eu
 
 DROPIN_DIR="/run/systemd/system/nixos-upgrade.timer.d"
 DROPIN_FILE="$DROPIN_DIR/99-paseo-rollout-hold.conf"
 OWNER_FILE="$DROPIN_DIR/.paseo-rollout-hold.owner"
-LOCK_DIR="$DROPIN_DIR/.paseo-rollout-hold.lock"
+LOCK_PTR_FILE="$DROPIN_DIR/.paseo-rollout-hold.lockpath"
+LOCK_FILE_DEFAULT="$DROPIN_DIR/.paseo-rollout-target.lock"
+CGROUP_ROOT="/sys/fs/cgroup"
 
 usage() {
   cat <<'EOF'
 usage:
   nix_timer_hold.sh status
-  nix_timer_hold.sh quiesce --owner <claim_id>
-  nix_timer_hold.sh restore --owner <claim_id>
-  nix_timer_hold.sh restore --force-recover
+  nix_timer_hold.sh quiesce --owner <claim_id> [--lock-file <abs_path>]
+  nix_timer_hold.sh restore --owner <claim_id> [--lock-file <abs_path>]
+  nix_timer_hold.sh restore --force-recover [--lock-file <abs_path>]
 
 Commands:
-  status   Show hold drop-in presence, owner, nixos-upgrade.timer/service state, and queued jobs.
-  quiesce  Rollback-only: refuse (exit 3) if nixos-upgrade.service is active or queued,
-           refuse (exit 4) if held by another owner or unrecognized drop-in,
-           write owner file and /run/systemd/system/nixos-upgrade.timer.d/99-paseo-rollout-hold.conf,
-           reload systemd, stop nixos-upgrade.timer, and verify exclusion (auto-restoring
-           on failure so a broken quiesce never strands the hold).
-  restore  Verify matching --owner (exit 4 on mismatch; bypass only with --force-recover),
-           remove the rollout hold drop-in and owner file, reload systemd, start
-           nixos-upgrade.timer, and verify the drop-in is absent and the timer is active.
+  status   Show hold drop-in presence, owner, lock path, nixos-upgrade.timer/service state, and queued jobs.
+  quiesce  Rollback-only: acquire kernel flock(s), refuse (exit 3) if nixos-upgrade.service is
+           active, queued, lacks explicit PID/cgroup evidence, or has a populated cgroup; refuse
+           (exit 4) if locked or held by another owner or unrecognized drop-in; write owner file,
+           lock pointer, and 99-paseo-rollout-hold.conf; reload systemd; stop nixos-upgrade.timer;
+           and verify exclusion (auto-restoring on failure so a broken quiesce never strands the hold).
+  restore  Acquire the same kernel flock(s) (refuse exit 4 while switch or another recoverer holds
+           them, or while a recorded switch PID/PGID is still alive); refuse (exit 3) if
+           nixos-upgrade.service is active/queued/populated; verify matching --owner (bypass only
+           with --force-recover); remove hold drop-in, owner file, and lock pointer (leaving lock
+           files persistent); reload systemd; start nixos-upgrade.timer; and verify active schedule.
 EOF
 }
 
@@ -60,6 +67,31 @@ validate_owner() {
       ;;
   esac
   return 0
+}
+
+validate_abs_lock_path() {
+  vp="${1:-}"
+  case "$vp" in
+    /*) ;;
+    *)
+      echo "nix_timer_hold: lock file must be an absolute path: $vp" >&2
+      exit 2
+      ;;
+  esac
+  case "$vp" in
+    */|*/../*|*/..|*/./*|*/.)
+      echo "nix_timer_hold: invalid lock file path: $vp" >&2
+      exit 2
+      ;;
+  esac
+  if [ -L "$vp" ]; then
+    echo "nix_timer_hold: lock file must not be a symlink: $vp" >&2
+    exit 4
+  fi
+  if [ -e "$vp" ] && [ ! -f "$vp" ]; then
+    echo "nix_timer_hold: lock file must be a regular file: $vp" >&2
+    exit 4
+  fi
 }
 
 expected_dropin_for() {
@@ -101,153 +133,354 @@ verify_dropin_quiesced() {
   return 0
 }
 
-LOCK_HELD=0
-WROTE_DROPIN=0
-
-acquire_lock() {
-  acq_mode="${1:-quiesce}"
-  force_reclaim="${2:-0}"
-  mkdir -p -m 0755 "$DROPIN_DIR"
-  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    # Brief wait in case the creator is between mkdir and meta write.
-    meta_wait=0
-    while [ ! -f "$LOCK_DIR/meta" ] && [ "$meta_wait" -lt 2 ]; do
-      sleep 0.1 2>/dev/null || sleep 1
-      meta_wait=$((meta_wait + 1))
-    done
-    if [ "$acq_mode" != "restore" ]; then
-      echo "nix_timer_hold: another nix_timer_hold operation holds $LOCK_DIR (if stale, run restore --force-recover)" >&2
+flock_fd_nb() {
+  fd_num="$1"
+  if command -v flock >/dev/null 2>&1; then
+    if ! flock -n "$fd_num"; then
+      echo "nix_timer_hold: kernel lock busy on fd $fd_num (rollback switch or recoverer active)" >&2
       exit 4
     fi
-    holder_pid=""
-    holder_starttime=""
-    if [ -f "$LOCK_DIR/meta" ] && [ ! -L "$LOCK_DIR/meta" ]; then
-      holder_pid="$(sed -n 's/^pid=//p' "$LOCK_DIR/meta" 2>/dev/null | head -n 1 || true)"
-      holder_starttime="$(sed -n 's/^starttime=//p' "$LOCK_DIR/meta" 2>/dev/null | head -n 1 || true)"
-    fi
-    stale_ok=0
-    if [ -n "$holder_pid" ]; then
-      if is_holder_live "$holder_pid" "$holder_starttime"; then
-        echo "nix_timer_hold: refusing lock reclaim; holder pid=$holder_pid is still live" >&2
+    return 0
+  fi
+  python3 -I -B -c '
+import fcntl, sys
+fd = int(sys.argv[1])
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.stderr.write(f"nix_timer_hold: kernel lock busy on fd {fd} (rollback switch or recoverer active)\n")
+    sys.exit(4)
+' "$fd_num"
+}
+
+TARGET_LOCK=""
+CLI_LOCK_FILE=""
+EXTRA_LOCK=""
+WROTE_DROPIN=0
+FD8_OPEN=0
+FD9_OPEN=0
+FD7_OPEN=0
+
+close_locks() {
+  if [ "$FD7_OPEN" -eq 1 ]; then
+    exec 7>&- || true
+    FD7_OPEN=0
+  fi
+  if [ "$FD9_OPEN" -eq 1 ]; then
+    exec 9>&- || true
+    FD9_OPEN=0
+  fi
+  if [ "$FD8_OPEN" -eq 1 ]; then
+    exec 8>&- || true
+    FD8_OPEN=0
+  fi
+}
+
+acquire_kernel_locks() {
+  acq_mode="$1"
+  force_reclaim="$2"
+  mkdir -p -m 0755 "$DROPIN_DIR"
+  validate_abs_lock_path "$LOCK_FILE_DEFAULT"
+  exec 8>>"$LOCK_FILE_DEFAULT"
+  FD8_OPEN=1
+  flock_fd_nb 8
+
+  ptr_lock=""
+  if [ "$acq_mode" = "restore" ]; then
+    if [ -L "$LOCK_PTR_FILE" ]; then
+      if [ "$force_reclaim" -ne 1 ]; then
+        echo "nix_timer_hold: invalid symlink lock pointer $LOCK_PTR_FILE (use --force-recover)" >&2
         exit 4
       fi
-      stale_ok=1
-    elif [ "$force_reclaim" -eq 1 ]; then
-      stale_ok=1
-    fi
-    if [ "$stale_ok" -ne 1 ]; then
-      echo "nix_timer_hold: another nix_timer_hold operation holds $LOCK_DIR without verifiable stale metadata (use restore --force-recover)" >&2
-      exit 4
-    fi
-    stale_dir="$LOCK_DIR.stale.$$"
-    if ! mv "$LOCK_DIR" "$stale_dir" 2>/dev/null; then
-      echo "nix_timer_hold: lock reclaim race on $LOCK_DIR; aborting" >&2
-      exit 4
-    fi
-    rm -rf "$stale_dir"
-    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-      echo "nix_timer_hold: another nix_timer_hold operation reclaimed $LOCK_DIR" >&2
-      exit 4
+    elif [ -f "$LOCK_PTR_FILE" ]; then
+      ptr_lock="$(tr -d '\r\n' < "$LOCK_PTR_FILE")"
+      if [ -n "$ptr_lock" ]; then
+        validate_abs_lock_path "$ptr_lock"
+      fi
     fi
   fi
-  LOCK_HELD=1
-  my_start="$(read_proc_starttime "$$")"
-  tmp_meta="$LOCK_DIR/meta.tmp.$$"
-  printf 'pid=%s\nowner=%s\nstarttime=%s\n' "$$" "${OWNER_ID:-force-recover}" "$my_start" > "$tmp_meta"
-  chmod 0644 "$tmp_meta"
-  mv -f "$tmp_meta" "$LOCK_DIR/meta"
+
+  if [ "$acq_mode" = "quiesce" ]; then
+    if [ -n "$CLI_LOCK_FILE" ]; then
+      validate_abs_lock_path "$CLI_LOCK_FILE"
+      TARGET_LOCK="$CLI_LOCK_FILE"
+    else
+      TARGET_LOCK="$LOCK_FILE_DEFAULT"
+    fi
+  else
+    if [ -n "$ptr_lock" ] && [ -n "$CLI_LOCK_FILE" ] && [ "$ptr_lock" != "$CLI_LOCK_FILE" ]; then
+      if [ "$force_reclaim" -ne 1 ]; then
+        echo "nix_timer_hold: refusing restore; lock pointer '$ptr_lock' != --lock-file '$CLI_LOCK_FILE'" >&2
+        exit 4
+      fi
+      TARGET_LOCK="$ptr_lock"
+      EXTRA_LOCK="$CLI_LOCK_FILE"
+    elif [ -n "$ptr_lock" ]; then
+      TARGET_LOCK="$ptr_lock"
+    elif [ -n "$CLI_LOCK_FILE" ]; then
+      if [ "$force_reclaim" -eq 0 ] && { [ -e "$DROPIN_FILE" ] || [ -L "$DROPIN_FILE" ]; }; then
+        echo "nix_timer_hold: refusing restore; hold exists without lock pointer $LOCK_PTR_FILE (use --force-recover)" >&2
+        exit 4
+      fi
+      validate_abs_lock_path "$CLI_LOCK_FILE"
+      TARGET_LOCK="$CLI_LOCK_FILE"
+    else
+      if [ "$force_reclaim" -eq 0 ] && { [ -e "$DROPIN_FILE" ] || [ -L "$DROPIN_FILE" ]; }; then
+        echo "nix_timer_hold: refusing restore; hold exists without lock pointer $LOCK_PTR_FILE (use --force-recover)" >&2
+        exit 4
+      fi
+      TARGET_LOCK="$LOCK_FILE_DEFAULT"
+    fi
+  fi
+
+  if [ "$TARGET_LOCK" != "$LOCK_FILE_DEFAULT" ]; then
+    validate_abs_lock_path "$TARGET_LOCK"
+    if [ "$acq_mode" = "restore" ] && [ ! -e "$TARGET_LOCK" ] && [ "$force_reclaim" -eq 0 ]; then
+      echo "nix_timer_hold: refusing restore; recorded target lock $TARGET_LOCK is missing (use --force-recover)" >&2
+      exit 4
+    fi
+    if [ -e "$TARGET_LOCK" ] || [ "$acq_mode" = "quiesce" ]; then
+      target_parent="$(dirname "$TARGET_LOCK")"
+      if [ ! -d "$target_parent" ]; then
+        echo "nix_timer_hold: lock file parent directory missing: $target_parent" >&2
+        exit 4
+      fi
+      exec 9>>"$TARGET_LOCK"
+      FD9_OPEN=1
+      flock_fd_nb 9
+    fi
+  fi
+
+  if [ -n "$EXTRA_LOCK" ] && [ "$EXTRA_LOCK" != "$LOCK_FILE_DEFAULT" ] && [ "$EXTRA_LOCK" != "$TARGET_LOCK" ]; then
+    validate_abs_lock_path "$EXTRA_LOCK"
+    if [ -e "$EXTRA_LOCK" ]; then
+      exec 7>>"$EXTRA_LOCK"
+      FD7_OPEN=1
+      flock_fd_nb 7
+    fi
+  fi
 }
 
-read_proc_starttime() {
-  rp_pid="${1:-}"
-  case "$rp_pid" in
-    ""|*[!0-9]*) return 0 ;;
-  esac
-  if [ -r "/proc/$rp_pid/stat" ]; then
-    awk '{
-      pos = index($0, ") ")
-      if (pos == 0) exit 0
-      rest = substr($0, pos + 2)
-      n = split(rest, f, " ")
-      if (n >= 20) print f[20]
-    }' "/proc/$rp_pid/stat" 2>/dev/null || true
+check_no_live_activation_process() {
+  lp_path="$1"
+  if [ -z "$lp_path" ] || [ ! -e "$lp_path" ]; then
+    return 0
   fi
-}
+  python3 -I -B -c '
+import errno, json, os, pathlib, sys
 
-is_holder_live() {
-  ih_pid="${1:-}"
-  ih_start="${2:-}"
-  case "$ih_pid" in
-    ""|0|*[!0-9]*) return 0 ;;
-  esac
-  if ! kill -0 "$ih_pid" 2>/dev/null && ! ps -p "$ih_pid" >/dev/null 2>&1; then
-    return 1
-  fi
-  if [ -n "$ih_start" ] && [ -r "/proc/$ih_pid/stat" ]; then
-    cur_start="$(read_proc_starttime "$ih_pid")"
-    if [ -n "$cur_start" ] && [ "$cur_start" != "$ih_start" ]; then
-      return 1
-    fi
-  fi
-  return 0
+path = pathlib.Path(sys.argv[1])
+try:
+    raw = path.read_text(encoding="utf-8")
+except OSError as exc:
+    sys.stderr.write(f"nix_timer_hold: refusing restore; cannot read lock metadata {path}: {exc}\n")
+    sys.exit(4)
+
+if not raw.strip():
+    sys.exit(0)
+
+try:
+    data = json.loads(raw)
+except Exception as exc:
+    sys.stderr.write(f"nix_timer_hold: refusing restore; corrupt lock metadata in {path}: {exc}\n")
+    sys.exit(4)
+
+if not isinstance(data, dict):
+    sys.stderr.write(f"nix_timer_hold: refusing restore; lock metadata in {path} is not a JSON object\n")
+    sys.exit(4)
+
+sw_active = data.get("switch_active")
+if sw_active not in (None, True, False):
+    sys.stderr.write(f"nix_timer_hold: refusing restore; invalid switch_active={sw_active!r} in {path}\n")
+    sys.exit(4)
+
+def read_proc_starttime(pid):
+    stat_path = pathlib.Path(f"/proc/{pid}/stat")
+    try:
+        txt = stat_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    pos = txt.rfind(") ")
+    if pos == -1:
+        return None
+    fields = txt[pos + 2:].split()
+    return fields[19] if len(fields) >= 20 else None
+
+def pid_alive(pid, expected_start):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    if isinstance(expected_start, str) and expected_start.strip():
+        cur = read_proc_starttime(pid)
+        if cur is not None and cur != expected_start.strip():
+            return False
+    return True
+
+def pgid_has_live_members(pgid):
+    proc_root = pathlib.Path("/proc")
+    if proc_root.is_dir():
+        found_any = False
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                txt = (entry / "stat").read_text(encoding="utf-8")
+            except OSError:
+                continue
+            pos = txt.rfind(") ")
+            if pos == -1:
+                continue
+            fields = txt[pos + 2:].split()
+            if len(fields) >= 3 and fields[0] != "Z" and fields[2] == str(pgid):
+                found_any = True
+                break
+        return found_any
+    try:
+        os.kill(-pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+sw_pid = data.get("switch_pid")
+sw_pgid = data.get("switch_pgid")
+sw_start = data.get("switch_starttime")
+has_pid = type(sw_pid) is int and sw_pid > 0
+has_pgid = type(sw_pgid) is int and sw_pgid > 0
+
+if sw_pid is not None and not has_pid:
+    sys.stderr.write(f"nix_timer_hold: refusing restore; invalid switch_pid={sw_pid!r} in {path}\n")
+    sys.exit(4)
+if sw_pgid is not None and not has_pgid:
+    sys.stderr.write(f"nix_timer_hold: refusing restore; invalid switch_pgid={sw_pgid!r} in {path}\n")
+    sys.exit(4)
+
+if has_pid and pid_alive(sw_pid, sw_start):
+    sys.stderr.write(f"nix_timer_hold: refusing restore; switch_pid={sw_pid} is still alive\n")
+    sys.exit(4)
+if has_pgid and pgid_has_live_members(sw_pgid):
+    sys.stderr.write(f"nix_timer_hold: refusing restore; switch process group pgid={sw_pgid} still has live members\n")
+    sys.exit(4)
+if sw_active is True and not (has_pid or has_pgid):
+    sys.stderr.write(f"nix_timer_hold: refusing restore; switch_active=true without verifiable switch_pid/switch_pgid in {path}\n")
+    sys.exit(4)
+' "$lp_path"
 }
 
 check_service_idle_or_settled_failed() {
-  svc_load="$(systemctl show -p LoadState --value nixos-upgrade.service)"
-  svc_active="$(systemctl show -p ActiveState --value nixos-upgrade.service)"
-  svc_sub="$(systemctl show -p SubState --value nixos-upgrade.service)"
-  svc_main_pid="$(systemctl show -p MainPID --value nixos-upgrade.service)"
-  svc_ctrl_pid="$(systemctl show -p ControlPID --value nixos-upgrade.service)"
-  svc_cg="$(systemctl show -p ControlGroup --value nixos-upgrade.service)"
-  if [ "$svc_load" != "loaded" ]; then
-    echo "nix_timer_hold: refusing quiesce; nixos-upgrade.service LoadState=$svc_load (expected loaded)" >&2
+  if ! svc_out="$(systemctl show -p LoadState -p ActiveState -p SubState -p MainPID -p ControlPID -p ControlGroup nixos-upgrade.service)"; then
+    echo "nix_timer_hold: refusing action; systemctl show nixos-upgrade.service failed" >&2
     exit 3
   fi
-  case "$svc_main_pid" in
-    ""|"0") ;;
-    *)
-      echo "nix_timer_hold: refusing quiesce; nixos-upgrade.service MainPID=$svc_main_pid" >&2
-      exit 3
-      ;;
-  esac
-  case "$svc_ctrl_pid" in
-    ""|"0") ;;
-    *)
-      echo "nix_timer_hold: refusing quiesce; nixos-upgrade.service ControlPID=$svc_ctrl_pid" >&2
-      exit 3
-      ;;
-  esac
-  if [ "$svc_active" = "inactive" ] && [ "$svc_sub" = "dead" ]; then
-    :
-  elif [ "$svc_active" = "failed" ] && [ "$svc_sub" = "failed" ]; then
-    if [ -n "$svc_cg" ] && [ -r "/sys/fs/cgroup${svc_cg}/cgroup.procs" ]; then
-      cg_pids="$(tr -d '[:space:]' < "/sys/fs/cgroup${svc_cg}/cgroup.procs" || true)"
-      if [ -n "$cg_pids" ]; then
-        echo "nix_timer_hold: refusing quiesce; failed nixos-upgrade.service still has cgroup PIDs in $svc_cg" >&2
-        exit 3
-      fi
-    fi
-  else
-    echo "nix_timer_hold: refusing quiesce; nixos-upgrade.service is ActiveState=$svc_active SubState=$svc_sub" >&2
+  if ! jobs_out="$(systemctl list-jobs --no-legend)"; then
+    echo "nix_timer_hold: refusing action; systemctl list-jobs failed" >&2
     exit 3
   fi
-  jobs_out="$(systemctl list-jobs --no-legend)"
-  queued="$(printf '%s\n' "$jobs_out" | grep -E '(^|[[:space:]])nixos-upgrade\.(service|timer)([[:space:]]|$)' || true)"
-  if [ -n "$queued" ]; then
-    echo "nix_timer_hold: refusing quiesce; queued nixos-upgrade job: $queued" >&2
-    exit 3
-  fi
-}
+  python3 -I -B -c '
+import errno, os, pathlib, re, sys
 
-release_lock() {
-  if [ "$LOCK_HELD" -eq 1 ]; then
-    rm -rf "$LOCK_DIR" 2>/dev/null || true
-    LOCK_HELD=0
-  fi
+svc_out = sys.argv[1]
+jobs_out = sys.argv[2]
+cg_root = pathlib.Path(sys.argv[3])
+
+kv = {}
+for line in svc_out.splitlines():
+    if not line.strip():
+        continue
+    if "=" not in line:
+        sys.stderr.write(f"nix_timer_hold: malformed systemctl show line: {line!r}\n")
+        sys.exit(3)
+    k, v = line.split("=", 1)
+    key = k.strip()
+    if not key or key in kv:
+        sys.stderr.write(f"nix_timer_hold: invalid or duplicate systemctl key: {line!r}\n")
+        sys.exit(3)
+    kv[key] = v.strip()
+
+required = ("LoadState", "ActiveState", "SubState", "MainPID", "ControlPID", "ControlGroup")
+missing = [k for k in required if k not in kv]
+if missing:
+    sys.stderr.write(f"nix_timer_hold: nixos-upgrade.service missing required properties {missing!r}\n")
+    sys.exit(3)
+
+if kv["LoadState"] != "loaded":
+    val = kv["LoadState"]
+    sys.stderr.write(f"nix_timer_hold: nixos-upgrade.service LoadState={val!r} (expected loaded)\n")
+    sys.exit(3)
+if kv["MainPID"] != "0" or kv["ControlPID"] != "0":
+    mp = kv["MainPID"]
+    cp = kv["ControlPID"]
+    sys.stderr.write(
+        f"nix_timer_hold: nixos-upgrade.service has non-zero or invalid PIDs "
+        f"MainPID={mp!r}, ControlPID={cp!r}\n"
+    )
+    sys.exit(3)
+
+state = (kv["ActiveState"], kv["SubState"])
+if state not in (("inactive", "dead"), ("failed", "failed")):
+    sys.stderr.write(f"nix_timer_hold: nixos-upgrade.service is ActiveState={state[0]!r} SubState={state[1]!r}\n")
+    sys.exit(3)
+
+cg = kv["ControlGroup"]
+if state == ("failed", "failed") or cg != "":
+    rel = (cg or "/system.slice/nixos-upgrade.service").lstrip("/")
+    if not cg_root.is_dir() or not os.access(cg_root, os.R_OK | os.X_OK):
+        sys.stderr.write(f"nix_timer_hold: cgroup root {cg_root} inaccessible\n")
+        sys.exit(3)
+    cg_dir = cg_root / rel
+    try:
+        os.lstat(cg_dir)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT and os.access(cg_dir.parent, os.R_OK | os.X_OK):
+            cg_dir = None
+        else:
+            sys.stderr.write(f"nix_timer_hold: cannot stat cgroup {cg_dir}: {exc}\n")
+            sys.exit(3)
+    if cg_dir is not None:
+        ev_path = cg_dir / "cgroup.events"
+        try:
+            ev_txt = ev_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            sys.stderr.write(f"nix_timer_hold: cannot read {ev_path}: {exc}\n")
+            sys.exit(3)
+        pop_vals = []
+        for el in ev_txt.splitlines():
+            parts = el.split()
+            if len(parts) == 2 and parts[0] == "populated":
+                pop_vals.append(parts[1])
+        if len(pop_vals) != 1 or pop_vals[0] != "0":
+            sys.stderr.write(f"nix_timer_hold: cgroup {cg_dir} cgroup.events populated={pop_vals!r}\n")
+            sys.exit(3)
+        procs_path = cg_dir / "cgroup.procs"
+        try:
+            procs_txt = procs_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            sys.stderr.write(f"nix_timer_hold: cannot read {procs_path}: {exc}\n")
+            sys.exit(3)
+        if procs_txt.strip():
+            sys.stderr.write(f"nix_timer_hold: cgroup {cg_dir} has live cgroup.procs entries\n")
+            sys.exit(3)
+
+for line in jobs_out.splitlines():
+    text = line.strip()
+    if not text:
+        continue
+    if not re.match(r"^\d+\s+\S+\s+\S+\s+\S+$", text):
+        sys.stderr.write(f"nix_timer_hold: unparseable systemctl list-jobs line: {text!r}\n")
+        sys.exit(3)
+    unit = text.split()[1]
+    if unit in ("nixos-upgrade.service", "nixos-upgrade.timer"):
+        sys.stderr.write(f"nix_timer_hold: queued nixos-upgrade job: {text!r}\n")
+        sys.exit(3)
+' "$svc_out" "$jobs_out" "$CGROUP_ROOT"
 }
 
 restore_timer() {
-  rm -f "$DROPIN_FILE" "$OWNER_FILE"
+  rm -f "$DROPIN_FILE" "$OWNER_FILE" "$LOCK_PTR_FILE"
   systemctl daemon-reload
   systemctl start nixos-upgrade.timer
   [ ! -e "$DROPIN_FILE" ] && [ ! -L "$DROPIN_FILE" ] || {
@@ -256,6 +489,10 @@ restore_timer() {
   }
   [ ! -e "$OWNER_FILE" ] && [ ! -L "$OWNER_FILE" ] || {
     echo "nix_timer_hold: restore failed; $OWNER_FILE still present" >&2
+    return 1
+  }
+  [ ! -e "$LOCK_PTR_FILE" ] && [ ! -L "$LOCK_PTR_FILE" ] || {
+    echo "nix_timer_hold: restore failed; $LOCK_PTR_FILE still present" >&2
     return 1
   }
   r_load="$(systemctl show -p LoadState --value nixos-upgrade.timer)"
@@ -294,24 +531,23 @@ restore_timer() {
 
 cleanup_on_exit() {
   rc="$?"
-  rm -f "${TMP_OWNER:-}" "${TMP_FILE:-}"
+  rm -f "${TMP_OWNER:-}" "${TMP_PTR:-}" "${TMP_FILE:-}"
   if [ "$rc" -ne 0 ] && [ "$WROTE_DROPIN" -eq 1 ]; then
     echo "nix_timer_hold: quiesce failed (rc=$rc); restoring nixos-upgrade.timer" >&2
     restore_timer || echo "nix_timer_hold: CRITICAL: automatic timer restore failed" >&2
   fi
-  release_lock
-  rmdir "$DROPIN_DIR" 2>/dev/null || true
+  close_locks
 }
+
 cleanup_on_signal() {
   sig="$1"
   trap - INT TERM HUP EXIT
-  rm -f "${TMP_OWNER:-}" "${TMP_FILE:-}"
+  rm -f "${TMP_OWNER:-}" "${TMP_PTR:-}" "${TMP_FILE:-}"
   if [ "$WROTE_DROPIN" -eq 1 ]; then
     echo "nix_timer_hold: caught $sig during quiesce; restoring nixos-upgrade.timer" >&2
     restore_timer || echo "nix_timer_hold: CRITICAL: automatic timer restore failed" >&2
   fi
-  release_lock
-  rmdir "$DROPIN_DIR" 2>/dev/null || true
+  close_locks
   exit 143
 }
 
@@ -337,6 +573,13 @@ case "${1:-}" in
     else
       echo "owner=absent"
     fi
+    if [ -f "$LOCK_PTR_FILE" ] && [ ! -L "$LOCK_PTR_FILE" ]; then
+      echo "lockpath=$(cat "$LOCK_PTR_FILE")"
+    elif [ -e "$LOCK_PTR_FILE" ] || [ -L "$LOCK_PTR_FILE" ]; then
+      echo "lockpath=invalid"
+    else
+      echo "lockpath=absent"
+    fi
     systemctl show -p LoadState -p ActiveState -p SubState -p DropInPaths -p TimersCalendar -p NextElapseUSecRealtime -p NextElapseUSecMonotonic nixos-upgrade.timer
     echo "---"
     systemctl show -p LoadState -p ActiveState -p SubState -p MainPID -p ControlPID -p ControlGroup -p Result nixos-upgrade.service
@@ -345,35 +588,49 @@ case "${1:-}" in
     printf '%s\n' "$jobs_out" | grep -E '(^|[[:space:]])nixos-upgrade\.(service|timer)([[:space:]]|$)' || true
     ;;
   quiesce)
-    if [ "$#" -ne 3 ] || [ "${2:-}" != "--owner" ]; then
-      usage >&2
-      exit 2
-    fi
-    OWNER_ID="$3"
+    shift
+    OWNER_ID=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --owner)
+          [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+          OWNER_ID="$2"
+          shift 2
+          ;;
+        --lock-file)
+          [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+          CLI_LOCK_FILE="$2"
+          shift 2
+          ;;
+        *)
+          usage >&2
+          exit 2
+          ;;
+      esac
+    done
     validate_owner "$OWNER_ID"
 
-    # Refuse before touching drop-in or lock if an upgrade is active, queued, or has live cgroup PIDs.
-    # A settled ActiveState=failed/SubState=failed unit with zero PIDs/jobs is allowed for rollback recovery.
+    # Refuse before touching drop-in or lock if an upgrade is active, queued, or lacks settled cgroup evidence.
     check_service_idle_or_settled_failed
 
-    acquire_lock quiesce 0
+    acquire_kernel_locks quiesce 0
     trap cleanup_on_exit EXIT
     trap 'cleanup_on_signal INT' INT
     trap 'cleanup_on_signal TERM' TERM
     trap 'cleanup_on_signal HUP' HUP
 
     EXPECTED_DROPIN="$(expected_dropin_for "$OWNER_ID")"
-    if [ -e "$DROPIN_FILE" ] || [ -L "$DROPIN_FILE" ] || [ -e "$OWNER_FILE" ] || [ -L "$OWNER_FILE" ]; then
+    if [ -e "$DROPIN_FILE" ] || [ -L "$DROPIN_FILE" ] || [ -e "$OWNER_FILE" ] || [ -L "$OWNER_FILE" ] || [ -e "$LOCK_PTR_FILE" ] || [ -L "$LOCK_PTR_FILE" ]; then
       if [ -f "$OWNER_FILE" ] && [ ! -L "$OWNER_FILE" ]; then
         existing_owner="$(cat "$OWNER_FILE")"
         echo "nix_timer_hold: refusing quiesce; hold already present with owner '$existing_owner' (requested '$OWNER_ID')" >&2
       else
-        echo "nix_timer_hold: refusing quiesce; unrecognized existing drop-in or owner file at $DROPIN_DIR" >&2
+        echo "nix_timer_hold: refusing quiesce; unrecognized existing drop-in, owner, or lock pointer at $DROPIN_DIR" >&2
       fi
       exit 4
     fi
 
-    # Re-check service/jobs inside the lock before writing drop-in.
+    # Re-check service/cgroup/jobs inside the kernel lock before writing drop-in.
     check_service_idle_or_settled_failed
 
     TMP_OWNER="$OWNER_FILE.tmp.$$"
@@ -382,6 +639,12 @@ case "${1:-}" in
     mv -f "$TMP_OWNER" "$OWNER_FILE"
     TMP_OWNER=""
     WROTE_DROPIN=1
+
+    TMP_PTR="$LOCK_PTR_FILE.tmp.$$"
+    printf '%s\n' "$TARGET_LOCK" > "$TMP_PTR"
+    chmod 0644 "$TMP_PTR"
+    mv -f "$TMP_PTR" "$LOCK_PTR_FILE"
+    TMP_PTR=""
 
     TMP_FILE="$DROPIN_FILE.tmp.$$"
     printf '%s\n' "$EXPECTED_DROPIN" > "$TMP_FILE"
@@ -396,24 +659,51 @@ case "${1:-}" in
     }
     WROTE_DROPIN=0
     trap - INT TERM HUP EXIT
-    release_lock
+    close_locks
     ;;
   restore)
+    shift
     FORCE_RECOVER=0
     OWNER_ID=""
-    if [ "$#" -eq 2 ] && [ "${2:-}" = "--force-recover" ]; then
-      FORCE_RECOVER=1
-    elif [ "$#" -eq 3 ] && [ "${2:-}" = "--owner" ]; then
-      OWNER_ID="$3"
-      validate_owner "$OWNER_ID"
-    else
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --force-recover)
+          FORCE_RECOVER=1
+          shift
+          ;;
+        --owner)
+          [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+          OWNER_ID="$2"
+          shift 2
+          ;;
+        --lock-file)
+          [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+          CLI_LOCK_FILE="$2"
+          shift 2
+          ;;
+        *)
+          usage >&2
+          exit 2
+          ;;
+      esac
+    done
+    if [ "$FORCE_RECOVER" -eq 1 ] && [ -n "$OWNER_ID" ]; then
       usage >&2
       exit 2
     fi
+    if [ "$FORCE_RECOVER" -eq 0 ]; then
+      validate_owner "$OWNER_ID"
+    fi
 
-    acquire_lock restore "$FORCE_RECOVER"
-    trap 'release_lock; rmdir "$DROPIN_DIR" 2>/dev/null || true' EXIT
-    trap 'trap - INT TERM HUP EXIT; release_lock; rmdir "$DROPIN_DIR" 2>/dev/null || true; exit 143' INT TERM HUP
+    acquire_kernel_locks restore "$FORCE_RECOVER"
+    trap 'close_locks' EXIT
+    trap 'trap - INT TERM HUP EXIT; close_locks; exit 143' INT TERM HUP
+
+    check_no_live_activation_process "$TARGET_LOCK"
+    if [ -n "$EXTRA_LOCK" ] && [ "$EXTRA_LOCK" != "$TARGET_LOCK" ]; then
+      check_no_live_activation_process "$EXTRA_LOCK"
+    fi
+    check_service_idle_or_settled_failed
 
     if [ "$FORCE_RECOVER" -eq 0 ]; then
       if [ -f "$OWNER_FILE" ] && [ ! -L "$OWNER_FILE" ]; then
@@ -433,8 +723,7 @@ case "${1:-}" in
 
     restore_timer
     trap - INT TERM HUP EXIT
-    release_lock
-    rmdir "$DROPIN_DIR" 2>/dev/null || true
+    close_locks
     ;;
   *)
     usage >&2

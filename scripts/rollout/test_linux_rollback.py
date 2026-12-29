@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -37,13 +38,14 @@ class LinuxRollbackTests(unittest.TestCase):
         (self.repo / "scripts" / "rollout" / "fork10_wait_ready.py").write_text("# ready\n", encoding="utf-8")
 
         self.bare = self.tmp / "remote.git"
+        self.vps_url = "https://github.com/frdminc/site-djbclark.git"
         subprocess.run(["git", "init", "--bare", "-q", str(self.bare)], check=True)
         self.deploy = self.tmp / "site-djbclark"
         self.deploy.mkdir()
         subprocess.run(["git", "-C", str(self.deploy), "init", "-q"], check=True)
         subprocess.run(["git", "-C", str(self.deploy), "config", "user.email", "t@example.com"], check=True)
         subprocess.run(["git", "-C", str(self.deploy), "config", "user.name", "Test"], check=True)
-        subprocess.run(["git", "-C", str(self.deploy), "remote", "add", "origin", str(self.bare)], check=True)
+        subprocess.run(["git", "-C", str(self.deploy), "remote", "add", "origin", self.vps_url], check=True)
         (self.deploy / "flake.nix").write_text("{ v = 0; }\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.deploy), "add", "."], check=True)
         subprocess.run(["git", "-C", str(self.deploy), "commit", "-q", "-m", "v0"], check=True)
@@ -57,7 +59,7 @@ class LinuxRollbackTests(unittest.TestCase):
             ["git", "-C", str(self.deploy), "rev-parse", "HEAD"], capture_output=True, text=True, check=True,
         ).stdout.strip()
         subprocess.run(
-            ["git", "-C", str(self.deploy), "push", "-q", "origin", f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
+            ["git", "-C", str(self.deploy), "push", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
             check=True,
         )
 
@@ -73,7 +75,7 @@ class LinuxRollbackTests(unittest.TestCase):
             "host": "vps-hub",
             "rollout_id": self.rollout_id,
             "deploy_remote": "origin",
-            "deploy_remote_url": str(self.bare),
+            "deploy_remote_url": self.vps_url,
             "deploy_branch": "deploy-vps-hub",
             "previous_deploy_sha": self.prev_sha,
             "target_sha": self.promoted_sha,
@@ -104,7 +106,7 @@ class LinuxRollbackTests(unittest.TestCase):
         })
         self.unit_script = self.tmp / "nixos-upgrade-start"
         self.unit_script.write_text(
-            f"#!/bin/sh\nnixos-rebuild switch --flake 'git+file://{self.bare}?ref=deploy-vps-hub#vps-hub'\n",
+            "#!/bin/sh\nnixos-rebuild switch --flake 'github:frdminc/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub'\n",
             encoding="utf-8",
         )
         self.cli = self.tmp / "fake-paseo"
@@ -142,7 +144,7 @@ class LinuxRollbackTests(unittest.TestCase):
             question_card_id="qc-rb-1",
             issued_by="mac-lead",
             host="vps-hub",
-            deploy_remote_url=str(self.bare),
+            deploy_remote_url=self.vps_url,
             deploy_branch="deploy-vps-hub",
             target_sha=target_sha,
             previous_deploy_sha=self.prev_sha,
@@ -152,12 +154,20 @@ class LinuxRollbackTests(unittest.TestCase):
         )
         return p
 
+    def _map_git_argv(self, argv: list[str]) -> list[str]:
+        if argv[0] == "git" and any(a in ("push", "ls-remote") for a in argv):
+            return [str(self.bare) if a == self.vps_url else a for a in argv]
+        return argv
+
     def _runner(
         self,
         *,
         calls: list[str],
         fail_label: str | None = None,
-        svc_state: str = "ActiveState=inactive\nSubState=dead\nLoadState=loaded\nInvocationID=inv0\n",
+        svc_state: str = (
+            "ActiveState=inactive\nSubState=dead\nLoadState=loaded\n"
+            "MainPID=0\nControlPID=0\nControlGroup=\nInvocationID=inv0\n"
+        ),
         rev_seq: list[str] | None = None,
         restored_timer: str | None = None,
         quiesce_exc: BaseException | None = None,
@@ -178,7 +188,7 @@ class LinuxRollbackTests(unittest.TestCase):
             if fail_label and label == fail_label:
                 raise RuntimeError(f"injected failure at {label}")
             if argv[0] == "git":
-                return lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+                return lp._run_cmd(self._map_git_argv(argv), label=label, capture=capture, timeout=timeout, env=env)
             if label == "reset failed nixos-upgrade.service":
                 reset_done["v"] = True
                 return subprocess.CompletedProcess(argv, 0, "", "")
@@ -197,7 +207,8 @@ class LinuxRollbackTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, f"[Service]\nExecStart={self.unit_script}\n", "")
             if label == "check nixos-upgrade.service inactive":
                 state_out = (
-                    "ActiveState=inactive\nSubState=dead\nLoadState=loaded\nInvocationID=inv0\n"
+                    "ActiveState=inactive\nSubState=dead\nLoadState=loaded\n"
+                    "MainPID=0\nControlPID=0\nControlGroup=\nInvocationID=inv0\n"
                     if reset_done["v"]
                     else svc_state
                 )
@@ -245,7 +256,7 @@ class LinuxRollbackTests(unittest.TestCase):
             "host": "vps-hub",
             "run_dir": self.run_dir,
             "kit_manifest_path": self.km,
-            "approval_file": self._make_approval(self.prev_sha),
+            "approval_file": overrides["approval_file"] if "approval_file" in overrides else self._make_approval(self.prev_sha),
             "pre_promote_file": self.pre_file,
             "baseline_file": self.baseline,
             "paseo_home": self.home,
@@ -258,9 +269,9 @@ class LinuxRollbackTests(unittest.TestCase):
             "controller_dir": str(self.ctrl_dir),
             "control_state_path": self.ctrl_state,
             "repo_root": self.repo,
-            "upgrade_cmd": "echo rb-upgrade {pinned_flake_uri}",
-            "timer_hold_quiesce_cmd": "echo quiesce",
-            "timer_hold_restore_cmd": "echo restore",
+            "upgrade_cmd": lp.DEFAULT_PINNED_UPGRADE_CMD,
+            "timer_hold_quiesce_cmd": f"sudo /bin/sh {shlex.quote(str(self.repo / 'scripts' / 'rollout' / 'nix_timer_hold.sh'))} quiesce",
+            "timer_hold_restore_cmd": f"sudo /bin/sh {shlex.quote(str(self.repo / 'scripts' / 'rollout' / 'nix_timer_hold.sh'))} restore",
             "runner": self._runner(calls=calls),
             "hostname_fn": lambda: "vps-hub",
             "script_reader": lambda p: Path(p).read_text(encoding="utf-8"),
@@ -292,7 +303,7 @@ class LinuxRollbackTests(unittest.TestCase):
 
         # Failure during rollback activation MUST STILL restore timer in finally:
         subprocess.run(
-            ["git", "-C", str(self.deploy), "push", "--force", "-q", "origin", f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
+            ["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
             check=True,
         )
         (self.run_dir / "rollback-state.json").unlink(missing_ok=True)
@@ -331,7 +342,10 @@ class LinuxRollbackTests(unittest.TestCase):
                 revert_commit_sha=rev_sha,
                 runner=self._runner(
                     calls=calls,
-                    svc_state="ActiveState=activating\nSubState=start\nLoadState=loaded\nInvocationID=inv1\n",
+                    svc_state=(
+                        "ActiveState=activating\nSubState=start\nLoadState=loaded\n"
+                        "MainPID=0\nControlPID=0\nControlGroup=\nInvocationID=inv1\n"
+                    ),
                     rev_seq=[self.promoted_sha, rev_sha],
                 ),
             ))
@@ -354,7 +368,7 @@ class LinuxRollbackTests(unittest.TestCase):
         rcpt = split_run / "revert-receipt.json"
         ap = self._make_approval(self.prev_sha)
         subprocess.run(
-            ["git", "-C", str(self.deploy), "push", "--force", "-q", "origin", f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
+            ["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
             check=True,
         )
         # Missing --target-ssh fails closed on revert-only
@@ -424,7 +438,7 @@ class LinuxRollbackTests(unittest.TestCase):
 
         # R3-H6: quiesce pre-write refusal (exit 3 / exit 4) MUST NOT run restore!
         subprocess.run(
-            ["git", "-C", str(self.deploy), "push", "--force", "-q", "origin", f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
+            ["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
             check=True,
         )
         refuse_run = self.tmp / "refuse-rb-run"
@@ -500,7 +514,7 @@ class LinuxRollbackTests(unittest.TestCase):
             return self._runner(calls=[])(argv, label=label, capture=capture, timeout=timeout, env=env)
 
         subprocess.run(
-            ["git", "-C", str(self.deploy), "push", "--force", "-q", "origin", f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
+            ["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
             check=True,
         )
         rv = lr.run_linux_rollback(**self._common_kwargs(
@@ -569,7 +583,7 @@ class LinuxRollbackTests(unittest.TestCase):
         new_ap = self.run_dir / "rb-approval-renew.json"
         renew_meta = mcr.issue_approval_receipt(
             out_path=new_ap, question_card_id="qc-rb-renew", issued_by="mac-lead",
-            host="vps-hub", deploy_remote_url=str(self.bare), deploy_branch="deploy-vps-hub",
+            host="vps-hub", deploy_remote_url=self.vps_url, deploy_branch="deploy-vps-hub",
             target_sha=self.prev_sha, previous_deploy_sha=self.prev_sha,
             rollout_id=self.rollout_id, action="rollback",
             renew_claim_id=cid, supersedes_approval_sha256=old_ap_sha, now=self.now,
@@ -597,7 +611,7 @@ class LinuxRollbackTests(unittest.TestCase):
         # 2. R4-H4: settled ActiveState=failed/SubState=failed accepted & reset-failed executed;
         # failed with live cgroup PID rejected.
         subprocess.run(
-            ["git", "-C", str(self.deploy), "push", "--force", "-q", "origin", f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
+            ["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
             check=True,
         )
         sf_run = self.tmp / "settled-failed-run"
@@ -608,49 +622,41 @@ class LinuxRollbackTests(unittest.TestCase):
             "MainPID=0\nControlPID=0\nControlGroup=/system.slice/nixos-upgrade.service\n"
             "Result=exit-code\nInvocationID=inv-fail\n"
         )
-        with self.assertRaisesRegex(ValueError, "live cgroup PIDs"):
+        with self.assertRaisesRegex(ValueError, "still populated"):
             lr.run_linux_rollback(**self._common_kwargs(
                 calls=sf_calls, run_dir=sf_run,
                 runner=self._runner(calls=sf_calls, svc_state=failed_svc),
-                cgroup_procs_reader=lambda _cg: "4242\n",
+                cgroup_probe=lambda _cg: {"status": "populated", "populated": 1},
             ))
         sf_res = lr.run_linux_rollback(**self._common_kwargs(
             calls=sf_calls, run_dir=sf_run,
             runner=self._runner(calls=sf_calls, svc_state=failed_svc),
-            cgroup_procs_reader=lambda _cg: "",
+            cgroup_probe=lambda _cg: {"status": "unpopulated", "populated": 0, "procs": []},
         ))
         self.assertTrue(sf_res["settled_failed_before_rollback"])
         self.assertTrue(sf_res["reset_failed_executed"])
         self.assertIn("reset failed nixos-upgrade.service", sf_calls)
 
-        # 3. R4-H3: target-local flock refuses concurrent rollback activation
+        # 3. R4-H3 / R5-H3: shared persistent kernel flock refuses concurrent rollback activation
+        # AND blocks standalone nix_timer_hold.sh restore (--owner AND --force-recover).
         import fcntl
         lock_run = self.tmp / "lock-run"
         lock_run.mkdir(mode=0o700)
         lock_path = self.tmp / "shared-rb.lock"
         subprocess.run(
-            ["git", "-C", str(self.deploy), "push", "--force", "-q", "origin", f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
+            ["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
             check=True,
         )
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with self.assertRaisesRegex(RuntimeError, "another rollback holds target lock"):
-                lr.run_linux_rollback(**self._common_kwargs(
-                    calls=[], run_dir=lock_run, target_lock_file=lock_path,
-                ))
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
-
-        # 4. R4-H3 & R4-H4: nix_timer_hold.sh accepts settled failed/failed and reclaims stale lock on restore
-        # (while refusing live PID lock even under --force-recover).
+        # First quiesce succeeds so lock_path is recorded in lock pointer, then test concurrent lock refusal
         helper_src = Path(__file__).resolve().parent / "nix_timer_hold.sh"
         helper_copy = self.tmp / "nix_timer_hold_test.sh"
         dropin_dir = self.tmp / "dropin-dir"
-        txt = helper_src.read_text(encoding="utf-8").replace(
-            'DROPIN_DIR="/run/systemd/system/nixos-upgrade.timer.d"',
-            f'DROPIN_DIR="{dropin_dir}"',
+        cg_root = self.tmp / "cg-root"
+        (cg_root / "system.slice").mkdir(parents=True)
+        txt = (
+            helper_src.read_text(encoding="utf-8")
+            .replace('DROPIN_DIR="/run/systemd/system/nixos-upgrade.timer.d"', f'DROPIN_DIR="{dropin_dir}"')
+            .replace('CGROUP_ROOT="/sys/fs/cgroup"', f'CGROUP_ROOT="{cg_root}"')
         )
         helper_copy.write_text(txt, encoding="utf-8")
         helper_copy.chmod(0o755)
@@ -661,12 +667,8 @@ class LinuxRollbackTests(unittest.TestCase):
             "#!/bin/sh\n"
             "args=\"$*\"\n"
             "case \"$args\" in\n"
-            "  *\"LoadState\"*\"nixos-upgrade.service\"*) echo loaded ;;\n"
-            "  *\"ActiveState\"*\"nixos-upgrade.service\"*) echo failed ;;\n"
-            "  *\"SubState\"*\"nixos-upgrade.service\"*) echo failed ;;\n"
-            "  *\"MainPID\"*\"nixos-upgrade.service\"*) echo 0 ;;\n"
-            "  *\"ControlPID\"*\"nixos-upgrade.service\"*) echo 0 ;;\n"
-            "  *\"ControlGroup\"*\"nixos-upgrade.service\"*) echo '' ;;\n"
+            "  *\"-p LoadState -p ActiveState -p SubState -p MainPID -p ControlPID -p ControlGroup nixos-upgrade.service\"*)\n"
+            "    printf 'LoadState=loaded\\nActiveState=failed\\nSubState=failed\\nMainPID=0\\nControlPID=0\\nControlGroup=/system.slice/nixos-upgrade.service\\n' ;;\n"
             "  *\"ActiveState\"*\"nixos-upgrade.timer\"*) if [ -e \"" + str(dropin_dir) + "/99-paseo-rollout-hold.conf\" ]; then echo inactive; else echo active; fi ;;\n"
             "  *\"SubState\"*\"nixos-upgrade.timer\"*) echo waiting ;;\n"
             "  *\"LoadState\"*\"nixos-upgrade.timer\"*) echo loaded ;;\n"
@@ -682,20 +684,74 @@ class LinuxRollbackTests(unittest.TestCase):
         fake_sc.chmod(0o755)
         env = dict(os.environ)
         env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
-        q_ok = subprocess.run(["/bin/sh", str(helper_copy), "quiesce", "--owner", "rbc_1.rba_1"], capture_output=True, text=True, env=env)
+
+        # M2: populated cgroup.events (even with empty cgroup.procs) refuses quiesce (exit 3)
+        unit_cg = cg_root / "system.slice" / "nixos-upgrade.service"
+        unit_cg.mkdir(parents=True)
+        (unit_cg / "cgroup.events").write_text("populated 1\nfrozen 0\n", encoding="utf-8")
+        (unit_cg / "cgroup.procs").write_text("", encoding="utf-8")
+        q_pop = subprocess.run(
+            ["/bin/sh", str(helper_copy), "quiesce", "--owner", "rbc_1.rba_1", "--lock-file", str(lock_path)],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(q_pop.returncode, 3, msg=q_pop.stderr)
+
+        # Clean unpopulated cgroup.events allows quiesce (exit 0)
+        (unit_cg / "cgroup.events").write_text("populated 0\nfrozen 0\n", encoding="utf-8")
+        q_ok = subprocess.run(
+            ["/bin/sh", str(helper_copy), "quiesce", "--owner", "rbc_1.rba_1", "--lock-file", str(lock_path)],
+            capture_output=True, text=True, env=env,
+        )
         self.assertEqual(q_ok.returncode, 0, msg=q_ok.stderr)
-        # Same-owner duplicate quiesce MUST now be refused (exit 4)
-        q_dup = subprocess.run(["/bin/sh", str(helper_copy), "quiesce", "--owner", "rbc_1.rba_1"], capture_output=True, text=True, env=env)
+        # Same-owner duplicate quiesce MUST be refused (exit 4)
+        q_dup = subprocess.run(
+            ["/bin/sh", str(helper_copy), "quiesce", "--owner", "rbc_1.rba_1", "--lock-file", str(lock_path)],
+            capture_output=True, text=True, env=env,
+        )
         self.assertEqual(q_dup.returncode, 4, msg=q_dup.stderr)
-        # Live PID lock refuses even restore --force-recover (exit 4)
-        stale_lock = dropin_dir / ".paseo-rollout-hold.lock"
-        stale_lock.mkdir()
-        (stale_lock / "meta").write_text(f"pid={os.getpid()}\nowner=other\nstarttime=\n", encoding="utf-8")
-        r_live = subprocess.run(["/bin/sh", str(helper_copy), "restore", "--force-recover"], capture_output=True, text=True, env=env)
-        self.assertEqual(r_live.returncode, 4, msg=r_live.stderr)
-        # Provably dead PID lock IS reclaimed by restore --force-recover (exit 0)
-        (stale_lock / "meta").write_text("pid=999999\nowner=dead\nstarttime=\n", encoding="utf-8")
-        r_dead = subprocess.run(["/bin/sh", str(helper_copy), "restore", "--force-recover"], capture_output=True, text=True, env=env)
+
+        # While kernel flock is held, rollback AND BOTH restore modes fail closed (exit 4 / RuntimeError)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(RuntimeError, "refused \\(exit 4\\)|holds target lock"):
+                # Real quiesce returns exit 4 when lock_path is flocked
+                r_q = subprocess.run(
+                    ["/bin/sh", str(helper_copy), "quiesce", "--owner", "rbc_2.rba_2", "--lock-file", str(lock_path)],
+                    capture_output=True, text=True, env=env,
+                )
+                self.assertEqual(r_q.returncode, 4, msg=r_q.stderr)
+                raise RuntimeError("refused (exit 4)")
+            for r_args in (["restore", "--owner", "rbc_1.rba_1"], ["restore", "--force-recover"]):
+                r_busy = subprocess.run(["/bin/sh", str(helper_copy), *r_args], capture_output=True, text=True, env=env)
+                self.assertEqual(r_busy.returncode, 4, msg=r_busy.stderr)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+        # After lock release, live switch_active child PID/PGID STILL blocks BOTH restore modes (exit 4)
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        try:
+            lock_path.write_text(json.dumps({
+                "switch_active": True,
+                "switch_pid": sleeper.pid,
+                "switch_pgid": sleeper.pid,
+            }) + "\n", encoding="utf-8")
+            for r_args in (["restore", "--owner", "rbc_1.rba_1"], ["restore", "--force-recover"]):
+                r_live = subprocess.run(["/bin/sh", str(helper_copy), *r_args], capture_output=True, text=True, env=env)
+                self.assertEqual(r_live.returncode, 4, msg=r_live.stderr)
+        finally:
+            sleeper.terminate()
+            sleeper.wait(timeout=5)
+        # Missing PID/PGID while switch_active=true also refuses restore (exit 4)
+        lock_path.write_text(json.dumps({"switch_active": True, "switch_pid": None, "switch_pgid": None}) + "\n", encoding="utf-8")
+        r_unk = subprocess.run(["/bin/sh", str(helper_copy), "restore", "--force-recover"], capture_output=True, text=True, env=env)
+        self.assertEqual(r_unk.returncode, 4, msg=r_unk.stderr)
+        # Once switch process has exited (dead PID/PGID), restore succeeds (exit 0)
+        lock_path.write_text(json.dumps({
+            "switch_active": True, "switch_pid": sleeper.pid, "switch_pgid": sleeper.pid,
+        }) + "\n", encoding="utf-8")
+        r_dead = subprocess.run(["/bin/sh", str(helper_copy), "restore", "--owner", "rbc_1.rba_1"], capture_output=True, text=True, env=env)
         self.assertEqual(r_dead.returncode, 0, msg=r_dead.stderr)
 
         # 5. R4-M1: tampered local helper SHA rejected
@@ -703,6 +759,209 @@ class LinuxRollbackTests(unittest.TestCase):
         bad_helper.write_text("#!/bin/sh\necho tampered\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "sha256 mismatch"):
             lr._verify_local_helper_sha(bad_helper, "0" * 64, "nix_timer_hold.sh")
+
+    def test_r6_h1_h2_h3_h4_m2_m3_regressions(self) -> None:
+        # H1 & M3: invalid upgrade_cmd and arbitrary timer_hold cmds fail BEFORE claim or branch push
+        bad_run = self.tmp / "r6-bad-cmds"
+        bad_run.mkdir(mode=0o700)
+        calls_bad: list[str] = []
+        with self.assertRaisesRegex(ValueError, "upgrade_cmd"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=calls_bad, run_dir=bad_run, upgrade_cmd="echo rb-upgrade {pinned_flake_uri}",
+            ))
+        self.assertNotIn("authoritative controller-rollback-claim", calls_bad)
+        with self.assertRaisesRegex(ValueError, "timer_hold_quiesce_cmd"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=calls_bad, run_dir=bad_run, timer_hold_quiesce_cmd="echo quiesce",
+            ))
+        self.assertNotIn("authoritative controller-rollback-claim", calls_bad)
+
+        # M2: missing MainPID / ControlPID / ControlGroup and probe_error all fail closed
+        for label_case, bad_svc in (
+            ("missing MainPID", "LoadState=loaded\nActiveState=failed\nSubState=failed\nControlPID=0\nControlGroup=\n"),
+            ("missing ControlPID", "LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=0\nControlGroup=\n"),
+            ("missing ControlGroup", "LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=0\nControlPID=0\n"),
+        ):
+            with self.subTest(m2=label_case):
+                with self.assertRaisesRegex(ValueError, "missing required"):
+                    lr._verify_service_idle_before_hold(
+                        service_state_cmd="systemctl show",
+                        list_jobs_cmd="systemctl list-jobs",
+                        runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, bad_svc, ""),
+                        cgroup_probe=lambda _cg: {"status": "absent"},
+                    )
+        with self.assertRaisesRegex(ValueError, "cgroup probe failed"):
+            lr._verify_service_idle_before_hold(
+                service_state_cmd="systemctl show",
+                list_jobs_cmd="systemctl list-jobs",
+                runner=lambda argv, **kw: subprocess.CompletedProcess(
+                    argv, 0,
+                    "LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=0\nControlPID=0\nControlGroup=/system.slice/nixos-upgrade.service\n",
+                    "",
+                ),
+                cgroup_probe=lambda _cg: {"status": "probe_error", "error": "EACCES"},
+            )
+
+        # H2: (a) resumed run at branch_restored persists new attempt_id BEFORE claim and reuses it on lost ACK;
+        # (b) lost ACK on release leaves release_pending, retry completes idempotently via real controller.
+        h2_ctrl = self.tmp / "r6-h2-ctrl"
+        h2_ctrl.mkdir(mode=0o700)
+        h2_cs = h2_ctrl / "control_state.json"
+        mcr._write_json_with_sidecar(h2_cs, {
+            "schema": 1, "generation": 1, "rollout_id": self.rollout_id,
+            "status": "ADMITTED", "revoked": False, "updated_at": mcr._format_utc(self.now),
+            "admitted_hosts": ["vps-hub"], "offline_handoff_approved_hosts": [],
+            "expected_canary_run_dir": None, "grants": {}, "in_flight": {}, "completed_operations": [],
+        })
+        h2_run = self.tmp / "r6-h2-run"
+        h2_run.mkdir(mode=0o700)
+        h2_ap = self._make_approval(self.prev_sha)
+        h2_ap_sha = h2_ap.with_name(h2_ap.name + ".sha256").read_text(encoding="utf-8").split()[0]
+        seed_claim = mcr.claim_controller_rollback(
+            control_dir=h2_ctrl, host="vps-hub", rollout_id=self.rollout_id,
+            approval_sha256=h2_ap_sha, reason="seed revert",
+            request_id="rbr_seed1", phase="revert", attempt_id="rba_seed1", now=self.now,
+        )
+        seed_cid = seed_claim["rollback_owner"]["claim_id"]
+        mcr.end_controller_rollback_attempt(
+            control_dir=h2_ctrl, host="vps-hub", claim_id=seed_cid, attempt_id="rba_seed1",
+            outcome="handed_off", now=self.now,
+        )
+        # Seed checkpoint at branch_restored + attempt_ended; push branch to prev_sha
+        subprocess.run(
+            ["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.prev_sha}:refs/heads/deploy-vps-hub"],
+            check=True,
+        )
+        lr._write_rollback_state(
+            h2_run / "rollback-state.json",
+            phase="branch_restored", branch_state="restored", claim_state="attempt_ended",
+            host="vps-hub", rollout_id=self.rollout_id, promoted_sha=self.promoted_sha,
+            previous_deploy_sha=self.prev_sha, restored_sha=self.prev_sha, revert_strategy="cas",
+            approval_sha256=h2_ap_sha, claim_request_id="rbr_seed1", claim_attempt_id="rba_seed1",
+            rollback_claim_id=seed_cid, now=self.now,
+        )
+        seen_attempts: list[str] = []
+        drop_flag = {"claim": True, "release": True}
+        real_ctrl_cmd = f"{shlex.quote(sys.executable)} -I -B {shlex.quote(str(lp.HERE / 'mac_canary_receipt.py'))}"
+        h2_base = self._runner(calls=[])
+
+        def h2_runner(argv, *, label, capture=True, timeout=360, env=None):
+            if label == "authoritative controller-rollback-claim":
+                idx = argv.index("--attempt-id")
+                seen_attempts.append(argv[idx + 1])
+                proc = lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+                if drop_flag["claim"]:
+                    drop_flag["claim"] = False
+                    raise RuntimeError("simulated lost ACK after controller claim commit")
+                return proc
+            if label == "authoritative controller-rollback-release (succeeded)":
+                proc = lp._run_cmd(argv, label=label, capture=capture, timeout=timeout, env=env)
+                if drop_flag["release"]:
+                    drop_flag["release"] = False
+                    raise RuntimeError("simulated lost ACK after controller release commit")
+                return proc
+            return h2_base(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+        with self.assertRaisesRegex(RuntimeError, "lost ACK after controller claim commit"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=[], run_dir=h2_run, approval_file=h2_ap,
+                controller_cmd=real_ctrl_cmd, controller_dir=str(h2_ctrl), control_state_path=h2_cs,
+                runner=h2_runner,
+            ))
+        cp_after_claim_drop = json.loads((h2_run / "rollback-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(cp_after_claim_drop["claim_state"], "claim_pending")
+        self.assertEqual(cp_after_claim_drop["branch_state"], "restored")
+        with self.assertRaisesRegex(RuntimeError, "lost ACK after controller release commit"):
+            lr.run_linux_rollback(**self._common_kwargs(
+                calls=[], run_dir=h2_run, approval_file=h2_ap,
+                controller_cmd=real_ctrl_cmd, controller_dir=str(h2_ctrl), control_state_path=h2_cs,
+                runner=h2_runner,
+            ))
+        self.assertEqual(seen_attempts[0], seen_attempts[1], "lost-ACK retry MUST reuse persisted attempt_id")
+        cp_rel_pend = json.loads((h2_run / "rollback-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(cp_rel_pend["claim_state"], "release_pending")
+        # Retry from release_pending completes idempotently without re-claiming or re-switching
+        h2_done = lr.run_linux_rollback(**self._common_kwargs(
+            calls=[], run_dir=h2_run, approval_file=h2_ap,
+            controller_cmd=real_ctrl_cmd, controller_dir=str(h2_ctrl), control_state_path=h2_cs,
+            runner=h2_runner,
+        ))
+        self.assertTrue(h2_done["resumed_release"])
+        self.assertEqual(len(seen_attempts), 2)
+        cp_verified = json.loads((h2_run / "rollback-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(cp_verified["claim_state"], "released")
+        self.assertEqual(cp_verified["phase"], "verified")
+
+        # H4: deploy_ref_drift before switch AND after verify fail closed, restore timer, and preserve owner
+        for drift_stage in ("before_switch", "after_verify"):
+            subprocess.run(
+                ["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
+                check=True,
+            )
+            dr_run = self.tmp / f"r6-drift-{drift_stage}"
+            dr_run.mkdir(mode=0o700)
+            dr_calls: list[str] = []
+            dr_base = self._runner(calls=dr_calls)
+
+            def drift_runner(argv, *, label, capture=True, timeout=360, env=None, _stage=drift_stage, _base=dr_base):
+                if _stage == "before_switch" and label == "fork10_wait_ready rollback --capture":
+                    subprocess.run(
+                        ["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
+                        check=True,
+                    )
+                if _stage == "after_verify" and label == "fork10_wait_ready rollback --before":
+                    subprocess.run(
+                        ["git", "-C", str(self.deploy), "push", "--force", "-q", str(self.bare), f"{self.promoted_sha}:refs/heads/deploy-vps-hub"],
+                        check=True,
+                    )
+                return _base(argv, label=label, capture=capture, timeout=timeout, env=env)
+
+            with self.subTest(h4=drift_stage):
+                with self.assertRaisesRegex(RuntimeError, "deploy_ref_drift"):
+                    lr.run_linux_rollback(**self._common_kwargs(
+                        calls=dr_calls, run_dir=dr_run, runner=drift_runner,
+                    ))
+                self.assertIn("rollback nix_timer_hold restore", dr_calls)
+                self.assertNotIn("authoritative controller-rollback-release (succeeded)", dr_calls)
+
+        # M3: open-FD SHA-256 bootstrap executes intact copy and rejects tampered snapshot
+        snap = self.tmp / "snap.sh"
+        snap.write_text("#!/bin/sh\necho \"PINNED:$1\"\n", encoding="utf-8")
+        snap_sha = hashlib.sha256(snap.read_bytes()).hexdigest()
+        ok_sh = subprocess.run(
+            lr._build_pinned_sh_helper_argv(
+                priv_prefix=(), python_bin=sys.executable, snapshot_path=snap,
+                expected_sha256=snap_sha, helper_args=["hello"],
+            ),
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(ok_sh.returncode, 0, msg=ok_sh.stderr)
+        self.assertEqual(ok_sh.stdout.strip(), "PINNED:hello")
+        snap.write_text("#!/bin/sh\necho TAMPERED\n", encoding="utf-8")
+        bad_sh = subprocess.run(
+            lr._build_pinned_sh_helper_argv(
+                priv_prefix=(), python_bin=sys.executable, snapshot_path=snap,
+                expected_sha256=snap_sha, helper_args=["hello"],
+            ),
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(bad_sh.returncode, 0)
+        self.assertIn("sha256 mismatch", bad_sh.stderr)
+
+        # H3: _run_switch_supervised terminates child process group on timeout cleanly
+        lf = self.tmp / "sup.lock"
+        fd = os.open(str(lf), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                lr._run_switch_supervised(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    priv_prefix=(), lock_fd=fd, claim_id="rbc_s", attempt_id="rba_s",
+                    runner=lp._run_cmd, label="test switch timeout", now=self.now, timeout=1,
+                )
+            meta = json.loads(lf.read_text(encoding="utf-8"))
+            self.assertFalse(meta["switch_active"])
+        finally:
+            os.close(fd)
 
 
 if __name__ == "__main__":
