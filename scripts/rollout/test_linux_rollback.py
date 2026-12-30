@@ -210,14 +210,21 @@ class LinuxRollbackTests(unittest.TestCase):
             if label == "authoritative controller-rollback-release (succeeded)":
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "status": "RELEASED"}), "")
             if label == "inspect nixos-upgrade unit":
-                return subprocess.CompletedProcess(argv, 0, f"[Service]\nExecStart={self.unit_script}\n", "")
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    f"# /etc/systemd/system/nixos-upgrade.service\n[Service]\nExecStart={self.unit_script}\n",
+                    "",
+                )
             if label == "inspect nixos-upgrade loaded state":
                 return subprocess.CompletedProcess(
                     argv,
                     0,
                     "LoadState=loaded\nNeedDaemonReload=no\n"
                     "FragmentPath=/etc/systemd/system/nixos-upgrade.service\n"
-                    "DropInPaths=\nPAMName=\nUser=\nWorkingDirectory=\nEnvironment=\n",
+                    "DropInPaths=\nPAMName=\nUser=\nWorkingDirectory=\nEnvironment=\nUnsetEnvironment=\n"
+                    f"ExecStart={{ path={self.unit_script} ; argv[]={self.unit_script} ; ignore_errors=no ; "
+                    "start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n",
                     "",
                 )
             if label == "check nixos-upgrade.service inactive":
@@ -2090,7 +2097,7 @@ class LinuxRollbackTests(unittest.TestCase):
 
     def test_indirect_flake_registry_rollback_switch_argv(self) -> None:
         unit_script = "/nix/store/fake-upgrade-script/bin/nixos-upgrade-start"
-        unit_text = f"[Service]\nExecStart={unit_script}\n"
+        unit_text = f"# /etc/systemd/system/nixos-upgrade.service\n[Service]\nExecStart={unit_script}\n"
         registry_json = json.dumps({
             "version": 2,
             "flakes": [{
@@ -2115,7 +2122,9 @@ class LinuxRollbackTests(unittest.TestCase):
                     0,
                     "LoadState=loaded\nNeedDaemonReload=no\n"
                     "FragmentPath=/etc/systemd/system/nixos-upgrade.service\n"
-                    "DropInPaths=\nPAMName=\nUser=\nWorkingDirectory=\nEnvironment=\n",
+                    "DropInPaths=\nPAMName=\nUser=\nWorkingDirectory=\nEnvironment=\nUnsetEnvironment=\n"
+                    f"ExecStart={{ path={unit_script} ; argv[]={unit_script} ; ignore_errors=no ; "
+                    "start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n",
                     "",
                 )
             return subprocess.CompletedProcess(argv, 0, unit_text, "")

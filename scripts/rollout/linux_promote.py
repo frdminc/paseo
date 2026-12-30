@@ -101,7 +101,7 @@ DEFAULT_SERVICE_STATE_CMD = (
 )
 DEFAULT_UPGRADE_UNIT_LOADED_STATE_CMD = (
     "systemctl show -p LoadState -p NeedDaemonReload -p FragmentPath -p DropInPaths "
-    "-p PAMName -p User -p WorkingDirectory -p Environment nixos-upgrade.service"
+    "-p PAMName -p User -p WorkingDirectory -p Environment -p UnsetEnvironment -p ExecStart nixos-upgrade.service"
 )
 REQUIRED_LOADED_UPGRADE_UNIT_KEYS = (
     "LoadState",
@@ -112,6 +112,8 @@ REQUIRED_LOADED_UPGRADE_UNIT_KEYS = (
     "User",
     "WorkingDirectory",
     "Environment",
+    "UnsetEnvironment",
+    "ExecStart",
 )
 DEFAULT_POST_SERVICE_STATE_CMD = (
     "systemctl show --timestamp=utc -p ActiveState -p SubState -p LoadState "
@@ -2222,10 +2224,10 @@ def _validate_and_extract_rebuild_flake_entry(
     arg_quoted: list[bool] | None = None,
     arg_unquoted_glob: list[bool] | None = None,
     noglob_active: bool = False,
-) -> tuple[str, bool]:
-    """Strictly validate one nixos-rebuild argv and return (flake_selector, has_unquoted_glob)."""
+) -> tuple[str, bool, bool]:
+    """Strictly validate one nixos-rebuild argv and return (flake_selector, has_unquoted_glob, is_standalone_word)."""
     actions: list[str] = []
-    flakes: list[tuple[str, bool]] = []
+    flakes: list[tuple[str, bool, bool]] = []
     i = 0
     n = len(args)
     while i < n:
@@ -2237,6 +2239,7 @@ def _validate_and_extract_rebuild_flake_entry(
             raise ValueError(f"unsupported '--' option terminator in nixos-rebuild command: {context_line!r}")
 
         is_flake = False
+        is_standalone = False
         val = ""
         val_exps: tuple[str, ...] = ()
         val_glob = False
@@ -2249,6 +2252,7 @@ def _validate_and_extract_rebuild_flake_entry(
             val_exps = arg_expansions[i + 1] if arg_expansions is not None else ()
             val_glob = arg_unquoted_glob[i + 1] if arg_unquoted_glob is not None else False
             is_flake = True
+            is_standalone = True
             i += 2
         elif tok.startswith("--flake="):
             val = tok[len("--flake="):]
@@ -2280,7 +2284,7 @@ def _validate_and_extract_rebuild_flake_entry(
                 raise ValueError(
                     f"unsafe shell token/expansion in --flake argument {val!r}: {context_line!r}"
                 )
-            flakes.append((val, val_glob))
+            flakes.append((val, val_glob, is_standalone))
             continue
 
         if exps or (not quoted and ("$" in tok or "`" in tok)):
@@ -2326,7 +2330,7 @@ def _validate_and_extract_rebuild_flake_uri(
     arg_quoted: list[bool] | None = None,
 ) -> str:
     """Strictly validate one nixos-rebuild argv and return its single flake selector."""
-    uri, _has_glob = _validate_and_extract_rebuild_flake_entry(
+    uri, _has_glob, _is_standalone = _validate_and_extract_rebuild_flake_entry(
         args,
         context_line=context_line,
         arg_expansions=arg_expansions,
@@ -2462,6 +2466,7 @@ def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
                 unknown_directives.setdefault(key, []).append(val)
 
     # Systemd applies UnsetEnvironment= after all Environment= directives.
+    raw_env = dict(env)
     for entry in unset_env_entries:
         if "=" in entry:
             uk, uv = entry.split("=", 1)
@@ -2507,6 +2512,8 @@ def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
         "user": user,
         "working_directory": working_directory,
         "env": env,
+        "raw_env": raw_env,
+        "unset_env_entries": list(unset_env_entries),
         "environment_files": list(forbidden.get("EnvironmentFile", [])),
         "forbidden_directives": forbidden,
         "hazards": hazards,
@@ -2795,8 +2802,8 @@ def _validate_assignment_expansions(expansions: tuple[str, ...], line: str) -> N
         raise ValueError(f"unsupported shell expansion {exp!r} in assignment: {line!r}")
 
 
-def _extract_flake_entries_from_script(script_text: str) -> list[tuple[str, bool, bool]]:
-    """Extract (flake_uri, has_unquoted_glob, noglob_active) using a strict allowlisted grammar."""
+def _extract_flake_entries_from_script(script_text: str) -> list[tuple[str, bool, bool, bool]]:
+    """Extract (flake_uri, has_unquoted_glob, noglob_active, is_standalone_word) using a strict grammar."""
     if not script_text.startswith("#!"):
         raise ValueError("nixos-upgrade script missing shebang")
     first_line = script_text.splitlines()[0]
@@ -2809,7 +2816,7 @@ def _extract_flake_entries_from_script(script_text: str) -> list[tuple[str, bool
     dynamic_cmds = {"eval", "source", ".", "cd", "pushd", "popd", "sh", "bash", "dash", "zsh"}
     env_mut_cmds = {"export", "unset"}
     joined = _join_shell_continuations(script_text)
-    entries: list[tuple[str, bool, bool]] = []
+    entries: list[tuple[str, bool, bool, bool]] = []
     if_depth = 0
     noglob_active = False
     prev_op = ""
@@ -2906,7 +2913,7 @@ def _extract_flake_entries_from_script(script_text: str) -> list[tuple[str, bool
                     f"nixos-upgrade script modifies registry-affecting env via {cmd_base}: {line!r}"
                 )
 
-            if cmd_base == "set":
+            if not cmd_quoted and cmd_text == "set":
                 if leading_assignments or trailing_op == "&":
                     raise ValueError(f"unsupported context/operator on 'set' command: {line!r}")
                 s_idx = 1
@@ -3042,7 +3049,7 @@ def _extract_flake_entries_from_script(script_text: str) -> list[tuple[str, bool
                     raise ValueError(
                         f"unsupported redirection/operator {a_text!r} in nixos-rebuild command: {line!r}"
                     )
-            uri, has_unquoted_glob = _validate_and_extract_rebuild_flake_entry(
+            uri, has_unquoted_glob, is_standalone_word = _validate_and_extract_rebuild_flake_entry(
                 [t[0] for t in rebuild_args],
                 context_line=line,
                 arg_expansions=[t[4] for t in rebuild_args],
@@ -3050,14 +3057,14 @@ def _extract_flake_entries_from_script(script_text: str) -> list[tuple[str, bool
                 arg_unquoted_glob=[t[5] for t in rebuild_args],
                 noglob_active=noglob_active,
             )
-            entries.append((uri, has_unquoted_glob, noglob_active))
+            entries.append((uri, has_unquoted_glob, noglob_active, is_standalone_word))
     return entries
 
 
 def _extract_flake_uris_from_script(script_text: str) -> list[str]:
     """Extract `--flake` URIs strictly rejecting unquoted glob metacharacters unless noglob is set."""
     uris: list[str] = []
-    for uri, has_unquoted_glob, noglob_active in _extract_flake_entries_from_script(script_text):
+    for uri, has_unquoted_glob, noglob_active, _is_standalone in _extract_flake_entries_from_script(script_text):
         if has_unquoted_glob and not noglob_active:
             raise ValueError(
                 f"unquoted shell glob metacharacter in --flake argument {uri!r}; "
@@ -3863,11 +3870,34 @@ def _verify_effective_nix_registry(
         _check_registry_list(probe_out.get("offline_registry_list"), "cached-offline")
 
 
+def _parse_systemd_show_exec_start(raw: str) -> tuple[str, list[str]]:
+    text = (raw or "").strip()
+    if not (text.startswith("{") and text.endswith("}")):
+        raise ValueError(f"malformed loaded ExecStart= value: {raw!r}")
+    inner = text[1:-1].strip()
+    fields = [part.strip() for part in inner.split(" ; ")]
+    paths = [f[len("path="):] for f in fields if f.startswith("path=")]
+    argvs = [f[len("argv[]="):] for f in fields if f.startswith("argv[]=")]
+    if len(paths) != 1 or not paths[0].startswith("/") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in paths[0]):
+        raise ValueError(f"malformed path= in loaded ExecStart=: {raw!r}")
+    if len(argvs) != 1 or not argvs[0]:
+        raise ValueError(f"malformed argv[]= in loaded ExecStart=: {raw!r}")
+    try:
+        argv = shlex.split(argvs[0], posix=True)
+    except ValueError as exc:
+        raise ValueError(f"unparseable argv[]= in loaded ExecStart={raw!r}: {exc}") from exc
+    if not argv:
+        raise ValueError(f"empty argv[]= in loaded ExecStart=: {raw!r}")
+    return paths[0], argv
+
+
 def _verify_loaded_upgrade_unit_state(
     loaded_stdout: str,
     *,
     unit_text: str,
     ctx: dict[str, Any],
+    expected_exec_path: str,
+    expected_exec_argv: list[str],
 ) -> None:
     kv = _parse_systemd_kv(loaded_stdout)
     _require_keys(kv, REQUIRED_LOADED_UPGRADE_UNIT_KEYS, "nixos-upgrade.service (loaded)")
@@ -3917,6 +3947,20 @@ def _verify_loaded_upgrade_unit_state(
                     f"empty key in loaded nixos-upgrade.service Environment= entry {item!r}"
                 )
             loaded_env[ek] = ev
+    if kv["UnsetEnvironment"]:
+        try:
+            loaded_unset_entries = shlex.split(kv["UnsetEnvironment"], posix=True)
+        except ValueError as exc:
+            raise ValueError(
+                f"malformed loaded nixos-upgrade.service UnsetEnvironment=: {exc}"
+            ) from exc
+        for entry in loaded_unset_entries:
+            if "=" in entry:
+                uk, uv = entry.split("=", 1)
+                if loaded_env.get(uk) == uv:
+                    loaded_env.pop(uk, None)
+            else:
+                loaded_env.pop(entry, None)
     disallowed_loaded = sorted(set(loaded_env.keys()) - ALLOWED_SERVICE_ENV_VARS)
     if disallowed_loaded:
         raise ValueError(
@@ -3932,17 +3976,20 @@ def _verify_loaded_upgrade_unit_state(
         if raw.strip().startswith("# /")
     ]
     loaded_dropins = [p for p in kv["DropInPaths"].split() if p]
-    for dp in loaded_dropins:
-        if dp not in cat_headers:
-            raise ValueError(
-                f"loaded nixos-upgrade.service DropInPaths entry {dp!r} missing from systemctl cat output"
-            )
-    for hdr in cat_headers:
-        if hdr != fragment_path and hdr not in loaded_dropins:
-            raise ValueError(
-                f"systemctl cat unit file {hdr!r} does not match loaded FragmentPath={fragment_path!r} "
-                f"or DropInPaths={loaded_dropins!r}"
-            )
+    expected_headers = [fragment_path, *loaded_dropins]
+    if cat_headers != expected_headers:
+        raise ValueError(
+            f"systemctl cat headers {cat_headers!r} != loaded [FragmentPath, *DropInPaths] {expected_headers!r}"
+        )
+    loaded_exec_path, loaded_exec_argv = _parse_systemd_show_exec_start(kv["ExecStart"])
+    if loaded_exec_path != expected_exec_path:
+        raise ValueError(
+            f"loaded nixos-upgrade.service ExecStart path={loaded_exec_path!r} != disk {expected_exec_path!r}"
+        )
+    if loaded_exec_argv != expected_exec_argv:
+        raise ValueError(
+            f"loaded nixos-upgrade.service ExecStart argv[]={loaded_exec_argv!r} != disk {expected_exec_argv!r}"
+        )
 
 
 def _verify_root_dir_blocks_glob_prefix(
@@ -4046,14 +4093,6 @@ def _verify_upgrade_unit_target(
         raise ValueError(
             f"nixos-upgrade.service has unverifiable context feature(s): {hazards!r}"
         )
-    eff_loaded_cmd = (
-        upgrade_unit_loaded_state_cmd
-        if upgrade_unit_loaded_state_cmd is not None
-        else _wrap_ssh_cmd(target_ssh, DEFAULT_UPGRADE_UNIT_LOADED_STATE_CMD)
-    )
-    loaded_proc = runner(shlex.split(eff_loaded_cmd), label="inspect nixos-upgrade loaded state")
-    _verify_loaded_upgrade_unit_state(loaded_proc.stdout or "", unit_text=unit_text, ctx=ctx)
-
     exec_starts = _extract_effective_exec_starts(unit_text)
     if not exec_starts:
         raise ValueError("nixos-upgrade.service has no effective ExecStart= line")
@@ -4062,59 +4101,76 @@ def _verify_upgrade_unit_target(
             f"expected exactly 1 effective ExecStart= line in nixos-upgrade.service, found {len(exec_starts)}"
         )
 
+    entry = exec_starts[0]
+    tokens = shlex.split(entry)
+    if not tokens:
+        raise ValueError(f"malformed ExecStart entry in nixos-upgrade.service: {entry!r}")
+    exec_path, prefixes = _parse_systemd_exec_prefixes(tokens[0])
+    if not exec_path:
+        raise ValueError(f"malformed ExecStart entry in nixos-upgrade.service: {entry!r}")
+    if "@" in prefixes:
+        raise ValueError(
+            f"unsupported '@' argv0 ExecStart prefix in nixos-upgrade.service: {entry!r}"
+        )
+    expected_exec_argv = [exec_path, *tokens[1:]]
+
+    eff_loaded_cmd = (
+        upgrade_unit_loaded_state_cmd
+        if upgrade_unit_loaded_state_cmd is not None
+        else _wrap_ssh_cmd(target_ssh, DEFAULT_UPGRADE_UNIT_LOADED_STATE_CMD)
+    )
+    loaded_proc = runner(shlex.split(eff_loaded_cmd), label="inspect nixos-upgrade loaded state")
+    _verify_loaded_upgrade_unit_state(
+        loaded_proc.stdout or "",
+        unit_text=unit_text,
+        ctx=ctx,
+        expected_exec_path=exec_path,
+        expected_exec_argv=expected_exec_argv,
+    )
+
     flake_uris: list[str] = []
     inspected_scripts: list[str] = []
-    for entry in exec_starts:
-        tokens = shlex.split(entry)
-        if not tokens:
-            continue
-        exec_path, prefixes = _parse_systemd_exec_prefixes(tokens[0])
-        if not exec_path:
-            raise ValueError(f"malformed ExecStart entry in nixos-upgrade.service: {entry!r}")
-        if "@" in prefixes:
+    if Path(exec_path).name == "nixos-rebuild":
+        flake_uris.append(_validate_and_extract_rebuild_flake_uri(tokens[1:], context_line=entry))
+        inspected_scripts.append(exec_path)
+    else:
+        if len(tokens) != 1:
             raise ValueError(
-                f"unsupported '@' argv0 ExecStart prefix in nixos-upgrade.service: {entry!r}"
+                f"unexpected extra arguments on nixos-upgrade ExecStart script: {entry!r}"
             )
-        if Path(exec_path).name == "nixos-rebuild":
-            flake_uris.append(_validate_and_extract_rebuild_flake_uri(tokens[1:], context_line=entry))
-            inspected_scripts.append(exec_path)
-        else:
-            if len(tokens) != 1:
-                raise ValueError(
-                    f"unexpected extra arguments on nixos-upgrade ExecStart script: {entry!r}"
+        body = script_reader(exec_path)
+        inspected_scripts.append(exec_path)
+        for uri, has_unquoted_glob, noglob_active, is_standalone_word in _extract_flake_entries_from_script(body):
+            if has_unquoted_glob and not noglob_active:
+                root_only_ok = (
+                    is_standalone_word
+                    and ctx["working_directory"] in {"", "/"}
+                    and ctx["user"] in {"", "root"}
+                    and "*" not in uri
+                    and "[" not in uri
+                    and not uri.startswith("/")
+                    and "/" in uri
                 )
-            body = script_reader(exec_path)
-            inspected_scripts.append(exec_path)
-            for uri, has_unquoted_glob, noglob_active in _extract_flake_entries_from_script(body):
-                if has_unquoted_glob and not noglob_active:
-                    root_only_ok = (
-                        ctx["working_directory"] in {"", "/"}
-                        and ctx["user"] in {"", "root"}
-                        and "*" not in uri
-                        and "[" not in uri
-                        and not uri.startswith("/")
-                        and "/" in uri
+                if not root_only_ok:
+                    raise ValueError(
+                        f"unquoted shell glob metacharacter in --flake argument {uri!r}; "
+                        "quote/escape the selector or enable set -f"
                     )
-                    if not root_only_ok:
-                        raise ValueError(
-                            f"unquoted shell glob metacharacter in --flake argument {uri!r}; "
-                            "quote/escape the selector or enable set -f"
-                        )
-                    first_seg = uri.split("/", 1)[0]
-                    if any(ch in first_seg for ch in SHELL_GLOB_CHARS):
-                        raise ValueError(
-                            f"unquoted shell glob metacharacter in --flake argument {uri!r}; "
-                            "quote/escape the selector or enable set -f"
-                        )
-                    checker = root_glob_checker or (
-                        lambda seg: _verify_root_dir_blocks_glob_prefix(
-                            seg,
-                            runner=runner,
-                            target_ssh=target_ssh,
-                        )
+                first_seg = uri.split("/", 1)[0]
+                if any(ch in first_seg for ch in SHELL_GLOB_CHARS):
+                    raise ValueError(
+                        f"unquoted shell glob metacharacter in --flake argument {uri!r}; "
+                        "quote/escape the selector or enable set -f"
                     )
-                    checker(first_seg)
-                flake_uris.append(uri)
+                checker = root_glob_checker or (
+                    lambda seg: _verify_root_dir_blocks_glob_prefix(
+                        seg,
+                        runner=runner,
+                        target_ssh=target_ssh,
+                    )
+                )
+                checker(first_seg)
+            flake_uris.append(uri)
 
     distinct_uris = sorted(set(flake_uris))
     if not distinct_uris:
