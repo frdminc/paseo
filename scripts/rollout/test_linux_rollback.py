@@ -216,15 +216,30 @@ class LinuxRollbackTests(unittest.TestCase):
                     f"# /etc/systemd/system/nixos-upgrade.service\n[Service]\nExecStart={self.unit_script}\n",
                     "",
                 )
-            if label == "inspect nixos-upgrade loaded state":
+            if label == "inspect nixos-upgrade loaded unit":
                 return subprocess.CompletedProcess(
                     argv,
                     0,
-                    "LoadState=loaded\nNeedDaemonReload=no\n"
-                    "FragmentPath=/etc/systemd/system/nixos-upgrade.service\n"
-                    "DropInPaths=\nPAMName=\nUser=\nWorkingDirectory=\nEnvironment=\nUnsetEnvironment=\n"
-                    f"ExecStart={{ path={self.unit_script} ; argv[]={self.unit_script} ; ignore_errors=no ; "
-                    "start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n",
+                    "\n".join([
+                        json.dumps({"type": "s", "data": "loaded"}),
+                        json.dumps({"type": "b", "data": False}),
+                        json.dumps({"type": "s", "data": "/etc/systemd/system/nixos-upgrade.service"}),
+                        json.dumps({"type": "as", "data": []}),
+                    ]) + "\n",
+                    "",
+                )
+            if label == "inspect nixos-upgrade loaded service":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    "\n".join([
+                        json.dumps({"type": "s", "data": ""}),
+                        json.dumps({"type": "s", "data": ""}),
+                        json.dumps({"type": "s", "data": ""}),
+                        json.dumps({"type": "as", "data": []}),
+                        json.dumps({"type": "as", "data": []}),
+                        json.dumps({"type": "a(sasasttttuii)", "data": [[str(self.unit_script), [str(self.unit_script)], [], 0, 0, 0, 0, 0, 0, 0]]}),
+                    ]) + "\n",
                     "",
                 )
             if label == "check nixos-upgrade.service inactive":
@@ -2116,15 +2131,30 @@ class LinuxRollbackTests(unittest.TestCase):
             lp.SYSTEM_NIX_REGISTRY_PATH: registry_json,
         }
         def _ind_runner(argv, *, label="inspect nixos-upgrade unit", **kw):
-            if label == "inspect nixos-upgrade loaded state":
+            if label == "inspect nixos-upgrade loaded unit":
                 return subprocess.CompletedProcess(
                     argv,
                     0,
-                    "LoadState=loaded\nNeedDaemonReload=no\n"
-                    "FragmentPath=/etc/systemd/system/nixos-upgrade.service\n"
-                    "DropInPaths=\nPAMName=\nUser=\nWorkingDirectory=\nEnvironment=\nUnsetEnvironment=\n"
-                    f"ExecStart={{ path={unit_script} ; argv[]={unit_script} ; ignore_errors=no ; "
-                    "start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n",
+                    "\n".join([
+                        json.dumps({"type": "s", "data": "loaded"}),
+                        json.dumps({"type": "b", "data": False}),
+                        json.dumps({"type": "s", "data": "/etc/systemd/system/nixos-upgrade.service"}),
+                        json.dumps({"type": "as", "data": []}),
+                    ]) + "\n",
+                    "",
+                )
+            if label == "inspect nixos-upgrade loaded service":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    "\n".join([
+                        json.dumps({"type": "s", "data": ""}),
+                        json.dumps({"type": "s", "data": ""}),
+                        json.dumps({"type": "s", "data": ""}),
+                        json.dumps({"type": "as", "data": []}),
+                        json.dumps({"type": "as", "data": []}),
+                        json.dumps({"type": "a(sasasttttuii)", "data": [[unit_script, [unit_script], [], 0, 0, 0, 0, 0, 0, 0]]}),
+                    ]) + "\n",
                     "",
                 )
             return subprocess.CompletedProcess(argv, 0, unit_text, "")

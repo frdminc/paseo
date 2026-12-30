@@ -99,22 +99,24 @@ DEFAULT_TIMER_STATE_CMD = (
 DEFAULT_SERVICE_STATE_CMD = (
     "systemctl show -p ActiveState -p SubState -p LoadState -p InvocationID nixos-upgrade.service"
 )
-DEFAULT_UPGRADE_UNIT_LOADED_STATE_CMD = (
-    "systemctl show -p LoadState -p NeedDaemonReload -p FragmentPath -p DropInPaths "
-    "-p PAMName -p User -p WorkingDirectory -p Environment -p UnsetEnvironment -p ExecStart nixos-upgrade.service"
+DEFAULT_UPGRADE_UNIT_DBUS_UNIT_CMD = (
+    "busctl --json=short get-property org.freedesktop.systemd1 "
+    "/org/freedesktop/systemd1/unit/nixos_2dupgrade_2eservice "
+    "org.freedesktop.systemd1.Unit LoadState NeedDaemonReload FragmentPath DropInPaths"
 )
-REQUIRED_LOADED_UPGRADE_UNIT_KEYS = (
-    "LoadState",
-    "NeedDaemonReload",
-    "FragmentPath",
-    "DropInPaths",
-    "PAMName",
-    "User",
-    "WorkingDirectory",
-    "Environment",
-    "UnsetEnvironment",
-    "ExecStart",
+DEFAULT_UPGRADE_UNIT_DBUS_SERVICE_CMD = (
+    "busctl --json=short get-property org.freedesktop.systemd1 "
+    "/org/freedesktop/systemd1/unit/nixos_2dupgrade_2eservice "
+    "org.freedesktop.systemd1.Service PAMName User WorkingDirectory Environment UnsetEnvironment ExecStartEx"
 )
+ALLOWED_DBUS_EXEC_FLAGS = frozenset({
+    "ignore-failure",
+    "privileged",
+    "no-setuid",
+    "ambient",
+    "no-env-expand",
+})
+PRIVILEGED_DBUS_EXEC_FLAGS = frozenset({"privileged", "no-setuid", "ambient"})
 DEFAULT_POST_SERVICE_STATE_CMD = (
     "systemctl show --timestamp=utc -p ActiveState -p SubState -p LoadState "
     "-p InvocationID -p Result -p ExecMainStartTimestamp nixos-upgrade.service"
@@ -186,6 +188,16 @@ NIX_STORE_ENTRY_RE = re.compile(r"^[0-9abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+_.
 SHELL_READONLY_VAR_EXP_RE = re.compile(r"^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$")
 ALLOWED_SCRIPT_LEAF_CMDS = frozenset({"echo", "shutdown", "true", "false"})
 ALLOWED_CMD_SUBST_CMDS = frozenset({"readlink", "date"})
+ALLOWED_SET_SHORT_FLAGS = frozenset({"e", "u", "f", "x", "v", "C", "n"})
+ALLOWED_POSIX_SET_O_OPTIONS = frozenset({
+    "errexit",
+    "nounset",
+    "noglob",
+    "xtrace",
+    "verbose",
+    "noclobber",
+})
+ALLOWED_BASH_SET_O_OPTIONS = ALLOWED_POSIX_SET_O_OPTIONS | frozenset({"pipefail"})
 ALLOWED_SERVICE_ENV_VARS = frozenset({
     "HOME",
     "XDG_CONFIG_HOME",
@@ -2810,6 +2822,8 @@ def _extract_flake_entries_from_script(script_text: str) -> list[tuple[str, bool
     sb_parts = first_line[2:].strip().split()
     if len(sb_parts) != 1 or Path(sb_parts[0]).name not in {"sh", "bash"}:
         raise ValueError(f"unsupported nixos-upgrade script shebang {first_line!r}")
+    shell_name = Path(sb_parts[0]).name
+    allowed_set_o = ALLOWED_BASH_SET_O_OPTIONS if shell_name == "bash" else ALLOWED_POSIX_SET_O_OPTIONS
     split_ops = {"&&", "||", ";", "&", "|"}
     keywords = {"if", "elif", "then", "else", "!"}
     standalone_keywords = {"then", "else", "fi"}
@@ -2916,6 +2930,9 @@ def _extract_flake_entries_from_script(script_text: str) -> list[tuple[str, bool
             if not cmd_quoted and cmd_text == "set":
                 if leading_assignments or trailing_op == "&":
                     raise ValueError(f"unsupported context/operator on 'set' command: {line!r}")
+                if len(rest) < 2:
+                    raise ValueError(f"unsupported bare 'set' command in nixos-upgrade script: {line!r}")
+                pending_noglob: bool | None = None
                 s_idx = 1
                 while s_idx < len(rest):
                     a_text, a_op, _a_quoted, _a_assign, a_exps, _a_glob = rest[s_idx]
@@ -2923,27 +2940,39 @@ def _extract_flake_entries_from_script(script_text: str) -> list[tuple[str, bool
                         raise ValueError(f"unsupported operator/expansion in set command: {line!r}")
                     if not re.fullmatch(r"[+-][A-Za-z]+", a_text):
                         raise ValueError(f"unsupported set argument {a_text!r} in nixos-upgrade script: {line!r}")
-                    if a_text.startswith("-") and "f" in a_text[1:]:
-                        if if_depth == 0 and cur_prev_op in {"", ";"}:
-                            noglob_active = True
-                    if a_text.startswith("+") and "f" in a_text[1:]:
-                        noglob_active = False
-                    if a_text[-1] == "o":
+                    sign = a_text[0]
+                    flags = a_text[1:]
+                    for idx_c, ch in enumerate(flags):
+                        if ch == "o":
+                            if idx_c != len(flags) - 1:
+                                raise ValueError(
+                                    f"unsupported set option {a_text!r} in nixos-upgrade script: {line!r}"
+                                )
+                            continue
+                        if ch not in ALLOWED_SET_SHORT_FLAGS:
+                            raise ValueError(
+                                f"unsupported set flag -{ch} in {a_text!r}: {line!r}"
+                            )
+                        if ch == "f":
+                            pending_noglob = sign == "-"
+                    if flags[-1] == "o":
                         if s_idx + 1 >= len(rest):
                             raise ValueError(f"missing option name after {a_text!r} in set command: {line!r}")
                         opt_text, opt_op, _opt_quoted, _opt_assign, opt_exps, _opt_glob = rest[s_idx + 1]
-                        if opt_op or opt_exps or not re.fullmatch(r"[A-Za-z0-9_-]+", opt_text):
+                        if opt_op or opt_exps or opt_text not in allowed_set_o:
                             raise ValueError(
-                                f"unsupported set -o option {opt_text!r} in nixos-upgrade script: {line!r}"
+                                f"unsupported set {sign}o option {opt_text!r} for {shell_name}: {line!r}"
                             )
                         if opt_text == "noglob":
-                            if a_text.startswith("-") and if_depth == 0 and cur_prev_op in {"", ";"}:
-                                noglob_active = True
-                            elif a_text.startswith("+"):
-                                noglob_active = False
+                            pending_noglob = sign == "-"
                         s_idx += 2
                         continue
                     s_idx += 1
+                if pending_noglob is True:
+                    if if_depth == 0 and cur_prev_op in {"", ";"}:
+                        noglob_active = True
+                elif pending_noglob is False:
+                    noglob_active = False
                 continue
 
             if not cmd_quoted and cmd_text in {"[", "test", "[["}:
@@ -3870,97 +3899,135 @@ def _verify_effective_nix_registry(
         _check_registry_list(probe_out.get("offline_registry_list"), "cached-offline")
 
 
-def _parse_systemd_show_exec_start(raw: str) -> tuple[str, list[str]]:
-    text = (raw or "").strip()
-    if not (text.startswith("{") and text.endswith("}")):
-        raise ValueError(f"malformed loaded ExecStart= value: {raw!r}")
-    inner = text[1:-1].strip()
-    fields = [part.strip() for part in inner.split(" ; ")]
-    paths = [f[len("path="):] for f in fields if f.startswith("path=")]
-    argvs = [f[len("argv[]="):] for f in fields if f.startswith("argv[]=")]
-    if len(paths) != 1 or not paths[0].startswith("/") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in paths[0]):
-        raise ValueError(f"malformed path= in loaded ExecStart=: {raw!r}")
-    if len(argvs) != 1 or not argvs[0]:
-        raise ValueError(f"malformed argv[]= in loaded ExecStart=: {raw!r}")
-    try:
-        argv = shlex.split(argvs[0], posix=True)
-    except ValueError as exc:
-        raise ValueError(f"unparseable argv[]= in loaded ExecStart={raw!r}: {exc}") from exc
-    if not argv:
-        raise ValueError(f"empty argv[]= in loaded ExecStart=: {raw!r}")
-    return paths[0], argv
+def _parse_busctl_json_lines(
+    stdout: str,
+    expected_types: tuple[str, ...],
+    label: str,
+) -> list[Any]:
+    lines = [line for line in (stdout or "").splitlines() if line.strip()]
+    if len(lines) != len(expected_types):
+        raise ValueError(
+            f"{label}: expected {len(expected_types)} busctl JSON lines, got {len(lines)}"
+        )
+    values: list[Any] = []
+    for idx, (raw, exp_type) in enumerate(zip(lines, expected_types)):
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{label}: line {idx} is invalid JSON: {exc}") from exc
+        if not isinstance(obj, dict) or obj.get("type") != exp_type or "data" not in obj:
+            raise ValueError(
+                f"{label}: line {idx} must be a D-Bus JSON object with type={exp_type!r}, got {obj!r}"
+            )
+        data = obj["data"]
+        if exp_type == "s":
+            if not isinstance(data, str):
+                raise ValueError(f"{label}: line {idx} data must be string, got {type(data).__name__}")
+        elif exp_type == "b":
+            if type(data) is not bool:
+                raise ValueError(f"{label}: line {idx} data must be bool, got {type(data).__name__}")
+        elif exp_type == "as":
+            if not isinstance(data, list) or not all(isinstance(x, str) for x in data):
+                raise ValueError(f"{label}: line {idx} data must be list of strings")
+        elif exp_type == "a(sasasttttuii)":
+            if not isinstance(data, list):
+                raise ValueError(f"{label}: line {idx} data must be array")
+        values.append(data)
+    return values
 
 
-def _verify_loaded_upgrade_unit_state(
-    loaded_stdout: str,
+def _expected_dbus_exec_flags(prefixes: str) -> frozenset[str]:
+    flags: set[str] = set()
+    i = 0
+    n = len(prefixes)
+    while i < n:
+        if prefixes[i:i + 2] == "!!":
+            flags.add("ambient")
+            i += 2
+        elif prefixes[i] == "!":
+            flags.add("no-setuid")
+            i += 1
+        elif prefixes[i] == "+":
+            flags.add("privileged")
+            i += 1
+        elif prefixes[i] == "-":
+            flags.add("ignore-failure")
+            i += 1
+        elif prefixes[i] == ":":
+            flags.add("no-env-expand")
+            i += 1
+        else:
+            raise ValueError(f"unsupported systemd ExecStart prefix {prefixes[i]!r}")
+    return frozenset(flags)
+
+
+def _verify_loaded_upgrade_unit_dbus_state(
+    loaded_unit_stdout: str,
+    loaded_service_stdout: str,
     *,
     unit_text: str,
     ctx: dict[str, Any],
     expected_exec_path: str,
     expected_exec_argv: list[str],
+    expected_exec_prefixes: str,
 ) -> None:
-    kv = _parse_systemd_kv(loaded_stdout)
-    _require_keys(kv, REQUIRED_LOADED_UPGRADE_UNIT_KEYS, "nixos-upgrade.service (loaded)")
-    if kv["LoadState"] != "loaded":
-        raise ValueError(
-            f"nixos-upgrade.service LoadState must be 'loaded', got {kv['LoadState']!r}"
+    load_state, need_reload, fragment_path, loaded_dropins = _parse_busctl_json_lines(
+        loaded_unit_stdout,
+        ("s", "b", "s", "as"),
+        "nixos-upgrade.service (D-Bus Unit)",
+    )
+    pam_name, loaded_user_raw, loaded_wd, loaded_env_list, loaded_unset_list, exec_start_ex = (
+        _parse_busctl_json_lines(
+            loaded_service_stdout,
+            ("s", "s", "s", "as", "as", "a(sasasttttuii)"),
+            "nixos-upgrade.service (D-Bus Service)",
         )
-    if kv["NeedDaemonReload"] != "no":
+    )
+    if load_state != "loaded":
         raise ValueError(
-            f"nixos-upgrade.service requires systemd daemon-reload "
-            f"(NeedDaemonReload={kv['NeedDaemonReload']!r}); disk unit text may not match loaded unit"
+            f"nixos-upgrade.service LoadState must be 'loaded', got {load_state!r}"
         )
-    fragment_path = kv["FragmentPath"]
+    if need_reload is not False:
+        raise ValueError(
+            "nixos-upgrade.service requires systemd daemon-reload "
+            "(NeedDaemonReload=True); disk unit text may not match loaded unit"
+        )
     if not fragment_path.startswith("/"):
         raise ValueError(
             f"nixos-upgrade.service FragmentPath must be absolute, got {fragment_path!r}"
         )
-    if kv["PAMName"] != "":
-        raise ValueError(f"loaded nixos-upgrade.service sets PAMName={kv['PAMName']!r}")
-    loaded_user = kv["User"] or "root"
+    if pam_name != "":
+        raise ValueError(f"loaded nixos-upgrade.service sets PAMName={pam_name!r}")
+    loaded_user = loaded_user_raw or "root"
     disk_user = ctx["user"] or "root"
     if loaded_user != disk_user:
         raise ValueError(
             f"loaded nixos-upgrade.service User={loaded_user!r} != disk User={disk_user!r}"
         )
-    if kv["WorkingDirectory"] != ctx["working_directory"]:
+    if loaded_wd != ctx["working_directory"]:
         raise ValueError(
-            f"loaded nixos-upgrade.service WorkingDirectory={kv['WorkingDirectory']!r} "
+            f"loaded nixos-upgrade.service WorkingDirectory={loaded_wd!r} "
             f"!= disk WorkingDirectory={ctx['working_directory']!r}"
         )
     loaded_env: dict[str, str] = {}
-    if kv["Environment"]:
-        try:
-            env_items = shlex.split(kv["Environment"], posix=True)
-        except ValueError as exc:
+    for item in loaded_env_list:
+        if "=" not in item:
             raise ValueError(
-                f"malformed loaded nixos-upgrade.service Environment=: {exc}"
-            ) from exc
-        for item in env_items:
-            if "=" not in item:
-                raise ValueError(
-                    f"malformed loaded nixos-upgrade.service Environment= entry {item!r}"
-                )
-            ek, ev = item.split("=", 1)
-            if not ek:
-                raise ValueError(
-                    f"empty key in loaded nixos-upgrade.service Environment= entry {item!r}"
-                )
-            loaded_env[ek] = ev
-    if kv["UnsetEnvironment"]:
-        try:
-            loaded_unset_entries = shlex.split(kv["UnsetEnvironment"], posix=True)
-        except ValueError as exc:
+                f"malformed loaded nixos-upgrade.service Environment= entry {item!r}"
+            )
+        ek, ev = item.split("=", 1)
+        if not ek:
             raise ValueError(
-                f"malformed loaded nixos-upgrade.service UnsetEnvironment=: {exc}"
-            ) from exc
-        for entry in loaded_unset_entries:
-            if "=" in entry:
-                uk, uv = entry.split("=", 1)
-                if loaded_env.get(uk) == uv:
-                    loaded_env.pop(uk, None)
-            else:
-                loaded_env.pop(entry, None)
+                f"empty key in loaded nixos-upgrade.service Environment= entry {item!r}"
+            )
+        loaded_env[ek] = ev
+    for entry in loaded_unset_list:
+        if "=" in entry:
+            uk, uv = entry.split("=", 1)
+            if loaded_env.get(uk) == uv:
+                loaded_env.pop(uk, None)
+        else:
+            loaded_env.pop(entry, None)
     disallowed_loaded = sorted(set(loaded_env.keys()) - ALLOWED_SERVICE_ENV_VARS)
     if disallowed_loaded:
         raise ValueError(
@@ -3975,20 +4042,53 @@ def _verify_loaded_upgrade_unit_state(
         for raw in unit_text.splitlines()
         if raw.strip().startswith("# /")
     ]
-    loaded_dropins = [p for p in kv["DropInPaths"].split() if p]
     expected_headers = [fragment_path, *loaded_dropins]
     if cat_headers != expected_headers:
         raise ValueError(
             f"systemctl cat headers {cat_headers!r} != loaded [FragmentPath, *DropInPaths] {expected_headers!r}"
         )
-    loaded_exec_path, loaded_exec_argv = _parse_systemd_show_exec_start(kv["ExecStart"])
+    if len(exec_start_ex) != 1:
+        raise ValueError(
+            f"expected exactly 1 loaded ExecStartEx entry in nixos-upgrade.service, found {len(exec_start_ex)}"
+        )
+    ex_entry = exec_start_ex[0]
+    if not isinstance(ex_entry, list) or len(ex_entry) < 3:
+        raise ValueError(f"malformed ExecStartEx entry: {ex_entry!r}")
+    loaded_exec_path, loaded_exec_argv, loaded_exec_flags = ex_entry[0], ex_entry[1], ex_entry[2]
+    if not isinstance(loaded_exec_path, str) or not loaded_exec_path.startswith("/"):
+        raise ValueError(f"malformed ExecStartEx path: {loaded_exec_path!r}")
+    if (
+        not isinstance(loaded_exec_argv, list)
+        or not loaded_exec_argv
+        or not all(isinstance(a, str) for a in loaded_exec_argv)
+    ):
+        raise ValueError(f"malformed ExecStartEx argv: {loaded_exec_argv!r}")
+    if not isinstance(loaded_exec_flags, list) or not all(isinstance(f, str) for f in loaded_exec_flags):
+        raise ValueError(f"malformed ExecStartEx flags: {loaded_exec_flags!r}")
+    unknown_flags = set(loaded_exec_flags) - ALLOWED_DBUS_EXEC_FLAGS
+    if unknown_flags:
+        raise ValueError(
+            f"loaded nixos-upgrade.service has unsupported ExecStartEx flags {sorted(unknown_flags)!r}"
+        )
     if loaded_exec_path != expected_exec_path:
         raise ValueError(
-            f"loaded nixos-upgrade.service ExecStart path={loaded_exec_path!r} != disk {expected_exec_path!r}"
+            f"loaded nixos-upgrade.service ExecStartEx path={loaded_exec_path!r} != disk {expected_exec_path!r}"
         )
     if loaded_exec_argv != expected_exec_argv:
         raise ValueError(
-            f"loaded nixos-upgrade.service ExecStart argv[]={loaded_exec_argv!r} != disk {expected_exec_argv!r}"
+            f"loaded nixos-upgrade.service ExecStartEx argv={loaded_exec_argv!r} != disk {expected_exec_argv!r}"
+        )
+    expected_flag_set = _expected_dbus_exec_flags(expected_exec_prefixes)
+    loaded_flag_set = frozenset(loaded_exec_flags)
+    if loaded_flag_set != expected_flag_set:
+        raise ValueError(
+            f"loaded nixos-upgrade.service ExecStartEx flags={sorted(loaded_flag_set)!r} "
+            f"!= disk {sorted(expected_flag_set)!r}"
+        )
+    if (loaded_flag_set & PRIVILEGED_DBUS_EXEC_FLAGS) and loaded_user != "root":
+        raise ValueError(
+            f"loaded nixos-upgrade.service has privileged ExecStartEx flags {sorted(loaded_flag_set)!r} "
+            f"with non-root User={loaded_user_raw!r}"
         )
 
 
@@ -4071,7 +4171,8 @@ def _verify_upgrade_unit_target(
     target_ssh: str | None = None,
     upgrade_cmd: str = DEFAULT_PINNED_UPGRADE_CMD,
     effective_registry_probe: Callable[[dict[str, Any]], dict[str, str]] | None = None,
-    upgrade_unit_loaded_state_cmd: str | None = None,
+    upgrade_unit_loaded_unit_cmd: str | None = None,
+    upgrade_unit_loaded_service_cmd: str | None = None,
     root_glob_checker: Callable[[str], None] | None = None,
 ) -> dict[str, str]:
     """Inspect `systemctl cat nixos-upgrade.service` AND its referenced store script body."""
@@ -4114,18 +4215,26 @@ def _verify_upgrade_unit_target(
         )
     expected_exec_argv = [exec_path, *tokens[1:]]
 
-    eff_loaded_cmd = (
-        upgrade_unit_loaded_state_cmd
-        if upgrade_unit_loaded_state_cmd is not None
-        else _wrap_ssh_cmd(target_ssh, DEFAULT_UPGRADE_UNIT_LOADED_STATE_CMD)
+    eff_loaded_unit_cmd = (
+        upgrade_unit_loaded_unit_cmd
+        if upgrade_unit_loaded_unit_cmd is not None
+        else _wrap_ssh_cmd(target_ssh, DEFAULT_UPGRADE_UNIT_DBUS_UNIT_CMD)
     )
-    loaded_proc = runner(shlex.split(eff_loaded_cmd), label="inspect nixos-upgrade loaded state")
-    _verify_loaded_upgrade_unit_state(
-        loaded_proc.stdout or "",
+    eff_loaded_service_cmd = (
+        upgrade_unit_loaded_service_cmd
+        if upgrade_unit_loaded_service_cmd is not None
+        else _wrap_ssh_cmd(target_ssh, DEFAULT_UPGRADE_UNIT_DBUS_SERVICE_CMD)
+    )
+    loaded_unit_proc = runner(shlex.split(eff_loaded_unit_cmd), label="inspect nixos-upgrade loaded unit")
+    loaded_service_proc = runner(shlex.split(eff_loaded_service_cmd), label="inspect nixos-upgrade loaded service")
+    _verify_loaded_upgrade_unit_dbus_state(
+        loaded_unit_proc.stdout or "",
+        loaded_service_proc.stdout or "",
         unit_text=unit_text,
         ctx=ctx,
         expected_exec_path=exec_path,
         expected_exec_argv=expected_exec_argv,
+        expected_exec_prefixes=prefixes,
     )
 
     flake_uris: list[str] = []
