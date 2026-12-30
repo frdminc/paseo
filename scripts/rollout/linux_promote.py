@@ -99,16 +99,25 @@ DEFAULT_TIMER_STATE_CMD = (
 DEFAULT_SERVICE_STATE_CMD = (
     "systemctl show -p ActiveState -p SubState -p LoadState -p InvocationID nixos-upgrade.service"
 )
-DEFAULT_UPGRADE_UNIT_DBUS_UNIT_CMD = (
-    "busctl --json=short get-property org.freedesktop.systemd1 "
+DEFAULT_UPGRADE_UNIT_DBUS_GETALL_CMD = (
+    "busctl --json=short call org.freedesktop.systemd1 "
     "/org/freedesktop/systemd1/unit/nixos_2dupgrade_2eservice "
-    "org.freedesktop.systemd1.Unit LoadState NeedDaemonReload FragmentPath DropInPaths"
+    'org.freedesktop.DBus.Properties GetAll s ""'
 )
-DEFAULT_UPGRADE_UNIT_DBUS_SERVICE_CMD = (
-    "busctl --json=short get-property org.freedesktop.systemd1 "
-    "/org/freedesktop/systemd1/unit/nixos_2dupgrade_2eservice "
-    "org.freedesktop.systemd1.Service PAMName User WorkingDirectory Environment UnsetEnvironment ExecStartEx"
+REQUIRED_DBUS_UPGRADE_UNIT_PROPS: tuple[tuple[str, str], ...] = (
+    ("LoadState", "s"),
+    ("NeedDaemonReload", "b"),
+    ("FragmentPath", "s"),
+    ("DropInPaths", "as"),
+    ("PAMName", "s"),
+    ("User", "s"),
+    ("WorkingDirectory", "s"),
+    ("Environment", "as"),
+    ("UnsetEnvironment", "as"),
+    ("ExecStartEx", "a(sasasttttuii)"),
 )
+# "ambient" is legacy systemd <258 only; kept here so unexpected D-Bus values stay classified
+# as privileged while "!!" is rejected explicitly as unsupported.
 ALLOWED_DBUS_EXEC_FLAGS = frozenset({
     "ignore-failure",
     "privileged",
@@ -2515,7 +2524,19 @@ def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
                 hazards.append(f"systemd variable expansion in ExecStart={entry!r}")
             if "@" in prefixes:
                 hazards.append(f"systemd '@' argv0 prefix in ExecStart={entry!r}")
-            if ("+" in prefixes or "!" in prefixes) and (user not in {"", "root"}):
+            if "!!" in prefixes:
+                hazards.append(
+                    f"unsupported legacy systemd '!!' ExecStart prefix in ExecStart={entry!r}"
+                )
+            elif len(set(prefixes)) != len(prefixes):
+                hazards.append(
+                    f"duplicate systemd ExecStart prefix in ExecStart={entry!r}"
+                )
+            elif "+" in prefixes and "!" in prefixes:
+                hazards.append(
+                    f"conflicting '+' and '!' systemd ExecStart prefixes in ExecStart={entry!r}"
+                )
+            elif ("+" in prefixes or "!" in prefixes) and (user not in {"", "root"}):
                 hazards.append(
                     f"privileged ExecStart prefix {prefixes!r} conflicts with non-root User={user!r}"
                 )
@@ -3899,71 +3920,100 @@ def _verify_effective_nix_registry(
         _check_registry_list(probe_out.get("offline_registry_list"), "cached-offline")
 
 
-def _parse_busctl_json_lines(
+def _parse_busctl_getall_properties(
     stdout: str,
-    expected_types: tuple[str, ...],
+    required_types: tuple[tuple[str, str], ...],
     label: str,
-) -> list[Any]:
-    lines = [line for line in (stdout or "").splitlines() if line.strip()]
-    if len(lines) != len(expected_types):
+) -> dict[str, Any]:
+    text = (stdout or "").strip()
+    if not text:
+        raise ValueError(f"{label}: empty busctl GetAll JSON output")
+    required_keys = {name for name, _ in required_types}
+    checked_keys = required_keys | {"type", "data"}
+
+    def _strict_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in checked_keys and k in out:
+                raise ValueError(f"{label}: duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    try:
+        obj = json.loads(text, object_pairs_hook=_strict_pairs)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{label}: invalid busctl GetAll JSON: {exc}") from exc
+    if (
+        not isinstance(obj, dict)
+        or obj.get("type") != "a{sv}"
+        or not isinstance(obj.get("data"), list)
+        or len(obj["data"]) != 1
+        or not isinstance(obj["data"][0], dict)
+    ):
         raise ValueError(
-            f"{label}: expected {len(expected_types)} busctl JSON lines, got {len(lines)}"
+            f"{label}: expected D-Bus GetAll envelope {{'type': 'a{{sv}}', 'data': [dict]}}, got {obj!r}"
         )
-    values: list[Any] = []
-    for idx, (raw, exp_type) in enumerate(zip(lines, expected_types)):
-        try:
-            obj = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"{label}: line {idx} is invalid JSON: {exc}") from exc
-        if not isinstance(obj, dict) or obj.get("type") != exp_type or "data" not in obj:
+    props = obj["data"][0]
+    values: dict[str, Any] = {}
+    for prop_name, exp_type in required_types:
+        if prop_name not in props:
+            raise ValueError(f"{label}: missing required property {prop_name!r}")
+        variant = props[prop_name]
+        if not isinstance(variant, dict) or variant.get("type") != exp_type or "data" not in variant:
             raise ValueError(
-                f"{label}: line {idx} must be a D-Bus JSON object with type={exp_type!r}, got {obj!r}"
+                f"{label}: property {prop_name!r} must be a D-Bus variant with type={exp_type!r}, got {variant!r}"
             )
-        data = obj["data"]
+        data = variant["data"]
         if exp_type == "s":
             if not isinstance(data, str):
-                raise ValueError(f"{label}: line {idx} data must be string, got {type(data).__name__}")
+                raise ValueError(
+                    f"{label}: property {prop_name!r} data must be string, got {type(data).__name__}"
+                )
         elif exp_type == "b":
             if type(data) is not bool:
-                raise ValueError(f"{label}: line {idx} data must be bool, got {type(data).__name__}")
+                raise ValueError(
+                    f"{label}: property {prop_name!r} data must be bool, got {type(data).__name__}"
+                )
         elif exp_type == "as":
             if not isinstance(data, list) or not all(isinstance(x, str) for x in data):
-                raise ValueError(f"{label}: line {idx} data must be list of strings")
+                raise ValueError(
+                    f"{label}: property {prop_name!r} data must be list of strings"
+                )
         elif exp_type == "a(sasasttttuii)":
             if not isinstance(data, list):
-                raise ValueError(f"{label}: line {idx} data must be array")
-        values.append(data)
+                raise ValueError(
+                    f"{label}: property {prop_name!r} data must be array"
+                )
+        values[prop_name] = data
     return values
 
 
 def _expected_dbus_exec_flags(prefixes: str) -> frozenset[str]:
+    if "!!" in prefixes:
+        raise ValueError("unsupported legacy systemd '!!' ExecStart prefix")
     flags: set[str] = set()
-    i = 0
-    n = len(prefixes)
-    while i < n:
-        if prefixes[i:i + 2] == "!!":
-            flags.add("ambient")
-            i += 2
-        elif prefixes[i] == "!":
+    seen: set[str] = set()
+    for ch in prefixes:
+        if ch in seen:
+            raise ValueError(f"duplicate systemd ExecStart prefix {ch!r}")
+        seen.add(ch)
+        if ch == "!":
             flags.add("no-setuid")
-            i += 1
-        elif prefixes[i] == "+":
+        elif ch == "+":
             flags.add("privileged")
-            i += 1
-        elif prefixes[i] == "-":
+        elif ch == "-":
             flags.add("ignore-failure")
-            i += 1
-        elif prefixes[i] == ":":
+        elif ch == ":":
             flags.add("no-env-expand")
-            i += 1
         else:
-            raise ValueError(f"unsupported systemd ExecStart prefix {prefixes[i]!r}")
+            raise ValueError(f"unsupported systemd ExecStart prefix {ch!r}")
+    if "+" in seen and "!" in seen:
+        raise ValueError("conflicting '+' and '!' systemd ExecStart prefixes")
     return frozenset(flags)
 
 
 def _verify_loaded_upgrade_unit_dbus_state(
-    loaded_unit_stdout: str,
-    loaded_service_stdout: str,
+    loaded_props_stdout: str,
     *,
     unit_text: str,
     ctx: dict[str, Any],
@@ -3971,18 +4021,21 @@ def _verify_loaded_upgrade_unit_dbus_state(
     expected_exec_argv: list[str],
     expected_exec_prefixes: str,
 ) -> None:
-    load_state, need_reload, fragment_path, loaded_dropins = _parse_busctl_json_lines(
-        loaded_unit_stdout,
-        ("s", "b", "s", "as"),
-        "nixos-upgrade.service (D-Bus Unit)",
+    props = _parse_busctl_getall_properties(
+        loaded_props_stdout,
+        REQUIRED_DBUS_UPGRADE_UNIT_PROPS,
+        "nixos-upgrade.service (D-Bus GetAll)",
     )
-    pam_name, loaded_user_raw, loaded_wd, loaded_env_list, loaded_unset_list, exec_start_ex = (
-        _parse_busctl_json_lines(
-            loaded_service_stdout,
-            ("s", "s", "s", "as", "as", "a(sasasttttuii)"),
-            "nixos-upgrade.service (D-Bus Service)",
-        )
-    )
+    load_state = props["LoadState"]
+    need_reload = props["NeedDaemonReload"]
+    fragment_path = props["FragmentPath"]
+    loaded_dropins = props["DropInPaths"]
+    pam_name = props["PAMName"]
+    loaded_user_raw = props["User"]
+    loaded_wd = props["WorkingDirectory"]
+    loaded_env_list = props["Environment"]
+    loaded_unset_list = props["UnsetEnvironment"]
+    exec_start_ex = props["ExecStartEx"]
     if load_state != "loaded":
         raise ValueError(
             f"nixos-upgrade.service LoadState must be 'loaded', got {load_state!r}"
@@ -4171,8 +4224,7 @@ def _verify_upgrade_unit_target(
     target_ssh: str | None = None,
     upgrade_cmd: str = DEFAULT_PINNED_UPGRADE_CMD,
     effective_registry_probe: Callable[[dict[str, Any]], dict[str, str]] | None = None,
-    upgrade_unit_loaded_unit_cmd: str | None = None,
-    upgrade_unit_loaded_service_cmd: str | None = None,
+    upgrade_unit_loaded_props_cmd: str | None = None,
     root_glob_checker: Callable[[str], None] | None = None,
 ) -> dict[str, str]:
     """Inspect `systemctl cat nixos-upgrade.service` AND its referenced store script body."""
@@ -4213,23 +4265,23 @@ def _verify_upgrade_unit_target(
         raise ValueError(
             f"unsupported '@' argv0 ExecStart prefix in nixos-upgrade.service: {entry!r}"
         )
+    if "!!" in prefixes:
+        raise ValueError(
+            f"unsupported legacy systemd '!!' ExecStart prefix in nixos-upgrade.service: {entry!r}"
+        )
     expected_exec_argv = [exec_path, *tokens[1:]]
 
-    eff_loaded_unit_cmd = (
-        upgrade_unit_loaded_unit_cmd
-        if upgrade_unit_loaded_unit_cmd is not None
-        else _wrap_ssh_cmd(target_ssh, DEFAULT_UPGRADE_UNIT_DBUS_UNIT_CMD)
+    eff_loaded_props_cmd = (
+        upgrade_unit_loaded_props_cmd
+        if upgrade_unit_loaded_props_cmd is not None
+        else _wrap_ssh_cmd(target_ssh, DEFAULT_UPGRADE_UNIT_DBUS_GETALL_CMD)
     )
-    eff_loaded_service_cmd = (
-        upgrade_unit_loaded_service_cmd
-        if upgrade_unit_loaded_service_cmd is not None
-        else _wrap_ssh_cmd(target_ssh, DEFAULT_UPGRADE_UNIT_DBUS_SERVICE_CMD)
+    loaded_props_proc = runner(
+        shlex.split(eff_loaded_props_cmd),
+        label="inspect nixos-upgrade loaded properties",
     )
-    loaded_unit_proc = runner(shlex.split(eff_loaded_unit_cmd), label="inspect nixos-upgrade loaded unit")
-    loaded_service_proc = runner(shlex.split(eff_loaded_service_cmd), label="inspect nixos-upgrade loaded service")
     _verify_loaded_upgrade_unit_dbus_state(
-        loaded_unit_proc.stdout or "",
-        loaded_service_proc.stdout or "",
+        loaded_props_proc.stdout or "",
         unit_text=unit_text,
         ctx=ctx,
         expected_exec_path=exec_path,

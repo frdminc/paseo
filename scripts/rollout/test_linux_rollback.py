@@ -216,30 +216,25 @@ class LinuxRollbackTests(unittest.TestCase):
                     f"# /etc/systemd/system/nixos-upgrade.service\n[Service]\nExecStart={self.unit_script}\n",
                     "",
                 )
-            if label == "inspect nixos-upgrade loaded unit":
+            if label == "inspect nixos-upgrade loaded properties":
                 return subprocess.CompletedProcess(
                     argv,
                     0,
-                    "\n".join([
-                        json.dumps({"type": "s", "data": "loaded"}),
-                        json.dumps({"type": "b", "data": False}),
-                        json.dumps({"type": "s", "data": "/etc/systemd/system/nixos-upgrade.service"}),
-                        json.dumps({"type": "as", "data": []}),
-                    ]) + "\n",
-                    "",
-                )
-            if label == "inspect nixos-upgrade loaded service":
-                return subprocess.CompletedProcess(
-                    argv,
-                    0,
-                    "\n".join([
-                        json.dumps({"type": "s", "data": ""}),
-                        json.dumps({"type": "s", "data": ""}),
-                        json.dumps({"type": "s", "data": ""}),
-                        json.dumps({"type": "as", "data": []}),
-                        json.dumps({"type": "as", "data": []}),
-                        json.dumps({"type": "a(sasasttttuii)", "data": [[str(self.unit_script), [str(self.unit_script)], [], 0, 0, 0, 0, 0, 0, 0]]}),
-                    ]) + "\n",
+                    json.dumps({
+                        "type": "a{sv}",
+                        "data": [{
+                            "LoadState": {"type": "s", "data": "loaded"},
+                            "NeedDaemonReload": {"type": "b", "data": False},
+                            "FragmentPath": {"type": "s", "data": "/etc/systemd/system/nixos-upgrade.service"},
+                            "DropInPaths": {"type": "as", "data": []},
+                            "PAMName": {"type": "s", "data": ""},
+                            "User": {"type": "s", "data": ""},
+                            "WorkingDirectory": {"type": "s", "data": ""},
+                            "Environment": {"type": "as", "data": []},
+                            "UnsetEnvironment": {"type": "as", "data": []},
+                            "ExecStartEx": {"type": "a(sasasttttuii)", "data": [[str(self.unit_script), [str(self.unit_script)], [], 0, 0, 0, 0, 0, 0, 0]]},
+                        }],
+                    }) + "\n",
                     "",
                 )
             if label == "check nixos-upgrade.service inactive":
@@ -2131,30 +2126,25 @@ class LinuxRollbackTests(unittest.TestCase):
             lp.SYSTEM_NIX_REGISTRY_PATH: registry_json,
         }
         def _ind_runner(argv, *, label="inspect nixos-upgrade unit", **kw):
-            if label == "inspect nixos-upgrade loaded unit":
+            if label == "inspect nixos-upgrade loaded properties":
                 return subprocess.CompletedProcess(
                     argv,
                     0,
-                    "\n".join([
-                        json.dumps({"type": "s", "data": "loaded"}),
-                        json.dumps({"type": "b", "data": False}),
-                        json.dumps({"type": "s", "data": "/etc/systemd/system/nixos-upgrade.service"}),
-                        json.dumps({"type": "as", "data": []}),
-                    ]) + "\n",
-                    "",
-                )
-            if label == "inspect nixos-upgrade loaded service":
-                return subprocess.CompletedProcess(
-                    argv,
-                    0,
-                    "\n".join([
-                        json.dumps({"type": "s", "data": ""}),
-                        json.dumps({"type": "s", "data": ""}),
-                        json.dumps({"type": "s", "data": ""}),
-                        json.dumps({"type": "as", "data": []}),
-                        json.dumps({"type": "as", "data": []}),
-                        json.dumps({"type": "a(sasasttttuii)", "data": [[unit_script, [unit_script], [], 0, 0, 0, 0, 0, 0, 0]]}),
-                    ]) + "\n",
+                    json.dumps({
+                        "type": "a{sv}",
+                        "data": [{
+                            "LoadState": {"type": "s", "data": "loaded"},
+                            "NeedDaemonReload": {"type": "b", "data": False},
+                            "FragmentPath": {"type": "s", "data": "/etc/systemd/system/nixos-upgrade.service"},
+                            "DropInPaths": {"type": "as", "data": []},
+                            "PAMName": {"type": "s", "data": ""},
+                            "User": {"type": "s", "data": ""},
+                            "WorkingDirectory": {"type": "s", "data": ""},
+                            "Environment": {"type": "as", "data": []},
+                            "UnsetEnvironment": {"type": "as", "data": []},
+                            "ExecStartEx": {"type": "a(sasasttttuii)", "data": [[unit_script, [unit_script], [], 0, 0, 0, 0, 0, 0, 0]]},
+                        }],
+                    }) + "\n",
                     "",
                 )
             return subprocess.CompletedProcess(argv, 0, unit_text, "")

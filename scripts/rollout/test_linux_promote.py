@@ -29,7 +29,37 @@ import linux_promote as lp  # noqa: E402
 import mac_canary_receipt as mcr  # noqa: E402
 
 
-def _make_loaded_dbus_outputs(unit_text: str) -> tuple[str, str]:
+def _dbus_getall_json(
+    *,
+    load: str = "loaded",
+    reload: bool = False,
+    frag: str = "/etc/systemd/system/nixos-upgrade.service",
+    dropins: list[str] | tuple[str, ...] = (),
+    pam: str = "",
+    user: str = "",
+    wd: str = "",
+    env: list[str] | tuple[str, ...] = (),
+    unset: list[str] | tuple[str, ...] = (),
+    ex: list[list[object]] | tuple[list[object], ...] = (),
+) -> str:
+    return json.dumps({
+        "type": "a{sv}",
+        "data": [{
+            "LoadState": {"type": "s", "data": load},
+            "NeedDaemonReload": {"type": "b", "data": reload},
+            "FragmentPath": {"type": "s", "data": frag},
+            "DropInPaths": {"type": "as", "data": list(dropins)},
+            "PAMName": {"type": "s", "data": pam},
+            "User": {"type": "s", "data": user},
+            "WorkingDirectory": {"type": "s", "data": wd},
+            "Environment": {"type": "as", "data": list(env)},
+            "UnsetEnvironment": {"type": "as", "data": list(unset)},
+            "ExecStartEx": {"type": "a(sasasttttuii)", "data": list(ex)},
+        }],
+    }) + "\n"
+
+
+def _make_loaded_dbus_getall_output(unit_text: str) -> str:
     fragment = "/etc/systemd/system/nixos-upgrade.service"
     cat_headers = [
         raw.strip()[2:].strip().split(" -> ", 1)[0]
@@ -57,28 +87,21 @@ def _make_loaded_dbus_outputs(unit_text: str) -> tuple[str, str]:
                 exec_ex = [[ep, [ep, *toks[1:]], flags, 0, 0, 0, 0, 0, 0, 0]]
     except ValueError:
         pass
-    unit_out = "\n".join([
-        json.dumps({"type": "s", "data": "loaded"}),
-        json.dumps({"type": "b", "data": False}),
-        json.dumps({"type": "s", "data": fragment}),
-        json.dumps({"type": "as", "data": dropins}),
-    ]) + "\n"
-    svc_out = "\n".join([
-        json.dumps({"type": "s", "data": ""}),
-        json.dumps({"type": "s", "data": user}),
-        json.dumps({"type": "s", "data": wd}),
-        json.dumps({"type": "as", "data": [f"{k}={v}" for k, v in sorted(raw_env.items())]}),
-        json.dumps({"type": "as", "data": list(unset_entries)}),
-        json.dumps({"type": "a(sasasttttuii)", "data": exec_ex}),
-    ]) + "\n"
-    return unit_out, svc_out
+    return _dbus_getall_json(
+        frag=fragment,
+        dropins=dropins,
+        user=user,
+        wd=wd,
+        env=[f"{k}={v}" for k, v in sorted(raw_env.items())],
+        unset=unset_entries,
+        ex=exec_ex,
+    )
 
 
 def _make_unit_runner(
     unit_text: str,
     *,
-    loaded_unit_stdout: str | None = None,
-    loaded_service_stdout: str | None = None,
+    loaded_props_stdout: str | None = None,
     raw_cat: bool = False,
 ):
     cat_text = (
@@ -86,15 +109,12 @@ def _make_unit_runner(
         if (raw_cat or unit_text.lstrip().startswith("# /"))
         else "# /etc/systemd/system/nixos-upgrade.service\n" + unit_text
     )
-    def_unit_out, def_svc_out = _make_loaded_dbus_outputs(cat_text)
-    eff_unit_out = def_unit_out if loaded_unit_stdout is None else loaded_unit_stdout
-    eff_svc_out = def_svc_out if loaded_service_stdout is None else loaded_service_stdout
+    def_props_out = _make_loaded_dbus_getall_output(cat_text)
+    eff_props_out = def_props_out if loaded_props_stdout is None else loaded_props_stdout
 
     def _run(argv, *, label="inspect nixos-upgrade unit", **kw):
-        if label == "inspect nixos-upgrade loaded unit":
-            return subprocess.CompletedProcess(argv, 0, eff_unit_out, "")
-        if label == "inspect nixos-upgrade loaded service":
-            return subprocess.CompletedProcess(argv, 0, eff_svc_out, "")
+        if label == "inspect nixos-upgrade loaded properties":
+            return subprocess.CompletedProcess(argv, 0, eff_props_out, "")
         return subprocess.CompletedProcess(argv, 0, cat_text, "")
 
     return _run
@@ -578,17 +598,16 @@ class LinuxPromoteTests(unittest.TestCase):
                     else "# /etc/systemd/system/nixos-upgrade.service\n" + effective_unit
                 )
                 return subprocess.CompletedProcess(argv, 0, cat_text, "")
-            if label in ("inspect nixos-upgrade loaded unit", "inspect nixos-upgrade loaded service"):
+            if label == "inspect nixos-upgrade loaded properties":
                 cat_text = (
                     effective_unit
                     if effective_unit.lstrip().startswith("# /")
                     else "# /etc/systemd/system/nixos-upgrade.service\n" + effective_unit
                 )
-                u_out, s_out = _make_loaded_dbus_outputs(cat_text)
                 return subprocess.CompletedProcess(
                     argv,
                     0,
-                    u_out if label == "inspect nixos-upgrade loaded unit" else s_out,
+                    _make_loaded_dbus_getall_output(cat_text),
                     "",
                 )
             if label == "check nixos-upgrade.timer excluded":
@@ -2476,12 +2495,11 @@ class LinuxPromoteTests(unittest.TestCase):
                 unit_calls["n"] += 1
                 if unit_calls["n"] >= 2:
                     return subprocess.CompletedProcess(argv, 0, alt_unit, "")
-            if label in ("inspect nixos-upgrade loaded unit", "inspect nixos-upgrade loaded service") and unit_calls["n"] >= 2:
-                u_out, s_out = _make_loaded_dbus_outputs(alt_unit)
+            if label == "inspect nixos-upgrade loaded properties" and unit_calls["n"] >= 2:
                 return subprocess.CompletedProcess(
                     argv,
                     0,
-                    u_out if label == "inspect nixos-upgrade loaded unit" else s_out,
+                    _make_loaded_dbus_getall_output(alt_unit),
                     "",
                 )
             return base_r(argv, label=label, **kw)
@@ -11501,7 +11519,7 @@ class LinuxPromoteTests(unittest.TestCase):
         for label, unit_text, pat in (
             ("plus-non-root", f'[Service]\nUser=fixture\nEnvironment="HOME=/home/fixture"\nExecStart=+{unit_script}\n', "privileged ExecStart prefix"),
             ("bang-non-root", f'[Service]\nUser=fixture\nEnvironment="HOME=/home/fixture"\nExecStart=!{unit_script}\n', "privileged ExecStart prefix"),
-            ("bangbang-non-root", f'[Service]\nUser=fixture\nEnvironment="HOME=/home/fixture"\nExecStart=!!{unit_script}\n', "privileged ExecStart prefix"),
+            ("bangbang-non-root", f'[Service]\nUser=fixture\nEnvironment="HOME=/home/fixture"\nExecStart=!!{unit_script}\n', "unsupported legacy systemd '!!' ExecStart prefix"),
             ("at-prefix", f"[Service]\nExecStart=@{unit_script}\n", "systemd '@' argv0 prefix"),
             ("protect-home", f"[Service]\nProtectHome=yes\nExecStart={unit_script}\n", "ProtectHome="),
             ("exec-start-pre", f"[Service]\nExecStartPre=/bin/true\nExecStart={unit_script}\n", "ExecStartPre="),
@@ -11935,8 +11953,7 @@ class LinuxPromoteTests(unittest.TestCase):
             body: str,
             unit_text: str,
             *,
-            loaded_unit_stdout: str | None = None,
-            loaded_service_stdout: str | None = None,
+            loaded_props_stdout: str | None = None,
             host: str = "vps-hub",
             url: str | None = None,
             branch: str = "deploy-vps-hub",
@@ -11950,8 +11967,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
                 runner=_make_unit_runner(
                     unit_text,
-                    loaded_unit_stdout=loaded_unit_stdout,
-                    loaded_service_stdout=loaded_service_stdout,
+                    loaded_props_stdout=loaded_props_stdout,
                 ),
                 script_reader=files.__getitem__,
                 effective_registry_probe=ok_probe,
@@ -11980,38 +11996,21 @@ class LinuxPromoteTests(unittest.TestCase):
 
         # Disk-vs-loaded drift: clean systemctl cat, drifting loaded D-Bus state
         clean_unit = f"# /etc/systemd/system/nixos-upgrade.service\n[Service]\nExecStart={unit_script}\n"
-        def _dbus_unit(*, load="loaded", reload=False, frag="/etc/systemd/system/nixos-upgrade.service", dropins=()):
-            return "\n".join([
-                json.dumps({"type": "s", "data": load}),
-                json.dumps({"type": "b", "data": reload}),
-                json.dumps({"type": "s", "data": frag}),
-                json.dumps({"type": "as", "data": list(dropins)}),
-            ]) + "\n"
-        def _dbus_svc(*, pam="", user="", wd="", env=(), unset=(), ex=None):
-            eff_ex = [[unit_script, [unit_script], [], 0, 0, 0, 0, 0, 0, 0]] if ex is None else ex
-            return "\n".join([
-                json.dumps({"type": "s", "data": pam}),
-                json.dumps({"type": "s", "data": user}),
-                json.dumps({"type": "s", "data": wd}),
-                json.dumps({"type": "as", "data": list(env)}),
-                json.dumps({"type": "as", "data": list(unset)}),
-                json.dumps({"type": "a(sasasttttuii)", "data": eff_ex}),
-            ]) + "\n"
-        for label, u_out, s_out, pat in (
-            ("daemon-reload-needed", _dbus_unit(reload=True), None, "NeedDaemonReload=True"),
-            ("removed-dropin-still-loaded", _dbus_unit(dropins=["/etc/systemd/system/nixos-upgrade.service.d/removed.conf"]), None, "systemctl cat headers"),
-            ("loaded-bash-env", None, _dbus_svc(env=["BASH_ENV=/fixture/evil.sh"]), "unsupported Environment="),
-            ("loaded-pam", None, _dbus_svc(pam="fixture"), "PAMName='fixture'"),
-            ("loaded-user-mismatch", None, _dbus_svc(user="other"), "User='other' != disk"),
-            ("loaded-wd-mismatch", None, _dbus_svc(wd="/tmp"), "WorkingDirectory='/tmp' != disk"),
+        default_ex = [[unit_script, [unit_script], [], 0, 0, 0, 0, 0, 0, 0]]
+        for label, p_out, pat in (
+            ("daemon-reload-needed", _dbus_getall_json(reload=True, ex=default_ex), "NeedDaemonReload=True"),
+            ("removed-dropin-still-loaded", _dbus_getall_json(dropins=["/etc/systemd/system/nixos-upgrade.service.d/removed.conf"], ex=default_ex), "systemctl cat headers"),
+            ("loaded-bash-env", _dbus_getall_json(env=["BASH_ENV=/fixture/evil.sh"], ex=default_ex), "unsupported Environment="),
+            ("loaded-pam", _dbus_getall_json(pam="fixture", ex=default_ex), "PAMName='fixture'"),
+            ("loaded-user-mismatch", _dbus_getall_json(user="other", ex=default_ex), "User='other' != disk"),
+            ("loaded-wd-mismatch", _dbus_getall_json(wd="/tmp", ex=default_ex), "WorkingDirectory='/tmp' != disk"),
         ):
             with self.subTest(m1_loaded=label):
                 with self.assertRaisesRegex(ValueError, pat):
                     _verify(
                         bash_body,
                         clean_unit,
-                        loaded_unit_stdout=u_out,
-                        loaded_service_stdout=s_out,
+                        loaded_props_stdout=p_out,
                     )
 
         # R33 M2: REAL /bin/bash argv expansion proof under a WorkingDirectory with matching glob entry
@@ -12156,8 +12155,7 @@ class LinuxPromoteTests(unittest.TestCase):
             body: str,
             unit_text: str,
             *,
-            loaded_unit_stdout: str | None = None,
-            loaded_service_stdout: str | None = None,
+            loaded_props_stdout: str | None = None,
             raw_cat: bool = False,
             host: str = "vps-hub",
             url: str | None = None,
@@ -12172,8 +12170,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
                 runner=_make_unit_runner(
                     unit_text,
-                    loaded_unit_stdout=loaded_unit_stdout,
-                    loaded_service_stdout=loaded_service_stdout,
+                    loaded_props_stdout=loaded_props_stdout,
                     raw_cat=raw_cat,
                 ),
                 script_reader=files.__getitem__,
@@ -12181,51 +12178,35 @@ class LinuxPromoteTests(unittest.TestCase):
                 root_glob_checker=root_glob_checker,
             )
 
-        def _dbus_unit(*, dropins=()):
-            return "\n".join([
-                json.dumps({"type": "s", "data": "loaded"}),
-                json.dumps({"type": "b", "data": False}),
-                json.dumps({"type": "s", "data": "/etc/systemd/system/nixos-upgrade.service"}),
-                json.dumps({"type": "as", "data": list(dropins)}),
-            ]) + "\n"
-
-        def _dbus_svc(*, env=(), unset=(), ex=None):
+        def _dbus_props(*, dropins=(), env=(), unset=(), ex=None):
             eff_ex = [[unit_script, [unit_script], [], 0, 0, 0, 0, 0, 0, 0]] if ex is None else ex
-            return "\n".join([
-                json.dumps({"type": "s", "data": ""}),
-                json.dumps({"type": "s", "data": ""}),
-                json.dumps({"type": "s", "data": ""}),
-                json.dumps({"type": "as", "data": list(env)}),
-                json.dumps({"type": "as", "data": list(unset)}),
-                json.dumps({"type": "a(sasasttttuii)", "data": eff_ex}),
-            ]) + "\n"
+            return _dbus_getall_json(dropins=dropins, env=env, unset=unset, ex=eff_ex)
 
         # R34 M1: split-snapshot loaded ExecStartEx path/argv mismatch and exact ordered header provenance
         clean_unit = f"# /etc/systemd/system/nixos-upgrade.service\n[Service]\nExecStart={unit_script}\n"
-        stale_svc = _dbus_svc(
+        stale_props = _dbus_props(
             ex=[["/nix/store/newer/bin/nixos-upgrade-start", ["/nix/store/newer/bin/nixos-upgrade-start"], [], 0, 0, 0, 0, 0, 0, 0]]
         )
         with self.assertRaisesRegex(ValueError, "ExecStartEx path="):
-            _verify(bash_body, clean_unit, loaded_service_stdout=stale_svc)
+            _verify(bash_body, clean_unit, loaded_props_stdout=stale_props)
 
         direct_unit = (
             "# /etc/systemd/system/nixos-upgrade.service\n"
             "[Service]\n"
             "ExecStart=/nix/store/nr/bin/nixos-rebuild switch --flake vps-hub-config#vps-hub\n"
         )
-        direct_diff_argv = _dbus_svc(
+        direct_diff_argv = _dbus_props(
             ex=[["/nix/store/nr/bin/nixos-rebuild", ["/nix/store/nr/bin/nixos-rebuild", "switch", "--flake", "evil#vps-hub"], [], 0, 0, 0, 0, 0, 0, 0]]
         )
         with self.assertRaisesRegex(ValueError, "ExecStartEx argv="):
-            _verify(bash_body, direct_unit, loaded_service_stdout=direct_diff_argv)
+            _verify(bash_body, direct_unit, loaded_props_stdout=direct_diff_argv)
 
-        clean_u_out, clean_s_out = _make_loaded_dbus_outputs(clean_unit)
+        clean_props_out = _make_loaded_dbus_getall_output(clean_unit)
         with self.assertRaisesRegex(ValueError, "systemctl cat headers"):
             _verify(
                 bash_body,
                 f"[Service]\nExecStart={unit_script}\n",
-                loaded_unit_stdout=clean_u_out,
-                loaded_service_stdout=clean_s_out,
+                loaded_props_stdout=clean_props_out,
                 raw_cat=True,
             )
 
@@ -12238,14 +12219,14 @@ class LinuxPromoteTests(unittest.TestCase):
             "# /etc/systemd/system/nixos-upgrade.service.d/b.conf\n"
             "[Service]\n"
         )
-        reordered_u_out = _dbus_unit(
+        reordered_props_out = _dbus_props(
             dropins=[
                 "/etc/systemd/system/nixos-upgrade.service.d/b.conf",
                 "/etc/systemd/system/nixos-upgrade.service.d/a.conf",
             ]
         )
         with self.assertRaisesRegex(ValueError, "systemctl cat headers"):
-            _verify(bash_body, ordered_unit, loaded_unit_stdout=reordered_u_out, raw_cat=True)
+            _verify(bash_body, ordered_unit, loaded_props_stdout=reordered_props_out, raw_cat=True)
 
         # R34 M2: attached selector forms expand with attached prefix and are rejected even at root
         wd_attach = self.tmp / "r34-attach-wd"
@@ -12345,7 +12326,7 @@ class LinuxPromoteTests(unittest.TestCase):
         )
         _verify(bash_body, unset_xdg_unit)
 
-        mismatch_svc = _dbus_svc(
+        mismatch_props = _dbus_props(
             env=["BASH_ENV=/fixture/actual", "HOME=/root"],
             unset=["BASH_ENV=/fixture/other"],
         )
@@ -12353,7 +12334,7 @@ class LinuxPromoteTests(unittest.TestCase):
             _verify(
                 bash_body,
                 f"# /etc/systemd/system/nixos-upgrade.service\n[Service]\nEnvironment=\"HOME=/root\"\nExecStart={unit_script}\n",
-                loaded_service_stdout=mismatch_svc,
+                loaded_props_stdout=mismatch_props,
             )
 
     def test_r35_dbus_execstartex_argv_boundaries_flags_and_strict_set_validation(self) -> None:
@@ -12380,21 +12361,14 @@ class LinuxPromoteTests(unittest.TestCase):
             "registry_list": ok_row,
         }
 
-        def _dbus_svc(*, user="", env=(), ex):
-            return "\n".join([
-                json.dumps({"type": "s", "data": ""}),
-                json.dumps({"type": "s", "data": user}),
-                json.dumps({"type": "s", "data": ""}),
-                json.dumps({"type": "as", "data": list(env)}),
-                json.dumps({"type": "as", "data": []}),
-                json.dumps({"type": "a(sasasttttuii)", "data": ex}),
-            ]) + "\n"
+        def _dbus_props(*, user="", env=(), ex):
+            return _dbus_getall_json(user=user, env=env, ex=ex)
 
         def _verify(
             body: str,
             unit_text: str,
             *,
-            loaded_service_stdout: str | None = None,
+            loaded_props_stdout: str | None = None,
             host: str = "vps-hub",
             url: str | None = None,
             branch: str = "deploy-vps-hub",
@@ -12405,7 +12379,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 deploy_remote_url=url or self.vps_url,
                 deploy_branch=branch,
                 upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
-                runner=_make_unit_runner(unit_text, loaded_service_stdout=loaded_service_stdout),
+                runner=_make_unit_runner(unit_text, loaded_props_stdout=loaded_props_stdout),
                 script_reader=files.__getitem__,
                 effective_registry_probe=ok_probe,
             )
@@ -12416,11 +12390,11 @@ class LinuxPromoteTests(unittest.TestCase):
             "[Service]\n"
             "ExecStart=/nix/store/nr/bin/nixos-rebuild switch --flake vps-hub-config#vps-hub\n"
         )
-        colliding_svc = _dbus_svc(
+        colliding_props = _dbus_props(
             ex=[["/nix/store/nr/bin/nixos-rebuild", ["/nix/store/nr/bin/nixos-rebuild", "switch", "--flake vps-hub-config#vps-hub"], [], 0, 0, 0, 0, 0, 0, 0]]
         )
         with self.assertRaisesRegex(ValueError, "ExecStartEx argv="):
-            _verify(bash_body, direct_unit, loaded_service_stdout=colliding_svc)
+            _verify(bash_body, direct_unit, loaded_props_stdout=colliding_props)
 
         # R35 M1-B: split-snapshot loaded ExecStartEx flags mismatch with non-root User=
         fixture_unit = (
@@ -12432,30 +12406,30 @@ class LinuxPromoteTests(unittest.TestCase):
         )
         for priv_flag in ("privileged", "no-setuid", "ambient"):
             with self.subTest(m1_flag=priv_flag):
-                priv_svc = _dbus_svc(
+                priv_props = _dbus_props(
                     user="fixture",
                     env=["HOME=/home/fixture"],
                     ex=[[unit_script, [unit_script], [priv_flag], 0, 0, 0, 0, 0, 0, 0]],
                 )
                 with self.assertRaisesRegex(ValueError, "ExecStartEx flags="):
-                    _verify(bash_body, fixture_unit, loaded_service_stdout=priv_svc)
+                    _verify(bash_body, fixture_unit, loaded_props_stdout=priv_props)
 
         # R35 M1-C: multiple ExecStartEx entries and unknown flag rejected
         clean_unit = f"# /etc/systemd/system/nixos-upgrade.service\n[Service]\nExecStart={unit_script}\n"
-        multi_svc = _dbus_svc(
+        multi_props = _dbus_props(
             ex=[
                 [unit_script, [unit_script], [], 0, 0, 0, 0, 0, 0, 0],
                 [unit_script, [unit_script], [], 0, 0, 0, 0, 0, 0, 0],
             ]
         )
         with self.assertRaisesRegex(ValueError, "expected exactly 1 loaded ExecStartEx"):
-            _verify(bash_body, clean_unit, loaded_service_stdout=multi_svc)
+            _verify(bash_body, clean_unit, loaded_props_stdout=multi_props)
 
-        unknown_flag_svc = _dbus_svc(
+        unknown_flag_props = _dbus_props(
             ex=[[unit_script, [unit_script], ["unknown-flag"], 0, 0, 0, 0, 0, 0, 0]]
         )
         with self.assertRaisesRegex(ValueError, "unsupported ExecStartEx flags"):
-            _verify(bash_body, clean_unit, loaded_service_stdout=unknown_flag_svc)
+            _verify(bash_body, clean_unit, loaded_props_stdout=unknown_flag_props)
 
         # R35 M2: rejected set flags/options cannot establish noglob (proved with real /bin/bash)
         wd_set = self.tmp / "r35-set-wd"
@@ -12502,6 +12476,227 @@ class LinuxPromoteTests(unittest.TestCase):
             with self.subTest(m2_ok=label):
                 res = _verify(body, wd_unit, host="dann", url=self.dann_url, branch="deploy-dann")
                 self.assertEqual(res["raw_flake_uri"], dann_uri)
+
+    def test_r36_atomic_dbus_getall_and_explicit_legacy_bangbang_rejection(self) -> None:
+        unit_script = "/nix/store/fake-upgrade-script/bin/nixos-upgrade-start"
+        bash_body = "#!/nix/store/bash/bin/bash\nset -e\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n"
+        git_entry = {
+            "exact": True,
+            "from": {"id": "vps-hub-config", "type": "indirect"},
+            "to": {
+                "type": "git",
+                "url": "https://github.com/frdminc/site-djbclark",
+                "ref": "deploy-vps-hub",
+                "dir": "nixos",
+            },
+        }
+        reg_json = json.dumps({"version": 2, "flakes": [git_entry]})
+        ok_row = "system flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=deploy-vps-hub\n"
+        ok_probe = lambda _ctx: {
+            "use_registries": "true",
+            "flake_registry": "",
+            "registry_freshness": "offline-local-only",
+            "registry_list": ok_row,
+        }
+        files = {unit_script: bash_body, lp.SYSTEM_NIX_REGISTRY_PATH: reg_json}
+        clean_unit = f"# /etc/systemd/system/nixos-upgrade.service\n[Service]\nExecStart={unit_script}\n"
+        clean_ex = [[unit_script, [unit_script], [], 0, 0, 0, 0, 0, 0, 0]]
+
+        # M1-A: Single atomic Properties.GetAll command (empty interface "")
+        self.assertEqual(
+            shlex.split(lp.DEFAULT_UPGRADE_UNIT_DBUS_GETALL_CMD),
+            [
+                "busctl",
+                "--json=short",
+                "call",
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1/unit/nixos_2dupgrade_2eservice",
+                "org.freedesktop.DBus.Properties",
+                "GetAll",
+                "s",
+                "",
+            ],
+        )
+
+        # M1-B: Reload immediately after first D-Bus call cannot mix old Environment with new ExecStartEx
+        pre_reload = _dbus_getall_json(env=[], ex=clean_ex)
+        post_reload = _dbus_getall_json(env=["BASH_ENV=/fixture/evil.sh"], ex=clean_ex)
+        reloaded = {"v": False}
+        dbus_calls: list[list[str]] = []
+
+        def _reload_after_first_read(argv, *, label="inspect nixos-upgrade unit", **kw):
+            if label == "inspect nixos-upgrade loaded properties":
+                dbus_calls.append(list(argv))
+                out = post_reload if reloaded["v"] else pre_reload
+                reloaded["v"] = True
+                return subprocess.CompletedProcess(argv, 0, out, "")
+            return subprocess.CompletedProcess(argv, 0, clean_unit, "")
+
+        res = lp._verify_upgrade_unit_target(
+            host="vps-hub",
+            deploy_remote_url=self.vps_url,
+            deploy_branch="deploy-vps-hub",
+            upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+            runner=_reload_after_first_read,
+            script_reader=files.__getitem__,
+            effective_registry_probe=ok_probe,
+        )
+        self.assertEqual(res["raw_flake_uri"], "vps-hub-config#vps-hub")
+        self.assertEqual(len(dbus_calls), 1)
+        self.assertEqual(dbus_calls[0], shlex.split(lp.DEFAULT_UPGRADE_UNIT_DBUS_GETALL_CMD))
+
+        # When reload completes before the atomic GetAll call, the coherent reloaded snapshot fails closed
+        with self.assertRaisesRegex(ValueError, "unsupported Environment="):
+            lp._verify_upgrade_unit_target(
+                host="vps-hub",
+                deploy_remote_url=self.vps_url,
+                deploy_branch="deploy-vps-hub",
+                upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                runner=_reload_after_first_read,
+                script_reader=files.__getitem__,
+                effective_registry_probe=ok_probe,
+            )
+
+        # M1-C: Malformed / missing / duplicate-key / wrong-type GetAll payloads fail closed
+        base_props = json.loads(_dbus_getall_json(ex=clean_ex))["data"][0]
+        for missing_key in ("Environment", "ExecStartEx", "NeedDaemonReload"):
+            bad = dict(base_props)
+            bad.pop(missing_key)
+            with self.subTest(m1_missing=missing_key):
+                with self.assertRaisesRegex(ValueError, f"missing required property {missing_key!r}"):
+                    lp._verify_upgrade_unit_target(
+                        host="vps-hub",
+                        deploy_remote_url=self.vps_url,
+                        deploy_branch="deploy-vps-hub",
+                        upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                        runner=_make_unit_runner(clean_unit, loaded_props_stdout=json.dumps({"type": "a{sv}", "data": [bad]}) + "\n"),
+                        script_reader=files.__getitem__,
+                        effective_registry_probe=ok_probe,
+                    )
+
+        wrong_variant = dict(base_props)
+        wrong_variant["NeedDaemonReload"] = {"type": "s", "data": "false"}
+        dup_key_payload = (
+            '{"type":"a{sv}","data":[{'
+            + '"Environment":{"type":"as","data":[]},'
+            + '"Environment":{"type":"as","data":["BASH_ENV=/evil"]},'
+            + '"LoadState":{"type":"s","data":"loaded"}'
+            + "}]}\n"
+        )
+        multiline_payload = _dbus_getall_json(ex=clean_ex) + _dbus_getall_json(ex=clean_ex)
+        for label, bad_out, pat in (
+            ("wrong-envelope-type", json.dumps({"type": "s", "data": "loaded"}) + "\n", "expected D-Bus GetAll envelope"),
+            ("wrong-variant-type", json.dumps({"type": "a{sv}", "data": [wrong_variant]}) + "\n", "NeedDaemonReload.*type='b'"),
+            ("duplicate-key", dup_key_payload, "duplicate JSON key 'Environment'"),
+            ("multiline-non-getall", multiline_payload, "invalid busctl GetAll JSON"),
+        ):
+            with self.subTest(m1_bad=label):
+                with self.assertRaisesRegex(ValueError, pat):
+                    lp._verify_upgrade_unit_target(
+                        host="vps-hub",
+                        deploy_remote_url=self.vps_url,
+                        deploy_branch="deploy-vps-hub",
+                        upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                        runner=_make_unit_runner(clean_unit, loaded_props_stdout=bad_out),
+                        script_reader=files.__getitem__,
+                        effective_registry_probe=ok_probe,
+                    )
+
+        # LOW 1-A: Explicit rejection of legacy '!!' on root (even with v260 empty flags []), non-root, and mixed
+        for label, unit_text, ex_flags in (
+            ("root-bangbang-v260-empty", f"# /etc/systemd/system/nixos-upgrade.service\n[Service]\nExecStart=!!{unit_script}\n", []),
+            ("non-root-bangbang", f'# /etc/systemd/system/nixos-upgrade.service\n[Service]\nUser=fixture\nEnvironment="HOME=/home/fixture"\nExecStart=!!{unit_script}\n', []),
+            ("mixed-dash-bangbang", f"# /etc/systemd/system/nixos-upgrade.service\n[Service]\nExecStart=-!!{unit_script}\n", ["ignore-failure"]),
+        ):
+            with self.subTest(low1_bangbang=label):
+                user_val = "fixture" if "non-root" in label else ""
+                env_val = ["HOME=/home/fixture"] if "non-root" in label else []
+                props_out = _dbus_getall_json(
+                    user=user_val,
+                    env=env_val,
+                    ex=[[unit_script, [unit_script], ex_flags, 0, 0, 0, 0, 0, 0, 0]],
+                )
+                with self.assertRaisesRegex(ValueError, "unsupported legacy systemd '!!' ExecStart prefix"):
+                    lp._verify_upgrade_unit_target(
+                        host="vps-hub",
+                        deploy_remote_url=self.vps_url,
+                        deploy_branch="deploy-vps-hub",
+                        upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                        runner=_make_unit_runner(unit_text, loaded_props_stdout=props_out),
+                        script_reader=files.__getitem__,
+                        effective_registry_probe=ok_probe,
+                    )
+
+        # LOW 1-B: Duplicate and conflicting prefixes rejected by both unit verifier and flag mapper
+        for bad_pref, pat in (
+            ("--", "duplicate systemd ExecStart prefix"),
+            ("++", "duplicate systemd ExecStart prefix"),
+            ("::", "duplicate systemd ExecStart prefix"),
+            ("+!", "conflicting '\\+' and '!' systemd ExecStart prefixes"),
+            ("!+", "conflicting '\\+' and '!' systemd ExecStart prefixes"),
+            ("!-!", "duplicate systemd ExecStart prefix"),
+        ):
+            with self.subTest(low1_bad_pref=bad_pref):
+                with self.assertRaisesRegex(ValueError, pat):
+                    lp._expected_dbus_exec_flags(bad_pref)
+                unit_text = f"# /etc/systemd/system/nixos-upgrade.service\n[Service]\nExecStart={bad_pref}{unit_script}\n"
+                with self.assertRaisesRegex(ValueError, pat):
+                    lp._verify_upgrade_unit_target(
+                        host="vps-hub",
+                        deploy_remote_url=self.vps_url,
+                        deploy_branch="deploy-vps-hub",
+                        upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                        runner=_make_unit_runner(unit_text, loaded_props_stdout=_dbus_getall_json(ex=clean_ex)),
+                        script_reader=files.__getitem__,
+                        effective_registry_probe=ok_probe,
+                    )
+
+        # LOW 1-C: Independent hardcoded systemd v260 exec-util.c flag fixtures (not derived from production mapper)
+        for prefix, v260_flags in (
+            ("", []),
+            ("-", ["ignore-failure"]),
+            (":", ["no-env-expand"]),
+            ("+", ["privileged"]),
+            ("!", ["no-setuid"]),
+            ("-:+", ["ignore-failure", "no-env-expand", "privileged"]),
+            ("-:!", ["ignore-failure", "no-env-expand", "no-setuid"]),
+        ):
+            with self.subTest(low1_v260_prefix=prefix):
+                unit_text = f"# /etc/systemd/system/nixos-upgrade.service\n[Service]\nExecStart={prefix}{unit_script}\n"
+                props_out = _dbus_getall_json(
+                    ex=[[unit_script, [unit_script], v260_flags, 0, 0, 0, 0, 0, 0, 0]]
+                )
+                ok_res = lp._verify_upgrade_unit_target(
+                    host="vps-hub",
+                    deploy_remote_url=self.vps_url,
+                    deploy_branch="deploy-vps-hub",
+                    upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                    runner=_make_unit_runner(unit_text, loaded_props_stdout=props_out),
+                    script_reader=files.__getitem__,
+                    effective_registry_probe=ok_probe,
+                )
+                self.assertEqual(ok_res["raw_flake_uri"], "vps-hub-config#vps-hub")
+
+        # Mismatched flags fail closed (including unexpected legacy "ambient")
+        for label, prefix, actual_flags in (
+            ("plus-missing-privileged", "+", []),
+            ("none-unexpected-ambient", "", ["ambient"]),
+        ):
+            with self.subTest(low1_flag_mismatch=label):
+                unit_text = f"# /etc/systemd/system/nixos-upgrade.service\n[Service]\nExecStart={prefix}{unit_script}\n"
+                props_out = _dbus_getall_json(
+                    ex=[[unit_script, [unit_script], actual_flags, 0, 0, 0, 0, 0, 0, 0]]
+                )
+                with self.assertRaisesRegex(ValueError, "ExecStartEx flags="):
+                    lp._verify_upgrade_unit_target(
+                        host="vps-hub",
+                        deploy_remote_url=self.vps_url,
+                        deploy_branch="deploy-vps-hub",
+                        upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                        runner=_make_unit_runner(unit_text, loaded_props_stdout=props_out),
+                        script_reader=files.__getitem__,
+                        effective_registry_probe=ok_probe,
+                    )
 
 
 if __name__ == "__main__":
