@@ -158,6 +158,18 @@ REGISTRY_AFFECTING_ENV_VARS = frozenset({
     "NIX_USER_CONF_FILES",
     "NIX_CONF_DIR",
 })
+SCRIPT_FORBIDDEN_ENV_VARS = REGISTRY_AFFECTING_ENV_VARS | frozenset({
+    "PATH",
+    "NIX_PATH",
+    "NIX_REMOTE",
+    "IFS",
+    "BASH_ENV",
+    "ENV",
+})
+NIX_STORE_ENTRY_RE = re.compile(r"^[0-9abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+_.-]+$")
+SHELL_READONLY_VAR_EXP_RE = re.compile(r"^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$")
+ALLOWED_SCRIPT_LEAF_CMDS = frozenset({"echo", "shutdown", "true", "false"})
+ALLOWED_CMD_SUBST_CMDS = frozenset({"readlink", "date"})
 FORBIDDEN_SERVICE_CONTEXT_DIRECTIVES = frozenset({
     "EnvironmentFile",
     "PassEnvironment",
@@ -2118,15 +2130,20 @@ def _extract_effective_exec_starts(unit_text: str) -> list[str]:
     return exec_starts
 
 
-def _strip_systemd_exec_prefixes(first_token: str) -> tuple[str, bool]:
-    """Strip systemd ExecStart prefixes (@, -, :, +, !, !!). Returns (exec_path, has_at_prefix)."""
-    has_at = False
+def _parse_systemd_exec_prefixes(first_token: str) -> tuple[str, str]:
+    """Strip systemd ExecStart prefixes (@, -, :, +, !, !!). Returns (exec_path, prefixes)."""
+    prefixes: list[str] = []
     tok = first_token
     while tok and tok[0] in SYSTEMD_EXEC_PREFIXES:
-        if tok[0] == "@":
-            has_at = True
+        prefixes.append(tok[0])
         tok = tok[1:]
-    return tok, has_at
+    return tok, "".join(prefixes)
+
+
+def _strip_systemd_exec_prefixes(first_token: str) -> tuple[str, bool]:
+    """Strip systemd ExecStart prefixes (@, -, :, +, !, !!). Returns (exec_path, has_at_prefix)."""
+    tok, prefixes = _parse_systemd_exec_prefixes(first_token)
+    return tok, ("@" in prefixes)
 
 
 def _extract_flake_uris_from_tokens(tokens: list[str]) -> list[str]:
@@ -2167,6 +2184,7 @@ def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
         "BindReadOnlyPaths",
         "TemporaryFileSystem",
         "InaccessiblePaths",
+        "ExecStartPre",
     }
     scalar_forbidden = {"RootDirectory", "RootImage"}
     truthy_vals = {"1", "yes", "true", "on"}
@@ -2179,6 +2197,9 @@ def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
     forbidden: dict[str, list[str]] = {}
     dynamic_user = ""
     private_users = ""
+    protect_home = ""
+    private_mounts = ""
+    exec_starts: list[str] = []
     hazards: list[str] = []
     for line in logical_lines:
         if line.startswith("[") and line.endswith("]"):
@@ -2244,8 +2265,15 @@ def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
             dynamic_user = val
         elif key == "PrivateUsers":
             private_users = val
-        elif key == "ExecStart" and "%" in val:
-            hazards.append(f"systemd specifier in ExecStart={val!r}")
+        elif key == "ProtectHome":
+            protect_home = val
+        elif key == "PrivateMounts":
+            private_mounts = val
+        elif key == "ExecStart":
+            if val == "":
+                exec_starts = []
+            else:
+                exec_starts.append(val)
 
     # Systemd applies UnsetEnvironment= after all Environment= directives.
     for entry in unset_env_entries:
@@ -2260,6 +2288,27 @@ def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
         hazards.append(f"DynamicUser={dynamic_user!r}")
     if private_users.strip().lower() in truthy_vals:
         hazards.append(f"PrivateUsers={private_users!r}")
+    if protect_home.strip().lower() in {"1", "yes", "true", "on", "tmpfs"}:
+        hazards.append(f"ProtectHome={protect_home!r}")
+    if private_mounts.strip().lower() in truthy_vals:
+        hazards.append(f"PrivateMounts={private_mounts!r}")
+    for entry in exec_starts:
+        if "%" in entry:
+            hazards.append(f"systemd specifier in ExecStart={entry!r}")
+        try:
+            tokens = shlex.split(entry)
+        except ValueError as exc:
+            raise ValueError(f"malformed systemd ExecStart= line: {entry!r}: {exc}") from exc
+        if tokens:
+            _exec_path, prefixes = _parse_systemd_exec_prefixes(tokens[0])
+            if "$" in entry and ":" not in prefixes:
+                hazards.append(f"systemd variable expansion in ExecStart={entry!r}")
+            if "@" in prefixes:
+                hazards.append(f"systemd '@' argv0 prefix in ExecStart={entry!r}")
+            if ("+" in prefixes or "!" in prefixes) and (user not in {"", "root"}):
+                hazards.append(
+                    f"privileged ExecStart prefix {prefixes!r} conflicts with non-root User={user!r}"
+                )
 
     return {
         "user": user,
@@ -2273,6 +2322,8 @@ def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
 
 def _join_shell_continuations(script_text: str) -> str:
     """Join POSIX backslash-newline continuations (deleting \\<nl> outside single quotes)."""
+    if "\x00" in script_text:
+        raise ValueError("NUL byte in nixos-upgrade script")
     out: list[str] = []
     in_single = False
     in_double = False
@@ -2344,24 +2395,69 @@ def _join_shell_continuations(script_text: str) -> str:
     return "".join(out)
 
 
-def _tokenize_shell_line_with_quotes(line: str) -> list[tuple[str, bool, bool]]:
-    """Tokenize one logical shell line into (text, is_operator, was_quoted) tuples."""
-    tokens: list[tuple[str, bool, bool]] = []
+def _scan_dollar_expansion(line: str, i: int) -> tuple[str, int]:
+    """Scan one active `$` expansion starting at index `i`, rejecting unsafe nested forms."""
+    n = len(line)
+    if i + 1 >= n:
+        return "$", i + 1
+    nxt = line[i + 1]
+    if nxt == "(":
+        if i + 2 < n and line[i + 2] == "(":
+            raise ValueError(f"unsupported arithmetic expansion in nixos-upgrade script: {line!r}")
+        j = i + 2
+        while j < n and line[j] != ")":
+            ch = line[j]
+            if ch in ("'", '"', "\\", "`"):
+                raise ValueError(f"unsafe shell token/expansion in command substitution: {line!r}")
+            if line[j:j + 2] == "$(":
+                raise ValueError(f"unsafe nested command substitution in nixos-upgrade script: {line!r}")
+            if ch == "(":
+                raise ValueError(f"unsafe nested parenthesis in command substitution: {line!r}")
+            j += 1
+        if j >= n:
+            raise ValueError(f"unclosed $(...) expansion in nixos-upgrade script: {line!r}")
+        return line[i:j + 1], j + 1
+    if nxt == "{":
+        j = line.find("}", i + 2)
+        if j == -1:
+            raise ValueError(f"unclosed ${{...}} expansion in nixos-upgrade script: {line!r}")
+        return line[i:j + 1], j + 1
+    if nxt.isalpha() or nxt == "_":
+        j = i + 2
+        while j < n and (line[j].isalnum() or line[j] == "_"):
+            j += 1
+        return line[i:j], j
+    return line[i:i + 2], i + 2
+
+
+def _tokenize_shell_line_with_quotes(
+    line: str,
+) -> list[tuple[str, bool, bool, str | None, tuple[str, ...]]]:
+    """Tokenize one logical shell line into (text, is_operator, was_quoted, assign_var, active_expansions)."""
+    tokens: list[tuple[str, bool, bool, str | None, tuple[str, ...]]] = []
     cur: list[str] = []
     cur_active = False
     cur_quoted = False
+    cur_prefix_chars: list[str] = []
+    cur_prefix_locked = False
+    cur_assign_var: str | None = None
+    cur_active_expansions: list[str] = []
     in_single = False
     in_double = False
     i = 0
     n = len(line)
 
     def _flush() -> None:
-        nonlocal cur, cur_active, cur_quoted
+        nonlocal cur, cur_active, cur_quoted, cur_prefix_chars, cur_prefix_locked, cur_assign_var, cur_active_expansions
         if cur_active:
-            tokens.append(("".join(cur), False, cur_quoted))
+            tokens.append(("".join(cur), False, cur_quoted, cur_assign_var, tuple(cur_active_expansions)))
             cur = []
             cur_active = False
             cur_quoted = False
+            cur_prefix_chars = []
+            cur_prefix_locked = False
+            cur_assign_var = None
+            cur_active_expansions = []
 
     while i < n:
         ch = line[i]
@@ -2384,6 +2480,14 @@ def _tokenize_shell_line_with_quotes(line: str) -> list[tuple[str, bool, bool]]:
                     cur.append(nxt)
                 i += 2
                 continue
+            if ch == "`":
+                raise ValueError(f"unsupported backtick command substitution in nixos-upgrade script: {line!r}")
+            if ch == "$":
+                exp_text, next_i = _scan_dollar_expansion(line, i)
+                cur.append(exp_text)
+                cur_active_expansions.append(exp_text)
+                i = next_i
+                continue
             if ch == '"':
                 in_double = False
             else:
@@ -2400,12 +2504,14 @@ def _tokenize_shell_line_with_quotes(line: str) -> list[tuple[str, bool, bool]]:
             in_single = True
             cur_active = True
             cur_quoted = True
+            cur_prefix_locked = True
             i += 1
             continue
         if ch == '"':
             in_double = True
             cur_active = True
             cur_quoted = True
+            cur_prefix_locked = True
             i += 1
             continue
         if ch == "\\":
@@ -2414,18 +2520,42 @@ def _tokenize_shell_line_with_quotes(line: str) -> list[tuple[str, bool, bool]]:
             cur.append(line[i + 1])
             cur_active = True
             cur_quoted = True
+            cur_prefix_locked = True
             i += 2
+            continue
+        if i + 1 < n and line[i:i + 2] in ("<<", "<(", ">(", ";;", ";&", "|&", "&>", ">&", "<&", "<>", ">|"):
+            raise ValueError(
+                f"unsupported shell operator {line[i:i + 2]!r} in nixos-upgrade script: {line!r}"
+            )
+        if ch in ("`", "(", ")"):
+            raise ValueError(f"unsupported shell syntax {ch!r} in nixos-upgrade script: {line!r}")
+        if i + 1 < n and line[i:i + 2] == "$'":
+            raise ValueError(f"unsupported ANSI-C quoting in nixos-upgrade script: {line!r}")
+        if ch == "$":
+            exp_text, next_i = _scan_dollar_expansion(line, i)
+            cur.append(exp_text)
+            cur_active = True
+            cur_prefix_locked = True
+            cur_active_expansions.append(exp_text)
+            i = next_i
             continue
         if i + 1 < n and line[i:i + 2] in ("&&", "||", ">>"):
             _flush()
-            tokens.append((line[i:i + 2], True, False))
+            tokens.append((line[i:i + 2], True, False, None, ()))
             i += 2
             continue
-        if ch in (";", "&", "|", "(", ")", "<", ">"):
+        if ch in (";", "&", "|", "<", ">"):
             _flush()
-            tokens.append((ch, True, False))
+            tokens.append((ch, True, False, None, ()))
             i += 1
             continue
+        if ch == "=" and not cur_prefix_locked:
+            m_assign = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\+?", "".join(cur_prefix_chars))
+            if m_assign:
+                cur_assign_var = m_assign.group(1)
+            cur_prefix_locked = True
+        elif not cur_prefix_locked:
+            cur_prefix_chars.append(ch)
         cur.append(ch)
         cur_active = True
         i += 1
@@ -2435,10 +2565,37 @@ def _tokenize_shell_line_with_quotes(line: str) -> list[tuple[str, bool, bool]]:
     return tokens
 
 
+def _validate_readonly_expansions(expansions: tuple[str, ...], line: str) -> None:
+    for exp in expansions:
+        if not SHELL_READONLY_VAR_EXP_RE.fullmatch(exp):
+            raise ValueError(f"unsafe shell token/expansion {exp!r} in nixos-upgrade script: {line!r}")
+
+
+def _validate_assignment_expansions(expansions: tuple[str, ...], line: str) -> None:
+    for exp in expansions:
+        if SHELL_READONLY_VAR_EXP_RE.fullmatch(exp):
+            continue
+        if exp.startswith("$(") and exp.endswith(")"):
+            inner = exp[2:-1]
+            if (
+                inner
+                and not any(ch in inner for ch in (";", "|", "&", "<", ">", "$", "`", "(", ")", "\n", "\r", "'", '"', "\\"))
+            ):
+                parts = inner.split()
+                if (
+                    parts
+                    and Path(parts[0]).name in ALLOWED_CMD_SUBST_CMDS
+                    and all(Path(p).name != "nixos-rebuild" for p in parts)
+                ):
+                    continue
+        raise ValueError(f"unsupported shell expansion {exp!r} in assignment: {line!r}")
+
+
 def _extract_flake_uris_from_script(script_text: str) -> list[str]:
-    """Extract `--flake` URIs only when `nixos-rebuild` is strictly in command position."""
-    split_ops = {"&&", "||", ";", "&", "|", "(", ")"}
-    keywords = {"if", "then", "elif", "else", "do", "!"}
+    """Extract `--flake` URIs using a strict allowlisted stock NixOS upgrade script grammar."""
+    split_ops = {"&&", "||", ";", "&", "|"}
+    keywords = {"if", "elif", "then", "else", "!"}
+    standalone_keywords = {"then", "else", "fi"}
     dynamic_cmds = {"eval", "source", ".", "cd", "pushd", "popd", "sh", "bash", "dash", "zsh"}
     env_mut_cmds = {"export", "unset"}
     joined = _join_shell_continuations(script_text)
@@ -2451,41 +2608,75 @@ def _extract_flake_uris_from_script(script_text: str) -> list[str]:
         if not tokens:
             continue
 
-        commands: list[tuple[list[tuple[str, bool, bool]], str]] = []
-        cur: list[tuple[str, bool, bool]] = []
+        commands: list[tuple[list[tuple[str, bool, bool, str | None, tuple[str, ...]]], str]] = []
+        cur: list[tuple[str, bool, bool, str | None, tuple[str, ...]]] = []
         for tok in tokens:
             if tok[1] and tok[0] in split_ops:
                 if cur:
                     commands.append((cur, tok[0]))
                     cur = []
+                elif tok[0] in {"|", "&", "&&", "||"}:
+                    raise ValueError(f"unexpected shell operator {tok[0]!r} in nixos-upgrade script: {line!r}")
             else:
                 cur.append(tok)
         if cur:
             commands.append((cur, ""))
 
         for cmd_tokens, trailing_op in commands:
+            if trailing_op == "|":
+                raise ValueError(f"unsupported pipe operator in nixos-upgrade script: {line!r}")
             idx = 0
-            while idx < len(cmd_tokens) and not cmd_tokens[idx][1] and not cmd_tokens[idx][2] and cmd_tokens[idx][0] in keywords:
+            consumed_keywords: list[str] = []
+            while (
+                idx < len(cmd_tokens)
+                and not cmd_tokens[idx][1]
+                and not cmd_tokens[idx][2]
+                and cmd_tokens[idx][0] in keywords
+            ):
+                consumed_keywords.append(cmd_tokens[idx][0])
                 idx += 1
+            if idx >= len(cmd_tokens):
+                if (
+                    len(consumed_keywords) == 1
+                    and consumed_keywords[0] in standalone_keywords
+                    and trailing_op != "&"
+                ):
+                    continue
+                raise ValueError(f"unsupported standalone control keyword(s) {consumed_keywords!r}: {line!r}")
+
+            if (
+                not consumed_keywords
+                and len(cmd_tokens) == 1
+                and not cmd_tokens[0][1]
+                and not cmd_tokens[0][2]
+                and cmd_tokens[0][0] == "fi"
+            ):
+                if trailing_op == "&":
+                    raise ValueError(f"unsupported background operator '&' after 'fi': {line!r}")
+                continue
+
             leading_assignments: list[str] = []
             while idx < len(cmd_tokens):
-                t_text, t_op, t_quoted = cmd_tokens[idx]
-                if not t_op and not t_quoted and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t_text):
-                    var_name = t_text.split("=", 1)[0]
-                    if var_name in REGISTRY_AFFECTING_ENV_VARS:
+                t_text, t_op, _t_quoted, t_assign_var, t_exps = cmd_tokens[idx]
+                if not t_op and t_assign_var is not None:
+                    if t_assign_var in SCRIPT_FORBIDDEN_ENV_VARS:
                         raise ValueError(
-                            f"nixos-upgrade script overrides registry-affecting env var {var_name!r}: {line!r}"
+                            f"nixos-upgrade script overrides registry-affecting env var {t_assign_var!r}: {line!r}"
                         )
-                    leading_assignments.append(var_name)
+                    _validate_assignment_expansions(t_exps, line)
+                    leading_assignments.append(t_assign_var)
                     idx += 1
                     continue
                 break
             rest = cmd_tokens[idx:]
             if not rest:
+                if trailing_op == "&":
+                    raise ValueError(f"unsupported background operator '&' on assignment: {line!r}")
                 continue
-            cmd_text, cmd_is_op, _cmd_quoted = rest[0]
+
+            cmd_text, cmd_is_op, cmd_quoted, _cmd_assign, _cmd_exps = rest[0]
             if cmd_is_op:
-                continue
+                raise ValueError(f"unexpected shell operator {cmd_text!r} in command position: {line!r}")
             cmd_base = Path(cmd_text).name if "/" in cmd_text else cmd_text
 
             if cmd_base in dynamic_cmds:
@@ -2493,55 +2684,123 @@ def _extract_flake_uris_from_script(script_text: str) -> list[str]:
                     f"unsupported dynamic or context-changing command {cmd_text!r} in nixos-upgrade script: {line!r}"
                 )
             if cmd_base in env_mut_cmds:
-                for arg_text, arg_op, _arg_quoted in rest[1:]:
-                    if arg_op:
+                raise ValueError(
+                    f"nixos-upgrade script modifies registry-affecting env via {cmd_base}: {line!r}"
+                )
+
+            if cmd_base == "set":
+                if leading_assignments or trailing_op == "&":
+                    raise ValueError(f"unsupported context/operator on 'set' command: {line!r}")
+                s_idx = 1
+                while s_idx < len(rest):
+                    a_text, a_op, _a_quoted, _a_assign, a_exps = rest[s_idx]
+                    if a_op or a_exps:
+                        raise ValueError(f"unsupported operator/expansion in set command: {line!r}")
+                    if not re.fullmatch(r"[+-][A-Za-z]+", a_text):
+                        raise ValueError(f"unsupported set argument {a_text!r} in nixos-upgrade script: {line!r}")
+                    if a_text[-1] == "o":
+                        if s_idx + 1 >= len(rest):
+                            raise ValueError(f"missing option name after {a_text!r} in set command: {line!r}")
+                        opt_text, opt_op, _opt_quoted, _opt_assign, opt_exps = rest[s_idx + 1]
+                        if opt_op or opt_exps or not re.fullmatch(r"[A-Za-z0-9_-]+", opt_text):
+                            raise ValueError(
+                                f"unsupported set -o option {opt_text!r} in nixos-upgrade script: {line!r}"
+                            )
+                        s_idx += 2
                         continue
-                    var_part = arg_text.split("=", 1)[0]
+                    s_idx += 1
+                continue
+
+            if not cmd_quoted and cmd_text in {"[", "test", "[["}:
+                if leading_assignments or trailing_op == "&":
+                    raise ValueError(f"unsupported context/operator on conditional {cmd_text!r}: {line!r}")
+                inner_tokens = rest[1:]
+                if cmd_text == "[":
                     if (
-                        var_part in REGISTRY_AFFECTING_ENV_VARS
-                        or "$" in arg_text
-                        or "`" in arg_text
+                        not inner_tokens
+                        or inner_tokens[-1][1]
+                        or inner_tokens[-1][2]
+                        or inner_tokens[-1][0] != "]"
                     ):
+                        raise ValueError(f"malformed '[' conditional in nixos-upgrade script: {line!r}")
+                    inner_tokens = inner_tokens[:-1]
+                    allowed_ops: frozenset[str] = frozenset()
+                elif cmd_text == "[[":
+                    if (
+                        not inner_tokens
+                        or inner_tokens[-1][1]
+                        or inner_tokens[-1][2]
+                        or inner_tokens[-1][0] != "]]"
+                    ):
+                        raise ValueError(f"malformed '[[' conditional in nixos-upgrade script: {line!r}")
+                    inner_tokens = inner_tokens[:-1]
+                    allowed_ops = frozenset({"<", ">"})
+                else:
+                    allowed_ops = frozenset()
+                for a_text, a_op, _a_quoted, _a_assign, a_exps in inner_tokens:
+                    if a_op:
+                        if a_text not in allowed_ops:
+                            raise ValueError(
+                                f"unsupported operator {a_text!r} in conditional {cmd_text!r}: {line!r}"
+                            )
+                        continue
+                    _validate_readonly_expansions(a_exps, line)
+                    if Path(a_text).name == "nixos-rebuild":
                         raise ValueError(
-                            f"nixos-upgrade script modifies registry-affecting env via {cmd_base}: {line!r}"
+                            f"unexpected nixos-rebuild reference inside conditional: {line!r}"
                         )
                 continue
-            if cmd_base == "env":
-                for arg_text, arg_op, _arg_quoted in rest[1:]:
-                    if arg_op:
-                        continue
-                    if (
-                        arg_text in {"-i", "-u", "-C"}
-                        or arg_text.startswith("--chdir")
-                        or arg_text.split("=", 1)[0] in REGISTRY_AFFECTING_ENV_VARS
-                        or Path(arg_text).name == "nixos-rebuild"
-                        or arg_text == "nixos-rebuild"
-                    ):
+
+            if cmd_base in ALLOWED_SCRIPT_LEAF_CMDS:
+                if leading_assignments or trailing_op == "&":
+                    raise ValueError(f"unsupported context/operator on command {cmd_text!r}: {line!r}")
+                for a_text, a_op, _a_quoted, _a_assign, a_exps in rest[1:]:
+                    if a_op:
                         raise ValueError(
-                            f"unsupported env wrapper in nixos-upgrade script: {line!r}"
+                            f"unsupported redirection/operator {a_text!r} on command {cmd_text!r}: {line!r}"
+                        )
+                    _validate_readonly_expansions(a_exps, line)
+                    if Path(a_text).name == "nixos-rebuild":
+                        raise ValueError(
+                            f"unexpected nixos-rebuild reference inside {cmd_text!r} arguments: {line!r}"
                         )
                 continue
 
             # Allow optional `exec` and/or `sudo` (`/run/wrappers/bin/sudo`) + optional `-n`.
             w_idx = 0
             saw_exec = False
-            if w_idx < len(rest) and not rest[w_idx][1] and rest[w_idx][0] == "exec":
+            if (
+                w_idx < len(rest)
+                and not rest[w_idx][1]
+                and not rest[w_idx][2]
+                and rest[w_idx][0] == "exec"
+            ):
                 saw_exec = True
                 w_idx += 1
-            if w_idx < len(rest) and not rest[w_idx][1] and rest[w_idx][0] in {"sudo", "/run/wrappers/bin/sudo"}:
+            if (
+                w_idx < len(rest)
+                and not rest[w_idx][1]
+                and not rest[w_idx][2]
+                and rest[w_idx][0] in {"sudo", "/run/wrappers/bin/sudo"}
+            ):
                 w_idx += 1
-                if w_idx < len(rest) and not rest[w_idx][1] and rest[w_idx][0] == "-n":
+                if (
+                    w_idx < len(rest)
+                    and not rest[w_idx][1]
+                    and not rest[w_idx][2]
+                    and rest[w_idx][0] == "-n"
+                ):
                     w_idx += 1
             if w_idx >= len(rest) or rest[w_idx][1]:
                 if saw_exec:
                     raise ValueError(f"unsupported exec target in nixos-upgrade script: {line!r}")
-                continue
+                raise ValueError(f"unsupported command {cmd_text!r} in nixos-upgrade script: {line!r}")
             target_tok = rest[w_idx][0]
             is_rebuild = Path(target_tok).name == "nixos-rebuild" or target_tok == "nixos-rebuild"
             if not is_rebuild:
                 if saw_exec:
                     raise ValueError(f"unsupported exec target in nixos-upgrade script: {line!r}")
-                continue
+                raise ValueError(f"unsupported command {cmd_text!r} in nixos-upgrade script: {line!r}")
 
             if leading_assignments:
                 raise ValueError(
@@ -2552,26 +2811,35 @@ def _extract_flake_uris_from_script(script_text: str) -> list[str]:
             rebuild_args = rest[w_idx + 1:]
             i = 0
             while i < len(rebuild_args):
-                a_text, a_op, a_quoted = rebuild_args[i]
-                if not a_op and not a_quoted and ("$" in a_text or "`" in a_text):
+                a_text, a_op, a_quoted, _a_assign, a_exps = rebuild_args[i]
+                if a_op:
                     raise ValueError(
-                        f"unsafe unquoted expansion in nixos-rebuild argument {a_text!r}: {line!r}"
+                        f"unsupported redirection/operator {a_text!r} in nixos-rebuild command: {line!r}"
                     )
-                if not a_op and a_text == "--flake":
+                if a_text == "--flake":
+                    if a_exps:
+                        raise ValueError(f"unsafe shell token/expansion in --flake flag: {line!r}")
                     if i + 1 >= len(rebuild_args) or rebuild_args[i + 1][1]:
                         raise ValueError(f"missing or shell-split --flake argument in line: {line!r}")
                     val = rebuild_args[i + 1][0]
+                    val_exps = rebuild_args[i + 1][4]
                     i += 2
-                elif not a_op and a_text.startswith("--flake="):
+                elif a_text.startswith("--flake="):
                     val = a_text[len("--flake="):]
+                    val_exps = a_exps
                     i += 1
                 else:
+                    if a_exps or (not a_quoted and ("$" in a_text or "`" in a_text)):
+                        raise ValueError(
+                            f"unsafe shell token/expansion in nixos-rebuild argument {a_text!r}: {line!r}"
+                        )
                     i += 1
                     continue
                 if not val:
                     raise ValueError(f"empty --flake argument in line: {line!r}")
                 if (
-                    val in {"&", "&&", "||"}
+                    val_exps
+                    or val in {"&", "&&", "||"}
                     or any(ch in val for ch in ("$", "`", "<", ">", ";", "|", "(", ")", "\n", "\r"))
                 ):
                     raise ValueError(f"unsafe shell token/expansion in --flake argument {val!r}: {line!r}")
@@ -2856,13 +3124,180 @@ def _resolve_indirect_flake_uri(
     raise ValueError(f"unsupported Nix flake registry target type {to_type!r} for {base!r}")
 
 
+def _validate_lexical_nix_store_path(path: str, *, store_root: str = "/nix/store") -> str:
+    clean_root = store_root.rstrip("/")
+    if (
+        not isinstance(path, str)
+        or not path
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in path)
+        or "//" in path
+        or path.endswith("/")
+    ):
+        raise ValueError(f"flake-registry path {path!r} is not a canonical {clean_root} store path")
+    prefix = f"{clean_root}/"
+    if not path.startswith(prefix):
+        raise ValueError(f"flake-registry path {path!r} is not a canonical {clean_root} store path")
+    rel_parts = path[len(prefix):].split("/")
+    if not rel_parts or any(p in ("", ".", "..") for p in rel_parts):
+        raise ValueError(f"flake-registry path {path!r} is not a canonical {clean_root} store path")
+    if not NIX_STORE_ENTRY_RE.fullmatch(rel_parts[0]):
+        raise ValueError(f"flake-registry path {path!r} is not a canonical {clean_root} store path")
+    return path
+
+
+def _verify_immutable_nix_store_file(raw_path: str, *, store_root: str = "/nix/store") -> dict[str, Any]:
+    clean_root = store_root.rstrip("/")
+    if not clean_root.startswith("/"):
+        raise ValueError(f"store_root must be absolute, got {store_root!r}")
+    _validate_lexical_nix_store_path(raw_path, store_root=clean_root)
+    root_parts = [p for p in clean_root.split("/") if p]
+    prefix = ""
+    for part in root_parts:
+        prefix = f"{prefix}/{part}"
+        try:
+            st = os.lstat(prefix)
+        except OSError as exc:
+            raise ValueError(f"cannot stat Nix store prefix {prefix!r}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Nix store prefix {prefix!r} must be a real directory (not a symlink)")
+
+    cur = raw_path
+    hops = 0
+    while True:
+        _validate_lexical_nix_store_path(cur, store_root=clean_root)
+        rel = cur[len(clean_root) + 1:]
+        parts = rel.split("/")
+        walk = clean_root
+        followed = False
+        for idx, part in enumerate(parts):
+            walk = f"{walk}/{part}"
+            try:
+                st = os.lstat(walk)
+            except OSError as exc:
+                raise ValueError(f"cannot stat flake-registry path component {walk!r}: {exc}") from exc
+            if stat.S_ISLNK(st.st_mode):
+                hops += 1
+                if hops > 40:
+                    raise ValueError(f"too many symlink hops resolving flake-registry path {raw_path!r}")
+                target = os.readlink(walk)
+                if "\x00" in target:
+                    raise ValueError(f"NUL byte in symlink target at {walk!r}")
+                if target.startswith("/"):
+                    resolved_link = os.path.normpath(target)
+                else:
+                    resolved_link = os.path.normpath(os.path.join(os.path.dirname(walk), target))
+                remaining = parts[idx + 1:]
+                cur = os.path.normpath(os.path.join(resolved_link, *remaining)) if remaining else resolved_link
+                _validate_lexical_nix_store_path(cur, store_root=clean_root)
+                followed = True
+                break
+        if not followed:
+            final_path = walk
+            break
+    _validate_lexical_nix_store_path(final_path, store_root=clean_root)
+    final_st = os.lstat(final_path)
+    if not stat.S_ISREG(final_st.st_mode):
+        raise ValueError(f"flake-registry path {raw_path!r} resolved to non-regular file {final_path!r}")
+    real_final = os.path.realpath(raw_path)
+    if real_final != final_path:
+        raise ValueError(
+            f"flake-registry realpath mismatch for {raw_path!r}: {real_final!r} != {final_path!r}"
+        )
+    return {
+        "raw_path": raw_path,
+        "resolved_path": final_path,
+        "is_regular_file": True,
+        "immutable_store_verified": True,
+    }
+
+
+def _make_remote_store_registry_verifier(target_ssh: str, runner) -> Callable[[str], dict[str, Any]]:
+    remote_code = (
+        "import json, os, re, stat, sys\n"
+        "entry_re = re.compile(r'^[0-9abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+_.-]+$')\n"
+        "clean_root = '/nix/store'\n"
+        "def vlex(path):\n"
+        "    if not isinstance(path, str) or not path or '//' in path or path.endswith('/'):\n"
+        "        raise ValueError(f'non-canonical store path: {path!r}')\n"
+        "    if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in path):\n"
+        "        raise ValueError(f'invalid chars in store path: {path!r}')\n"
+        "    if not path.startswith(clean_root + '/'):\n"
+        "        raise ValueError(f'path outside /nix/store: {path!r}')\n"
+        "    parts = path[len(clean_root) + 1:].split('/')\n"
+        "    if not parts or any(p in ('', '.', '..') for p in parts) or not entry_re.fullmatch(parts[0]):\n"
+        "        raise ValueError(f'invalid /nix/store entry: {path!r}')\n"
+        "raw_path = sys.argv[1]\n"
+        "vlex(raw_path)\n"
+        "prefix = ''\n"
+        "for part in ('nix', 'store'):\n"
+        "    prefix = f'{prefix}/{part}'\n"
+        "    st = os.lstat(prefix)\n"
+        "    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):\n"
+        "        raise ValueError(f'prefix {prefix!r} must be real dir')\n"
+        "cur = raw_path\n"
+        "hops = 0\n"
+        "while True:\n"
+        "    vlex(cur)\n"
+        "    parts = cur[len(clean_root) + 1:].split('/')\n"
+        "    walk = clean_root\n"
+        "    followed = False\n"
+        "    for idx, part in enumerate(parts):\n"
+        "        walk = f'{walk}/{part}'\n"
+        "        st = os.lstat(walk)\n"
+        "        if stat.S_ISLNK(st.st_mode):\n"
+        "            hops += 1\n"
+        "            if hops > 40: raise ValueError('too many symlink hops')\n"
+        "            target = os.readlink(walk)\n"
+        "            if '\\x00' in target: raise ValueError('NUL in symlink')\n"
+        "            rl = os.path.normpath(target if target.startswith('/') else os.path.join(os.path.dirname(walk), target))\n"
+        "            rem = parts[idx + 1:]\n"
+        "            cur = os.path.normpath(os.path.join(rl, *rem)) if rem else rl\n"
+        "            vlex(cur)\n"
+        "            followed = True\n"
+        "            break\n"
+        "    if not followed:\n"
+        "        final_path = walk\n"
+        "        break\n"
+        "vlex(final_path)\n"
+        "if not stat.S_ISREG(os.lstat(final_path).st_mode):\n"
+        "    raise ValueError(f'non-regular target: {final_path!r}')\n"
+        "if os.path.realpath(raw_path) != final_path:\n"
+        "    raise ValueError('realpath mismatch')\n"
+        "print(json.dumps({'raw_path': raw_path, 'resolved_path': final_path, 'is_regular_file': True, 'immutable_store_verified': True}))\n"
+    )
+
+    def _verify(raw_path: str) -> dict[str, Any]:
+        _validate_lexical_nix_store_path(raw_path)
+        cmd = f"python3 -I -B -c {shlex.quote(remote_code)} {shlex.quote(raw_path)}"
+        proc = _run_with_optional_timeout(
+            runner,
+            shlex.split(_wrap_ssh_cmd(target_ssh, cmd)),
+            label="verify remote immutable flake-registry store path",
+            timeout=DEFAULT_REGISTRY_PROBE_TIMEOUT_SECONDS,
+        )
+        try:
+            payload = json.loads(proc.stdout or "")
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"remote store registry verifier returned invalid JSON: {exc}") from exc
+        if not isinstance(payload, dict) or payload.get("immutable_store_verified") is not True:
+            raise ValueError(f"remote store registry verification failed for {raw_path!r}: {payload!r}")
+        resolved = payload.get("resolved_path")
+        if not isinstance(resolved, str):
+            raise ValueError(f"remote store registry verifier missing resolved_path for {raw_path!r}")
+        _validate_lexical_nix_store_path(resolved)
+        return payload
+
+    return _verify
+
+
 def _default_effective_registry_probe(
     ctx: dict[str, Any],
     *,
     runner,
     target_ssh: str | None = None,
     upgrade_cmd: str = DEFAULT_PINNED_UPGRADE_CMD,
-) -> dict[str, str]:
+    store_path_verifier: Callable[[str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     env_files = ctx.get("environment_files") or []
     if env_files:
         raise ValueError(
@@ -2914,7 +3349,7 @@ def _default_effective_registry_probe(
         DEFAULT_NIX_EVAL_BIN,
     ]
 
-    def _run_nix(subargs: list[str], label: str) -> str:
+    def _run_nix(subargs: list[str], label: str) -> tuple[str, str]:
         cmd_argv = [*base_argv, *subargs]
         final_argv = (
             shlex.split(_wrap_ssh_cmd(target_ssh, shlex.join(cmd_argv)))
@@ -2927,27 +3362,54 @@ def _default_effective_registry_probe(
             label=label,
             timeout=DEFAULT_REGISTRY_PROBE_TIMEOUT_SECONDS,
         )
-        return proc.stdout or ""
+        err = (proc.stderr or "").strip()
+        if err:
+            raise ValueError(
+                f"{label} emitted unexpected stderr (possible cache fallback or Nix warning): {err!r}"
+            )
+        return proc.stdout or "", proc.stderr or ""
 
-    use_registries = _run_nix(["--offline", "config", "show", "use-registries"], "probe nix use-registries")
-    flake_registry = _run_nix(["--offline", "config", "show", "flake-registry"], "probe nix flake-registry")
-    offline_registry_list = _run_nix(["--offline", "registry", "list"], "probe nix offline registry list")
+    use_registries, _ = _run_nix(["--offline", "config", "show", "use-registries"], "probe nix use-registries")
+    flake_registry, _ = _run_nix(["--offline", "config", "show", "flake-registry"], "probe nix flake-registry")
+    offline_registry_list, _ = _run_nix(["--offline", "registry", "list"], "probe nix offline registry list")
     fr = flake_registry.strip()
-    if fr == "" or fr.startswith("/nix/store/"):
+    if fr == "":
         return {
             "use_registries": use_registries,
-            "flake_registry": fr,
+            "flake_registry": "",
             "registry_freshness": "offline-local-only",
             "registry_list": offline_registry_list,
         }
-    refreshed_registry_list = _run_nix(["--refresh", "registry", "list"], "probe nix refreshed registry list")
-    return {
-        "use_registries": use_registries,
-        "flake_registry": fr,
-        "registry_freshness": "refreshed",
-        "offline_registry_list": offline_registry_list,
-        "registry_list": refreshed_registry_list,
-    }
+    if fr.startswith("/"):
+        verifier = store_path_verifier or (
+            _make_remote_store_registry_verifier(target_ssh, runner)
+            if target_ssh
+            else _verify_immutable_nix_store_file
+        )
+        store_info = verifier(fr)
+        return {
+            "use_registries": use_registries,
+            "flake_registry": fr,
+            "flake_registry_resolved": store_info["resolved_path"],
+            "flake_registry_immutable_verified": True,
+            "registry_freshness": "offline-local-only",
+            "registry_list": offline_registry_list,
+        }
+    if fr.startswith(("https://", "http://")):
+        refreshed_registry_list, _refresh_err = _run_nix(
+            ["--refresh", "registry", "list"],
+            "probe nix refreshed registry list",
+        )
+        return {
+            "use_registries": use_registries,
+            "flake_registry": fr,
+            "registry_freshness": "refreshed",
+            "refresh_verified": True,
+            "refresh_stderr": "",
+            "offline_registry_list": offline_registry_list,
+            "registry_list": refreshed_registry_list,
+        }
+    raise ValueError(f"unsupported or mutable Nix flake-registry source {fr!r}")
 
 
 def _verify_effective_nix_registry(
@@ -2960,7 +3422,7 @@ def _verify_effective_nix_registry(
     runner,
     target_ssh: str | None = None,
     upgrade_cmd: str = DEFAULT_PINNED_UPGRADE_CMD,
-    effective_registry_probe: Callable[[dict[str, Any]], dict[str, str]] | None = None,
+    effective_registry_probe: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> None:
     ctx = _extract_service_exec_context(unit_text)
     forbidden = ctx.get("forbidden_directives") or {}
@@ -3000,12 +3462,41 @@ def _verify_effective_nix_registry(
     if not isinstance(raw_fr, str):
         raise ValueError("effective Nix registry probe missing flake_registry string")
     fr = raw_fr.strip()
-    is_local_immutable = fr == "" or fr.startswith("/nix/store/")
-    if not is_local_immutable and probe_out.get("registry_freshness") != "refreshed":
-        raise ValueError(
-            f"effective Nix global flake-registry {fr!r} is mutable/remote; "
-            f"refreshed registry probe required (got {probe_out.get('registry_freshness')!r})"
-        )
+    if fr == "":
+        pass
+    elif fr.startswith("/"):
+        _validate_lexical_nix_store_path(fr)
+        if probe_out.get("flake_registry_immutable_verified") is not True:
+            raise ValueError(
+                f"effective Nix flake-registry {fr!r} lacks verified immutable /nix/store containment"
+            )
+        resolved_fr = probe_out.get("flake_registry_resolved")
+        if not isinstance(resolved_fr, str):
+            raise ValueError(
+                f"effective Nix flake-registry {fr!r} missing flake_registry_resolved string"
+            )
+        _validate_lexical_nix_store_path(resolved_fr)
+    elif fr.startswith(("https://", "http://")):
+        if probe_out.get("registry_freshness") != "refreshed":
+            raise ValueError(
+                f"effective Nix global flake-registry {fr!r} is mutable/remote; "
+                f"refreshed registry probe required (got {probe_out.get('registry_freshness')!r})"
+            )
+        if probe_out.get("refresh_verified") is not True:
+            raise ValueError(
+                f"effective Nix global flake-registry {fr!r} refresh was not verified"
+            )
+        refresh_stderr = probe_out.get("refresh_stderr")
+        if not isinstance(refresh_stderr, str) or refresh_stderr.strip() != "":
+            raise ValueError(
+                f"nix --refresh registry list reported stderr/cache fallback for {fr!r}: {refresh_stderr!r}"
+            )
+        if not isinstance(probe_out.get("offline_registry_list"), str):
+            raise ValueError(
+                f"effective Nix global flake-registry {fr!r} missing offline_registry_list string"
+            )
+    else:
+        raise ValueError(f"unsupported or mutable Nix flake-registry source {fr!r}")
 
     def _check_registry_list(reg_list_text: Any, view_label: str) -> None:
         if not isinstance(reg_list_text, str):
@@ -3089,6 +3580,10 @@ def _verify_upgrade_unit_target(
     exec_starts = _extract_effective_exec_starts(unit_text)
     if not exec_starts:
         raise ValueError("nixos-upgrade.service has no effective ExecStart= line")
+    if len(exec_starts) != 1:
+        raise ValueError(
+            f"expected exactly 1 effective ExecStart= line in nixos-upgrade.service, found {len(exec_starts)}"
+        )
 
     flake_uris: list[str] = []
     inspected_scripts: list[str] = []
@@ -3096,13 +3591,21 @@ def _verify_upgrade_unit_target(
         tokens = shlex.split(entry)
         if not tokens:
             continue
-        exec_path, _has_at = _strip_systemd_exec_prefixes(tokens[0])
+        exec_path, prefixes = _parse_systemd_exec_prefixes(tokens[0])
         if not exec_path:
             raise ValueError(f"malformed ExecStart entry in nixos-upgrade.service: {entry!r}")
+        if "@" in prefixes:
+            raise ValueError(
+                f"unsupported '@' argv0 ExecStart prefix in nixos-upgrade.service: {entry!r}"
+            )
         if Path(exec_path).name == "nixos-rebuild":
             flake_uris.extend(_extract_flake_uris_from_tokens(tokens[1:]))
             inspected_scripts.append(exec_path)
         else:
+            if len(tokens) != 1:
+                raise ValueError(
+                    f"unexpected extra arguments on nixos-upgrade ExecStart script: {entry!r}"
+                )
             body = script_reader(exec_path)
             inspected_scripts.append(exec_path)
             flake_uris.extend(_extract_flake_uris_from_script(body))

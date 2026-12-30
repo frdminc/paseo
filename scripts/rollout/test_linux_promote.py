@@ -11212,12 +11212,14 @@ class LinuxPromoteTests(unittest.TestCase):
                     "use_registries": "true",
                     "flake_registry": "https://channels.nixos.org/flake-registry.json",
                     "registry_freshness": "refreshed",
+                    "refresh_verified": True,
+                    "refresh_stderr": "",
                     "offline_registry_list": ok_row,
                     "registry_list": ok_row + "global git+https://github.com/frdminc/site-djbclark github:evil/site\n",
                 },
             )
         # (c) Disabled or /nix/store immutable global registry passes offline-local-only
-        for label, fr_val in (("disabled", ""), ("store-immutable", "/nix/store/abc-flake-registry.json")):
+        for label, fr_val in (("disabled", ""), ("store-immutable", "/nix/store/" + "a" * 32 + "-flake-registry.json")):
             with self.subTest(m2_local=label):
                 _verify(
                     indirect_body,
@@ -11227,13 +11229,18 @@ class LinuxPromoteTests(unittest.TestCase):
                         "flake_registry": fr,
                         "registry_freshness": "offline-local-only",
                         "registry_list": ok_row,
+                        **(
+                            {"flake_registry_immutable_verified": True, "flake_registry_resolved": fr}
+                            if fr
+                            else {}
+                        ),
                     },
                 )
         # (d) Real _default_effective_registry_probe calls --refresh for URL and skips it for "" / /nix/store/...
         for label, fr_val, expect_refresh in (
             ("url", "https://channels.nixos.org/flake-registry.json", True),
             ("disabled", "", False),
-            ("store", "/nix/store/xyz-flake-registry.json", False),
+            ("store", "/nix/store/" + "b" * 32 + "-flake-registry.json", False),
         ):
             with self.subTest(m2_probe=label):
                 seen_argvs: list[list[str]] = []
@@ -11249,6 +11256,12 @@ class LinuxPromoteTests(unittest.TestCase):
                     {"user": "", "working_directory": "", "env": {}},
                     runner=mock_runner,
                     upgrade_cmd=f"sudo {lp.NIXOS_REBUILD_BIN} switch --flake {{pinned_flake_uri}}",
+                    store_path_verifier=lambda p: {
+                        "raw_path": p,
+                        "resolved_path": p,
+                        "is_regular_file": True,
+                        "immutable_store_verified": True,
+                    },
                 )
                 self.assertEqual(out["registry_freshness"], "refreshed" if expect_refresh else "offline-local-only")
                 has_refresh = any("--refresh" in a for a in seen_argvs)
@@ -11263,7 +11276,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 f"[Service]\nExecStart={unit_script}\n",
                 lambda _ctx: {"use_registries": "true", "flake_registry": "", "registry_freshness": "offline-local-only", "registry_list": ok_row},
             )
-        with self.assertRaisesRegex(ValueError, "no --flake target found"):
+        with self.assertRaisesRegex(ValueError, "unsupported command 'printf'"):
             _verify(
                 "#!/bin/sh\nprintf '%s\\n' nixos-rebuild switch --flake vps-hub-config#vps-hub\n",
                 f"[Service]\nExecStart={unit_script}\n",
@@ -11322,6 +11335,275 @@ class LinuxPromoteTests(unittest.TestCase):
                     self.assertIn("/run/wrappers/bin/sudo -n env -i --chdir=/", captured[0][-1])
                 else:
                     self.assertEqual(captured[0][:5], expected_head)
+
+    def test_r31_quoted_assign_builtins_exec_prefix_cache_fallback_store_symlinks_and_heredoc(self) -> None:
+        unit_script = "/nix/store/fake-upgrade-script/bin/nixos-upgrade-start"
+        indirect_body = "#!/bin/sh\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n"
+        git_entry = {
+            "exact": True,
+            "from": {"id": "vps-hub-config", "type": "indirect"},
+            "to": {
+                "type": "git",
+                "url": "https://github.com/frdminc/site-djbclark",
+                "ref": "deploy-vps-hub",
+                "dir": "nixos",
+            },
+        }
+        reg_json = json.dumps({"version": 2, "flakes": [git_entry]})
+        ok_row = "system flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=deploy-vps-hub\n"
+        ok_probe = lambda _ctx: {
+            "use_registries": "true",
+            "flake_registry": "",
+            "registry_freshness": "offline-local-only",
+            "registry_list": ok_row,
+        }
+
+        def _verify(body: str, unit_text: str, probe_fn=ok_probe, *, host="vps-hub", url=None, branch="deploy-vps-hub"):
+            files = {unit_script: body, lp.SYSTEM_NIX_REGISTRY_PATH: reg_json}
+            return lp._verify_upgrade_unit_target(
+                host=host,
+                deploy_remote_url=url or self.vps_url,
+                deploy_branch=branch,
+                upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, unit_text, ""),
+                script_reader=files.__getitem__,
+                effective_registry_probe=probe_fn,
+            )
+
+        # R31 M1-A: quoted and append assignments to registry-affecting or command-prefix vars fail closed
+        for label, bad_body, pat in (
+            ("double-quoted-xdg", '#!/bin/sh\nXDG_CONFIG_HOME="/fixture/alternate"\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n', "registry-affecting env var 'XDG_CONFIG_HOME'"),
+            ("single-quoted-xdg", "#!/bin/sh\nXDG_CONFIG_HOME='/fixture/alternate'\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n", "registry-affecting env var 'XDG_CONFIG_HOME'"),
+            ("append-xdg", '#!/bin/sh\nXDG_CONFIG_HOME+="/fixture/alternate"\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n', "registry-affecting env var 'XDG_CONFIG_HOME'"),
+            ("quoted-inline-assign", '#!/bin/sh\nFOO="1" nixos-rebuild switch --flake vps-hub-config#vps-hub\n', "leading environment assignment"),
+        ):
+            with self.subTest(m1a=label):
+                with self.assertRaisesRegex(ValueError, pat):
+                    _verify(
+                        bad_body,
+                        f'[Service]\nEnvironment="XDG_CONFIG_HOME=/fixture/initial"\nExecStart={unit_script}\n',
+                    )
+
+        # R31 M1-B: builtins and unsafe expansions paired with a valid stock rebuild line fail closed
+        for label, prefix_line, pat in (
+            ("read-home", "read -r HOME", "unsupported command 'read'"),
+            ("printf-v-home", "printf -v HOME '%s' /alt", "unsupported command 'printf'"),
+            ("declare-xdg", "declare XDG_CONFIG_HOME=/alt", "unsupported command 'declare'"),
+            ("typeset-xdg", "typeset XDG_CONFIG_HOME=/alt", "unsupported command 'typeset'"),
+            ("readonly-xdg", "readonly XDG_CONFIG_HOME=/alt", "unsupported command 'readonly'"),
+            ("mapfile-home", "mapfile -t HOME", "unsupported command 'mapfile'"),
+            ("param-assign-exp", 'foo="${HOME:=/alt}"', "unsupported shell expansion"),
+            ("arith-assign-exp", 'foo="$((HOME=1))"', "arithmetic expansion"),
+            ("cmd-subst-rebuild", 'foo="$(nixos-rebuild switch --flake evil#vps-hub)"', "unsupported shell expansion"),
+        ):
+            with self.subTest(m1b=label):
+                with self.assertRaisesRegex(ValueError, pat):
+                    _verify(
+                        f"#!/bin/sh\n{prefix_line}\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n",
+                        f"[Service]\nExecStart={unit_script}\n",
+                    )
+
+        # R31 M1-C: privileged/invalid ExecStart prefixes and context directives fail closed
+        for label, unit_text, pat in (
+            ("plus-non-root", f'[Service]\nUser=fixture\nEnvironment="HOME=/home/fixture"\nExecStart=+{unit_script}\n', "privileged ExecStart prefix"),
+            ("bang-non-root", f'[Service]\nUser=fixture\nEnvironment="HOME=/home/fixture"\nExecStart=!{unit_script}\n', "privileged ExecStart prefix"),
+            ("bangbang-non-root", f'[Service]\nUser=fixture\nEnvironment="HOME=/home/fixture"\nExecStart=!!{unit_script}\n', "privileged ExecStart prefix"),
+            ("at-prefix", f"[Service]\nExecStart=@{unit_script}\n", "unsupported '@' argv0"),
+            ("protect-home", f"[Service]\nProtectHome=yes\nExecStart={unit_script}\n", "ProtectHome="),
+            ("exec-start-pre", f"[Service]\nExecStartPre=/bin/true\nExecStart={unit_script}\n", "ExecStartPre="),
+            ("multi-exec-start", f"[Service]\nExecStart={unit_script}\nExecStart={unit_script}\n", "expected exactly 1 effective ExecStart="),
+        ):
+            with self.subTest(m1c=label):
+                with self.assertRaisesRegex(ValueError, pat):
+                    _verify(indirect_body, unit_text)
+
+        # R31 M2-A: cache fallback stderr on --refresh fails closed; clean refresh passes
+        def fallback_runner(argv, *, label, timeout=None):
+            if label == "probe nix use-registries":
+                return subprocess.CompletedProcess(argv, 0, "true\n", "")
+            if label == "probe nix flake-registry":
+                return subprocess.CompletedProcess(argv, 0, "https://channels.nixos.org/flake-registry.json\n", "")
+            if label == "probe nix refreshed registry list":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    ok_row,
+                    "warning: unable to download 'https://channels.nixos.org/flake-registry.json': Timeout; using cached version\n",
+                )
+            return subprocess.CompletedProcess(argv, 0, ok_row, "")
+
+        with self.assertRaisesRegex(ValueError, "unexpected stderr.*cache fallback"):
+            lp._default_effective_registry_probe(
+                {"user": "", "working_directory": "", "env": {}},
+                runner=fallback_runner,
+                upgrade_cmd=f"sudo {lp.NIXOS_REBUILD_BIN} switch --flake {{pinned_flake_uri}}",
+            )
+
+        for label, extra, pat in (
+            ("nonempty-stderr", {"refresh_verified": True, "refresh_stderr": "warning: using cached version\n"}, "stderr/cache fallback"),
+            ("refresh-verified-false", {"refresh_verified": False, "refresh_stderr": ""}, "refresh was not verified"),
+            ("missing-refresh-verified", {"refresh_stderr": ""}, "refresh was not verified"),
+        ):
+            with self.subTest(m2a=label):
+                with self.assertRaisesRegex(ValueError, pat):
+                    _verify(
+                        indirect_body,
+                        f"[Service]\nExecStart={unit_script}\n",
+                        lambda _ctx, ex=extra: {
+                            "use_registries": "true",
+                            "flake_registry": "https://channels.nixos.org/flake-registry.json",
+                            "registry_freshness": "refreshed",
+                            "offline_registry_list": ok_row,
+                            "registry_list": ok_row,
+                            **ex,
+                        },
+                    )
+
+        def clean_refresh_runner(argv, *, label, timeout=None):
+            if label == "probe nix use-registries":
+                return subprocess.CompletedProcess(argv, 0, "true\n", "")
+            if label == "probe nix flake-registry":
+                return subprocess.CompletedProcess(argv, 0, "https://channels.nixos.org/flake-registry.json\n", "")
+            return subprocess.CompletedProcess(argv, 0, ok_row, "")
+
+        clean_out = lp._default_effective_registry_probe(
+            {"user": "", "working_directory": "", "env": {}},
+            runner=clean_refresh_runner,
+            upgrade_cmd=f"sudo {lp.NIXOS_REBUILD_BIN} switch --flake {{pinned_flake_uri}}",
+        )
+        self.assertIs(clean_out["refresh_verified"], True)
+        self.assertEqual(clean_out["refresh_stderr"], "")
+        _verify(indirect_body, f"[Service]\nExecStart={unit_script}\n", lambda _ctx: clean_out)
+
+        # R31 M2-B: canonical /nix/store/ path validation and real symlink-containment checks
+        valid_store_fr = "/nix/store/" + "c" * 32 + "-flake-registry.json"
+        for label, bad_fr, extra, pat in (
+            ("dotdot-traversal", "/nix/store/../../etc/evil.json", {"flake_registry_immutable_verified": True, "flake_registry_resolved": valid_store_fr}, "not a canonical"),
+            ("etc-path", "/etc/nix/global-registry.json", {"flake_registry_immutable_verified": True, "flake_registry_resolved": "/etc/nix/global-registry.json"}, "not a canonical"),
+            ("file-url", "file:///etc/nix/global-registry.json", {}, "unsupported or mutable"),
+            ("unverified-store", valid_store_fr, {}, "lacks verified immutable"),
+        ):
+            with self.subTest(m2b_logical=label):
+                with self.assertRaisesRegex(ValueError, pat):
+                    _verify(
+                        indirect_body,
+                        f"[Service]\nExecStart={unit_script}\n",
+                        lambda _ctx, fr=bad_fr, ex=extra: {
+                            "use_registries": "true",
+                            "flake_registry": fr,
+                            "registry_freshness": "offline-local-only",
+                            "registry_list": ok_row,
+                            **ex,
+                        },
+                    )
+
+        store_tmp = self.tmp / "r31-store-test"
+        fake_store = store_tmp / "nix" / "store"
+        outside_dir = store_tmp / "outside"
+        fake_store.mkdir(parents=True)
+        outside_dir.mkdir(parents=True)
+        real_store_root = os.path.realpath(str(fake_store))
+        real_outside = os.path.realpath(str(outside_dir))
+
+        pkg_dir = fake_store / ("0" * 32 + "-pkg")
+        pkg_dir.mkdir()
+        real_reg = pkg_dir / "flake-registry.json"
+        real_reg.write_text("{}", encoding="utf-8")
+        ok_res = lp._verify_immutable_nix_store_file(
+            f"{real_store_root}/{'0' * 32}-pkg/flake-registry.json",
+            store_root=real_store_root,
+        )
+        self.assertIs(ok_res["immutable_store_verified"], True)
+
+        internal_link = fake_store / ("1" * 32 + "-link")
+        internal_link.symlink_to(f"{real_store_root}/{'0' * 32}-pkg/flake-registry.json")
+        link_res = lp._verify_immutable_nix_store_file(
+            f"{real_store_root}/{'1' * 32}-link",
+            store_root=real_store_root,
+        )
+        self.assertEqual(link_res["resolved_path"], f"{real_store_root}/{'0' * 32}-pkg/flake-registry.json")
+
+        outside_file = outside_dir / "outside.json"
+        outside_file.write_text("{}", encoding="utf-8")
+        escape_link = fake_store / ("2" * 32 + "-escape")
+        escape_link.symlink_to(f"{real_outside}/outside.json")
+        with self.assertRaisesRegex(ValueError, "not a canonical"):
+            lp._verify_immutable_nix_store_file(
+                f"{real_store_root}/{'2' * 32}-escape",
+                store_root=real_store_root,
+            )
+
+        bounce_link = outside_dir / "bounce"
+        bounce_link.symlink_to(f"{real_store_root}/{'0' * 32}-pkg/flake-registry.json")
+        to_bounce = fake_store / ("3" * 32 + "-bounce")
+        to_bounce.symlink_to(f"{real_outside}/bounce")
+        with self.assertRaisesRegex(ValueError, "not a canonical"):
+            lp._verify_immutable_nix_store_file(
+                f"{real_store_root}/{'3' * 32}-bounce",
+                store_root=real_store_root,
+            )
+
+        with self.assertRaisesRegex(ValueError, "non-regular file"):
+            lp._verify_immutable_nix_store_file(
+                f"{real_store_root}/{'0' * 32}-pkg",
+                store_root=real_store_root,
+            )
+
+        # R31 M3: here-docs, unsupported wrappers, function defs, process substitution rejected
+        for label, bad_body, pat in (
+            ("heredoc-data", "#!/bin/sh\ncat <<'EOF'\nnixos-rebuild switch --flake vps-hub-config#vps-hub\nEOF\n", "unsupported shell operator '<<'"),
+            ("command-wrapper", "#!/bin/sh\nnixos-rebuild switch --flake vps-hub-config#vps-hub\ncommand nixos-rebuild boot --refresh --flake alternate#alternate\n", "unsupported command 'command'"),
+            ("builtin-wrapper", "#!/bin/sh\nnixos-rebuild switch --flake vps-hub-config#vps-hub\nbuiltin echo hi\n", "unsupported command 'builtin'"),
+            ("func-def", "#!/bin/sh\nnixos-rebuild() { echo hi; }\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n", "unsupported shell syntax"),
+            ("proc-subst", "#!/bin/sh\ncat <(echo hi)\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n", "unsupported shell operator '<\\('"),
+        ):
+            with self.subTest(m3=label):
+                with self.assertRaisesRegex(ValueError, pat):
+                    _verify(bad_body, f"[Service]\nExecStart={unit_script}\n")
+
+        # Full live vps-hub and dann stock NixOS nixos-upgrade-start scripts pass cleanly
+        def _stock_script(flake_arg: str) -> str:
+            return (
+                "#!/nix/store/8favl12dxjfxwzgqq5jh53k2kjn19nn9-bash-5.3p9/bin/bash\n"
+                "set -e\n\n"
+                f"/nix/store/57wmmqhsycldxil6ihsyr06v2f5fscbg-nixos-rebuild-ng-26.05/bin/nixos-rebuild boot --refresh --flake {flake_arg}\n"
+                'booted="$(/nix/store/p7ip75rls2g87d1yy4568djpa244c7ww-coreutils-9.11/bin/readlink /run/booted-system/{initrd,kernel,kernel-modules})"\n'
+                'built="$(/nix/store/p7ip75rls2g87d1yy4568djpa244c7ww-coreutils-9.11/bin/readlink /nix/var/nix/profiles/system/{initrd,kernel,kernel-modules})"\n\n'
+                'current_time="$(/nix/store/p7ip75rls2g87d1yy4568djpa244c7ww-coreutils-9.11/bin/date +%H:%M)"\n\n'
+                'lower="03:00"\n'
+                'upper="05:00"\n\n'
+                'if [[ "${lower}" < "${upper}" ]]; then\n'
+                '  if [[ "${current_time}" > "${lower}" ]] && \\\n'
+                '     [[ "${current_time}" < "${upper}" ]]; then\n'
+                '    do_reboot="true"\n'
+                "  else\n"
+                '    do_reboot="false"\n'
+                "  fi\n"
+                "else\n"
+                '  if [[ "${current_time}" < "${upper}" ]] || \\\n'
+                '     [[ "${current_time}" > "${lower}" ]]; then\n'
+                '    do_reboot="true"\n'
+                "  else\n"
+                '    do_reboot="false"\n'
+                "  fi\n"
+                "fi\n\n"
+                'if [ "${booted}" = "${built}" ]; then\n'
+                f"  /nix/store/57wmmqhsycldxil6ihsyr06v2f5fscbg-nixos-rebuild-ng-26.05/bin/nixos-rebuild switch --refresh --flake {flake_arg}\n"
+                'elif [ "${do_reboot}" != true ]; then\n'
+                '  echo "Outside of configured reboot window, skipping."\n\n'
+                "else\n"
+                "  /nix/store/c07lnqjmlanqigp5g007i561n0gmb95l-systemd-260.5/bin/shutdown -r +1\n"
+                "fi\n"
+            )
+
+        _verify(_stock_script("vps-hub-config#vps-hub"), f"[Service]\nExecStart={unit_script}\n")
+        _verify(
+            _stock_script("github:djbclark/site-dann/deploy-dann?dir=nixos#dann"),
+            f"[Service]\nExecStart={unit_script}\n",
+            host="dann",
+            url=self.dann_url,
+            branch="deploy-dann",
+        )
 
 
 if __name__ == "__main__":
