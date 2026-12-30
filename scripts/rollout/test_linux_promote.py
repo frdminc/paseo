@@ -29,6 +29,48 @@ import linux_promote as lp  # noqa: E402
 import mac_canary_receipt as mcr  # noqa: E402
 
 
+def _make_loaded_unit_stdout(unit_text: str) -> str:
+    fragment = "/etc/systemd/system/nixos-upgrade.service"
+    cat_headers = [
+        raw.strip()[2:].strip().split(" -> ", 1)[0]
+        for raw in unit_text.splitlines()
+        if raw.strip().startswith("# /")
+    ]
+    dropins = [h for h in cat_headers if h != fragment]
+    user = ""
+    wd = ""
+    env: dict[str, str] = {}
+    try:
+        ctx = lp._extract_service_exec_context(unit_text)
+        user = ctx["user"]
+        wd = ctx["working_directory"]
+        env = ctx["env"]
+    except ValueError:
+        pass
+    env_str = shlex.join(f"{k}={v}" for k, v in sorted(env.items())) if env else ""
+    return (
+        "LoadState=loaded\n"
+        "NeedDaemonReload=no\n"
+        f"FragmentPath={fragment}\n"
+        f"DropInPaths={' '.join(dropins)}\n"
+        "PAMName=\n"
+        f"User={user}\n"
+        f"WorkingDirectory={wd}\n"
+        f"Environment={env_str}\n"
+    )
+
+
+def _make_unit_runner(unit_text: str, *, loaded_stdout: str | None = None):
+    eff_loaded = _make_loaded_unit_stdout(unit_text) if loaded_stdout is None else loaded_stdout
+
+    def _run(argv, *, label="inspect nixos-upgrade unit", **kw):
+        if label == "inspect nixos-upgrade loaded state":
+            return subprocess.CompletedProcess(argv, 0, eff_loaded, "")
+        return subprocess.CompletedProcess(argv, 0, unit_text, "")
+
+    return _run
+
+
 def _hex(ch: str, n: int = 64) -> str:
     return ch * n
 
@@ -502,6 +544,8 @@ class LinuxPromoteTests(unittest.TestCase):
                 )
             if label == "inspect nixos-upgrade unit":
                 return subprocess.CompletedProcess(argv, 0, effective_unit, "")
+            if label == "inspect nixos-upgrade loaded state":
+                return subprocess.CompletedProcess(argv, 0, _make_loaded_unit_stdout(effective_unit), "")
             if label == "check nixos-upgrade.timer excluded":
                 return subprocess.CompletedProcess(argv, 0, effective_timer_excl, "")
             if label == "check nixos-upgrade.timer state":
@@ -652,7 +696,7 @@ class LinuxPromoteTests(unittest.TestCase):
             deploy_remote_url="git@github.com:djbclark/site-djbclark.git",
             deploy_branch="deploy-vps-hub",
             upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
-            runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, vps_unit, ""),
+            runner=_make_unit_runner(vps_unit),
         )
         self.assertEqual(info_vps["canonical_repo"], "github.com/djbclark/site-djbclark")
         self.assertEqual(info_vps["deploy_branch"], "deploy-vps-hub")
@@ -665,7 +709,7 @@ class LinuxPromoteTests(unittest.TestCase):
             deploy_remote_url="https://github.com/djbclark/site-dann.git",
             deploy_branch="deploy-dann",
             upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
-            runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, dann_unit, ""),
+            runner=_make_unit_runner(dann_unit),
         )
         self.assertEqual(info_dann["canonical_repo"], "github.com/djbclark/site-dann")
         self.assertEqual(info_dann["deploy_branch"], "deploy-dann")
@@ -678,7 +722,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 deploy_remote_url="https://github.com/djbclark/site-dann.git",
                 deploy_branch="deploy-dann",
                 upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
-                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, vps_unit, ""),
+                runner=_make_unit_runner(vps_unit),
             )
 
         # 4. Wrong host attr (#dann on vps-hub) -> FAIL
@@ -694,7 +738,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 deploy_remote_url="https://github.com/djbclark/site-djbclark.git",
                 deploy_branch="deploy-vps-hub",
                 upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
-                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, f"[Service]\nExecStart={bad_attr}\n", ""),
+                runner=_make_unit_runner(f"[Service]\nExecStart={bad_attr}\n"),
             )
 
         # 5. Missing ExecStart store script -> FAIL
@@ -704,9 +748,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 deploy_remote_url="https://github.com/djbclark/site-djbclark.git",
                 deploy_branch="deploy-vps-hub",
                 upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
-                runner=lambda argv, **kw: subprocess.CompletedProcess(
-                    argv, 0, "[Service]\nExecStart=/nix/store/nonexistent/bin/nixos-upgrade-start\n", ""
-                ),
+                runner=_make_unit_runner("[Service]\nExecStart=/nix/store/nonexistent/bin/nixos-upgrade-start\n"),
             )
 
     def test_scheduled_timer_and_queued_jobs_block_before_push_and_activation(self) -> None:
@@ -10728,8 +10770,7 @@ class LinuxPromoteTests(unittest.TestCase):
             },
         }
 
-        def unit_runner(argv, **kw):
-            return subprocess.CompletedProcess(argv, 0, unit_text, "")
+        unit_runner = _make_unit_runner(unit_text)
 
         def ok_git_probe(ctx):
             return {
@@ -10874,7 +10915,7 @@ class LinuxPromoteTests(unittest.TestCase):
                     deploy_remote_url=deploy_url or self.vps_url,
                     deploy_branch=branch,
                     upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
-                    runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, custom_unit_text or unit_text, ""),
+                    runner=_make_unit_runner(custom_unit_text or unit_text),
                     script_reader=reader,
                     effective_registry_probe=probe,
                 )
@@ -10983,10 +11024,8 @@ class LinuxPromoteTests(unittest.TestCase):
             deploy_remote_url=self.vps_url,
             deploy_branch="deploy-vps-hub",
             upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
-            runner=lambda argv, **kw: subprocess.CompletedProcess(
-                argv, 0,
-                f"[Service]\nUser=builder\nWorkingDirectory=/var/lib/nix\nEnvironment=\"HOME=/var/lib/builder\"\nExecStart={unit_script}\n",
-                "",
+            runner=_make_unit_runner(
+                f"[Service]\nUser=builder\nWorkingDirectory=/var/lib/nix\nEnvironment=\"HOME=/var/lib/builder\"\nExecStart={unit_script}\n"
             ),
             script_reader={unit_script: indirect_body, lp.SYSTEM_NIX_REGISTRY_PATH: make_registry([git_entry])}.__getitem__,
             effective_registry_probe=capture_probe,
@@ -11144,7 +11183,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 deploy_remote_url=self.vps_url,
                 deploy_branch="deploy-vps-hub",
                 upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
-                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, unit_text, ""),
+                runner=_make_unit_runner(unit_text),
                 script_reader=files.__getitem__,
                 effective_registry_probe=probe_fn,
             )
@@ -11365,7 +11404,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 deploy_remote_url=url or self.vps_url,
                 deploy_branch=branch,
                 upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
-                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, unit_text, ""),
+                runner=_make_unit_runner(unit_text),
                 script_reader=files.__getitem__,
                 effective_registry_probe=probe_fn,
             )
@@ -11639,7 +11678,7 @@ class LinuxPromoteTests(unittest.TestCase):
                 deploy_remote_url=self.vps_url,
                 deploy_branch="deploy-vps-hub",
                 upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
-                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, unit_text, ""),
+                runner=_make_unit_runner(unit_text),
                 script_reader=files.__getitem__,
                 effective_registry_probe=probe_fn,
             )
@@ -11814,6 +11853,210 @@ class LinuxPromoteTests(unittest.TestCase):
             "[Service]\nExecStart=/nix/store/nr/bin/nixos-rebuild switch --refresh --flake vps-hub-config#vps-hub\n",
         )
         self.assertEqual(direct_ok["raw_flake_uri"], "vps-hub-config#vps-hub")
+
+    def test_r33_pam_loaded_unit_reload_and_shell_glob_safety(self) -> None:
+        unit_script = "/nix/store/fake-upgrade-script/bin/nixos-upgrade-start"
+        bash_body = "#!/nix/store/bash/bin/bash\nset -e\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n"
+        git_entry = {
+            "exact": True,
+            "from": {"id": "vps-hub-config", "type": "indirect"},
+            "to": {
+                "type": "git",
+                "url": "https://github.com/frdminc/site-djbclark",
+                "ref": "deploy-vps-hub",
+                "dir": "nixos",
+            },
+        }
+        reg_json = json.dumps({"version": 2, "flakes": [git_entry]})
+        ok_row = "system flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=deploy-vps-hub\n"
+        ok_probe = lambda _ctx: {
+            "use_registries": "true",
+            "flake_registry": "",
+            "registry_freshness": "offline-local-only",
+            "registry_list": ok_row,
+        }
+
+        def _verify(
+            body: str,
+            unit_text: str,
+            *,
+            loaded_stdout: str | None = None,
+            host: str = "vps-hub",
+            url: str | None = None,
+            branch: str = "deploy-vps-hub",
+            root_glob_checker=None,
+        ):
+            files = {unit_script: body, lp.SYSTEM_NIX_REGISTRY_PATH: reg_json}
+            return lp._verify_upgrade_unit_target(
+                host=host,
+                deploy_remote_url=url or self.vps_url,
+                deploy_branch=branch,
+                upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                runner=_make_unit_runner(unit_text, loaded_stdout=loaded_stdout),
+                script_reader=files.__getitem__,
+                effective_registry_probe=ok_probe,
+                root_glob_checker=root_glob_checker,
+            )
+
+        # R33 M1: PAMName=, unmodeled [Service] directives, and empty resets
+        with self.assertRaisesRegex(ValueError, "PAMName="):
+            _verify(
+                bash_body,
+                f'[Service]\nUser=fixture\nEnvironment="HOME=/home/fixture"\nPAMName=fixture\nExecStart={unit_script}\n',
+            )
+        for label, bad_dir, pat in (
+            ("import-cred", "ImportCredential=foo", "unsupported \\[Service\\] directive"),
+            ("exec-start-post", "ExecStartPost=/bin/true", "unsupported \\[Service\\] directive"),
+        ):
+            with self.subTest(m1_dir=label):
+                with self.assertRaisesRegex(ValueError, pat):
+                    _verify(bash_body, f"[Service]\n{bad_dir}\nExecStart={unit_script}\n")
+
+        # Empty-value resets clear PAMName= and unmodeled directives cleanly
+        _verify(
+            bash_body,
+            f"[Service]\nPAMName=fixture\nPAMName=\nImportCredential=foo\nImportCredential=\nExecStart={unit_script}\n",
+        )
+
+        # Disk-vs-loaded drift: clean systemctl cat, drifting loaded state
+        clean_unit = f"# /etc/systemd/system/nixos-upgrade.service\n[Service]\nExecStart={unit_script}\n"
+        base_loaded = {
+            "LoadState": "loaded",
+            "NeedDaemonReload": "no",
+            "FragmentPath": "/etc/systemd/system/nixos-upgrade.service",
+            "DropInPaths": "",
+            "PAMName": "",
+            "User": "",
+            "WorkingDirectory": "",
+            "Environment": "",
+        }
+        for label, overrides, pat in (
+            ("daemon-reload-needed", {"NeedDaemonReload": "yes"}, "NeedDaemonReload='yes'"),
+            ("removed-dropin-still-loaded", {"DropInPaths": "/etc/systemd/system/nixos-upgrade.service.d/removed.conf"}, "missing from systemctl cat"),
+            ("loaded-bash-env", {"Environment": "BASH_ENV=/fixture/evil.sh"}, "unsupported Environment="),
+            ("loaded-pam", {"PAMName": "fixture"}, "PAMName='fixture'"),
+            ("loaded-user-mismatch", {"User": "other"}, "User='other' != disk"),
+            ("loaded-wd-mismatch", {"WorkingDirectory": "/tmp"}, "WorkingDirectory='/tmp' != disk"),
+        ):
+            with self.subTest(m1_loaded=label):
+                kv = {**base_loaded, **overrides}
+                loaded_out = "\n".join(f"{k}={v}" for k, v in kv.items()) + "\n"
+                with self.assertRaisesRegex(ValueError, pat):
+                    _verify(bash_body, clean_unit, loaded_stdout=loaded_out)
+
+        # R33 M2: REAL /bin/bash argv expansion proof under a WorkingDirectory with matching glob entry
+        wd = self.tmp / "r33-glob-wd"
+        target_file = wd / "github:djbclark" / "site-dann" / "deploy-dannXdir=nixos#dann"
+        target_file.parent.mkdir(parents=True)
+        target_file.write_text("", encoding="utf-8")
+        dann_uri = "github:djbclark/site-dann/deploy-dann?dir=nixos#dann"
+        expanded_uri = "github:djbclark/site-dann/deploy-dannXdir=nixos#dann"
+        wd_unit = f"[Service]\nWorkingDirectory={wd}\nExecStart={unit_script}\n"
+
+        def _bash_observed_flake(script_body: str) -> str:
+            stub = (
+                "nixos-rebuild() {\n"
+                "  printf '%s\\n' \"$@\"\n"
+                "}\n"
+            )
+            body_lines = script_body.splitlines()
+            rest = "\n".join(body_lines[1:]) if body_lines and body_lines[0].startswith("#!") else script_body
+            proc = subprocess.run(
+                ["/bin/bash", "-c", stub + rest],
+                cwd=str(wd),
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            args = proc.stdout.splitlines()
+            return args[args.index("--flake") + 1]
+
+        unquoted_dann = f"#!/bin/bash\nnixos-rebuild switch --flake {dann_uri}\n"
+        self.assertEqual(_bash_observed_flake(unquoted_dann), expanded_uri)
+        with self.assertRaisesRegex(ValueError, "unquoted shell glob metacharacter"):
+            _verify(unquoted_dann, wd_unit, host="dann", url=self.dann_url, branch="deploy-dann")
+
+        # Standalone _extract_flake_uris_from_script strictly rejects unquoted ? without set -f
+        with self.assertRaisesRegex(ValueError, "unquoted shell glob metacharacter"):
+            lp._extract_flake_uris_from_script(unquoted_dann)
+
+        # Single-quoted, double-quoted, escaped, top-level set -f, and top-level set -o noglob preserve literal URI
+        for label, body in (
+            ("single-quoted", f"#!/bin/bash\nnixos-rebuild switch --flake '{dann_uri}'\n"),
+            ("double-quoted", f'#!/bin/bash\nnixos-rebuild switch --flake "{dann_uri}"\n'),
+            ("escaped-qmark", "#!/bin/bash\nnixos-rebuild switch --flake github:djbclark/site-dann/deploy-dann\\?dir=nixos#dann\n"),
+            ("set-dash-f", f"#!/bin/bash\nset -f\nnixos-rebuild switch --flake {dann_uri}\n"),
+            ("set-o-noglob", f"#!/bin/bash\nset -o noglob\nnixos-rebuild switch --flake {dann_uri}\n"),
+        ):
+            with self.subTest(m2_safe=label):
+                self.assertEqual(_bash_observed_flake(body), dann_uri)
+                res = _verify(body, wd_unit, host="dann", url=self.dann_url, branch="deploy-dann")
+                self.assertEqual(res["raw_flake_uri"], dann_uri)
+
+        # Conditional or toggled-off noglob fails closed
+        for label, bad_body in (
+            ("conditional-set-f", f"#!/bin/bash\nif [ 1 = 1 ]; then set -f; fi\nnixos-rebuild switch --flake {dann_uri}\n"),
+            ("set-f-then-plus-f", f"#!/bin/bash\nset -f\nset +f\nnixos-rebuild switch --flake {dann_uri}\n"),
+            ("noglob-then-plus-o", f"#!/bin/bash\nset -o noglob\nset +o noglob\nnixos-rebuild switch --flake {dann_uri}\n"),
+        ):
+            with self.subTest(m2_noglob_reset=label):
+                with self.assertRaisesRegex(ValueError, "unquoted shell glob metacharacter"):
+                    _verify(bad_body, wd_unit, host="dann", url=self.dann_url, branch="deploy-dann")
+
+        # Direct ExecStart bypasses shell, so WorkingDirectory glob does not apply
+        direct_dann = _verify(
+            bash_body,
+            f"[Service]\nWorkingDirectory={wd}\nExecStart=/nix/store/nr/bin/nixos-rebuild switch --flake {dann_uri}\n",
+            host="dann",
+            url=self.dann_url,
+            branch="deploy-dann",
+        )
+        self.assertEqual(direct_dann["raw_flake_uri"], dann_uri)
+
+        # Root-only live-dann fallback invariants
+        root_unit = f"[Service]\nExecStart={unit_script}\n"
+        with self.assertRaisesRegex(ValueError, "prefix exists"):
+            def _fail_checker(_seg: str) -> None:
+                raise ValueError("prefix exists")
+            _verify(
+                unquoted_dann,
+                root_unit,
+                host="dann",
+                url=self.dann_url,
+                branch="deploy-dann",
+                root_glob_checker=_fail_checker,
+            )
+        with self.assertRaisesRegex(ValueError, "unquoted shell glob metacharacter"):
+            _verify(
+                unquoted_dann,
+                f'[Service]\nUser=fixture\nEnvironment="HOME=/home/fixture"\nExecStart={unit_script}\n',
+                host="dann",
+                url=self.dann_url,
+                branch="deploy-dann",
+                root_glob_checker=lambda _seg: None,
+            )
+        for label, bad_body in (
+            ("star-glob", "#!/bin/bash\nnixos-rebuild switch --flake github:djbclark/site-dann/*#dann\n"),
+            ("bracket-glob", "#!/bin/bash\nnixos-rebuild switch --flake github:djbclark/site-dann/deploy-[a]ann#dann\n"),
+            ("first-seg-qmark", "#!/bin/bash\nnixos-rebuild switch --flake vps-hub?config#vps-hub\n"),
+            ("flag-glob", "#!/bin/bash\nnixos-rebuild switch --refresh* --flake vps-hub-config#vps-hub\n"),
+        ):
+            with self.subTest(m2_root_reject=label):
+                with self.assertRaisesRegex(ValueError, "unquoted shell glob metacharacter"):
+                    _verify(bad_body, root_unit, host="dann", url=self.dann_url, branch="deploy-dann", root_glob_checker=lambda _seg: None)
+
+        seen_segs: list[str] = []
+        root_ok = _verify(
+            unquoted_dann,
+            root_unit,
+            host="dann",
+            url=self.dann_url,
+            branch="deploy-dann",
+            root_glob_checker=seen_segs.append,
+        )
+        self.assertEqual(root_ok["raw_flake_uri"], dann_uri)
+        self.assertEqual(seen_segs, ["github:djbclark"])
 
 
 if __name__ == "__main__":

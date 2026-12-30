@@ -211,6 +211,15 @@ class LinuxRollbackTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "status": "RELEASED"}), "")
             if label == "inspect nixos-upgrade unit":
                 return subprocess.CompletedProcess(argv, 0, f"[Service]\nExecStart={self.unit_script}\n", "")
+            if label == "inspect nixos-upgrade loaded state":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    "LoadState=loaded\nNeedDaemonReload=no\n"
+                    "FragmentPath=/etc/systemd/system/nixos-upgrade.service\n"
+                    "DropInPaths=\nPAMName=\nUser=\nWorkingDirectory=\nEnvironment=\n",
+                    "",
+                )
             if label == "check nixos-upgrade.service inactive":
                 state_out = (
                     "ActiveState=inactive\nSubState=dead\nLoadState=loaded\n"
@@ -2099,12 +2108,24 @@ class LinuxRollbackTests(unittest.TestCase):
             unit_script: "#!/bin/sh\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n",
             lp.SYSTEM_NIX_REGISTRY_PATH: registry_json,
         }
+        def _ind_runner(argv, *, label="inspect nixos-upgrade unit", **kw):
+            if label == "inspect nixos-upgrade loaded state":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    "LoadState=loaded\nNeedDaemonReload=no\n"
+                    "FragmentPath=/etc/systemd/system/nixos-upgrade.service\n"
+                    "DropInPaths=\nPAMName=\nUser=\nWorkingDirectory=\nEnvironment=\n",
+                    "",
+                )
+            return subprocess.CompletedProcess(argv, 0, unit_text, "")
+
         unit_info = lp._verify_upgrade_unit_target(
             host="vps-hub",
             deploy_remote_url=self.vps_url,
             deploy_branch="deploy-vps-hub",
             upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
-            runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, unit_text, ""),
+            runner=_ind_runner,
             script_reader=files.__getitem__,
             effective_registry_probe=lambda _ctx: {
                 "use_registries": "true",

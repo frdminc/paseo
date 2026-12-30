@@ -99,6 +99,20 @@ DEFAULT_TIMER_STATE_CMD = (
 DEFAULT_SERVICE_STATE_CMD = (
     "systemctl show -p ActiveState -p SubState -p LoadState -p InvocationID nixos-upgrade.service"
 )
+DEFAULT_UPGRADE_UNIT_LOADED_STATE_CMD = (
+    "systemctl show -p LoadState -p NeedDaemonReload -p FragmentPath -p DropInPaths "
+    "-p PAMName -p User -p WorkingDirectory -p Environment nixos-upgrade.service"
+)
+REQUIRED_LOADED_UPGRADE_UNIT_KEYS = (
+    "LoadState",
+    "NeedDaemonReload",
+    "FragmentPath",
+    "DropInPaths",
+    "PAMName",
+    "User",
+    "WorkingDirectory",
+    "Environment",
+)
 DEFAULT_POST_SERVICE_STATE_CMD = (
     "systemctl show --timestamp=utc -p ActiveState -p SubState -p LoadState "
     "-p InvocationID -p Result -p ExecMainStartTimestamp nixos-upgrade.service"
@@ -197,6 +211,33 @@ ALLOWED_REBUILD_BOOL_FLAGS = frozenset({
     "--keep-going",
     "-k",
 })
+ALLOWED_SERVICE_DIRECTIVES = frozenset({
+    "Type",
+    "ExecStart",
+    "Environment",
+    "UnsetEnvironment",
+    "User",
+    "WorkingDirectory",
+    "X-RestartIfChanged",
+    "RemainAfterExit",
+    "TimeoutStartSec",
+    "TimeoutStopSec",
+    "Restart",
+    "RestartSec",
+    "KillMode",
+    "KillSignal",
+    "SuccessExitStatus",
+    "StandardOutput",
+    "StandardError",
+    "SyslogIdentifier",
+    "Nice",
+    "IOSchedulingClass",
+    "IOSchedulingPriority",
+    "CPUWeight",
+    "CPUQuota",
+    "MemoryMax",
+})
+SHELL_GLOB_CHARS = frozenset({"*", "?", "["})
 FORBIDDEN_SERVICE_CONTEXT_DIRECTIVES = frozenset({
     "EnvironmentFile",
     "PassEnvironment",
@@ -2173,28 +2214,32 @@ def _strip_systemd_exec_prefixes(first_token: str) -> tuple[str, bool]:
     return tok, ("@" in prefixes)
 
 
-def _validate_and_extract_rebuild_flake_uri(
+def _validate_and_extract_rebuild_flake_entry(
     args: list[str],
     *,
     context_line: str,
     arg_expansions: list[tuple[str, ...]] | None = None,
     arg_quoted: list[bool] | None = None,
-) -> str:
-    """Strictly validate one nixos-rebuild argv and return its single flake selector."""
+    arg_unquoted_glob: list[bool] | None = None,
+    noglob_active: bool = False,
+) -> tuple[str, bool]:
+    """Strictly validate one nixos-rebuild argv and return (flake_selector, has_unquoted_glob)."""
     actions: list[str] = []
-    flakes: list[str] = []
+    flakes: list[tuple[str, bool]] = []
     i = 0
     n = len(args)
     while i < n:
         tok = args[i]
         exps = arg_expansions[i] if arg_expansions is not None else ()
         quoted = arg_quoted[i] if arg_quoted is not None else False
+        has_glob = arg_unquoted_glob[i] if arg_unquoted_glob is not None else False
         if tok == "--":
             raise ValueError(f"unsupported '--' option terminator in nixos-rebuild command: {context_line!r}")
 
         is_flake = False
         val = ""
         val_exps: tuple[str, ...] = ()
+        val_glob = False
         if tok in {"--flake", "-F"}:
             if exps:
                 raise ValueError(f"unsafe shell token/expansion in --flake flag: {context_line!r}")
@@ -2202,21 +2247,25 @@ def _validate_and_extract_rebuild_flake_uri(
                 raise ValueError(f"missing or shell-split --flake argument in line: {context_line!r}")
             val = args[i + 1]
             val_exps = arg_expansions[i + 1] if arg_expansions is not None else ()
+            val_glob = arg_unquoted_glob[i + 1] if arg_unquoted_glob is not None else False
             is_flake = True
             i += 2
         elif tok.startswith("--flake="):
             val = tok[len("--flake="):]
             val_exps = exps
+            val_glob = has_glob
             is_flake = True
             i += 1
         elif tok.startswith("-F="):
             val = tok[len("-F="):]
             val_exps = exps
+            val_glob = has_glob
             is_flake = True
             i += 1
         elif tok.startswith("-F") and len(tok) > 2:
             val = tok[2:]
             val_exps = exps
+            val_glob = has_glob
             is_flake = True
             i += 1
 
@@ -2231,12 +2280,16 @@ def _validate_and_extract_rebuild_flake_uri(
                 raise ValueError(
                     f"unsafe shell token/expansion in --flake argument {val!r}: {context_line!r}"
                 )
-            flakes.append(val)
+            flakes.append((val, val_glob))
             continue
 
         if exps or (not quoted and ("$" in tok or "`" in tok)):
             raise ValueError(
                 f"unsafe shell token/expansion in nixos-rebuild argument {tok!r}: {context_line!r}"
+            )
+        if arg_unquoted_glob is not None and has_glob and not noglob_active:
+            raise ValueError(
+                f"unquoted shell glob metacharacter in nixos-rebuild argument {tok!r}: {context_line!r}"
             )
         if tok in ALLOWED_REBUILD_BOOL_FLAGS:
             i += 1
@@ -2263,6 +2316,23 @@ def _validate_and_extract_rebuild_flake_uri(
             f"found {len(flakes)}: {context_line!r}"
         )
     return flakes[0]
+
+
+def _validate_and_extract_rebuild_flake_uri(
+    args: list[str],
+    *,
+    context_line: str,
+    arg_expansions: list[tuple[str, ...]] | None = None,
+    arg_quoted: list[bool] | None = None,
+) -> str:
+    """Strictly validate one nixos-rebuild argv and return its single flake selector."""
+    uri, _has_glob = _validate_and_extract_rebuild_flake_entry(
+        args,
+        context_line=context_line,
+        arg_expansions=arg_expansions,
+        arg_quoted=arg_quoted,
+    )
+    return uri
 
 
 def _extract_flake_uris_from_tokens(tokens: list[str]) -> list[str]:
@@ -2296,7 +2366,7 @@ def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
         "MountImages",
         "ExtensionImages",
     }
-    scalar_forbidden = {"RootDirectory", "RootImage"}
+    scalar_forbidden = {"RootDirectory", "RootImage", "PAMName"}
     truthy_vals = {"1", "yes", "true", "on"}
 
     in_service = False
@@ -2305,6 +2375,7 @@ def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
     env: dict[str, str] = {}
     unset_env_entries: list[str] = []
     forbidden: dict[str, list[str]] = {}
+    unknown_directives: dict[str, list[str]] = {}
     dynamic_user = ""
     private_users = ""
     protect_home = ""
@@ -2317,9 +2388,9 @@ def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
             continue
         if not in_service:
             continue
-        m = re.match(r"^([A-Za-z]+)\s*=\s*(.*)$", line)
+        m = re.match(r"^([A-Za-z][A-Za-z0-9-]*)\s*=\s*(.*)$", line)
         if not m:
-            continue
+            raise ValueError(f"malformed [Service] directive line: {line!r}")
         key, val = m.group(1), m.group(2).strip()
         if key == "User":
             if "%" in val:
@@ -2384,6 +2455,11 @@ def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
                 exec_starts = []
             else:
                 exec_starts.append(val)
+        elif key not in ALLOWED_SERVICE_DIRECTIVES:
+            if val == "":
+                unknown_directives.pop(key, None)
+            else:
+                unknown_directives.setdefault(key, []).append(val)
 
     # Systemd applies UnsetEnvironment= after all Environment= directives.
     for entry in unset_env_entries:
@@ -2393,6 +2469,9 @@ def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
                 env.pop(uk, None)
         else:
             env.pop(entry, None)
+
+    if unknown_directives:
+        hazards.append(f"unsupported [Service] directive(s) {sorted(unknown_directives.keys())!r}")
 
     disallowed_env = sorted(set(env.keys()) - ALLOWED_SERVICE_ENV_VARS)
     if disallowed_env:
@@ -2546,9 +2625,9 @@ def _scan_dollar_expansion(line: str, i: int) -> tuple[str, int]:
 
 def _tokenize_shell_line_with_quotes(
     line: str,
-) -> list[tuple[str, bool, bool, str | None, tuple[str, ...]]]:
-    """Tokenize one logical shell line into (text, is_operator, was_quoted, assign_var, active_expansions)."""
-    tokens: list[tuple[str, bool, bool, str | None, tuple[str, ...]]] = []
+) -> list[tuple[str, bool, bool, str | None, tuple[str, ...], bool]]:
+    """Tokenize one logical shell line into (text, is_operator, was_quoted, assign_var, active_expansions, has_unquoted_glob)."""
+    tokens: list[tuple[str, bool, bool, str | None, tuple[str, ...], bool]] = []
     cur: list[str] = []
     cur_active = False
     cur_quoted = False
@@ -2556,15 +2635,23 @@ def _tokenize_shell_line_with_quotes(
     cur_prefix_locked = False
     cur_assign_var: str | None = None
     cur_active_expansions: list[str] = []
+    cur_unquoted_glob = False
     in_single = False
     in_double = False
     i = 0
     n = len(line)
 
     def _flush() -> None:
-        nonlocal cur, cur_active, cur_quoted, cur_prefix_chars, cur_prefix_locked, cur_assign_var, cur_active_expansions
+        nonlocal cur, cur_active, cur_quoted, cur_prefix_chars, cur_prefix_locked, cur_assign_var, cur_active_expansions, cur_unquoted_glob
         if cur_active:
-            tokens.append(("".join(cur), False, cur_quoted, cur_assign_var, tuple(cur_active_expansions)))
+            tokens.append((
+                "".join(cur),
+                False,
+                cur_quoted,
+                cur_assign_var,
+                tuple(cur_active_expansions),
+                cur_unquoted_glob,
+            ))
             cur = []
             cur_active = False
             cur_quoted = False
@@ -2572,6 +2659,7 @@ def _tokenize_shell_line_with_quotes(
             cur_prefix_locked = False
             cur_assign_var = None
             cur_active_expansions = []
+            cur_unquoted_glob = False
 
     while i < n:
         ch = line[i]
@@ -2655,14 +2743,16 @@ def _tokenize_shell_line_with_quotes(
             continue
         if i + 1 < n and line[i:i + 2] in ("&&", "||", ">>"):
             _flush()
-            tokens.append((line[i:i + 2], True, False, None, ()))
+            tokens.append((line[i:i + 2], True, False, None, (), False))
             i += 2
             continue
         if ch in (";", "&", "|", "<", ">"):
             _flush()
-            tokens.append((ch, True, False, None, ()))
+            tokens.append((ch, True, False, None, (), False))
             i += 1
             continue
+        if ch in SHELL_GLOB_CHARS:
+            cur_unquoted_glob = True
         if ch == "=" and not cur_prefix_locked:
             m_assign = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\+?", "".join(cur_prefix_chars))
             if m_assign:
@@ -2705,8 +2795,8 @@ def _validate_assignment_expansions(expansions: tuple[str, ...], line: str) -> N
         raise ValueError(f"unsupported shell expansion {exp!r} in assignment: {line!r}")
 
 
-def _extract_flake_uris_from_script(script_text: str) -> list[str]:
-    """Extract `--flake` URIs using a strict allowlisted stock NixOS upgrade script grammar."""
+def _extract_flake_entries_from_script(script_text: str) -> list[tuple[str, bool, bool]]:
+    """Extract (flake_uri, has_unquoted_glob, noglob_active) using a strict allowlisted grammar."""
     if not script_text.startswith("#!"):
         raise ValueError("nixos-upgrade script missing shebang")
     first_line = script_text.splitlines()[0]
@@ -2719,7 +2809,10 @@ def _extract_flake_uris_from_script(script_text: str) -> list[str]:
     dynamic_cmds = {"eval", "source", ".", "cd", "pushd", "popd", "sh", "bash", "dash", "zsh"}
     env_mut_cmds = {"export", "unset"}
     joined = _join_shell_continuations(script_text)
-    uris: list[str] = []
+    entries: list[tuple[str, bool, bool]] = []
+    if_depth = 0
+    noglob_active = False
+    prev_op = ""
     for raw_line in joined.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -2728,8 +2821,8 @@ def _extract_flake_uris_from_script(script_text: str) -> list[str]:
         if not tokens:
             continue
 
-        commands: list[tuple[list[tuple[str, bool, bool, str | None, tuple[str, ...]]], str]] = []
-        cur: list[tuple[str, bool, bool, str | None, tuple[str, ...]]] = []
+        commands: list[tuple[list[tuple[str, bool, bool, str | None, tuple[str, ...], bool]], str]] = []
+        cur: list[tuple[str, bool, bool, str | None, tuple[str, ...], bool]] = []
         for tok in tokens:
             if tok[1] and tok[0] in split_ops:
                 if cur:
@@ -2743,6 +2836,8 @@ def _extract_flake_uris_from_script(script_text: str) -> list[str]:
             commands.append((cur, ""))
 
         for cmd_tokens, trailing_op in commands:
+            cur_prev_op = prev_op
+            prev_op = trailing_op
             if trailing_op == "|":
                 raise ValueError(f"unsupported pipe operator in nixos-upgrade script: {line!r}")
             idx = 0
@@ -2755,6 +2850,8 @@ def _extract_flake_uris_from_script(script_text: str) -> list[str]:
             ):
                 consumed_keywords.append(cmd_tokens[idx][0])
                 idx += 1
+            if "if" in consumed_keywords:
+                if_depth += 1
             if idx >= len(cmd_tokens):
                 if (
                     len(consumed_keywords) == 1
@@ -2773,11 +2870,12 @@ def _extract_flake_uris_from_script(script_text: str) -> list[str]:
             ):
                 if trailing_op == "&":
                     raise ValueError(f"unsupported background operator '&' after 'fi': {line!r}")
+                if_depth = max(0, if_depth - 1)
                 continue
 
             leading_assignments: list[str] = []
             while idx < len(cmd_tokens):
-                t_text, t_op, _t_quoted, t_assign_var, t_exps = cmd_tokens[idx]
+                t_text, t_op, _t_quoted, t_assign_var, t_exps, _t_glob = cmd_tokens[idx]
                 if not t_op and t_assign_var is not None:
                     if t_assign_var in SCRIPT_FORBIDDEN_ENV_VARS:
                         raise ValueError(
@@ -2794,7 +2892,7 @@ def _extract_flake_uris_from_script(script_text: str) -> list[str]:
                     raise ValueError(f"unsupported background operator '&' on assignment: {line!r}")
                 continue
 
-            cmd_text, cmd_is_op, cmd_quoted, _cmd_assign, _cmd_exps = rest[0]
+            cmd_text, cmd_is_op, cmd_quoted, _cmd_assign, _cmd_exps, _cmd_glob = rest[0]
             if cmd_is_op:
                 raise ValueError(f"unexpected shell operator {cmd_text!r} in command position: {line!r}")
             cmd_base = Path(cmd_text).name if "/" in cmd_text else cmd_text
@@ -2813,19 +2911,29 @@ def _extract_flake_uris_from_script(script_text: str) -> list[str]:
                     raise ValueError(f"unsupported context/operator on 'set' command: {line!r}")
                 s_idx = 1
                 while s_idx < len(rest):
-                    a_text, a_op, _a_quoted, _a_assign, a_exps = rest[s_idx]
+                    a_text, a_op, _a_quoted, _a_assign, a_exps, _a_glob = rest[s_idx]
                     if a_op or a_exps:
                         raise ValueError(f"unsupported operator/expansion in set command: {line!r}")
                     if not re.fullmatch(r"[+-][A-Za-z]+", a_text):
                         raise ValueError(f"unsupported set argument {a_text!r} in nixos-upgrade script: {line!r}")
+                    if a_text.startswith("-") and "f" in a_text[1:]:
+                        if if_depth == 0 and cur_prev_op in {"", ";"}:
+                            noglob_active = True
+                    if a_text.startswith("+") and "f" in a_text[1:]:
+                        noglob_active = False
                     if a_text[-1] == "o":
                         if s_idx + 1 >= len(rest):
                             raise ValueError(f"missing option name after {a_text!r} in set command: {line!r}")
-                        opt_text, opt_op, _opt_quoted, _opt_assign, opt_exps = rest[s_idx + 1]
+                        opt_text, opt_op, _opt_quoted, _opt_assign, opt_exps, _opt_glob = rest[s_idx + 1]
                         if opt_op or opt_exps or not re.fullmatch(r"[A-Za-z0-9_-]+", opt_text):
                             raise ValueError(
                                 f"unsupported set -o option {opt_text!r} in nixos-upgrade script: {line!r}"
                             )
+                        if opt_text == "noglob":
+                            if a_text.startswith("-") and if_depth == 0 and cur_prev_op in {"", ";"}:
+                                noglob_active = True
+                            elif a_text.startswith("+"):
+                                noglob_active = False
                         s_idx += 2
                         continue
                     s_idx += 1
@@ -2857,7 +2965,7 @@ def _extract_flake_uris_from_script(script_text: str) -> list[str]:
                     allowed_ops = frozenset({"<", ">"})
                 else:
                     allowed_ops = frozenset()
-                for a_text, a_op, _a_quoted, _a_assign, a_exps in inner_tokens:
+                for a_text, a_op, _a_quoted, _a_assign, a_exps, _a_glob in inner_tokens:
                     if a_op:
                         if a_text not in allowed_ops:
                             raise ValueError(
@@ -2874,7 +2982,7 @@ def _extract_flake_uris_from_script(script_text: str) -> list[str]:
             if cmd_base in ALLOWED_SCRIPT_LEAF_CMDS:
                 if leading_assignments or trailing_op == "&":
                     raise ValueError(f"unsupported context/operator on command {cmd_text!r}: {line!r}")
-                for a_text, a_op, _a_quoted, _a_assign, a_exps in rest[1:]:
+                for a_text, a_op, _a_quoted, _a_assign, a_exps, _a_glob in rest[1:]:
                     if a_op:
                         raise ValueError(
                             f"unsupported redirection/operator {a_text!r} on command {cmd_text!r}: {line!r}"
@@ -2929,19 +3037,33 @@ def _extract_flake_uris_from_script(script_text: str) -> list[str]:
             if trailing_op == "&":
                 raise ValueError(f"nixos-rebuild command contains unquoted '&' operator: {line!r}")
             rebuild_args = rest[w_idx + 1:]
-            for a_text, a_op, _a_quoted, _a_assign, _a_exps in rebuild_args:
+            for a_text, a_op, _a_quoted, _a_assign, _a_exps, _a_glob in rebuild_args:
                 if a_op:
                     raise ValueError(
                         f"unsupported redirection/operator {a_text!r} in nixos-rebuild command: {line!r}"
                     )
-            uris.append(
-                _validate_and_extract_rebuild_flake_uri(
-                    [t[0] for t in rebuild_args],
-                    context_line=line,
-                    arg_expansions=[t[4] for t in rebuild_args],
-                    arg_quoted=[t[2] for t in rebuild_args],
-                )
+            uri, has_unquoted_glob = _validate_and_extract_rebuild_flake_entry(
+                [t[0] for t in rebuild_args],
+                context_line=line,
+                arg_expansions=[t[4] for t in rebuild_args],
+                arg_quoted=[t[2] for t in rebuild_args],
+                arg_unquoted_glob=[t[5] for t in rebuild_args],
+                noglob_active=noglob_active,
             )
+            entries.append((uri, has_unquoted_glob, noglob_active))
+    return entries
+
+
+def _extract_flake_uris_from_script(script_text: str) -> list[str]:
+    """Extract `--flake` URIs strictly rejecting unquoted glob metacharacters unless noglob is set."""
+    uris: list[str] = []
+    for uri, has_unquoted_glob, noglob_active in _extract_flake_entries_from_script(script_text):
+        if has_unquoted_glob and not noglob_active:
+            raise ValueError(
+                f"unquoted shell glob metacharacter in --flake argument {uri!r}; "
+                "quote/escape the selector or enable set -f"
+            )
+        uris.append(uri)
     return uris
 
 
@@ -3741,6 +3863,154 @@ def _verify_effective_nix_registry(
         _check_registry_list(probe_out.get("offline_registry_list"), "cached-offline")
 
 
+def _verify_loaded_upgrade_unit_state(
+    loaded_stdout: str,
+    *,
+    unit_text: str,
+    ctx: dict[str, Any],
+) -> None:
+    kv = _parse_systemd_kv(loaded_stdout)
+    _require_keys(kv, REQUIRED_LOADED_UPGRADE_UNIT_KEYS, "nixos-upgrade.service (loaded)")
+    if kv["LoadState"] != "loaded":
+        raise ValueError(
+            f"nixos-upgrade.service LoadState must be 'loaded', got {kv['LoadState']!r}"
+        )
+    if kv["NeedDaemonReload"] != "no":
+        raise ValueError(
+            f"nixos-upgrade.service requires systemd daemon-reload "
+            f"(NeedDaemonReload={kv['NeedDaemonReload']!r}); disk unit text may not match loaded unit"
+        )
+    fragment_path = kv["FragmentPath"]
+    if not fragment_path.startswith("/"):
+        raise ValueError(
+            f"nixos-upgrade.service FragmentPath must be absolute, got {fragment_path!r}"
+        )
+    if kv["PAMName"] != "":
+        raise ValueError(f"loaded nixos-upgrade.service sets PAMName={kv['PAMName']!r}")
+    loaded_user = kv["User"] or "root"
+    disk_user = ctx["user"] or "root"
+    if loaded_user != disk_user:
+        raise ValueError(
+            f"loaded nixos-upgrade.service User={loaded_user!r} != disk User={disk_user!r}"
+        )
+    if kv["WorkingDirectory"] != ctx["working_directory"]:
+        raise ValueError(
+            f"loaded nixos-upgrade.service WorkingDirectory={kv['WorkingDirectory']!r} "
+            f"!= disk WorkingDirectory={ctx['working_directory']!r}"
+        )
+    loaded_env: dict[str, str] = {}
+    if kv["Environment"]:
+        try:
+            env_items = shlex.split(kv["Environment"], posix=True)
+        except ValueError as exc:
+            raise ValueError(
+                f"malformed loaded nixos-upgrade.service Environment=: {exc}"
+            ) from exc
+        for item in env_items:
+            if "=" not in item:
+                raise ValueError(
+                    f"malformed loaded nixos-upgrade.service Environment= entry {item!r}"
+                )
+            ek, ev = item.split("=", 1)
+            if not ek:
+                raise ValueError(
+                    f"empty key in loaded nixos-upgrade.service Environment= entry {item!r}"
+                )
+            loaded_env[ek] = ev
+    disallowed_loaded = sorted(set(loaded_env.keys()) - ALLOWED_SERVICE_ENV_VARS)
+    if disallowed_loaded:
+        raise ValueError(
+            f"loaded nixos-upgrade.service sets unsupported Environment= variable(s) {disallowed_loaded!r}"
+        )
+    if loaded_env != ctx["env"]:
+        raise ValueError(
+            "loaded nixos-upgrade.service Environment= does not match disk unit text"
+        )
+    cat_headers = [
+        raw.strip()[2:].strip().split(" -> ", 1)[0]
+        for raw in unit_text.splitlines()
+        if raw.strip().startswith("# /")
+    ]
+    loaded_dropins = [p for p in kv["DropInPaths"].split() if p]
+    for dp in loaded_dropins:
+        if dp not in cat_headers:
+            raise ValueError(
+                f"loaded nixos-upgrade.service DropInPaths entry {dp!r} missing from systemctl cat output"
+            )
+    for hdr in cat_headers:
+        if hdr != fragment_path and hdr not in loaded_dropins:
+            raise ValueError(
+                f"systemctl cat unit file {hdr!r} does not match loaded FragmentPath={fragment_path!r} "
+                f"or DropInPaths={loaded_dropins!r}"
+            )
+
+
+def _verify_root_dir_blocks_glob_prefix(
+    first_seg: str,
+    *,
+    runner,
+    target_ssh: str | None = None,
+) -> None:
+    if (
+        not first_seg
+        or "/" in first_seg
+        or first_seg in (".", "..")
+        or any(ch in first_seg for ch in SHELL_GLOB_CHARS)
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in first_seg)
+    ):
+        raise ValueError(
+            f"unsafe unquoted flake glob prefix segment {first_seg!r}"
+        )
+    if target_ssh is None:
+        st_root = os.lstat("/")
+        if not stat.S_ISDIR(st_root.st_mode) or st_root.st_uid != 0 or (st_root.st_mode & 0o022) != 0:
+            raise ValueError(
+                f"root directory is not root-owned non-writable (uid={st_root.st_uid}, mode={oct(st_root.st_mode)})"
+            )
+        try:
+            os.lstat(f"/{first_seg}")
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return
+            raise ValueError(
+                f"root directory cannot prove unquoted glob prefix '/{first_seg}' is absent: {exc}"
+            ) from exc
+        raise ValueError(
+            f"root directory cannot prove unquoted glob prefix '/{first_seg}' is absent (entry exists)"
+        )
+
+    remote_code = (
+        "import errno, json, os, stat, sys\n"
+        "seg = sys.argv[1]\n"
+        "st = os.lstat('/')\n"
+        "if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:\n"
+        "    raise ValueError(f'unsafe root dir uid={st.st_uid} mode={oct(st.st_mode)}')\n"
+        "try:\n"
+        "    os.lstat('/' + seg)\n"
+        "except OSError as exc:\n"
+        "    if exc.errno != errno.ENOENT:\n"
+        "        raise ValueError(f'lstat /{seg} failed: {exc}')\n"
+        "    print(json.dumps({'root_safe': True, 'prefix_absent': True}))\n"
+        "    raise SystemExit(0)\n"
+        "raise ValueError(f'prefix /{seg} exists in root directory')\n"
+    )
+    cmd = f"python3 -I -B -c {shlex.quote(remote_code)} {shlex.quote(first_seg)}"
+    proc = _run_with_optional_timeout(
+        runner,
+        shlex.split(_wrap_ssh_cmd(target_ssh, cmd)),
+        label="verify root dir blocks unquoted flake glob",
+        timeout=DEFAULT_REGISTRY_PROBE_TIMEOUT_SECONDS,
+    )
+    try:
+        payload = json.loads(proc.stdout or "")
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"root dir glob check returned invalid JSON: {exc}") from exc
+    if not isinstance(payload, dict) or payload.get("root_safe") is not True or payload.get("prefix_absent") is not True:
+        raise ValueError(
+            f"root directory cannot prove unquoted glob prefix '/{first_seg}' is absent: {payload!r}"
+        )
+
+
 def _verify_upgrade_unit_target(
     *,
     host: str,
@@ -3754,6 +4024,8 @@ def _verify_upgrade_unit_target(
     target_ssh: str | None = None,
     upgrade_cmd: str = DEFAULT_PINNED_UPGRADE_CMD,
     effective_registry_probe: Callable[[dict[str, Any]], dict[str, str]] | None = None,
+    upgrade_unit_loaded_state_cmd: str | None = None,
+    root_glob_checker: Callable[[str], None] | None = None,
 ) -> dict[str, str]:
     """Inspect `systemctl cat nixos-upgrade.service` AND its referenced store script body."""
     proc = runner(shlex.split(upgrade_unit_inspect_cmd), label="inspect nixos-upgrade unit")
@@ -3774,6 +4046,13 @@ def _verify_upgrade_unit_target(
         raise ValueError(
             f"nixos-upgrade.service has unverifiable context feature(s): {hazards!r}"
         )
+    eff_loaded_cmd = (
+        upgrade_unit_loaded_state_cmd
+        if upgrade_unit_loaded_state_cmd is not None
+        else _wrap_ssh_cmd(target_ssh, DEFAULT_UPGRADE_UNIT_LOADED_STATE_CMD)
+    )
+    loaded_proc = runner(shlex.split(eff_loaded_cmd), label="inspect nixos-upgrade loaded state")
+    _verify_loaded_upgrade_unit_state(loaded_proc.stdout or "", unit_text=unit_text, ctx=ctx)
 
     exec_starts = _extract_effective_exec_starts(unit_text)
     if not exec_starts:
@@ -3806,7 +4085,36 @@ def _verify_upgrade_unit_target(
                 )
             body = script_reader(exec_path)
             inspected_scripts.append(exec_path)
-            flake_uris.extend(_extract_flake_uris_from_script(body))
+            for uri, has_unquoted_glob, noglob_active in _extract_flake_entries_from_script(body):
+                if has_unquoted_glob and not noglob_active:
+                    root_only_ok = (
+                        ctx["working_directory"] in {"", "/"}
+                        and ctx["user"] in {"", "root"}
+                        and "*" not in uri
+                        and "[" not in uri
+                        and not uri.startswith("/")
+                        and "/" in uri
+                    )
+                    if not root_only_ok:
+                        raise ValueError(
+                            f"unquoted shell glob metacharacter in --flake argument {uri!r}; "
+                            "quote/escape the selector or enable set -f"
+                        )
+                    first_seg = uri.split("/", 1)[0]
+                    if any(ch in first_seg for ch in SHELL_GLOB_CHARS):
+                        raise ValueError(
+                            f"unquoted shell glob metacharacter in --flake argument {uri!r}; "
+                            "quote/escape the selector or enable set -f"
+                        )
+                    checker = root_glob_checker or (
+                        lambda seg: _verify_root_dir_blocks_glob_prefix(
+                            seg,
+                            runner=runner,
+                            target_ssh=target_ssh,
+                        )
+                    )
+                    checker(first_seg)
+                flake_uris.append(uri)
 
     distinct_uris = sorted(set(flake_uris))
     if not distinct_uris:
