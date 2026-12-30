@@ -150,8 +150,12 @@ ALLOWED_SWITCH_PRIVILEGE_PREFIXES = (
 )
 SWITCH_SHELL_META_CHARS = ("\n", "\r", ";", "|", "&", "$", "`", "<", ">", "(", ")")
 SYSTEM_NIX_REGISTRY_PATH = "/etc/nix/registry.json"
-INDIRECT_FLAKE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
+INDIRECT_FLAKE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 GITHUB_IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+REGISTRY_GITHUB_HTTPS_URL_RE = re.compile(
+    r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
+SAFE_USER_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 PINNED_GITHUB_FLAKE_RE = re.compile(
     r"^github:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/([0-9a-f]{40})\?dir=([A-Za-z0-9_./-]+)#([A-Za-z0-9_.-]+)$"
 )
@@ -383,6 +387,8 @@ def _build_pinned_switch_flake_uri(
         if base.startswith("git+https://github.com/"):
             base_norm = base.rstrip("/")
             pinned_base = base_norm[:-4] if base_norm.endswith(".git") else base_norm
+            if pinned_base.endswith(".git"):
+                raise ValueError(f"flake URI has repeated .git suffix: {flake_uri!r}")
         else:
             pinned_base = base
         params.append(f"rev={target_sha}")
@@ -1622,6 +1628,8 @@ def _build_nix_eval_flake_attr(flake_uri: str, target_sha: str, host: str) -> st
         if base.startswith("git+https://github.com/"):
             base_norm = base.rstrip("/")
             pinned_base = base_norm[:-4] if base_norm.endswith(".git") else base_norm
+            if pinned_base.endswith(".git"):
+                raise ValueError(f"flake URI has repeated .git suffix: {flake_uri!r}")
         else:
             pinned_base = base
         params.append(f"rev={target_sha}")
@@ -2118,9 +2126,72 @@ def _extract_flake_uris_from_tokens(tokens: list[str]) -> list[str]:
     return uris
 
 
+def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
+    """Parse effective [Service] User, WorkingDirectory, Environment, and EnvironmentFile."""
+    logical_lines: list[str] = []
+    buf = ""
+    for raw in unit_text.splitlines():
+        stripped = raw.strip()
+        if not buf and (not stripped or stripped.startswith(("#", ";"))):
+            continue
+        if raw.endswith("\\"):
+            buf += raw[:-1] + " "
+        else:
+            logical_lines.append((buf + raw).strip())
+            buf = ""
+    if buf.strip():
+        logical_lines.append(buf.strip())
+
+    in_service = False
+    user = ""
+    working_directory = ""
+    env: dict[str, str] = {}
+    env_files: list[str] = []
+    for line in logical_lines:
+        if line.startswith("[") and line.endswith("]"):
+            in_service = line == "[Service]"
+            continue
+        if not in_service:
+            continue
+        m = re.match(r"^([A-Za-z]+)\s*=\s*(.*)$", line)
+        if not m:
+            continue
+        key, val = m.group(1), m.group(2).strip()
+        if key == "User":
+            user = val
+        elif key == "WorkingDirectory":
+            working_directory = val
+        elif key == "Environment":
+            if val == "":
+                env = {}
+            else:
+                try:
+                    items = shlex.split(val, posix=True)
+                except ValueError as exc:
+                    raise ValueError(f"malformed systemd Environment= line: {line!r}: {exc}") from exc
+                for item in items:
+                    if "=" not in item:
+                        raise ValueError(f"malformed systemd Environment= entry {item!r} in {line!r}")
+                    ek, ev = item.split("=", 1)
+                    if not ek:
+                        raise ValueError(f"empty key in systemd Environment= entry {item!r}")
+                    env[ek] = ev
+        elif key == "EnvironmentFile":
+            if val == "":
+                env_files = []
+            else:
+                env_files.append(val)
+    return {
+        "user": user,
+        "working_directory": working_directory,
+        "env": env,
+        "environment_files": env_files,
+    }
+
+
 def _extract_flake_uris_from_script(script_text: str) -> list[str]:
     """Extract all `--flake <uri>` / `--flake=<uri>` arguments passed to `nixos-rebuild` in script body."""
-    # Join shell backslash continuations
+    control_ops = {"&", "&&", "|", "||", ";", "(", ")"}
     joined = re.sub(r"\\\r?\n", " ", script_text)
     uris: list[str] = []
     for raw_line in joined.splitlines():
@@ -2129,22 +2200,66 @@ def _extract_flake_uris_from_script(script_text: str) -> list[str]:
             continue
         if "nixos-rebuild" not in line and "--flake" not in line:
             continue
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|<>()")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
         try:
-            tokens = shlex.split(line, comments=False)
-        except ValueError:
-            # Fallback regex if shell script contains complex subshell syntax on the same line
-            for m in re.finditer(r"""--flake(?:=|\s+)(?:'([^']+)'|"([^"]+)"|([^\s;&|]+))""", line):
-                uri = m.group(1) or m.group(2) or m.group(3)
-                if uri:
-                    uris.append(uri)
-            continue
-        if any(Path(t).name == "nixos-rebuild" or t == "nixos-rebuild" for t in tokens):
-            uris.extend(_extract_flake_uris_from_tokens(tokens))
+            tokens: list[str] = []
+            for tok in lexer:
+                if tok.startswith("#"):
+                    break
+                tokens.append(tok)
+        except ValueError as exc:
+            raise ValueError(f"unparseable shell syntax in nixos-upgrade script line: {line!r}: {exc}") from exc
+
+        commands: list[tuple[list[str], str]] = []
+        cur: list[str] = []
+        for tok in tokens:
+            if tok in control_ops:
+                if cur:
+                    commands.append((cur, tok))
+                    cur = []
+            else:
+                cur.append(tok)
+        if cur:
+            commands.append((cur, ""))
+
+        for cmd_tokens, trailing_op in commands:
+            if not any(Path(t).name == "nixos-rebuild" or t == "nixos-rebuild" for t in cmd_tokens):
+                continue
+            if trailing_op == "&":
+                raise ValueError(f"nixos-rebuild command contains unquoted '&' operator: {line!r}")
+            i = 0
+            while i < len(cmd_tokens):
+                tok = cmd_tokens[i]
+                if tok == "--flake":
+                    if i + 1 >= len(cmd_tokens):
+                        raise ValueError(f"missing or shell-split --flake argument in line: {line!r}")
+                    val = cmd_tokens[i + 1]
+                    i += 2
+                elif tok.startswith("--flake="):
+                    val = tok[len("--flake="):]
+                    i += 1
+                else:
+                    i += 1
+                    continue
+                if not val:
+                    raise ValueError(f"empty --flake argument in line: {line!r}")
+                if (
+                    val in {"&", "&&", "||"}
+                    or any(ch in val for ch in ("$", "`", "<", ">", ";", "|", "(", ")", "\n", "\r"))
+                ):
+                    raise ValueError(f"unsafe shell token/expansion in --flake argument {val!r}: {line!r}")
+                uris.append(val)
     return uris
 
 
 def _validate_flake_dir(raw: str) -> str:
-    cleaned = raw.strip().rstrip("/")
+    if raw != raw.strip():
+        raise ValueError(f"flake URI has padded whitespace in ?dir= value: {raw!r}")
+    if "%" in raw:
+        raise ValueError(f"flake URI has forbidden percent-encoding in ?dir= value: {raw!r}")
+    cleaned = raw.rstrip("/")
     if not cleaned:
         return ""
     if cleaned.startswith("/") or "\\" in cleaned or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
@@ -2155,35 +2270,50 @@ def _validate_flake_dir(raw: str) -> str:
     return "/".join(parts)
 
 
+def _reject_flake_uri_whitespace(flake_uri: str) -> None:
+    if not isinstance(flake_uri, str) or not flake_uri:
+        raise ValueError(f"flake URI must be a non-empty string, got {flake_uri!r}")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in flake_uri):
+        raise ValueError(f"flake URI contains forbidden whitespace/control chars: {flake_uri!r}")
+
+
 def _parse_flake_uri(flake_uri: str) -> tuple[str, str, str, str]:
     """Parse a NixOS flake URI into (canonical_repo, branch_ref, host_attr, flake_dir)."""
-    raw = flake_uri.strip()
-    if "#" not in raw:
-        raise ValueError(f"flake URI {flake_uri!r} missing required #<host> attribute")
-    base_and_q, attr = raw.rsplit("#", 1)
-    attr = attr.strip()
+    _reject_flake_uri_whitespace(flake_uri)
+    if flake_uri.count("#") != 1:
+        raise ValueError(f"flake URI {flake_uri!r} must contain exactly one '#' fragment delimiter")
+    base_and_q, attr = flake_uri.split("#", 1)
     if not attr:
         raise ValueError(f"flake URI {flake_uri!r} has empty #<host> attribute")
 
     if "?" in base_and_q:
+        if base_and_q.count("?") != 1:
+            raise ValueError(f"flake URI {flake_uri!r} must contain at most one '?' query delimiter")
         base, query_str = base_and_q.split("?", 1)
+        if "%" in query_str:
+            raise ValueError(f"flake URI {flake_uri!r} has forbidden percent-encoding in query string")
         qs = parse_qs(query_str, keep_blank_values=True)
     else:
         base, qs = base_and_q, {}
-
-    dir_vals = qs.get("dir", [])
-    if len(dir_vals) > 1:
-        raise ValueError(f"flake URI {flake_uri!r} has multiple ?dir= parameters")
-    flake_dir = _validate_flake_dir(dir_vals[0]) if dir_vals else ""
 
     if "rev" in qs:
         raise ValueError(f"flake URI {flake_uri!r} must track mutable deploy branch, not pinned ?rev=")
     extra_q = set(qs.keys()) - {"dir", "ref"}
     if extra_q:
         raise ValueError(f"flake URI {flake_uri!r} has unsupported query parameter(s): {sorted(extra_q)!r}")
+
+    dir_vals = qs.get("dir", [])
+    if len(dir_vals) > 1:
+        raise ValueError(f"flake URI {flake_uri!r} has multiple ?dir= parameters")
+    if dir_vals and dir_vals[0] == "":
+        raise ValueError(f"flake URI {flake_uri!r} has blank ?dir= parameter")
+    flake_dir = _validate_flake_dir(dir_vals[0]) if dir_vals else ""
+
     ref_vals = qs.get("ref", [])
     if len(ref_vals) > 1:
         raise ValueError(f"flake URI {flake_uri!r} has multiple ?ref= parameters")
+    if ref_vals and ref_vals[0] == "":
+        raise ValueError(f"flake URI {flake_uri!r} has blank ?ref= parameter")
     ref_from_query = ref_vals[0] if ref_vals else None
 
     # github:<owner>/<repo>[/<ref>] (exact fleet shape: github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub)
@@ -2195,13 +2325,30 @@ def _parse_flake_uri(flake_uri: str) -> tuple[str, str, str, str]:
             raise ValueError(f"malformed {provider}: flake URI {flake_uri!r}")
         canonical_repo = f"{host_domain}/{parts[0]}/{parts[1]}"
         ref_from_path = "/".join(parts[2:]) if len(parts) > 2 else None
+        if ref_from_path is not None and "ref" in qs:
+            raise ValueError(
+                f"flake URI {flake_uri!r} cannot specify both path ref and ?ref= query parameter"
+            )
+        if ref_from_path is not None and "%" in ref_from_path:
+            raise ValueError(f"flake URI {flake_uri!r} has forbidden percent-encoding in path ref")
         branch = ref_from_path or ref_from_query
         if not branch:
             raise ValueError(f"flake URI {flake_uri!r} does not pin a deploy branch")
         return canonical_repo, branch, attr, flake_dir
 
-    # git+https://..., git+ssh://..., git+file://..., https://...
-    canonical_repo = _canonical_repo_identity(base)
+    if base.startswith("git+https://github.com/"):
+        raw_https = base[len("git+"):]
+        if "%" in raw_https:
+            raise ValueError(f"flake URI {flake_uri!r} has forbidden percent-encoding in git URL")
+        m_url = REGISTRY_GITHUB_HTTPS_URL_RE.fullmatch(raw_https)
+        if not m_url:
+            raise ValueError(f"flake URI {flake_uri!r} has invalid git+https GitHub URL: {raw_https!r}")
+        owner, repo = m_url.groups()
+        if owner in (".", "..") or repo in (".", "..") or repo.endswith(".git"):
+            raise ValueError(f"flake URI {flake_uri!r} has invalid or repeated .git GitHub repo: {raw_https!r}")
+        canonical_repo = f"github.com/{owner}/{repo}"
+    else:
+        canonical_repo = _canonical_repo_identity(base)
     if not ref_from_query:
         raise ValueError(f"flake URI {flake_uri!r} missing ?ref=<deploy_branch>")
     return canonical_repo, ref_from_query, attr, flake_dir
@@ -2210,6 +2357,8 @@ def _parse_flake_uri(flake_uri: str) -> tuple[str, str, str, str]:
 def _validate_registry_ref(ref: Any, flake_id: str) -> str:
     if not isinstance(ref, str) or not ref or ref != ref.strip():
         raise ValueError(f"Nix flake registry entry {flake_id!r} has invalid ref: {ref!r}")
+    if "%" in ref:
+        raise ValueError(f"Nix flake registry entry {flake_id!r} ref contains forbidden percent-encoding: {ref!r}")
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in ref):
         raise ValueError(f"Nix flake registry entry {flake_id!r} ref contains whitespace/control chars: {ref!r}")
     if any(ch in ref for ch in ("?", "#", "&")):
@@ -2225,6 +2374,12 @@ def _validate_registry_dir(to: dict[str, Any], flake_id: str) -> str:
     raw_dir = to["dir"]
     if not isinstance(raw_dir, str):
         raise ValueError(f"Nix flake registry entry {flake_id!r} dir must be a string, got {raw_dir!r}")
+    if raw_dir != raw_dir.strip():
+        raise ValueError(f"Nix flake registry entry {flake_id!r} dir has padded whitespace: {raw_dir!r}")
+    if "%" in raw_dir:
+        raise ValueError(f"Nix flake registry entry {flake_id!r} dir contains forbidden percent-encoding: {raw_dir!r}")
+    if raw_dir.endswith("/"):
+        raise ValueError(f"Nix flake registry entry {flake_id!r} dir must not have trailing slash: {raw_dir!r}")
     flake_dir = _validate_flake_dir(raw_dir)
     if not flake_dir:
         raise ValueError(f"Nix flake registry entry {flake_id!r} dir must not be empty")
@@ -2236,13 +2391,12 @@ def _resolve_indirect_flake_uri(
     *,
     registry_reader: Callable[[str], str] = _default_script_reader,
     registry_path: str = SYSTEM_NIX_REGISTRY_PATH,
-) -> tuple[str, str]:
+) -> tuple[str, str, str, tuple[str, str, str, str] | None]:
     """Resolve an indirect Nix flake registry ID via /etc/nix/registry.json (strict fail-closed)."""
-    raw = flake_uri.strip()
-    if "#" not in raw:
-        raise ValueError(f"flake URI {flake_uri!r} missing required #<host> attribute")
-    base_and_q, attr = raw.rsplit("#", 1)
-    attr = attr.strip()
+    _reject_flake_uri_whitespace(flake_uri)
+    if flake_uri.count("#") != 1:
+        raise ValueError(f"flake URI {flake_uri!r} must contain exactly one '#' fragment delimiter")
+    base_and_q, attr = flake_uri.split("#", 1)
     if not attr:
         raise ValueError(f"flake URI {flake_uri!r} has empty #<host> attribute")
 
@@ -2251,7 +2405,7 @@ def _resolve_indirect_flake_uri(
     base, query_str = rest.split("?", 1) if "?" in rest else (rest, None)
 
     if not had_flake_prefix and (":" in base or "/" in base):
-        return raw, ""
+        return flake_uri, "", "", None
 
     if not INDIRECT_FLAKE_ID_RE.fullmatch(base):
         raise ValueError(f"invalid indirect Nix flake ID in URI {flake_uri!r}: {base!r}")
@@ -2269,14 +2423,33 @@ def _resolve_indirect_flake_uri(
     except json.JSONDecodeError as exc:
         raise ValueError(f"Nix flake registry {registry_path!r} is not valid JSON: {exc}") from exc
 
-    if not isinstance(reg, dict) or reg.get("version") != 2 or not isinstance(reg.get("flakes"), list):
-        raise ValueError(f"Nix flake registry {registry_path!r} must be a version-2 object with a flakes list")
+    if (
+        not isinstance(reg, dict)
+        or type(reg.get("version")) is not int
+        or reg["version"] != 2
+        or not isinstance(reg.get("flakes"), list)
+    ):
+        raise ValueError(
+            f"Nix flake registry {registry_path!r} must be an integer version-2 object with a flakes list"
+        )
 
-    matches = [
-        entry
-        for entry in reg["flakes"]
-        if isinstance(entry, dict) and isinstance(entry.get("from"), dict) and entry["from"].get("id") == base
-    ]
+    # Validate every entry (Nix stops reading on the first malformed row and re-applies non-indirect matches).
+    for idx, row in enumerate(reg["flakes"]):
+        if not isinstance(row, dict):
+            raise ValueError(f"Nix flake registry {registry_path!r} flakes[{idx}] must be an object")
+        row_from = row.get("from")
+        row_to = row.get("to")
+        if not isinstance(row_from, dict) or not isinstance(row_to, dict):
+            raise ValueError(f"Nix flake registry {registry_path!r} flakes[{idx}] missing from/to objects")
+        if not isinstance(row_from.get("type"), str) or not isinstance(row_to.get("type"), str):
+            raise ValueError(f"Nix flake registry {registry_path!r} flakes[{idx}] missing from.type/to.type strings")
+        if row_from["type"] != "indirect":
+            raise ValueError(
+                f"Nix flake registry {registry_path!r} flakes[{idx}] has non-indirect from.type "
+                f"{row_from['type']!r} (could rewrite resolved targets)"
+            )
+
+    matches = [entry for entry in reg["flakes"] if entry["from"].get("id") == base]
     if len(matches) != 1:
         raise ValueError(
             f"expected exactly 1 Nix flake registry entry for {base!r} in {registry_path!r}, found {len(matches)}"
@@ -2293,10 +2466,7 @@ def _resolve_indirect_flake_uri(
         raise ValueError(
             f"Nix flake registry entry {base!r} must have exact indirect 'from' match, got {entry['from']!r}"
         )
-    to = entry.get("to")
-    if not isinstance(to, dict):
-        raise ValueError(f"Nix flake registry entry {base!r} 'to' must be an object")
-
+    to = entry["to"]
     to_type = to.get("type")
     if to_type == "git":
         extra_to_keys = set(to.keys()) - {"type", "url", "ref", "dir"}
@@ -2307,20 +2477,29 @@ def _resolve_indirect_flake_uri(
         url = to.get("url")
         if not isinstance(url, str) or not url or url != url.strip() or not url.startswith("https://"):
             raise ValueError(f"Nix flake registry entry {base!r} git url must be https://, got {url!r}")
+        if "%" in url:
+            raise ValueError(f"Nix flake registry entry {base!r} git url contains forbidden percent-encoding: {url!r}")
         if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
             raise ValueError(f"Nix flake registry entry {base!r} git url contains whitespace/control chars: {url!r}")
         if any(ch in url for ch in ("?", "#", "&", "@")):
             raise ValueError(f"Nix flake registry entry {base!r} git url contains forbidden delimiter: {url!r}")
-        clean_url = url.rstrip("/")
-        if clean_url.endswith(".git"):
-            clean_url = clean_url[:-4]
-        if len(clean_url) <= len("https://"):
-            raise ValueError(f"Nix flake registry entry {base!r} git url is empty after normalization: {url!r}")
+        m_url = REGISTRY_GITHUB_HTTPS_URL_RE.fullmatch(url)
+        if not m_url:
+            raise ValueError(
+                f"Nix flake registry entry {base!r} git url must be https://github.com/<owner>/<repo>[.git], got {url!r}"
+            )
+        owner, repo = m_url.groups()
+        if owner in (".", "..") or repo in (".", "..") or repo.endswith(".git"):
+            raise ValueError(
+                f"Nix flake registry entry {base!r} git url has invalid or repeated .git repo: {url!r}"
+            )
+        clean_url = f"https://github.com/{owner}/{repo}"
+        literal_repo = f"github.com/{owner}/{repo}"
         ref = _validate_registry_ref(to.get("ref"), base)
         flake_dir = _validate_registry_dir(to, base)
         params = [f"ref={ref}"] + ([f"dir={flake_dir}"] if flake_dir else [])
         resolved = f"git+{clean_url}?{'&'.join(params)}#{attr}"
-        return resolved, registry_path
+        return resolved, registry_path, base, (literal_repo, ref, attr, flake_dir)
 
     if to_type == "github":
         extra_to_keys = set(to.keys()) - {"type", "owner", "repo", "ref", "dir"}
@@ -2340,15 +2519,182 @@ def _resolve_indirect_flake_uri(
             not isinstance(repo, str)
             or not GITHUB_IDENT_RE.fullmatch(repo)
             or repo in (".", "..")
+            or repo.endswith(".git")
         ):
             raise ValueError(f"Nix flake registry entry {base!r} has invalid github repo: {repo!r}")
         ref = _validate_registry_ref(to.get("ref"), base)
         flake_dir = _validate_registry_dir(to, base)
         q = f"?dir={flake_dir}" if flake_dir else ""
         resolved = f"github:{owner}/{repo}/{ref}{q}#{attr}"
-        return resolved, registry_path
+        return resolved, registry_path, base, (f"github.com/{owner}/{repo}", ref, attr, flake_dir)
 
     raise ValueError(f"unsupported Nix flake registry target type {to_type!r} for {base!r}")
+
+
+def _default_effective_registry_probe(
+    ctx: dict[str, Any],
+    *,
+    runner,
+    target_ssh: str | None = None,
+    upgrade_cmd: str = DEFAULT_PINNED_UPGRADE_CMD,
+) -> dict[str, str]:
+    env_files = ctx.get("environment_files") or []
+    if env_files:
+        raise ValueError(
+            f"nixos-upgrade.service sets EnvironmentFile= ({env_files!r}); cannot prove effective Nix registry"
+        )
+    unit_env = ctx.get("env") or {}
+    nix_conf_dir = unit_env.get("NIX_CONF_DIR")
+    if nix_conf_dir is not None and nix_conf_dir != "/etc/nix":
+        raise ValueError(
+            f"nixos-upgrade.service overrides NIX_CONF_DIR={nix_conf_dir!r} (expected '/etc/nix')"
+        )
+    effective_user = ctx.get("user") or "root"
+    if not SAFE_USER_RE.fullmatch(effective_user):
+        raise ValueError(f"invalid nixos-upgrade.service User={effective_user!r}")
+    effective_home = unit_env.get("HOME") or ("/root" if effective_user == "root" else "")
+    if not effective_home or any(ord(ch) < 32 or ord(ch) == 127 for ch in effective_home):
+        raise ValueError(
+            f"cannot determine safe HOME for nixos-upgrade.service User={effective_user!r}"
+        )
+    wd = ctx.get("working_directory") or ""
+    if wd and (not wd.startswith("/") or any(ord(ch) < 32 or ord(ch) == 127 for ch in wd)):
+        raise ValueError(f"invalid nixos-upgrade.service WorkingDirectory={wd!r}")
+
+    env_pairs = [f"HOME={effective_home}"]
+    for key in ("XDG_CONFIG_HOME", "NIX_CONFIG", "NIX_USER_CONF_FILES", "NIX_CONF_DIR", "PATH"):
+        if key in unit_env:
+            env_pairs.append(f"{key}={unit_env[key]}")
+
+    parsed_prefix = _parse_approved_switch_prefix(upgrade_cmd)
+    if parsed_prefix:
+        eff_priv: tuple[str, ...] = parsed_prefix
+    elif target_ssh or os.geteuid() != 0:
+        eff_priv = ("/run/wrappers/bin/sudo", "-n")
+    else:
+        eff_priv = ()
+    if effective_user != "root":
+        eff_priv = (*(eff_priv or ("/run/wrappers/bin/sudo", "-n")), "-u", effective_user)
+
+    base_argv = [
+        *eff_priv,
+        "env",
+        "-i",
+        *([f"--chdir={wd}"] if wd else []),
+        *env_pairs,
+        DEFAULT_NIX_EVAL_BIN,
+        "--offline",
+    ]
+
+    def _run_nix(subargs: list[str], label: str) -> str:
+        cmd_argv = [*base_argv, *subargs]
+        final_argv = (
+            shlex.split(_wrap_ssh_cmd(target_ssh, shlex.join(cmd_argv)))
+            if target_ssh
+            else cmd_argv
+        )
+        proc = runner(final_argv, label=label)
+        return proc.stdout or ""
+
+    return {
+        "use_registries": _run_nix(["config", "show", "use-registries"], "probe nix use-registries"),
+        "registry_list": _run_nix(["registry", "list"], "probe nix effective registry list"),
+    }
+
+
+def _verify_effective_nix_registry(
+    *,
+    registry_id: str,
+    expected_attr: str,
+    resolved_uri: str,
+    literal_parsed: tuple[str, str, str, str],
+    unit_text: str,
+    runner,
+    target_ssh: str | None = None,
+    upgrade_cmd: str = DEFAULT_PINNED_UPGRADE_CMD,
+    effective_registry_probe: Callable[[dict[str, Any]], dict[str, str]] | None = None,
+) -> None:
+    ctx = _extract_service_exec_context(unit_text)
+    if ctx["environment_files"]:
+        raise ValueError(
+            f"nixos-upgrade.service sets EnvironmentFile= ({ctx['environment_files']!r}); "
+            "cannot prove effective Nix registry"
+        )
+    nix_conf_dir = ctx["env"].get("NIX_CONF_DIR")
+    if nix_conf_dir is not None and nix_conf_dir != "/etc/nix":
+        raise ValueError(
+            f"nixos-upgrade.service overrides NIX_CONF_DIR={nix_conf_dir!r} (expected '/etc/nix')"
+        )
+    if effective_registry_probe is not None:
+        probe_out = effective_registry_probe(ctx)
+    else:
+        probe_out = _default_effective_registry_probe(
+            ctx,
+            runner=runner,
+            target_ssh=target_ssh,
+            upgrade_cmd=upgrade_cmd,
+        )
+    if not isinstance(probe_out, dict):
+        raise ValueError("effective Nix registry probe returned non-object result")
+    use_reg = str(probe_out.get("use_registries") or "").strip()
+    if use_reg != "true":
+        raise ValueError(
+            f"effective Nix config use-registries is {use_reg!r} (expected 'true') for {registry_id!r}"
+        )
+    reg_list_text = probe_out.get("registry_list")
+    if not isinstance(reg_list_text, str):
+        raise ValueError("effective Nix registry probe missing registry_list string")
+
+    rows: list[tuple[str, str, str]] = []
+    for raw_line in reg_list_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 3 or parts[0] not in {"user", "system", "global"}:
+            raise ValueError(f"malformed line in effective nix registry list: {raw_line!r}")
+        scope, from_ref, to_ref = parts
+        if not from_ref.startswith("flake:"):
+            raise ValueError(
+                f"effective nix registry contains non-flake rewrite rule {raw_line!r} (chained-match risk)"
+            )
+        rows.append((scope, from_ref, to_ref))
+
+    exact_from = f"flake:{registry_id}"
+    prefix_from = f"{exact_from}/"
+    for scope, from_ref, _to_ref in rows:
+        if scope == "user" and (from_ref == exact_from or from_ref.startswith(prefix_from)):
+            raise ValueError(
+                f"user Nix registry shadows indirect alias {registry_id!r}: {scope} {from_ref}"
+            )
+    matching = [row for row in rows if row[1] == exact_from or row[1].startswith(prefix_from)]
+    if not matching:
+        raise ValueError(f"effective nix registry has no entry matching {exact_from!r}")
+    if matching[0][0] != "system" or matching[0][1] != exact_from:
+        raise ValueError(
+            f"first effective nix registry match for {registry_id!r} is not exact system entry: {matching[0]!r}"
+        )
+    if sum(1 for scope, _fr, _to in matching if scope == "system") != 1:
+        raise ValueError(
+            f"effective nix registry has multiple system entries matching {registry_id!r}: {matching!r}"
+        )
+
+    eff_to = matching[0][2]
+    eff_transport = "git+https://github.com/" if eff_to.startswith("git+https://github.com/") else (
+        "github:" if eff_to.startswith("github:") else ""
+    )
+    res_transport = "git+https://github.com/" if resolved_uri.startswith("git+https://github.com/") else (
+        "github:" if resolved_uri.startswith("github:") else ""
+    )
+    if eff_transport != res_transport or not eff_transport:
+        raise ValueError(
+            f"effective nix registry transport for {registry_id!r} ({eff_to!r}) != system registry ({resolved_uri!r})"
+        )
+    eff_parsed = _parse_flake_uri(f"{eff_to}#{expected_attr}")
+    if eff_parsed != literal_parsed:
+        raise ValueError(
+            f"effective nix registry target for {registry_id!r} ({eff_parsed!r}) != system registry ({literal_parsed!r})"
+        )
 
 
 def _verify_upgrade_unit_target(
@@ -2361,6 +2707,9 @@ def _verify_upgrade_unit_target(
     script_reader: Callable[[str], str] = _default_script_reader,
     registry_reader: Callable[[str], str] | None = None,
     registry_path: str = SYSTEM_NIX_REGISTRY_PATH,
+    target_ssh: str | None = None,
+    upgrade_cmd: str = DEFAULT_PINNED_UPGRADE_CMD,
+    effective_registry_probe: Callable[[dict[str, Any]], dict[str, str]] | None = None,
 ) -> dict[str, str]:
     """Inspect `systemctl cat nixos-upgrade.service` AND its referenced store script body."""
     proc = runner(shlex.split(upgrade_unit_inspect_cmd), label="inspect nixos-upgrade unit")
@@ -2399,12 +2748,30 @@ def _verify_upgrade_unit_target(
 
     raw_flake_uri = distinct_uris[0]
     eff_registry_reader = registry_reader if registry_reader is not None else script_reader
-    flake_uri, used_registry_path = _resolve_indirect_flake_uri(
+    flake_uri, used_registry_path, registry_id, literal_parsed = _resolve_indirect_flake_uri(
         raw_flake_uri,
         registry_reader=eff_registry_reader,
         registry_path=registry_path,
     )
     observed_repo, observed_branch, observed_attr, flake_dir = _parse_flake_uri(flake_uri)
+    if literal_parsed is not None and (observed_repo, observed_branch, observed_attr, flake_dir) != literal_parsed:
+        raise ValueError(
+            f"Nix flake registry {raw_flake_uri!r} parsed values "
+            f"{(observed_repo, observed_branch, observed_attr, flake_dir)!r} != literal {literal_parsed!r}"
+        )
+    if registry_id:
+        assert literal_parsed is not None
+        _verify_effective_nix_registry(
+            registry_id=registry_id,
+            expected_attr=observed_attr,
+            resolved_uri=flake_uri,
+            literal_parsed=literal_parsed,
+            unit_text=unit_text,
+            runner=runner,
+            target_ssh=target_ssh,
+            upgrade_cmd=upgrade_cmd,
+            effective_registry_probe=effective_registry_probe,
+        )
     expected_repo = _canonical_repo_identity(deploy_remote_url)
     origin_desc = f"{raw_flake_uri!r} -> {flake_uri!r}" if raw_flake_uri != flake_uri else f"{flake_uri!r}"
 
@@ -4862,7 +5229,17 @@ def _verify_promote_receipt(
     if "pre_promote_invocation_id" not in data or not isinstance(data.get("pre_promote_invocation_id"), str):
         raise ValueError("promote receipt missing pre_promote_invocation_id string")
     if unit_info is not None:
-        for key in ("flake_uri", "flake_dir", "expected_flake_lock_path", "exec_scripts"):
+        for req_key in ("raw_flake_uri", "registry_path"):
+            if req_key not in data or not isinstance(data.get(req_key), str):
+                raise ValueError(f"promote receipt missing required {req_key} string")
+        for key in (
+            "flake_uri",
+            "raw_flake_uri",
+            "registry_path",
+            "flake_dir",
+            "expected_flake_lock_path",
+            "exec_scripts",
+        ):
             if data.get(key) != unit_info[key]:
                 raise ValueError(
                     f"promote receipt {key} {data.get(key)!r} != fresh unit {unit_info[key]!r}"
@@ -4977,6 +5354,7 @@ def run_linux_promote(
     runner=_run_cmd,
     hostname_fn: Callable[[], str] = socket.gethostname,
     script_reader: Callable[[str], str] | None = None,
+    effective_registry_probe: Callable[[dict[str, Any]], dict[str, str]] | None = None,
     dropin_reader: Callable[[str], str] = _default_dropin_reader,
     upgrade_hold_path: str = UPGRADE_HOLD_PATH,
     hold_dropin_path: str = HOLD_DROPIN_PATH,
@@ -5148,6 +5526,9 @@ def run_linux_promote(
         upgrade_unit_inspect_cmd=eff_unit_cmd,
         runner=runner,
         script_reader=eff_script_reader,
+        target_ssh=eff_target_ssh,
+        upgrade_cmd=upgrade_cmd if mode in ("full", "coordinated", "activate-only") else DEFAULT_PINNED_UPGRADE_CMD,
+        effective_registry_probe=effective_registry_probe,
     )
     switch_argv, pinned_flake_uri = _build_approved_switch_argv(
         upgrade_cmd=upgrade_cmd if mode in ("full", "coordinated", "activate-only") else DEFAULT_PINNED_UPGRADE_CMD,
@@ -5757,6 +6138,8 @@ def run_linux_promote(
                     "deploy_branch": deploy_branch,
                     "promoted_sha": verified_sha,
                     "flake_uri": unit_info["flake_uri"],
+                    "raw_flake_uri": unit_info["raw_flake_uri"],
+                    "registry_path": unit_info["registry_path"],
                     "flake_dir": unit_info["flake_dir"],
                     "expected_flake_lock_path": unit_info["expected_flake_lock_path"],
                     "exec_scripts": unit_info["exec_scripts"],
@@ -5820,6 +6203,9 @@ def run_linux_promote(
             upgrade_unit_inspect_cmd=eff_unit_cmd,
             runner=runner,
             script_reader=eff_script_reader,
+            target_ssh=eff_target_ssh,
+            upgrade_cmd=upgrade_cmd if mode in ("full", "coordinated", "activate-only") else DEFAULT_PINNED_UPGRADE_CMD,
+            effective_registry_probe=effective_registry_probe,
         )
         if unit_info_after != unit_info:
             raise RuntimeError(

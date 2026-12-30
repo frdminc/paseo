@@ -2106,6 +2106,13 @@ class LinuxRollbackTests(unittest.TestCase):
             upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
             runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, unit_text, ""),
             script_reader=files.__getitem__,
+            effective_registry_probe=lambda _ctx: {
+                "use_registries": "true",
+                "registry_list": (
+                    "system flake:vps-hub-config "
+                    "git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=deploy-vps-hub\n"
+                ),
+            },
         )
         switch_argv, pinned_restore_uri = lp._build_approved_switch_argv(
             upgrade_cmd=lp.DEFAULT_PINNED_UPGRADE_CMD,
@@ -2119,6 +2126,55 @@ class LinuxRollbackTests(unittest.TestCase):
         self.assertEqual(pinned_restore_uri, expected)
         self.assertEqual(switch_argv, [lp.NIXOS_REBUILD_BIN, "switch", "--flake", expected])
         self.assertEqual(unit_info["registry_path"], lp.SYSTEM_NIX_REGISTRY_PATH)
+
+        # M3: split revert-receipt provenance catches indirect->direct, alias->alias, and missing fields
+        rv_path = self.tmp / "r29-m3-revert-receipt.json"
+        ap_sha = "a" * 64
+        km_sha = "b" * 64
+        rv_payload = {
+            "schema": 1, "ok": True, "host": "vps-hub", "rollout_id": self.rollout_id,
+            "deploy_remote_url": self.vps_url, "deploy_branch": "deploy-vps-hub",
+            "previous_deploy_sha": self.prev_sha, "restored_sha": self.prev_sha,
+            "revert_strategy": "cas", "approval_sha256": ap_sha,
+            "kit_manifest_sha256": km_sha, "rollback_claim_id": "rbc_1234",
+            "unit_flake_uri": unit_info["flake_uri"],
+            "unit_raw_flake_uri": unit_info["raw_flake_uri"],
+            "unit_registry_path": unit_info["registry_path"],
+            "unit_flake_dir": unit_info["flake_dir"],
+            "unit_exec_scripts": unit_info["exec_scripts"],
+            "recorded_at": mcr._format_utc(self.now),
+        }
+        mcr._write_json_with_sidecar(rv_path, rv_payload)
+        lr._verify_revert_receipt(
+            revert_receipt_path=rv_path, host="vps-hub", rollout_id=self.rollout_id,
+            deploy_remote_url=self.vps_url, deploy_branch="deploy-vps-hub",
+            previous_deploy_sha=self.prev_sha, restored_sha=self.prev_sha,
+            revert_strategy="cas", approval_sha256=ap_sha,
+            kit_manifest_sha256=km_sha, unit_info=unit_info,
+        )
+        for label, alt_info in (
+            ("indirect-to-direct", {**unit_info, "raw_flake_uri": unit_info["flake_uri"], "registry_path": ""}),
+            ("alias-to-alias", {**unit_info, "raw_flake_uri": "other-alias#vps-hub"}),
+        ):
+            with self.subTest(m3=label):
+                with self.assertRaisesRegex(ValueError, "unit_raw_flake_uri"):
+                    lr._verify_revert_receipt(
+                        revert_receipt_path=rv_path, host="vps-hub", rollout_id=self.rollout_id,
+                        deploy_remote_url=self.vps_url, deploy_branch="deploy-vps-hub",
+                        previous_deploy_sha=self.prev_sha, restored_sha=self.prev_sha,
+                        revert_strategy="cas", approval_sha256=ap_sha,
+                        kit_manifest_sha256=km_sha, unit_info=alt_info,
+                    )
+        rv_missing = self.tmp / "r29-m3-rv-missing.json"
+        mcr._write_json_with_sidecar(rv_missing, {k: v for k, v in rv_payload.items() if k != "unit_raw_flake_uri"})
+        with self.assertRaisesRegex(ValueError, "missing required unit_raw_flake_uri"):
+            lr._verify_revert_receipt(
+                revert_receipt_path=rv_missing, host="vps-hub", rollout_id=self.rollout_id,
+                deploy_remote_url=self.vps_url, deploy_branch="deploy-vps-hub",
+                previous_deploy_sha=self.prev_sha, restored_sha=self.prev_sha,
+                revert_strategy="cas", approval_sha256=ap_sha,
+                kit_manifest_sha256=km_sha, unit_info=unit_info,
+            )
 
 
 if __name__ == "__main__":

@@ -876,8 +876,13 @@ def _verify_revert_receipt(
             )
         # Multi-renewal chain membership (A -> B -> C) is validated authoritatively by the controller.
     if unit_info is not None:
+        for req_key in ("unit_raw_flake_uri", "unit_registry_path"):
+            if req_key not in data or not isinstance(data.get(req_key), str):
+                raise ValueError(f"revert receipt missing required {req_key} string")
         for rk, uk in (
             ("unit_flake_uri", "flake_uri"),
+            ("unit_raw_flake_uri", "raw_flake_uri"),
+            ("unit_registry_path", "registry_path"),
             ("unit_flake_dir", "flake_dir"),
             ("unit_exec_scripts", "exec_scripts"),
         ):
@@ -1194,6 +1199,7 @@ def run_linux_rollback(
     runner=lp._run_cmd,
     hostname_fn: Callable[[], str] = socket.gethostname,
     script_reader: Callable[[str], str] | None = None,
+    effective_registry_probe: Callable[[dict[str, Any]], dict[str, str]] | None = None,
     cgroup_probe: Callable[[str], dict[str, Any]] | None = None,
     dropin_reader: Callable[[str], str] = lp._default_dropin_reader,
     stat_fn: Callable[[str], Any] = os.lstat,
@@ -1290,6 +1296,7 @@ def run_linux_rollback(
             runner=runner,
             hostname_fn=hostname_fn,
             script_reader=script_reader,
+            effective_registry_probe=effective_registry_probe,
             cgroup_probe=cgroup_probe,
             dropin_reader=dropin_reader,
             stat_fn=stat_fn,
@@ -1351,6 +1358,7 @@ def _run_linux_rollback_locked(
     runner=lp._run_cmd,
     hostname_fn: Callable[[], str] = socket.gethostname,
     script_reader: Callable[[str], str] | None = None,
+    effective_registry_probe: Callable[[dict[str, Any]], dict[str, str]] | None = None,
     cgroup_probe: Callable[[str], dict[str, Any]] | None = None,
     dropin_reader: Callable[[str], str] = lp._default_dropin_reader,
     stat_fn: Callable[[str], Any] = os.lstat,
@@ -1485,6 +1493,9 @@ def _run_linux_rollback_locked(
         upgrade_unit_inspect_cmd=lp._wrap_ssh_cmd(eff_target_ssh, upgrade_unit_inspect_cmd),
         runner=runner,
         script_reader=eff_script_reader,
+        target_ssh=eff_target_ssh,
+        upgrade_cmd=upgrade_cmd if mode in ("full", "activate-only") else lp.DEFAULT_PINNED_UPGRADE_CMD,
+        effective_registry_probe=effective_registry_probe,
     )
     switch_argv, pinned_restore_uri = lp._build_approved_switch_argv(
         upgrade_cmd=upgrade_cmd if mode in ("full", "activate-only") else lp.DEFAULT_PINNED_UPGRADE_CMD,
@@ -2427,6 +2438,8 @@ def _run_linux_rollback_locked(
             "kit_manifest_sha256": kit_info["kit_manifest_sha256"],
             "rollback_claim_id": claim_id,
             "unit_flake_uri": unit_info["flake_uri"],
+            "unit_raw_flake_uri": unit_info["raw_flake_uri"],
+            "unit_registry_path": unit_info["registry_path"],
             "unit_flake_dir": unit_info["flake_dir"],
             "unit_exec_scripts": unit_info["exec_scripts"],
             "recorded_at": mcr._format_utc(now or mcr._utc_now()),
