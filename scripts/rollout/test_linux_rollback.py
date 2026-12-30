@@ -2108,6 +2108,8 @@ class LinuxRollbackTests(unittest.TestCase):
             script_reader=files.__getitem__,
             effective_registry_probe=lambda _ctx: {
                 "use_registries": "true",
+                "flake_registry": "",
+                "registry_freshness": "offline-local-only",
                 "registry_list": (
                     "system flake:vps-hub-config "
                     "git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=deploy-vps-hub\n"

@@ -10734,6 +10734,8 @@ class LinuxPromoteTests(unittest.TestCase):
         def ok_git_probe(ctx):
             return {
                 "use_registries": "true",
+                "flake_registry": "",
+                "registry_freshness": "offline-local-only",
                 "registry_list": (
                     "system flake:nixpkgs path:/nix/store/aaaa-source\n"
                     "system flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=deploy-vps-hub\n"
@@ -10743,6 +10745,8 @@ class LinuxPromoteTests(unittest.TestCase):
         def ok_gh_probe(ctx):
             return {
                 "use_registries": "true",
+                "flake_registry": "",
+                "registry_freshness": "offline-local-only",
                 "registry_list": "system flake:vps-hub-config github:frdminc/site-djbclark/deploy-vps-hub?dir=nixos\n",
             }
 
@@ -10908,7 +10912,7 @@ class LinuxPromoteTests(unittest.TestCase):
             ("unquoted-amp", "#!/bin/sh\nnixos-rebuild switch --flake git+https://github.com/frdminc/site-djbclark?ref=deploy-vps-hub&dir=nixos#vps-hub\n", make_registry([]), "unquoted '&'"),
             ("shell-var-expansion", "#!/bin/sh\nnixos-rebuild switch --flake \"$FLAKE\"\n", make_registry([]), "unsafe shell token"),
             ("shell-cmd-subst", "#!/bin/sh\nnixos-rebuild switch --flake \"$(cat /tmp/f)\"\n", make_registry([]), "unsafe shell token"),
-            ("unparseable-shell", "#!/bin/sh\nnixos-rebuild switch --flake 'unterminated\n", make_registry([]), "unparseable shell syntax"),
+            ("unparseable-shell", "#!/bin/sh\nnixos-rebuild switch --flake 'unterminated\n", make_registry([]), "unclosed quote"),
             ("dot-alias", "#!/bin/sh\nnixos-rebuild switch --flake vps.hub#vps-hub\n", make_registry([{**git_entry, "from": {"id": "vps.hub", "type": "indirect"}}]), "invalid indirect Nix flake ID"),
             ("quoted-leading-ws", "#!/bin/sh\nnixos-rebuild switch --flake ' vps-hub-config#vps-hub '\n", make_registry([git_entry]), "forbidden whitespace"),
             ("quoted-fragment-ws", "#!/bin/sh\nnixos-rebuild switch --flake 'vps-hub-config# vps-hub'\n", make_registry([git_entry]), "forbidden whitespace"),
@@ -10950,10 +10954,10 @@ class LinuxPromoteTests(unittest.TestCase):
 
         # M1: effective registry probe rejections (user shadow, chained match, use-registries=false, unit env overrides)
         for label, probe_out, pat in (
-            ("user-shadow", {"use_registries": "true", "registry_list": "user flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=master\nsystem flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=deploy-vps-hub\n"}, "shadows indirect alias"),
-            ("chained-match", {"use_registries": "true", "registry_list": "system flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=deploy-vps-hub\nglobal git+https://github.com/frdminc/site-djbclark github:evil/site\n"}, "non-flake rewrite"),
-            ("use-registries-false", {"use_registries": "false", "registry_list": "system flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=deploy-vps-hub\n"}, "use-registries is 'false'"),
-            ("mismatched-target", {"use_registries": "true", "registry_list": "system flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=master\n"}, "!= system registry"),
+            ("user-shadow", {"use_registries": "true", "flake_registry": "", "registry_freshness": "offline-local-only", "registry_list": "user flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=master\nsystem flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=deploy-vps-hub\n"}, "shadows indirect alias"),
+            ("chained-match", {"use_registries": "true", "flake_registry": "", "registry_freshness": "offline-local-only", "registry_list": "system flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=deploy-vps-hub\nglobal git+https://github.com/frdminc/site-djbclark github:evil/site\n"}, "non-flake rewrite"),
+            ("use-registries-false", {"use_registries": "false", "flake_registry": "", "registry_freshness": "offline-local-only", "registry_list": "system flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=deploy-vps-hub\n"}, "use-registries is 'false'"),
+            ("mismatched-target", {"use_registries": "true", "flake_registry": "", "registry_freshness": "offline-local-only", "registry_list": "system flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=master\n"}, "!= system registry"),
         ):
             with self.subTest(m1=label):
                 _assert_unit_fails(indirect_body, make_registry([git_entry]), pat, probe=lambda _ctx, out=probe_out: out)
@@ -11088,6 +11092,8 @@ class LinuxPromoteTests(unittest.TestCase):
             branch = "deploy-vps-hub" if reg_reads["count"] <= 1 else "master"
             return {
                 "use_registries": "true",
+                "flake_registry": "",
+                "registry_freshness": "offline-local-only",
                 "registry_list": (
                     "system flake:nixpkgs path:/nix/store/aaaa-source\n"
                     f"system flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref={branch}\n"
@@ -11114,6 +11120,208 @@ class LinuxPromoteTests(unittest.TestCase):
                 hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
             )
         self.assertGreaterEqual(reg_reads["count"], 2)
+
+    def test_r30_service_context_freshness_shell_lexer_and_noninteractive_sudo(self) -> None:
+        unit_script = "/nix/store/fake-upgrade-script/bin/nixos-upgrade-start"
+        indirect_body = "#!/bin/sh\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n"
+        git_entry = {
+            "exact": True,
+            "from": {"id": "vps-hub-config", "type": "indirect"},
+            "to": {
+                "type": "git",
+                "url": "https://github.com/frdminc/site-djbclark",
+                "ref": "deploy-vps-hub",
+                "dir": "nixos",
+            },
+        }
+        reg_json = json.dumps({"version": 2, "flakes": [git_entry]})
+        ok_row = "system flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=deploy-vps-hub\n"
+
+        def _verify(body: str, unit_text: str, probe_fn):
+            files = {unit_script: body, lp.SYSTEM_NIX_REGISTRY_PATH: reg_json}
+            return lp._verify_upgrade_unit_target(
+                host="vps-hub",
+                deploy_remote_url=self.vps_url,
+                deploy_branch="deploy-vps-hub",
+                upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, unit_text, ""),
+                script_reader=files.__getitem__,
+                effective_registry_probe=probe_fn,
+            )
+
+        # R30 M1: UnsetEnvironment applies last (removes XDG_CONFIG_HOME before probe sees ctx)
+        seen_ctx: dict[str, object] = {}
+        _verify(
+            indirect_body,
+            f'[Service]\nEnvironment="XDG_CONFIG_HOME=/fixture/empty"\nUnsetEnvironment=XDG_CONFIG_HOME\nExecStart={unit_script}\n',
+            lambda ctx: (seen_ctx.update(ctx), {"use_registries": "true", "flake_registry": "", "registry_freshness": "offline-local-only", "registry_list": ok_row})[1],
+        )
+        self.assertNotIn("XDG_CONFIG_HOME", seen_ctx["env"])
+
+        # R30 M1: PassEnvironment, systemd % specifier, and backslash escape fail closed
+        for label, extra_line, pat in (
+            ("pass-env", "PassEnvironment=XDG_CONFIG_HOME", "PassEnvironment"),
+            ("home-specifier", 'Environment="HOME=%h"', "specifier"),
+            ("user-specifier", "User=%u", "specifier"),
+            ("env-backslash", 'Environment="NIX_CONFIG=foo\\nbar"', "backslash escape"),
+            ("dynamic-user", "DynamicUser=yes", "DynamicUser"),
+            ("root-dir", "RootDirectory=/srv/chroot", "RootDirectory"),
+        ):
+            with self.subTest(m1_unit=label):
+                with self.assertRaisesRegex(ValueError, pat):
+                    _verify(
+                        indirect_body,
+                        f"[Service]\n{extra_line}\nExecStart={unit_script}\n",
+                        lambda _ctx: {"use_registries": "true", "flake_registry": "", "registry_freshness": "offline-local-only", "registry_list": ok_row},
+                    )
+
+        # R30 M1: Script-local overrides / env mutation / cd rejected
+        for label, bad_body, pat in (
+            ("inline-xdg", "#!/bin/sh\nXDG_CONFIG_HOME=/evil nixos-rebuild switch --flake vps-hub-config#vps-hub\n", "registry-affecting env var"),
+            ("export-xdg", "#!/bin/sh\nexport XDG_CONFIG_HOME=/evil\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n", "modifies registry-affecting env"),
+            ("unset-home", "#!/bin/sh\nunset HOME\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n", "modifies registry-affecting env"),
+            ("cd-tmp", "#!/bin/sh\ncd /tmp\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n", "context-changing command"),
+        ):
+            with self.subTest(m1_script=label):
+                with self.assertRaisesRegex(ValueError, pat):
+                    _verify(
+                        bad_body,
+                        f"[Service]\nExecStart={unit_script}\n",
+                        lambda _ctx: {"use_registries": "true", "flake_registry": "", "registry_freshness": "offline-local-only", "registry_list": ok_row},
+                    )
+
+        # R30 M2: Freshness alignment with --refresh
+        # (a) URL-backed flake_registry with offline-only probe fails closed
+        with self.assertRaisesRegex(ValueError, "refreshed registry probe required"):
+            _verify(
+                indirect_body,
+                f"[Service]\nExecStart={unit_script}\n",
+                lambda _ctx: {
+                    "use_registries": "true",
+                    "flake_registry": "https://channels.nixos.org/flake-registry.json",
+                    "registry_freshness": "offline-local-only",
+                    "registry_list": ok_row,
+                },
+            )
+        # (b) Cached offline clean, refreshed adds chained rewrite -> fails closed
+        with self.assertRaisesRegex(ValueError, "non-flake rewrite"):
+            _verify(
+                indirect_body,
+                f"[Service]\nExecStart={unit_script}\n",
+                lambda _ctx: {
+                    "use_registries": "true",
+                    "flake_registry": "https://channels.nixos.org/flake-registry.json",
+                    "registry_freshness": "refreshed",
+                    "offline_registry_list": ok_row,
+                    "registry_list": ok_row + "global git+https://github.com/frdminc/site-djbclark github:evil/site\n",
+                },
+            )
+        # (c) Disabled or /nix/store immutable global registry passes offline-local-only
+        for label, fr_val in (("disabled", ""), ("store-immutable", "/nix/store/abc-flake-registry.json")):
+            with self.subTest(m2_local=label):
+                _verify(
+                    indirect_body,
+                    f"[Service]\nExecStart={unit_script}\n",
+                    lambda _ctx, fr=fr_val: {
+                        "use_registries": "true",
+                        "flake_registry": fr,
+                        "registry_freshness": "offline-local-only",
+                        "registry_list": ok_row,
+                    },
+                )
+        # (d) Real _default_effective_registry_probe calls --refresh for URL and skips it for "" / /nix/store/...
+        for label, fr_val, expect_refresh in (
+            ("url", "https://channels.nixos.org/flake-registry.json", True),
+            ("disabled", "", False),
+            ("store", "/nix/store/xyz-flake-registry.json", False),
+        ):
+            with self.subTest(m2_probe=label):
+                seen_argvs: list[list[str]] = []
+                def mock_runner(argv, *, label, timeout=None):
+                    seen_argvs.append(argv)
+                    self.assertEqual(timeout, lp.DEFAULT_REGISTRY_PROBE_TIMEOUT_SECONDS)
+                    if label == "probe nix use-registries":
+                        return subprocess.CompletedProcess(argv, 0, "true\n", "")
+                    if label == "probe nix flake-registry":
+                        return subprocess.CompletedProcess(argv, 0, fr_val + "\n", "")
+                    return subprocess.CompletedProcess(argv, 0, ok_row, "")
+                out = lp._default_effective_registry_probe(
+                    {"user": "", "working_directory": "", "env": {}},
+                    runner=mock_runner,
+                    upgrade_cmd=f"sudo {lp.NIXOS_REBUILD_BIN} switch --flake {{pinned_flake_uri}}",
+                )
+                self.assertEqual(out["registry_freshness"], "refreshed" if expect_refresh else "offline-local-only")
+                has_refresh = any("--refresh" in a for a in seen_argvs)
+                self.assertEqual(has_refresh, expect_refresh)
+                # LOW 1: bare sudo normalized to sudo -n and --chdir=/ always passed
+                self.assertEqual(seen_argvs[0][:5], ["sudo", "-n", "env", "-i", "--chdir=/"])
+
+        # R30 M3: POSIX continuation deletion, command position, dynamic eval, quote-aware '#'
+        with self.assertRaisesRegex(ValueError, "#vps-hub-other"):
+            _verify(
+                "#!/bin/sh\nnixos-rebuild switch --flake vps-hub-config#vps-hub\\\n-other\n",
+                f"[Service]\nExecStart={unit_script}\n",
+                lambda _ctx: {"use_registries": "true", "flake_registry": "", "registry_freshness": "offline-local-only", "registry_list": ok_row},
+            )
+        with self.assertRaisesRegex(ValueError, "no --flake target found"):
+            _verify(
+                "#!/bin/sh\nprintf '%s\\n' nixos-rebuild switch --flake vps-hub-config#vps-hub\n",
+                f"[Service]\nExecStart={unit_script}\n",
+                lambda _ctx: {"use_registries": "true", "flake_registry": "", "registry_freshness": "offline-local-only", "registry_list": ok_row},
+            )
+        with self.assertRaisesRegex(ValueError, "unsupported dynamic"):
+            _verify(
+                "#!/bin/sh\neval 'nixos-rebuild switch --flake vps-hub-config#vps-hub'\n",
+                f"[Service]\nExecStart={unit_script}\n",
+                lambda _ctx: {"use_registries": "true", "flake_registry": "", "registry_freshness": "offline-local-only", "registry_list": ok_row},
+            )
+        self.assertEqual(
+            lp._extract_flake_uris_from_script("#!/bin/sh\nnixos-rebuild switch --flake '#foo' # comment\n"),
+            ["#foo"],
+        )
+        stock_vps_script = (
+            "#!/nix/store/bash/bin/bash\n"
+            "set -e\n"
+            "/nix/store/nr/bin/nixos-rebuild boot --refresh --flake vps-hub-config#vps-hub\n"
+            'booted="$(/nix/store/coreutils/bin/readlink /run/booted-system/{initrd,kernel,kernel-modules})"\n'
+            'if [[ "${current_time}" > "${lower}" ]] && \\\n'
+            '   [[ "${current_time}" < "${upper}" ]]; then\n'
+            '  do_reboot="true"\n'
+            "fi\n"
+            'if [ "${booted}" = "${built}" ]; then\n'
+            "  /nix/store/nr/bin/nixos-rebuild switch --refresh --flake vps-hub-config#vps-hub\n"
+            "fi\n"
+        )
+        _verify(
+            stock_vps_script,
+            f"[Service]\nExecStart={unit_script}\n",
+            lambda _ctx: {"use_registries": "true", "flake_registry": "", "registry_freshness": "offline-local-only", "registry_list": ok_row},
+        )
+
+        # R30 LOW 1: probe always uses noninteractive sudo -n across local and SSH templates
+        for label, upg_cmd, target_ssh, expected_head in (
+            ("wrapper-bare-sudo-local", f"/run/wrappers/bin/sudo {lp.NIXOS_REBUILD_BIN} switch --flake {{pinned_flake_uri}}", None, ["/run/wrappers/bin/sudo", "-n", "env", "-i", "--chdir=/"]),
+            ("wrapper-sudo-n-local", f"/run/wrappers/bin/sudo -n {lp.NIXOS_REBUILD_BIN} switch --flake {{pinned_flake_uri}}", None, ["/run/wrappers/bin/sudo", "-n", "env", "-i", "--chdir=/"]),
+            ("empty-prefix-ssh", lp.DEFAULT_PINNED_UPGRADE_CMD, "vps-hub", ["ssh", "vps-hub"]),
+        ):
+            with self.subTest(low1=label):
+                captured: list[list[str]] = []
+                def rec_runner(argv, *, label, timeout=None):
+                    captured.append(argv)
+                    self.assertEqual(timeout, lp.DEFAULT_REGISTRY_PROBE_TIMEOUT_SECONDS)
+                    val = "true\n" if label == "probe nix use-registries" else ("\n" if label == "probe nix flake-registry" else ok_row)
+                    return subprocess.CompletedProcess(argv, 0, val, "")
+                lp._default_effective_registry_probe(
+                    {"user": "", "working_directory": "", "env": {}},
+                    runner=rec_runner,
+                    target_ssh=target_ssh,
+                    upgrade_cmd=upg_cmd,
+                )
+                if target_ssh:
+                    self.assertEqual(captured[0][:2], expected_head)
+                    self.assertIn("/run/wrappers/bin/sudo -n env -i --chdir=/", captured[0][-1])
+                else:
+                    self.assertEqual(captured[0][:5], expected_head)
 
 
 if __name__ == "__main__":
