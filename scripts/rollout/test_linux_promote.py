@@ -10681,6 +10681,255 @@ class LinuxPromoteTests(unittest.TestCase):
                 control_state_path=ord_cs, resolution_receipt_path=res_file,
             )
 
+    def test_indirect_flake_registry_and_git_https_pinned_switch(self) -> None:
+        unit_script = "/nix/store/fake-upgrade-script/bin/nixos-upgrade-start"
+        unit_text = f"[Service]\nExecStart={unit_script}\n"
+        indirect_body = "#!/bin/sh\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n"
+        prefixed_body = "#!/bin/sh\nnixos-rebuild switch --flake flake:vps-hub-config#vps-hub\n"
+        direct_git_body = (
+            "#!/bin/sh\n"
+            "nixos-rebuild switch --flake 'git+https://github.com/frdminc/site-djbclark?ref=deploy-vps-hub&dir=nixos#vps-hub'\n"
+        )
+        direct_git_dotgit_body = (
+            "#!/bin/sh\n"
+            "nixos-rebuild switch --flake 'git+https://github.com/frdminc/site-djbclark.git?ref=deploy-vps-hub&dir=nixos#vps-hub'\n"
+        )
+
+        def make_registry(entries, *, version=2):
+            return json.dumps({"version": version, "flakes": entries})
+
+        git_entry = {
+            "exact": True,
+            "from": {"id": "vps-hub-config", "type": "indirect"},
+            "to": {
+                "type": "git",
+                "url": "https://github.com/frdminc/site-djbclark",
+                "ref": "deploy-vps-hub",
+                "dir": "nixos",
+            },
+        }
+        git_dotgit_entry = {
+            **git_entry,
+            "to": {**git_entry["to"], "url": "https://github.com/frdminc/site-djbclark.git"},
+        }
+        github_entry = {
+            "exact": True,
+            "from": {"id": "vps-hub-config", "type": "indirect"},
+            "to": {
+                "type": "github",
+                "owner": "frdminc",
+                "repo": "site-djbclark",
+                "ref": "deploy-vps-hub",
+                "dir": "nixos",
+            },
+        }
+
+        def unit_runner(argv, **kw):
+            return subprocess.CompletedProcess(argv, 0, unit_text, "")
+
+        # 1. Indirect vps-hub-config#vps-hub and flake:vps-hub-config#vps-hub with type="git" (with/without .git)
+        for label, body, entry in (
+            ("bare-git", indirect_body, git_entry),
+            ("bare-git-dotgit", indirect_body, git_dotgit_entry),
+            ("flake-prefix-git", prefixed_body, git_entry),
+        ):
+            with self.subTest(label=label):
+                files = {unit_script: body, lp.SYSTEM_NIX_REGISTRY_PATH: make_registry([entry])}
+                info = lp._verify_upgrade_unit_target(
+                    host="vps-hub",
+                    deploy_remote_url=self.vps_url,
+                    deploy_branch="deploy-vps-hub",
+                    upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                    runner=unit_runner,
+                    script_reader=files.__getitem__,
+                )
+                expected_resolved = "git+https://github.com/frdminc/site-djbclark?ref=deploy-vps-hub&dir=nixos#vps-hub"
+                expected_pinned = (
+                    f"git+https://github.com/frdminc/site-djbclark?rev={self.target_sha}&dir=nixos#vps-hub"
+                )
+                self.assertEqual(info["flake_uri"], expected_resolved)
+                self.assertEqual(info["registry_path"], lp.SYSTEM_NIX_REGISTRY_PATH)
+                self.assertEqual(info["canonical_repo"], "github.com/frdminc/site-djbclark")
+                self.assertEqual(info["deploy_branch"], "deploy-vps-hub")
+                self.assertEqual(info["flake_dir"], "nixos")
+                self.assertEqual(info["flake_attr"], "vps-hub")
+                self.assertTrue(info["raw_flake_uri"].endswith("vps-hub-config#vps-hub"))
+
+                argv, pinned_uri = lp._build_approved_switch_argv(
+                    upgrade_cmd=lp.DEFAULT_PINNED_UPGRADE_CMD,
+                    host="vps-hub",
+                    deploy_remote_url=self.vps_url,
+                    deploy_branch="deploy-vps-hub",
+                    target_sha=self.target_sha,
+                    unit_info=info,
+                )
+                self.assertEqual(pinned_uri, expected_pinned)
+                self.assertEqual(argv, [lp.NIXOS_REBUILD_BIN, "switch", "--flake", expected_pinned])
+
+                rendered = lp._render_pinned_upgrade_cmd(lp.DEFAULT_PINNED_UPGRADE_CMD, pinned_uri)
+                self.assertIn(f"'{expected_pinned}'", rendered)
+
+                nix_attr = lp._build_nix_eval_flake_attr(info["flake_uri"], self.target_sha, "vps-hub")
+                self.assertEqual(
+                    nix_attr,
+                    f"git+https://github.com/frdminc/site-djbclark?rev={self.target_sha}&dir=nixos"
+                    "#nixosConfigurations.vps-hub.config.services.paseo.package",
+                )
+
+        # 2. Indirect type="github" registry entry -> github:...
+        gh_files = {unit_script: indirect_body, lp.SYSTEM_NIX_REGISTRY_PATH: make_registry([github_entry])}
+        info_gh = lp._verify_upgrade_unit_target(
+            host="vps-hub",
+            deploy_remote_url=self.vps_url,
+            deploy_branch="deploy-vps-hub",
+            upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+            runner=unit_runner,
+            script_reader=gh_files.__getitem__,
+        )
+        self.assertEqual(info_gh["flake_uri"], "github:frdminc/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub")
+        _, pinned_gh = lp._build_approved_switch_argv(
+            upgrade_cmd=lp.DEFAULT_PINNED_UPGRADE_CMD,
+            host="vps-hub",
+            deploy_remote_url=self.vps_url,
+            deploy_branch="deploy-vps-hub",
+            target_sha=self.target_sha,
+            unit_info=info_gh,
+        )
+        self.assertEqual(pinned_gh, f"github:frdminc/site-djbclark/{self.target_sha}?dir=nixos#vps-hub")
+
+        # 3. Direct git+https://... (with and without .git)
+        for label, body in (("direct-git", direct_git_body), ("direct-git-dotgit", direct_git_dotgit_body)):
+            with self.subTest(label=label):
+                info_dir = lp._verify_upgrade_unit_target(
+                    host="vps-hub",
+                    deploy_remote_url=self.vps_url,
+                    deploy_branch="deploy-vps-hub",
+                    upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                    runner=unit_runner,
+                    script_reader={unit_script: body}.__getitem__,
+                )
+                self.assertEqual(info_dir["registry_path"], "")
+                _, pinned_dir = lp._build_approved_switch_argv(
+                    upgrade_cmd=lp.DEFAULT_PINNED_UPGRADE_CMD,
+                    host="vps-hub",
+                    deploy_remote_url=self.vps_url,
+                    deploy_branch="deploy-vps-hub",
+                    target_sha=self.target_sha,
+                    unit_info=info_dir,
+                )
+                self.assertEqual(
+                    pinned_dir,
+                    f"git+https://github.com/frdminc/site-djbclark?rev={self.target_sha}&dir=nixos#vps-hub",
+                )
+
+        # 4. Fail-closed negative cases
+        def _assert_unit_fails(body: str, reg_text: str | None, pattern: str, *, deploy_url: str | None = None) -> None:
+            def reader(path: str) -> str:
+                if path == unit_script:
+                    return body
+                if path == lp.SYSTEM_NIX_REGISTRY_PATH:
+                    if reg_text is None:
+                        raise FileNotFoundError(path)
+                    return reg_text
+                raise FileNotFoundError(path)
+
+            with self.assertRaisesRegex(ValueError, pattern):
+                lp._verify_upgrade_unit_target(
+                    host="vps-hub",
+                    deploy_remote_url=deploy_url or self.vps_url,
+                    deploy_branch="deploy-vps-hub",
+                    upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                    runner=unit_runner,
+                    script_reader=reader,
+                )
+
+        neg_cases = [
+            ("missing-id", indirect_body, make_registry([]), "expected exactly 1"),
+            ("duplicate-id", indirect_body, make_registry([git_entry, git_entry]), "expected exactly 1"),
+            ("exact-false", indirect_body, make_registry([{**git_entry, "exact": False}]), "exact=true"),
+            ("missing-exact", indirect_body, make_registry([{k: v for k, v in git_entry.items() if k != "exact"}]), "exact=true"),
+            ("extra-entry-key", indirect_body, make_registry([{**git_entry, "extra": 1}]), "unexpected key"),
+            ("extra-from-key", indirect_body, make_registry([{**git_entry, "from": {**git_entry["from"], "extra": 1}}]), "exact indirect"),
+            ("extra-to-rev", indirect_body, make_registry([{**git_entry, "to": {**git_entry["to"], "rev": "a" * 40}}]), "unexpected key"),
+            ("extra-to-submodules", indirect_body, make_registry([{**git_entry, "to": {**git_entry["to"], "submodules": True}}]), "unexpected key"),
+            ("extra-to-narHash", indirect_body, make_registry([{**git_entry, "to": {**git_entry["to"], "narHash": "sha256-x"}}]), "unexpected key"),
+            ("extra-to-host", indirect_body, make_registry([{**git_entry, "to": {**git_entry["to"], "host": "evil"}}]), "unexpected key"),
+            ("unsupported-path", indirect_body, make_registry([{**git_entry, "to": {"type": "path", "path": "/tmp/x"}}]), "unsupported Nix flake registry target type"),
+            ("unsupported-indirect", indirect_body, make_registry([{**git_entry, "to": {"type": "indirect", "id": "other"}}]), "unsupported Nix flake registry target type"),
+            ("unsupported-tarball", indirect_body, make_registry([{**git_entry, "to": {"type": "tarball", "url": "https://example.invalid/x.tgz"}}]), "unsupported Nix flake registry target type"),
+            ("query-override-indirect", "#!/bin/sh\nnixos-rebuild switch --flake 'vps-hub-config?ref=evil#vps-hub'\n", make_registry([git_entry]), "must not carry query overrides"),
+            ("bad-version", indirect_body, make_registry([git_entry], version=1), "version-2 object"),
+            ("malformed-json", indirect_body, "{not json", "not valid JSON"),
+            ("unreadable-registry", indirect_body, None, "cannot read Nix flake registry"),
+            ("http-url", indirect_body, make_registry([{**git_entry, "to": {**git_entry["to"], "url": "http://github.com/frdminc/site-djbclark"}}]), "must be https://"),
+            ("url-with-creds", indirect_body, make_registry([{**git_entry, "to": {**git_entry["to"], "url": "https://user:pass@github.com/frdminc/site-djbclark"}}]), "forbidden delimiter"),
+            ("direct-unsupported-query", "#!/bin/sh\nnixos-rebuild switch --flake 'git+https://github.com/frdminc/site-djbclark?ref=deploy-vps-hub&dir=nixos&submodules=1#vps-hub'\n", make_registry([]), "unsupported query parameter"),
+            ("direct-pinned-rev", "#!/bin/sh\nnixos-rebuild switch --flake 'git+https://github.com/frdminc/site-djbclark?rev=" + ("a" * 40) + "&dir=nixos#vps-hub'\n", make_registry([]), "not pinned \\?rev="),
+        ]
+        for name, body, reg_text, pat in neg_cases:
+            with self.subTest(neg=name):
+                _assert_unit_fails(body, reg_text, pat)
+
+        # Repo mismatch (registry points to frdminc/site-djbclark, approved URL is djbclark/site-djbclark)
+        _assert_unit_fails(
+            indirect_body,
+            make_registry([git_entry]),
+            "flake repo .* != approved",
+            deploy_url="https://github.com/djbclark/site-djbclark.git",
+        )
+
+        # Unsupported non-GitHub scheme in _build_approved_switch_argv
+        with self.assertRaisesRegex(ValueError, "unsupported unit flake_uri transport"):
+            lp._build_approved_switch_argv(
+                upgrade_cmd=lp.DEFAULT_PINNED_UPGRADE_CMD,
+                host="vps-hub",
+                deploy_remote_url=self.vps_url,
+                deploy_branch="deploy-vps-hub",
+                target_sha=self.target_sha,
+                unit_info={
+                    "canonical_repo": "github.com/frdminc/site-djbclark",
+                    "flake_dir": "nixos",
+                    "flake_attr": "vps-hub",
+                    "deploy_branch": "deploy-vps-hub",
+                    "flake_uri": "git+ssh://git@github.com/frdminc/site-djbclark?ref=deploy-vps-hub&dir=nixos#vps-hub",
+                },
+            )
+
+        # 5. Tampered /etc/nix/registry.json between Gate 4 and pre-activation fails closed
+        reg_reads = {"count": 0}
+        tampered_entry = {
+            **git_entry,
+            "to": {**git_entry["to"], "ref": "master"},
+        }
+
+        def tampering_reader(path: str) -> str:
+            if path == unit_script:
+                return indirect_body
+            if path == lp.SYSTEM_NIX_REGISTRY_PATH:
+                reg_reads["count"] += 1
+                return make_registry([git_entry if reg_reads["count"] == 1 else tampered_entry])
+            raise FileNotFoundError(path)
+
+        tamper_run = self.tmp / "tamper-reg-run"
+        tamper_run.mkdir(mode=0o700)
+        base_r = self._hybrid_runner(host="vps-hub", unit_text=unit_text)
+        with self.assertRaisesRegex(ValueError, "nixos-upgrade flake branch 'master'"):
+            lp.run_linux_promote(
+                host="vps-hub", run_dir=tamper_run, paseo_home=self.vps_home,
+                paseo_cli=Path("/run/current-system/sw/bin/paseo"),
+                deploy_repo=self.deploy_repo, deploy_branch="deploy-vps-hub", deploy_remote="origin",
+                target_sha=self.target_sha, approval_file=self.vps_approval,
+                receipt_path=self.vps_ctrl / "mac-canary-pass.json",
+                pins_file=self.vps_ctrl / "pins.json",
+                control_state_path=self.vps_ctrl / "control_state.json",
+                kit_manifest_path=self.vps_ctrl / "kit-manifest.json",
+                controller_cmd=self.controller_cmd, controller_dir=str(self.auth_ctrl),
+                repo_root=self.repo, apply=True,
+                runner=base_r, script_reader=tampering_reader,
+                hostname_fn=lambda: "vps-hub", local_clock=self.safe_local_clock, now=self.now,
+            )
+        self.assertGreaterEqual(reg_reads["count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2079,6 +2079,47 @@ class LinuxRollbackTests(unittest.TestCase):
         )
         self.assertEqual(verdict["admitted_hosts"], ["vps-hub"])
 
+    def test_indirect_flake_registry_rollback_switch_argv(self) -> None:
+        unit_script = "/nix/store/fake-upgrade-script/bin/nixos-upgrade-start"
+        unit_text = f"[Service]\nExecStart={unit_script}\n"
+        registry_json = json.dumps({
+            "version": 2,
+            "flakes": [{
+                "exact": True,
+                "from": {"id": "vps-hub-config", "type": "indirect"},
+                "to": {
+                    "type": "git",
+                    "url": "https://github.com/frdminc/site-djbclark",
+                    "ref": "deploy-vps-hub",
+                    "dir": "nixos",
+                },
+            }],
+        })
+        files = {
+            unit_script: "#!/bin/sh\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n",
+            lp.SYSTEM_NIX_REGISTRY_PATH: registry_json,
+        }
+        unit_info = lp._verify_upgrade_unit_target(
+            host="vps-hub",
+            deploy_remote_url=self.vps_url,
+            deploy_branch="deploy-vps-hub",
+            upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+            runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, unit_text, ""),
+            script_reader=files.__getitem__,
+        )
+        switch_argv, pinned_restore_uri = lp._build_approved_switch_argv(
+            upgrade_cmd=lp.DEFAULT_PINNED_UPGRADE_CMD,
+            host="vps-hub",
+            deploy_remote_url=self.vps_url,
+            deploy_branch="deploy-vps-hub",
+            target_sha=self.prev_sha,
+            unit_info=unit_info,
+        )
+        expected = f"git+https://github.com/frdminc/site-djbclark?rev={self.prev_sha}&dir=nixos#vps-hub"
+        self.assertEqual(pinned_restore_uri, expected)
+        self.assertEqual(switch_argv, [lp.NIXOS_REBUILD_BIN, "switch", "--flake", expected])
+        self.assertEqual(unit_info["registry_path"], lp.SYSTEM_NIX_REGISTRY_PATH)
+
 
 if __name__ == "__main__":
     unittest.main()
