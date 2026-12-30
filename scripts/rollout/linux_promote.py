@@ -170,6 +170,33 @@ NIX_STORE_ENTRY_RE = re.compile(r"^[0-9abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+_.
 SHELL_READONLY_VAR_EXP_RE = re.compile(r"^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$")
 ALLOWED_SCRIPT_LEAF_CMDS = frozenset({"echo", "shutdown", "true", "false"})
 ALLOWED_CMD_SUBST_CMDS = frozenset({"readlink", "date"})
+ALLOWED_SERVICE_ENV_VARS = frozenset({
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "NIX_CONFIG",
+    "NIX_USER_CONF_FILES",
+    "NIX_CONF_DIR",
+    "PATH",
+    "NIX_PATH",
+    "LOCALE_ARCHIVE",
+    "TZDIR",
+    "TZ",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+})
+ALLOWED_REBUILD_ACTIONS = frozenset({"switch", "boot"})
+ALLOWED_REBUILD_BOOL_FLAGS = frozenset({
+    "--refresh",
+    "--no-reexec",
+    "--print-build-logs",
+    "-L",
+    "--show-trace",
+    "--verbose",
+    "-v",
+    "--keep-going",
+    "-k",
+})
 FORBIDDEN_SERVICE_CONTEXT_DIRECTIVES = frozenset({
     "EnvironmentFile",
     "PassEnvironment",
@@ -2146,19 +2173,100 @@ def _strip_systemd_exec_prefixes(first_token: str) -> tuple[str, bool]:
     return tok, ("@" in prefixes)
 
 
-def _extract_flake_uris_from_tokens(tokens: list[str]) -> list[str]:
-    uris: list[str] = []
+def _validate_and_extract_rebuild_flake_uri(
+    args: list[str],
+    *,
+    context_line: str,
+    arg_expansions: list[tuple[str, ...]] | None = None,
+    arg_quoted: list[bool] | None = None,
+) -> str:
+    """Strictly validate one nixos-rebuild argv and return its single flake selector."""
+    actions: list[str] = []
+    flakes: list[str] = []
     i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok == "--flake" and i + 1 < len(tokens):
-            uris.append(tokens[i + 1])
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        exps = arg_expansions[i] if arg_expansions is not None else ()
+        quoted = arg_quoted[i] if arg_quoted is not None else False
+        if tok == "--":
+            raise ValueError(f"unsupported '--' option terminator in nixos-rebuild command: {context_line!r}")
+
+        is_flake = False
+        val = ""
+        val_exps: tuple[str, ...] = ()
+        if tok in {"--flake", "-F"}:
+            if exps:
+                raise ValueError(f"unsafe shell token/expansion in --flake flag: {context_line!r}")
+            if i + 1 >= n:
+                raise ValueError(f"missing or shell-split --flake argument in line: {context_line!r}")
+            val = args[i + 1]
+            val_exps = arg_expansions[i + 1] if arg_expansions is not None else ()
+            is_flake = True
             i += 2
+        elif tok.startswith("--flake="):
+            val = tok[len("--flake="):]
+            val_exps = exps
+            is_flake = True
+            i += 1
+        elif tok.startswith("-F="):
+            val = tok[len("-F="):]
+            val_exps = exps
+            is_flake = True
+            i += 1
+        elif tok.startswith("-F") and len(tok) > 2:
+            val = tok[2:]
+            val_exps = exps
+            is_flake = True
+            i += 1
+
+        if is_flake:
+            if not val:
+                raise ValueError(f"empty --flake argument in line: {context_line!r}")
+            if (
+                val_exps
+                or val in {"&", "&&", "||"}
+                or any(ch in val for ch in ("$", "`", "<", ">", ";", "|", "(", ")", "\n", "\r"))
+            ):
+                raise ValueError(
+                    f"unsafe shell token/expansion in --flake argument {val!r}: {context_line!r}"
+                )
+            flakes.append(val)
             continue
-        if tok.startswith("--flake="):
-            uris.append(tok[len("--flake="):])
-        i += 1
-    return uris
+
+        if exps or (not quoted and ("$" in tok or "`" in tok)):
+            raise ValueError(
+                f"unsafe shell token/expansion in nixos-rebuild argument {tok!r}: {context_line!r}"
+            )
+        if tok in ALLOWED_REBUILD_BOOL_FLAGS:
+            i += 1
+            continue
+        if tok.startswith("-"):
+            raise ValueError(
+                f"unsupported nixos-rebuild option {tok!r} in nixos-upgrade command: {context_line!r}"
+            )
+        if tok in ALLOWED_REBUILD_ACTIONS:
+            actions.append(tok)
+            i += 1
+            continue
+        raise ValueError(
+            f"unsupported nixos-rebuild positional argument {tok!r} in nixos-upgrade command: {context_line!r}"
+        )
+
+    if len(actions) != 1:
+        raise ValueError(
+            f"expected exactly 1 nixos-rebuild action (switch|boot), found {actions!r}: {context_line!r}"
+        )
+    if len(flakes) != 1:
+        raise ValueError(
+            f"expected exactly 1 flake selector (--flake/-F) per nixos-rebuild command, "
+            f"found {len(flakes)}: {context_line!r}"
+        )
+    return flakes[0]
+
+
+def _extract_flake_uris_from_tokens(tokens: list[str]) -> list[str]:
+    return [_validate_and_extract_rebuild_flake_uri(tokens, context_line=" ".join(tokens))]
 
 
 def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
@@ -2185,6 +2293,8 @@ def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
         "TemporaryFileSystem",
         "InaccessiblePaths",
         "ExecStartPre",
+        "MountImages",
+        "ExtensionImages",
     }
     scalar_forbidden = {"RootDirectory", "RootImage"}
     truthy_vals = {"1", "yes", "true", "on"}
@@ -2283,6 +2393,10 @@ def _extract_service_exec_context(unit_text: str) -> dict[str, Any]:
                 env.pop(uk, None)
         else:
             env.pop(entry, None)
+
+    disallowed_env = sorted(set(env.keys()) - ALLOWED_SERVICE_ENV_VARS)
+    if disallowed_env:
+        hazards.append(f"unsupported service Environment= variable(s) {disallowed_env!r}")
 
     if dynamic_user.strip().lower() in truthy_vals:
         hazards.append(f"DynamicUser={dynamic_user!r}")
@@ -2593,6 +2707,12 @@ def _validate_assignment_expansions(expansions: tuple[str, ...], line: str) -> N
 
 def _extract_flake_uris_from_script(script_text: str) -> list[str]:
     """Extract `--flake` URIs using a strict allowlisted stock NixOS upgrade script grammar."""
+    if not script_text.startswith("#!"):
+        raise ValueError("nixos-upgrade script missing shebang")
+    first_line = script_text.splitlines()[0]
+    sb_parts = first_line[2:].strip().split()
+    if len(sb_parts) != 1 or Path(sb_parts[0]).name not in {"sh", "bash"}:
+        raise ValueError(f"unsupported nixos-upgrade script shebang {first_line!r}")
     split_ops = {"&&", "||", ";", "&", "|"}
     keywords = {"if", "elif", "then", "else", "!"}
     standalone_keywords = {"then", "else", "fi"}
@@ -2809,41 +2929,19 @@ def _extract_flake_uris_from_script(script_text: str) -> list[str]:
             if trailing_op == "&":
                 raise ValueError(f"nixos-rebuild command contains unquoted '&' operator: {line!r}")
             rebuild_args = rest[w_idx + 1:]
-            i = 0
-            while i < len(rebuild_args):
-                a_text, a_op, a_quoted, _a_assign, a_exps = rebuild_args[i]
+            for a_text, a_op, _a_quoted, _a_assign, _a_exps in rebuild_args:
                 if a_op:
                     raise ValueError(
                         f"unsupported redirection/operator {a_text!r} in nixos-rebuild command: {line!r}"
                     )
-                if a_text == "--flake":
-                    if a_exps:
-                        raise ValueError(f"unsafe shell token/expansion in --flake flag: {line!r}")
-                    if i + 1 >= len(rebuild_args) or rebuild_args[i + 1][1]:
-                        raise ValueError(f"missing or shell-split --flake argument in line: {line!r}")
-                    val = rebuild_args[i + 1][0]
-                    val_exps = rebuild_args[i + 1][4]
-                    i += 2
-                elif a_text.startswith("--flake="):
-                    val = a_text[len("--flake="):]
-                    val_exps = a_exps
-                    i += 1
-                else:
-                    if a_exps or (not a_quoted and ("$" in a_text or "`" in a_text)):
-                        raise ValueError(
-                            f"unsafe shell token/expansion in nixos-rebuild argument {a_text!r}: {line!r}"
-                        )
-                    i += 1
-                    continue
-                if not val:
-                    raise ValueError(f"empty --flake argument in line: {line!r}")
-                if (
-                    val_exps
-                    or val in {"&", "&&", "||"}
-                    or any(ch in val for ch in ("$", "`", "<", ">", ";", "|", "(", ")", "\n", "\r"))
-                ):
-                    raise ValueError(f"unsafe shell token/expansion in --flake argument {val!r}: {line!r}")
-                uris.append(val)
+            uris.append(
+                _validate_and_extract_rebuild_flake_uri(
+                    [t[0] for t in rebuild_args],
+                    context_line=line,
+                    arg_expansions=[t[4] for t in rebuild_args],
+                    arg_quoted=[t[2] for t in rebuild_args],
+                )
+            )
     return uris
 
 
@@ -3145,6 +3243,59 @@ def _validate_lexical_nix_store_path(path: str, *, store_root: str = "/nix/store
     return path
 
 
+def _resolve_raw_symlink_target_in_store(
+    walk: str,
+    target: str,
+    remaining: list[str],
+    *,
+    clean_root: str,
+) -> str:
+    """Resolve a raw symlink target without normpath so outward-then-`..` hops cannot hide."""
+    if (
+        not isinstance(target, str)
+        or not target
+        or "\x00" in target
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in target)
+        or "//" in target
+        or target.endswith("/")
+    ):
+        raise ValueError(f"invalid raw symlink target {target!r} at {walk!r}")
+    if target.startswith("/"):
+        _validate_lexical_nix_store_path(target, store_root=clean_root)
+        next_path = f"{target}/{'/'.join(remaining)}" if remaining else target
+        _validate_lexical_nix_store_path(next_path, store_root=clean_root)
+        return next_path
+
+    parent = os.path.dirname(walk)
+    cur_parts = [] if parent == clean_root else parent[len(clean_root) + 1:].split("/")
+    saw_normal = False
+    for seg in target.split("/"):
+        if seg == "":
+            raise ValueError(f"empty segment in symlink target {target!r} at {walk!r}")
+        if seg == ".":
+            if saw_normal:
+                raise ValueError(f"symlink target {target!r} at {walk!r} uses '.' after unverified component")
+            continue
+        if seg == "..":
+            if saw_normal:
+                raise ValueError(f"symlink target {target!r} at {walk!r} uses '..' after unverified component")
+            if not cur_parts:
+                raise ValueError(f"symlink target {target!r} at {walk!r} escapes {clean_root!r}")
+            cur_parts.pop()
+            continue
+        saw_normal = True
+        cur_parts.append(seg)
+        if len(cur_parts) == 1 and not NIX_STORE_ENTRY_RE.fullmatch(cur_parts[0]):
+            raise ValueError(
+                f"symlink target {target!r} at {walk!r} points to non-store entry {cur_parts[0]!r}"
+            )
+    if not cur_parts or not NIX_STORE_ENTRY_RE.fullmatch(cur_parts[0]):
+        raise ValueError(f"symlink target {target!r} at {walk!r} does not target a valid store entry")
+    next_path = f"{clean_root}/{'/'.join(cur_parts + remaining)}"
+    _validate_lexical_nix_store_path(next_path, store_root=clean_root)
+    return next_path
+
+
 def _verify_immutable_nix_store_file(raw_path: str, *, store_root: str = "/nix/store") -> dict[str, Any]:
     clean_root = store_root.rstrip("/")
     if not clean_root.startswith("/"):
@@ -3180,15 +3331,12 @@ def _verify_immutable_nix_store_file(raw_path: str, *, store_root: str = "/nix/s
                 if hops > 40:
                     raise ValueError(f"too many symlink hops resolving flake-registry path {raw_path!r}")
                 target = os.readlink(walk)
-                if "\x00" in target:
-                    raise ValueError(f"NUL byte in symlink target at {walk!r}")
-                if target.startswith("/"):
-                    resolved_link = os.path.normpath(target)
-                else:
-                    resolved_link = os.path.normpath(os.path.join(os.path.dirname(walk), target))
-                remaining = parts[idx + 1:]
-                cur = os.path.normpath(os.path.join(resolved_link, *remaining)) if remaining else resolved_link
-                _validate_lexical_nix_store_path(cur, store_root=clean_root)
+                cur = _resolve_raw_symlink_target_in_store(
+                    walk,
+                    target,
+                    parts[idx + 1:],
+                    clean_root=clean_root,
+                )
                 followed = True
                 break
         if not followed:
@@ -3211,25 +3359,65 @@ def _verify_immutable_nix_store_file(raw_path: str, *, store_root: str = "/nix/s
     }
 
 
-def _make_remote_store_registry_verifier(target_ssh: str, runner) -> Callable[[str], dict[str, Any]]:
+def _make_remote_store_registry_verifier(
+    target_ssh: str,
+    runner,
+    *,
+    store_root: str = "/nix/store",
+) -> Callable[[str], dict[str, Any]]:
+    clean_root = store_root.rstrip("/")
     remote_code = (
         "import json, os, re, stat, sys\n"
         "entry_re = re.compile(r'^[0-9abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+_.-]+$')\n"
-        "clean_root = '/nix/store'\n"
+        "raw_path = sys.argv[1]\n"
+        "clean_root = sys.argv[2].rstrip('/')\n"
+        "if not clean_root.startswith('/'):\n"
+        "    raise ValueError(f'store_root must be absolute: {clean_root!r}')\n"
         "def vlex(path):\n"
         "    if not isinstance(path, str) or not path or '//' in path or path.endswith('/'):\n"
         "        raise ValueError(f'non-canonical store path: {path!r}')\n"
         "    if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in path):\n"
         "        raise ValueError(f'invalid chars in store path: {path!r}')\n"
         "    if not path.startswith(clean_root + '/'):\n"
-        "        raise ValueError(f'path outside /nix/store: {path!r}')\n"
+        "        raise ValueError(f'path outside {clean_root}: {path!r}')\n"
         "    parts = path[len(clean_root) + 1:].split('/')\n"
         "    if not parts or any(p in ('', '.', '..') for p in parts) or not entry_re.fullmatch(parts[0]):\n"
-        "        raise ValueError(f'invalid /nix/store entry: {path!r}')\n"
-        "raw_path = sys.argv[1]\n"
+        "        raise ValueError(f'invalid store entry: {path!r}')\n"
+        "def rraw(walk, target, rem):\n"
+        "    if not isinstance(target, str) or not target or '\\x00' in target or '//' in target or target.endswith('/'):\n"
+        "        raise ValueError(f'invalid raw symlink target: {target!r}')\n"
+        "    if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in target):\n"
+        "        raise ValueError(f'invalid chars in raw symlink target: {target!r}')\n"
+        "    if target.startswith('/'):\n"
+        "        vlex(target)\n"
+        "        nxt = f\"{target}/{'/'.join(rem)}\" if rem else target\n"
+        "        vlex(nxt)\n"
+        "        return nxt\n"
+        "    parent = os.path.dirname(walk)\n"
+        "    cur_parts = [] if parent == clean_root else parent[len(clean_root) + 1:].split('/')\n"
+        "    saw_normal = False\n"
+        "    for seg in target.split('/'):\n"
+        "        if seg == '': raise ValueError(f'empty segment in symlink: {target!r}')\n"
+        "        if seg == '.':\n"
+        "            if saw_normal: raise ValueError(f'mid-path dot in symlink: {target!r}')\n"
+        "            continue\n"
+        "        if seg == '..':\n"
+        "            if saw_normal: raise ValueError(f'mid-path dotdot in symlink: {target!r}')\n"
+        "            if not cur_parts: raise ValueError(f'symlink escapes {clean_root}: {target!r}')\n"
+        "            cur_parts.pop()\n"
+        "            continue\n"
+        "        saw_normal = True\n"
+        "        cur_parts.append(seg)\n"
+        "        if len(cur_parts) == 1 and not entry_re.fullmatch(cur_parts[0]):\n"
+        "            raise ValueError(f'symlink targets non-store entry: {cur_parts[0]!r}')\n"
+        "    if not cur_parts or not entry_re.fullmatch(cur_parts[0]):\n"
+        "        raise ValueError(f'symlink does not target store entry: {target!r}')\n"
+        "    nxt = f\"{clean_root}/{'/'.join(cur_parts + rem)}\"\n"
+        "    vlex(nxt)\n"
+        "    return nxt\n"
         "vlex(raw_path)\n"
         "prefix = ''\n"
-        "for part in ('nix', 'store'):\n"
+        "for part in [p for p in clean_root.split('/') if p]:\n"
         "    prefix = f'{prefix}/{part}'\n"
         "    st = os.lstat(prefix)\n"
         "    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):\n"
@@ -3248,11 +3436,7 @@ def _make_remote_store_registry_verifier(target_ssh: str, runner) -> Callable[[s
         "            hops += 1\n"
         "            if hops > 40: raise ValueError('too many symlink hops')\n"
         "            target = os.readlink(walk)\n"
-        "            if '\\x00' in target: raise ValueError('NUL in symlink')\n"
-        "            rl = os.path.normpath(target if target.startswith('/') else os.path.join(os.path.dirname(walk), target))\n"
-        "            rem = parts[idx + 1:]\n"
-        "            cur = os.path.normpath(os.path.join(rl, *rem)) if rem else rl\n"
-        "            vlex(cur)\n"
+        "            cur = rraw(walk, target, parts[idx + 1:])\n"
         "            followed = True\n"
         "            break\n"
         "    if not followed:\n"
@@ -3267,8 +3451,8 @@ def _make_remote_store_registry_verifier(target_ssh: str, runner) -> Callable[[s
     )
 
     def _verify(raw_path: str) -> dict[str, Any]:
-        _validate_lexical_nix_store_path(raw_path)
-        cmd = f"python3 -I -B -c {shlex.quote(remote_code)} {shlex.quote(raw_path)}"
+        _validate_lexical_nix_store_path(raw_path, store_root=clean_root)
+        cmd = f"python3 -I -B -c {shlex.quote(remote_code)} {shlex.quote(raw_path)} {shlex.quote(clean_root)}"
         proc = _run_with_optional_timeout(
             runner,
             shlex.split(_wrap_ssh_cmd(target_ssh, cmd)),
@@ -3284,7 +3468,7 @@ def _make_remote_store_registry_verifier(target_ssh: str, runner) -> Callable[[s
         resolved = payload.get("resolved_path")
         if not isinstance(resolved, str):
             raise ValueError(f"remote store registry verifier missing resolved_path for {raw_path!r}")
-        _validate_lexical_nix_store_path(resolved)
+        _validate_lexical_nix_store_path(resolved, store_root=clean_root)
         return payload
 
     return _verify
@@ -3322,7 +3506,7 @@ def _default_effective_registry_probe(
         raise ValueError(f"invalid nixos-upgrade.service WorkingDirectory={effective_wd!r}")
 
     env_pairs = [f"HOME={effective_home}"]
-    for key in ("XDG_CONFIG_HOME", "NIX_CONFIG", "NIX_USER_CONF_FILES", "NIX_CONF_DIR", "PATH"):
+    for key in ("XDG_CONFIG_HOME", "NIX_CONFIG", "NIX_USER_CONF_FILES", "NIX_CONF_DIR", "PATH", "NIX_PATH"):
         if key in unit_env:
             env_pairs.append(f"{key}={unit_env[key]}")
 
@@ -3577,6 +3761,20 @@ def _verify_upgrade_unit_target(
     if not unit_text:
         raise ValueError("nixos-upgrade unit inspection returned empty output")
 
+    ctx = _extract_service_exec_context(unit_text)
+    forbidden = ctx.get("forbidden_directives") or {}
+    if forbidden:
+        names = ", ".join(f"{k}={v!r}" for k, v in sorted(forbidden.items()))
+        raise ValueError(
+            f"nixos-upgrade.service sets unsupported context directive(s) ({names}); "
+            "cannot prove effective Nix registry"
+        )
+    hazards = ctx.get("hazards") or []
+    if hazards:
+        raise ValueError(
+            f"nixos-upgrade.service has unverifiable context feature(s): {hazards!r}"
+        )
+
     exec_starts = _extract_effective_exec_starts(unit_text)
     if not exec_starts:
         raise ValueError("nixos-upgrade.service has no effective ExecStart= line")
@@ -3599,7 +3797,7 @@ def _verify_upgrade_unit_target(
                 f"unsupported '@' argv0 ExecStart prefix in nixos-upgrade.service: {entry!r}"
             )
         if Path(exec_path).name == "nixos-rebuild":
-            flake_uris.extend(_extract_flake_uris_from_tokens(tokens[1:]))
+            flake_uris.append(_validate_and_extract_rebuild_flake_uri(tokens[1:], context_line=entry))
             inspected_scripts.append(exec_path)
         else:
             if len(tokens) != 1:

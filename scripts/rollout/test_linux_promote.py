@@ -11408,7 +11408,7 @@ class LinuxPromoteTests(unittest.TestCase):
             ("plus-non-root", f'[Service]\nUser=fixture\nEnvironment="HOME=/home/fixture"\nExecStart=+{unit_script}\n', "privileged ExecStart prefix"),
             ("bang-non-root", f'[Service]\nUser=fixture\nEnvironment="HOME=/home/fixture"\nExecStart=!{unit_script}\n', "privileged ExecStart prefix"),
             ("bangbang-non-root", f'[Service]\nUser=fixture\nEnvironment="HOME=/home/fixture"\nExecStart=!!{unit_script}\n', "privileged ExecStart prefix"),
-            ("at-prefix", f"[Service]\nExecStart=@{unit_script}\n", "unsupported '@' argv0"),
+            ("at-prefix", f"[Service]\nExecStart=@{unit_script}\n", "systemd '@' argv0 prefix"),
             ("protect-home", f"[Service]\nProtectHome=yes\nExecStart={unit_script}\n", "ProtectHome="),
             ("exec-start-pre", f"[Service]\nExecStartPre=/bin/true\nExecStart={unit_script}\n", "ExecStartPre="),
             ("multi-exec-start", f"[Service]\nExecStart={unit_script}\nExecStart={unit_script}\n", "expected exactly 1 effective ExecStart="),
@@ -11604,6 +11604,216 @@ class LinuxPromoteTests(unittest.TestCase):
             url=self.dann_url,
             branch="deploy-dann",
         )
+
+    def test_r32_unit_env_allowlist_raw_symlink_walk_and_typed_rebuild_argv(self) -> None:
+        unit_script = "/nix/store/fake-upgrade-script/bin/nixos-upgrade-start"
+        bash_body = "#!/nix/store/bash/bin/bash\nset -e\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n"
+        direct_body = (
+            "#!/nix/store/bash/bin/bash\n"
+            "set -e\n"
+            "nixos-rebuild switch --flake 'github:frdminc/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub'\n"
+        )
+        git_entry = {
+            "exact": True,
+            "from": {"id": "vps-hub-config", "type": "indirect"},
+            "to": {
+                "type": "git",
+                "url": "https://github.com/frdminc/site-djbclark",
+                "ref": "deploy-vps-hub",
+                "dir": "nixos",
+            },
+        }
+        reg_json = json.dumps({"version": 2, "flakes": [git_entry]})
+        ok_row = "system flake:vps-hub-config git+https://github.com/frdminc/site-djbclark?dir=nixos&ref=deploy-vps-hub\n"
+        ok_probe = lambda _ctx: {
+            "use_registries": "true",
+            "flake_registry": "",
+            "registry_freshness": "offline-local-only",
+            "registry_list": ok_row,
+        }
+
+        def _verify(body: str, unit_text: str, probe_fn=ok_probe):
+            files = {unit_script: body, lp.SYSTEM_NIX_REGISTRY_PATH: reg_json}
+            return lp._verify_upgrade_unit_target(
+                host="vps-hub",
+                deploy_remote_url=self.vps_url,
+                deploy_branch="deploy-vps-hub",
+                upgrade_unit_inspect_cmd="systemctl cat nixos-upgrade.service",
+                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, unit_text, ""),
+                script_reader=files.__getitem__,
+                effective_registry_probe=probe_fn,
+            )
+
+        # R32 M1: service-level Environment= allowlist (indirect + direct) and wrapper shebang
+        for label, env_line, bad_var in (
+            ("bash-env", 'Environment="BASH_ENV=/fixture/evil.sh"', "BASH_ENV"),
+            ("posix-env", 'Environment="ENV=/fixture/evil.sh"', "ENV"),
+            ("ld-preload", 'Environment="LD_PRELOAD=/tmp/evil.so"', "LD_PRELOAD"),
+            ("bash-func", 'Environment="BASH_FUNC_nixos-rebuild%%=() { :; }"', "BASH_FUNC_nixos-rebuild%%"),
+            ("xdg-cache", 'Environment="XDG_CACHE_HOME=/tmp/stale"', "XDG_CACHE_HOME"),
+        ):
+            for kind, body in (("indirect", bash_body), ("direct", direct_body)):
+                with self.subTest(m1_env=f"{label}-{kind}"):
+                    with self.assertRaisesRegex(ValueError, "unsupported service Environment="):
+                        _verify(body, f"[Service]\n{env_line}\nExecStart={unit_script}\n")
+
+        # UnsetEnvironment cleanly clears an earlier disallowed variable
+        _verify(
+            bash_body,
+            f'[Service]\nEnvironment="BASH_ENV=/fixture/evil.sh"\nUnsetEnvironment=BASH_ENV\nExecStart={unit_script}\n',
+        )
+        # Stock vps-hub/dann Environment= variables pass cleanly
+        _verify(
+            bash_body,
+            "[Service]\n"
+            'Environment="HOME=/root"\n'
+            'Environment="LOCALE_ARCHIVE=/nix/store/x/lib/locale/locale-archive"\n'
+            'Environment="NIX_PATH=nixpkgs=flake:nixpkgs"\n'
+            'Environment="PATH=/nix/store/y/bin"\n'
+            'Environment="TZDIR=/nix/store/z/share/zoneinfo"\n'
+            f"ExecStart={unit_script}\n",
+        )
+        # Unsupported or missing wrapper shebang fails closed
+        for label, bad_body, pat in (
+            ("missing-shebang", "nixos-rebuild switch --flake vps-hub-config#vps-hub\n", "missing shebang"),
+            ("bash-rcfile", "#!/bin/bash --rcfile /tmp/evil\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n", "unsupported nixos-upgrade script shebang"),
+            ("bash-login", "#!/bin/bash -l\nnixos-rebuild switch --flake vps-hub-config#vps-hub\n", "unsupported nixos-upgrade script shebang"),
+        ):
+            with self.subTest(m1_shebang=label):
+                with self.assertRaisesRegex(ValueError, pat):
+                    _verify(bad_body, f"[Service]\nExecStart={unit_script}\n")
+
+        # R32 M2: raw symlink containment without normpath (BOTH local and embedded SSH verifiers)
+        store_tmp = self.tmp / "r32-store-test"
+        fake_store = store_tmp / "nix" / "store"
+        hop_dir = store_tmp / "outside" / "hop"
+        fake_store.mkdir(parents=True)
+        hop_dir.mkdir(parents=True)
+        real_store_root = os.path.realpath(str(fake_store))
+        real_hop = os.path.realpath(str(hop_dir))
+
+        pkg_dir = fake_store / ("0" * 32 + "-pkg")
+        pkg_dir.mkdir()
+        real_reg = pkg_dir / "flake-registry.json"
+        real_reg.write_text("{}", encoding="utf-8")
+        other_dir = fake_store / ("1" * 32 + "-other")
+        other_dir.mkdir()
+        sub_dir = pkg_dir / "sub"
+        sub_dir.mkdir()
+
+        abs_dotdot = fake_store / ("2" * 32 + "-abs-dotdot")
+        abs_dotdot.symlink_to(f"{real_hop}/../../nix/store/{'0' * 32}-pkg/flake-registry.json")
+        self.assertEqual(os.path.realpath(str(abs_dotdot)), os.path.realpath(str(real_reg)))
+
+        rel_escape = pkg_dir / "rel-escape"
+        rel_escape.symlink_to(f"../../../outside/hop/../../nix/store/{'0' * 32}-pkg/flake-registry.json")
+        self.assertEqual(os.path.realpath(str(rel_escape)), os.path.realpath(str(real_reg)))
+
+        mid_dotdot = pkg_dir / "mid-dotdot"
+        mid_dotdot.symlink_to("sub/../flake-registry.json")
+
+        valid_rel = other_dir / "link"
+        valid_rel.symlink_to(f"../{'0' * 32}-pkg/flake-registry.json")
+
+        valid_abs = fake_store / ("3" * 32 + "-abs-ok")
+        valid_abs.symlink_to(f"{real_store_root}/{'0' * 32}-pkg/flake-registry.json")
+
+        def local_ssh_runner(argv, *, label, timeout=None):
+            inner_argv = shlex.split(argv[-1])
+            proc = subprocess.run(inner_argv, capture_output=True, text=True, timeout=timeout or 30, check=False)
+            if proc.returncode != 0:
+                raise lp.CommandFailedError(
+                    f"{label} exited {proc.returncode}: {proc.stderr or proc.stdout}",
+                    returncode=proc.returncode,
+                    stdout=proc.stdout,
+                    stderr=proc.stderr,
+                )
+            return proc
+
+        remote_verifier = lp._make_remote_store_registry_verifier(
+            "fake-host",
+            local_ssh_runner,
+            store_root=real_store_root,
+        )
+
+        for label, bad_path in (
+            ("abs-dotdot-escape", f"{real_store_root}/{'2' * 32}-abs-dotdot"),
+            ("rel-dotdot-escape", f"{real_store_root}/{'0' * 32}-pkg/rel-escape"),
+            ("mid-path-dotdot", f"{real_store_root}/{'0' * 32}-pkg/mid-dotdot"),
+        ):
+            with self.subTest(m2_local_reject=label):
+                with self.assertRaises(ValueError):
+                    lp._verify_immutable_nix_store_file(bad_path, store_root=real_store_root)
+            with self.subTest(m2_remote_reject=label):
+                with self.assertRaises((ValueError, lp.CommandFailedError)):
+                    remote_verifier(bad_path)
+
+        for label, ok_path in (
+            ("valid-rel-store-link", f"{real_store_root}/{'1' * 32}-other/link"),
+            ("valid-abs-store-link", f"{real_store_root}/{'3' * 32}-abs-ok"),
+        ):
+            with self.subTest(m2_local_ok=label):
+                res = lp._verify_immutable_nix_store_file(ok_path, store_root=real_store_root)
+                self.assertEqual(res["resolved_path"], f"{real_store_root}/{'0' * 32}-pkg/flake-registry.json")
+            with self.subTest(m2_remote_ok=label):
+                res = remote_verifier(ok_path)
+                self.assertEqual(res["resolved_path"], f"{real_store_root}/{'0' * 32}-pkg/flake-registry.json")
+
+        # R32 M3: single typed nixos-rebuild argv validator on BOTH script and direct unit paths
+        for label, args_str, pat in (
+            ("later-short-F", "boot --refresh --flake vps-hub-config#vps-hub -F alternate#alternate", "expected exactly 1 flake selector"),
+            ("short-F-eq", "switch -F=alternate#alternate", "expected 1|!=|flake|invalid"),
+            ("short-F-joined", "switch -Falternate#alternate", "expected 1|!=|flake|invalid"),
+            ("bundled-vF", "switch -vF alternate#alternate", "unsupported nixos-rebuild option '-vF'"),
+            ("option-use-reg", "switch --flake vps-hub-config#vps-hub --option use-registries false", "unsupported nixos-rebuild option '--option'"),
+            ("override-input", "switch --flake vps-hub-config#vps-hub --override-input nixpkgs github:evil/nix", "unsupported nixos-rebuild option '--override-input'"),
+            ("dash-I", "switch --flake vps-hub-config#vps-hub -I nixpkgs=/tmp", "unsupported nixos-rebuild option '-I'"),
+            ("impure", "switch --flake vps-hub-config#vps-hub --impure", "unsupported nixos-rebuild option '--impure'"),
+            ("offline", "switch --flake vps-hub-config#vps-hub --offline", "unsupported nixos-rebuild option '--offline'"),
+            ("target-host", "switch --flake vps-hub-config#vps-hub --target-host root@evil", "unsupported nixos-rebuild option '--target-host'"),
+        ):
+            if label in {"short-F-eq", "short-F-joined"}:
+                with self.subTest(m3_script_alt=label):
+                    with self.assertRaisesRegex(ValueError, "expected exactly 1 Nix flake registry entry for 'alternate'"):
+                        _verify(
+                            f"#!/bin/sh\nnixos-rebuild {args_str}\n",
+                            f"[Service]\nExecStart={unit_script}\n",
+                        )
+                with self.subTest(m3_direct_alt=label):
+                    with self.assertRaisesRegex(ValueError, "expected exactly 1 Nix flake registry entry for 'alternate'"):
+                        _verify(
+                            bash_body,
+                            f"[Service]\nExecStart=/nix/store/nr/bin/nixos-rebuild {args_str}\n",
+                        )
+                continue
+            with self.subTest(m3_script=label):
+                with self.assertRaisesRegex(ValueError, pat):
+                    _verify(
+                        f"#!/bin/sh\nnixos-rebuild {args_str}\n",
+                        f"[Service]\nExecStart={unit_script}\n",
+                    )
+            with self.subTest(m3_direct=label):
+                with self.assertRaisesRegex(ValueError, pat):
+                    _verify(
+                        bash_body,
+                        f"[Service]\nExecStart=/nix/store/nr/bin/nixos-rebuild {args_str}\n",
+                    )
+
+        # Second selector-free rebuild statement in script fails closed
+        with self.assertRaisesRegex(ValueError, "expected exactly 1 flake selector"):
+            _verify(
+                "#!/bin/sh\n"
+                "nixos-rebuild boot --refresh --flake vps-hub-config#vps-hub\n"
+                "nixos-rebuild switch --refresh\n",
+                f"[Service]\nExecStart={unit_script}\n",
+            )
+
+        # Valid direct unit ExecStart passes
+        direct_ok = _verify(
+            bash_body,
+            "[Service]\nExecStart=/nix/store/nr/bin/nixos-rebuild switch --refresh --flake vps-hub-config#vps-hub\n",
+        )
+        self.assertEqual(direct_ok["raw_flake_uri"], "vps-hub-config#vps-hub")
 
 
 if __name__ == "__main__":
