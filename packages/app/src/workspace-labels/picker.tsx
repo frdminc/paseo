@@ -34,6 +34,8 @@ import {
   type WorkspaceLabelPickerRow,
 } from "@/workspace-labels";
 import type { Theme } from "@/styles/theme";
+import { validateWorkspaceLabelCustomColorInput } from "./colors";
+import { WorkspaceLabelCustomColorControl } from "./custom-color-control";
 import { WorkspaceLabelDot, WorkspaceLabelSwatchRow } from "./swatch";
 
 /** The `MenuSubTrigger` on a workspace's menu that opens the assign page. */
@@ -179,10 +181,21 @@ function WorkspaceLabelAssignRow({
   pending: boolean;
   onToggle: (label: WorkspaceLabelDefinition, assigned: boolean) => void;
 }): ReactElement {
-  const leading = useMemo(() => <WorkspaceLabelDot color={row.color} />, [row.color]);
+  const leading = useMemo(
+    () => <WorkspaceLabelDot color={row.color} customColor={row.customColor} />,
+    [row.color, row.customColor],
+  );
   const select = useCallback(
-    () => onToggle({ name: row.name, color: row.color }, !row.assigned),
-    [onToggle, row.assigned, row.color, row.name],
+    () =>
+      onToggle(
+        {
+          name: row.name,
+          color: row.color,
+          ...(row.customColor ? { customColor: row.customColor } : {}),
+        },
+        !row.assigned,
+      ),
+    [onToggle, row.assigned, row.color, row.customColor, row.name],
   );
   return (
     <MenuItem
@@ -218,26 +231,59 @@ function WorkspaceLabelCreatePage({
   const { targetHost: host } = useWorkspaceLabelProjection(serverId);
   const [name, setName] = useState("");
   const [color, setColor] = useState<WorkspaceLabelColor>(DEFAULT_CREATE_COLOR);
+  const [customColorInput, setCustomColorInput] = useState("");
+  const [customColorResetKey, setCustomColorResetKey] = useState(0);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const offline = host?.status !== "online";
+  const supportsCustomColors = host?.supportsCustomColors === true;
+  const customValidation = supportsCustomColors
+    ? validateWorkspaceLabelCustomColorInput(customColorInput)
+    : { customColor: null, error: null };
+  const customColorError = customValidation.error ? t("workspaceLabels.customColor.invalid") : null;
+
+  const handleSelectPreset = useCallback((nextColor: WorkspaceLabelColor) => {
+    setColor(nextColor);
+    setCustomColorInput("");
+    setCustomColorResetKey((current) => current + 1);
+  }, []);
+  const handleClearCustomColor = useCallback(() => {
+    setCustomColorInput("");
+    setCustomColorResetKey((current) => current + 1);
+  }, []);
 
   const submit = useCallback(() => {
     const trimmed = normalizeWorkspaceLabelName(name);
-    if (!trimmed || pending) return;
+    if (!trimmed || pending || customValidation.error !== null) return;
     setPending(true);
     setError(null);
     workspaceLabels
       .setAssignment({
         serverId,
         workspaceId,
-        label: { name: trimmed, color },
+        label: {
+          name: trimmed,
+          color,
+          ...(supportsCustomColors && customValidation.customColor
+            ? { customColor: customValidation.customColor }
+            : {}),
+        },
         assigned: true,
       })
       .then(() => menu.goBack())
       .catch((cause: unknown) => setError(workspaceLabelErrorMessage(cause)))
       .finally(() => setPending(false));
-  }, [color, menu, name, pending, serverId, workspaceId]);
+  }, [
+    color,
+    customValidation.customColor,
+    customValidation.error,
+    menu,
+    name,
+    pending,
+    serverId,
+    supportsCustomColors,
+    workspaceId,
+  ]);
 
   return (
     <>
@@ -251,15 +297,30 @@ function WorkspaceLabelCreatePage({
       />
       <View style={styles.swatches}>
         <WorkspaceLabelSwatchRow
-          value={color}
-          onChange={setColor}
+          value={customValidation.customColor ? null : color}
+          onChange={handleSelectPreset}
           disabled={offline || pending}
           testID="workspace-label-picker-create-colors"
         />
       </View>
+      <View style={styles.customColor}>
+        <WorkspaceLabelCustomColorControl
+          value={customColorInput}
+          resetKey={customColorResetKey}
+          activeCustomColor={customValidation.customColor}
+          fallbackColor={color}
+          error={customColorError}
+          disabled={offline || pending}
+          supported={supportsCustomColors}
+          onChangeText={setCustomColorInput}
+          onClear={handleClearCustomColor}
+          onSubmitEditing={submit}
+          testIDPrefix="workspace-label-picker-create-custom-color"
+        />
+      </View>
       <MenuSeparator />
       <MenuItem
-        disabled={offline || !normalizeWorkspaceLabelName(name)}
+        disabled={offline || !normalizeWorkspaceLabelName(name) || customValidation.error !== null}
         status={pending ? "pending" : "idle"}
         pendingLabel={t("workspaceLabels.creating")}
         closeOnSelect={false}
@@ -282,5 +343,9 @@ const styles = StyleSheet.create((theme) => ({
   swatches: {
     paddingHorizontal: menuRowContentInset(theme),
     paddingVertical: theme.spacing[2],
+  },
+  customColor: {
+    paddingHorizontal: menuRowContentInset(theme),
+    paddingBottom: theme.spacing[2],
   },
 }));

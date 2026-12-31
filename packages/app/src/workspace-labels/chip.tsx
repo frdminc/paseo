@@ -7,6 +7,7 @@ import {
 } from "@getpaseo/protocol/workspace-labels";
 import { identityForeground, identityTint } from "@/styles/identity-colors";
 import { SPACING } from "@/styles/theme";
+import { resolveCustomLabelChipColors, resolveWorkspaceLabelCustomColor } from "./colors";
 
 /**
  * How far the ground extends past the name on each side.
@@ -26,18 +27,29 @@ export const WORKSPACE_LABEL_CHIP_INSET = SPACING[1.5];
  * on that line reports state, so they share the state colors; a label is something a person
  * attached to a workspace, and the ground is what separates that from a passing check sitting
  * next to it. The color comes from the identity table, held to the same contrast band as the
- * host badge beside it, so a chip identifies without shouting.
+ * host badge beside it, so a chip identifies without shouting. When a label carries a custom
+ * 6-digit hex color, its ground, border, and foreground are derived against the active scheme.
  *
  * The chip is exactly as tall as the line it sits on: text at the row's `lineHeight`, no vertical
  * padding. A ground that grew the line would push every other row in the sidebar down for it.
  */
 export function WorkspaceLabelChip({ label }: { label: WorkspaceLabelDefinition }): ReactElement {
+  const normalizedCustom = resolveWorkspaceLabelCustomColor(label.customColor);
   return (
     <View
-      style={[styles.chip, groundStyle(label.color)]}
+      style={[
+        styles.chip,
+        normalizedCustom ? styles.customGround(normalizedCustom) : groundStyle(label.color),
+      ]}
       testID={`workspace-label-chip-${label.name}`}
     >
-      <Text style={[styles.name, nameColorStyle(label.color)]} numberOfLines={1}>
+      <Text
+        style={[
+          styles.name,
+          normalizedCustom ? styles.customName(normalizedCustom) : nameColorStyle(label.color),
+        ]}
+        numberOfLines={1}
+      >
         {label.name}
       </Text>
     </View>
@@ -60,6 +72,30 @@ const styles = StyleSheet.create((theme) => ({
     lineHeight: 16,
     flexShrink: 1,
     minWidth: 0,
+  },
+  customGround: (hex: string) => {
+    const resolved = resolveCustomLabelChipColors(
+      hex,
+      theme.colorScheme,
+      theme.colors.surfaceSidebar,
+    );
+    return {
+      backgroundColor: resolved.backgroundColor,
+      borderWidth: theme.borderWidth[1],
+      borderColor: resolved.borderColor,
+    };
+  },
+  customName: (hex: string) => {
+    const resolved = resolveCustomLabelChipColors(
+      hex,
+      theme.colorScheme,
+      theme.colors.surfaceSidebar,
+    );
+    return {
+      color: resolved.foregroundColor,
+      // Keeps total chip height at 16px once the 1px top and bottom borders are included.
+      lineHeight: 14,
+    };
   },
   groundViolet: { backgroundColor: identityTint("violet", theme.colorScheme) },
   groundSky: { backgroundColor: identityTint("sky", theme.colorScheme) },

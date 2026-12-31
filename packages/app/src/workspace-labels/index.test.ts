@@ -371,4 +371,123 @@ describe("workspace label projection", () => {
     expect(deleted).toEqual(["host-a:Urgent"]);
     expect(model.snapshot()).toMatchObject({ serverId: "host-a", draft: null });
   });
+
+  test("preserves customColor on picker rows and supports editing, clearing, and capability gating in manager", async () => {
+    expect(
+      buildWorkspaceLabelPickerRows({
+        labels: [
+          { name: "Brand", color: "violet", customColor: "#3b82f6" },
+          { name: "Ops", color: "teal" },
+        ],
+        assigned: ["brand"],
+      }),
+    ).toEqual([
+      { name: "Brand", color: "violet", customColor: "#3b82f6", assigned: true },
+      { name: "Ops", color: "teal", assigned: false },
+    ]);
+
+    const updates: unknown[] = [];
+    const model = createWorkspaceLabelManagerModel({
+      update: async (input) => {
+        updates.push(input);
+        return {};
+      },
+      inspectDelete: async () => ({ affectedWorkspaceCount: 0 }),
+      delete: async () => undefined,
+    });
+
+    // Capable host: normalize uppercase input, gate Save on invalid hex, preserve on rename, clear to preset.
+    model.syncHosts([
+      {
+        serverId: "host-new",
+        label: "New",
+        status: "online",
+        supportsCustomColors: true,
+        labels: [{ name: "Brand", color: "violet", customColor: "#3b82f6" }],
+      },
+      {
+        serverId: "host-old",
+        label: "Old",
+        status: "online",
+        supportsCustomColors: false,
+        labels: [{ name: "Legacy", color: "amber" }],
+      },
+    ]);
+
+    model.edit({ name: "Brand", color: "violet", customColor: "#3b82f6" });
+    expect(model.snapshot()).toMatchObject({
+      draft: { customColor: "#3b82f6", customColorInput: "#3b82f6" },
+      customColorError: null,
+      dirty: false,
+    });
+
+    model.setDraftCustomColorInput("#12");
+    expect(model.snapshot()).toMatchObject({
+      draft: { customColor: "#3b82f6", customColorInput: "#12" },
+      customColorError: "invalid",
+      dirty: false,
+    });
+    await model.save();
+    expect(updates).toEqual([]);
+
+    model.setDraftCustomColorInput(" #10B981 ");
+    expect(model.snapshot()).toMatchObject({
+      draft: { customColor: "#10b981", customColorInput: " #10B981 " },
+      customColorError: null,
+      dirty: true,
+    });
+    await model.save();
+    expect(updates).toEqual([{ serverId: "host-new", name: "Brand", customColor: "#10b981" }]);
+
+    // Rename only omits customColor so the host keeps it.
+    model.syncHosts([
+      {
+        serverId: "host-new",
+        label: "New",
+        status: "online",
+        supportsCustomColors: true,
+        labels: [{ name: "Brand", color: "violet", customColor: "#10b981" }],
+      },
+      {
+        serverId: "host-old",
+        label: "Old",
+        status: "online",
+        supportsCustomColors: false,
+        labels: [{ name: "Legacy", color: "amber" }],
+      },
+    ]);
+    model.edit({ name: "Brand", color: "violet", customColor: "#10b981" });
+    model.setDraftName("Design");
+    await model.save();
+    expect(updates[1]).toEqual({ serverId: "host-new", name: "Brand", newName: "Design" });
+
+    // Picking a preset swatch or pressing Clear reverts customColor with explicit null.
+    model.edit({ name: "Brand", color: "violet", customColor: "#10b981" });
+    model.clearDraftCustomColor();
+    expect(model.snapshot()).toMatchObject({
+      draft: { color: "violet", customColor: null, customColorInput: "" },
+      dirty: true,
+    });
+    await model.save();
+    expect(updates[2]).toEqual({ serverId: "host-new", name: "Brand", customColor: null });
+
+    model.edit({ name: "Brand", color: "violet", customColor: "#10b981" });
+    model.setDraftColor("sky");
+    await model.save();
+    expect(updates[3]).toEqual({
+      serverId: "host-new",
+      name: "Brand",
+      color: "sky",
+      customColor: null,
+    });
+
+    // Older host without capability never validates or emits customColor.
+    model.selectHost("host-old");
+    model.edit({ name: "Legacy", color: "amber" });
+    model.setDraftCustomColorInput("#ff0000");
+    expect(model.snapshot()).toMatchObject({ customColorError: null, dirty: false });
+    model.setDraftColor("teal");
+    await model.save();
+    expect(updates[4]).toEqual({ serverId: "host-old", name: "Legacy", color: "teal" });
+  });
 });

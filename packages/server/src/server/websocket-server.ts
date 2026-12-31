@@ -2707,6 +2707,8 @@ export class VoiceAssistantWebSocketServer {
         directorySync: true,
         // COMPAT(workspaceLabels): added in v0.5.0, remove after 2027-08-14.
         ...(this.workspaceLabelService ? { workspaceLabels: true } : {}),
+        // COMPAT(workspaceLabelCustomColors): added in v0.21.1, remove after 2027-06-20.
+        ...(this.workspaceLabelService ? { workspaceLabelCustomColors: true } : {}),
         ...(this.orderingService
           ? { sharedOrdering: true, sharedOrderingTargets: true, sharedOrderingSidebar: true }
           : {}),

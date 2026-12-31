@@ -8,6 +8,7 @@ import {
 import { identityForeground } from "@/styles/identity-colors";
 import { i18n } from "@/i18n/i18next";
 import type { Theme } from "@/styles/theme";
+import { resolveCustomLabelDotColors, resolveWorkspaceLabelCustomColor } from "./colors";
 
 /**
  * A label's color as ink: the dot in front of its name, the swatches you pick it from, and the
@@ -15,9 +16,8 @@ import type { Theme } from "@/styles/theme";
  *
  * The ten names are the identity table's ten (`@/styles/identity-colors`) — the protocol happens
  * to spell them out again as `WorkspaceLabelColor`, and every `identityForeground` call below is
- * the compile-time proof that the two lists still agree. Nothing here picks a hex: a label sits
- * on the same sidebar row as a host badge and a CI check, and the identity table is the one place
- * that holds all three to a single contrast band.
+ * the compile-time proof that the two lists still agree. Custom 6-digit hex colors are rendered
+ * through theme-aware contrast helpers without altering the ten named presets.
  */
 
 /** Matches the status dot next to it in a menu row: small enough to mark, not to rank. */
@@ -46,8 +46,19 @@ export const WORKSPACE_LABEL_ICON_MAPPINGS: Record<
 ) as Record<WorkspaceLabelColor, (theme: Theme) => { color: string }>;
 
 /** The mark that stands in for a label wherever its name is already spelled out beside it. */
-export function WorkspaceLabelDot({ color }: { color: WorkspaceLabelColor }): ReactElement {
-  return <View style={[styles.dot, fillStyle(color)]} />;
+export function WorkspaceLabelDot({
+  color,
+  customColor,
+}: {
+  color: WorkspaceLabelColor;
+  customColor?: string;
+}): ReactElement {
+  const normalizedCustom = resolveWorkspaceLabelCustomColor(customColor);
+  return (
+    <View
+      style={[styles.dot, normalizedCustom ? styles.customDot(normalizedCustom) : fillStyle(color)]}
+    />
+  );
 }
 
 /**
@@ -151,6 +162,18 @@ const styles = StyleSheet.create((theme) => ({
   fillRed: { backgroundColor: identityForeground("red", theme.colorScheme) },
   fillAmber: { backgroundColor: identityForeground("amber", theme.colorScheme) },
   fillBlue: { backgroundColor: identityForeground("blue", theme.colorScheme) },
+  customDot: (hex: string) => {
+    const resolved = resolveCustomLabelDotColors(
+      hex,
+      theme.colorScheme,
+      theme.colors.surfaceSidebar,
+    );
+    return {
+      backgroundColor: resolved.backgroundColor,
+      borderWidth: resolved.borderColor ? theme.borderWidth[1] : 0,
+      borderColor: resolved.borderColor ?? "transparent",
+    };
+  },
 }));
 
 // Read inside render, never into a module-scope table — see docs/unistyles.md.
